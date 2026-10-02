@@ -727,12 +727,12 @@
   // engine) plus a USB2.0 high-speed device (WCH USBHS v2); the USBFS/OTG controller is not supported
   #define TUP_USBIP_WCH_SS2
 
-  // Bulk burst size; must be 1: wch_ss2 arms OUT one packet per chain
+  // Bulk burst size: bMaxBurst + 1 in the examples, and the most packets one OUT chain takes
   #ifndef CFG_TUD_WCH_USB30_MAX_BURST
-    #define CFG_TUD_WCH_USB30_MAX_BURST 1
+    #define CFG_TUD_WCH_USB30_MAX_BURST 16
   #endif
-  #if CFG_TUD_WCH_USB30_MAX_BURST != 1
-    #error "CH32H417: CFG_TUD_WCH_USB30_MAX_BURST must be 1 (dcd arms OUT one packet per chain)"
+  #if CFG_TUD_WCH_USB30_MAX_BURST < 1 || CFG_TUD_WCH_USB30_MAX_BURST > 16
+    #error "CH32H417: CFG_TUD_WCH_USB30_MAX_BURST must be 1..16 (USB 3.2 Table 9-27 bMaxBurst 0..15)"
   #endif
 
 #elif TU_CHECK_MCU(OPT_MCU_CH32V4X7)

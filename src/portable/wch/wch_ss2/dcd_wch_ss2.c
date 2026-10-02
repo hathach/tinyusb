@@ -7,8 +7,8 @@
 
 // USB3.0 SuperSpeed device driver for the WCH SS2 controller (CH32H417/CH32H416, @0x40034000), CH32H417RM chapter 27:
 // chain-DMA endpoints with hardware sequence numbers and ERDY (SEQ_AUTO/ERDY_AUTO) and per-endpoint halt. The
-// init/PHY/LINK/EP0 register sequences follow the WCH EVT USBSS device demo. IN transfers ride multi-packet chains,
-// OUT arms one packet at a time. Buffers may live anywhere in the shared SRAM (all DMA-reachable).
+// init/PHY/LINK/EP0 register sequences follow the WCH EVT USBSS device demo. Transfers ride multi-packet chains,
+// OUT ones up to the endpoint companion's bMaxBurst. Buffers may live anywhere in the shared SRAM (all DMA-reachable).
 //
 // No SOF at SuperSpeed: the only ITP interrupt is host mode's (RB_UIE_ITP/RB_UIF_ITP, RM 27.2.1.1/27.2.1.2), so
 // dcd_sof_enable() is a no-op.
@@ -40,6 +40,7 @@ typedef struct {
   uint16_t queued_len;
   uint16_t armed_len; // bytes in the IN chain armed last (rewind unit for clear-halt)
   uint16_t max_size;
+  uint8_t  max_burst; // packets per OUT chain
   bool     valid;
 } xfer_ctl_t;
 
@@ -502,7 +503,7 @@ static void handle_ep0_out(uint8_t rhport) {
 }
 
 //--------------------------------------------------------------------+
-// Data endpoints - IN arms multi-packet chains, OUT one packet per chain
+// Data endpoints - multi-packet chains
 //--------------------------------------------------------------------+
 
 // as the vendor demos; EXP_NUMP is 8-bit, but 16 is what silicon has proven
@@ -517,7 +518,7 @@ static void ep_tx_reset(volatile USBSS_EP_TX_TypeDef *tx) {
 
 static void ep_rx_reset(volatile USBSS_EP_RX_TypeDef *rx) {
   rx->UEP_RX_CR = (uint8_t)(USBSS_EP_RX_CLR | USBSS_EP_RX_CHAIN_CLR);
-  rx->UEP_RX_CR = CFG_TUD_WCH_USB30_MAX_BURST;
+  rx->UEP_RX_CR = 1; // arm_out_chain() sets the endpoint's own window
 }
 
 static void arm_in_chain(uint8_t ep_num, xfer_ctl_t *xfer) {
@@ -565,14 +566,34 @@ static uint8_t tx_chain_sent_pkts(volatile USBSS_EP_TX_TypeDef *tx) {
   return sent;
 }
 
-static void queue_out_packet(uint8_t ep_num, xfer_ctl_t *xfer) {
+// DPs the armed chain has taken, last_len the last one's length. A finished chain (CHAIN_IF pending) reads as in
+// handle_ep_out(); a running one, all its DPs full, only through FORCE_RET, as in tx_chain_sent_pkts().
+static uint8_t rx_chain_received_pkts(volatile USBSS_EP_RX_TypeDef *rx, uint16_t max_size, uint16_t *last_len) {
+  if (rx->UEP_RX_ST & USBSS_EP_RX_INT_FLAG) {
+    *last_len = rx->UEP_RX_CHAIN_LEN;
+    return rx->UEP_RX_CHAIN_NUMP;
+  }
+  const uint8_t cur_use = (uint8_t)((rx->UEP_RX_CHAIN_CR & USBSS_EP_RX_CUR_USE) >> 6);
+  rx->UEP_RX_CHAIN_CR = (uint8_t)(USBSS_EP_RX_FORCE_RET | cur_use);
+  const uint8_t received = rx->UEP_RX_CHAIN_NUMP;
+  rx->UEP_RX_CHAIN_CR = 0;
+  *last_len = max_size;
+  return received;
+}
+
+static void arm_out_chain(uint8_t ep_num, xfer_ctl_t *xfer) {
   volatile USBSS_EP_RX_TypeDef *rx = usbss_ep_rx(ep_num);
   const uint16_t remaining = xfer->total_len - xfer->queued_len;
   const bool bounce = remaining < xfer->max_size; // see rx_bounce
+  // whole packets only: the chain writes max_size bytes for each one, the tail goes through the bounce buffer
+  const uint8_t npkt = bounce ? 1 : (uint8_t)TU_MIN(remaining / xfer->max_size, xfer->max_burst);
+  // the ERDY sent for this arm must not announce more packets than the chain takes
+  rx->UEP_RX_CR = (uint8_t)((rx->UEP_RX_CR & USBSS_EP_RX_HALT) | npkt);
   rx->UEP_RX_DMA = bounce ? (uint32_t)(uintptr_t)rx_bounce[ep_num - 1]
                           : (uint32_t)(uintptr_t)&xfer->buffer[xfer->queued_len];
   rx->UEP_RX_DMA_OFS = xfer->max_size;
-  rx->UEP_RX_CHAIN_MAX_NUMP = 1; // arms the chain (latches the staged DMA/OFS into a chain slot)
+  __asm__ volatile("" ::: "memory"); // keep the xfer_ctl stores ahead of the arming write, as in arm_in_chain
+  rx->UEP_RX_CHAIN_MAX_NUMP = npkt; // arms the chain (latches the staged DMA/OFS into a chain slot)
   // A host request while nothing was armed got NRDY and latched FC_ST, and ERDY_AUTO does not announce the new arm
   // while it is set: the endpoint deadlocks until the host gives up. Write-1-to-clear.
   rx->UEP_RX_ST = USBSS_EP_RX_FC_ST;
@@ -595,27 +616,34 @@ static void handle_ep_in(uint8_t rhport, uint8_t ep_num) {
   }
 }
 
-static void handle_ep_out(uint8_t rhport, uint8_t ep_num) {
+// Credits npkt received packets, the last of last_len bytes, then completes the transfer or arms its rest. A chain can
+// end early on a full packet (PP = 0, RM 27.2.4.6).
+static void advance_out(uint8_t rhport, uint8_t ep_num, uint8_t npkt, uint16_t last_len, bool in_isr) {
   xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
-  volatile USBSS_EP_RX_TypeDef *rx = usbss_ep_rx(ep_num);
-  uint16_t rx_len = rx->UEP_RX_CHAIN_LEN;
-  rx->UEP_RX_CHAIN_ST = USBSS_EP_RX_CHAIN_IF; // pure store, as in handle_ep_in
-
-  if (!xfer->valid) {
-    return;
-  }
-  uint16_t remaining = xfer->total_len - xfer->queued_len;
-  uint16_t len = TU_MIN(rx_len, TU_MIN(remaining, xfer->max_size));
-  if (remaining < xfer->max_size) { // queue_out_packet's bounce test, on the same queued_len
+  const uint16_t remaining = xfer->total_len - xfer->queued_len;
+  const uint32_t rx_len = (npkt ? npkt - 1u : 0u) * xfer->max_size + last_len;
+  const uint16_t len = (uint16_t)TU_MIN(rx_len, remaining);
+  if (remaining < xfer->max_size) { // arm_out_chain's bounce test, on the same queued_len
     memcpy(&xfer->buffer[xfer->queued_len], rx_bounce[ep_num - 1], len);
   }
   xfer->queued_len += len;
 
-  if (xfer->queued_len >= xfer->total_len || len < xfer->max_size) {
+  if (xfer->queued_len >= xfer->total_len || last_len < xfer->max_size) {
     xfer->valid = false;
-    dcd_event_xfer_complete(rhport, ep_num, xfer->queued_len, XFER_RESULT_SUCCESS, true);
+    dcd_event_xfer_complete(rhport, ep_num, xfer->queued_len, XFER_RESULT_SUCCESS, in_isr);
   } else {
-    queue_out_packet(ep_num, xfer);
+    arm_out_chain(ep_num, xfer);
+  }
+}
+
+static void handle_ep_out(uint8_t rhport, uint8_t ep_num) {
+  volatile USBSS_EP_RX_TypeDef *rx = usbss_ep_rx(ep_num);
+  const uint8_t npkt = rx->UEP_RX_CHAIN_NUMP;
+  const uint16_t last_len = rx->UEP_RX_CHAIN_LEN;
+  rx->UEP_RX_CHAIN_ST = USBSS_EP_RX_CHAIN_IF; // pure store, as in handle_ep_in
+
+  if (XFER_CTL_BASE(ep_num, TUSB_DIR_OUT)->valid) {
+    advance_out(rhport, ep_num, npkt, last_len, true);
   }
 }
 
@@ -948,6 +976,15 @@ void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *req
   usbd_spin_unlock(false);
 }
 
+// Packets per burst. usbd accepts 1024-byte bulk only at SuperSpeed, where it has checked the endpoint companion
+static uint8_t edpt_max_burst(const tusb_desc_endpoint_t *desc_edpt) {
+  if (desc_edpt->bmAttributes.xfer != TUSB_XFER_BULK || tu_edpt_packet_size(desc_edpt) != TUSB_EPSIZE_BULK_SS) {
+    return 1;
+  }
+  const uint8_t max_burst = ((const tusb_desc_ss_ep_companion_t *)tu_desc_next(desc_edpt))->bMaxBurst;
+  return (uint8_t)TU_MIN(max_burst + 1u, (unsigned)CFG_TUD_WCH_USB30_MAX_BURST);
+}
+
 bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
   USB2_FORWARD_RET(wch_usbhs_v2_edpt_open(rhport, desc_edpt));
   (void)rhport;
@@ -975,6 +1012,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
     USBSSD->UEP_TX_EN |= (uint16_t)(1u << ep_num);
   } else {
     volatile USBSS_EP_RX_TypeDef *rx = usbss_ep_rx(ep_num);
+    xfer->max_burst = edpt_max_burst(desc_edpt);
     rx->UEP_RX_CFG = USBSS_EP_RX_CHAIN_AUTO | USBSS_EP_RX_ERDY_AUTO | USBSS_EP_RX_SEQ_AUTO |
                      (is_iso ? USBSS_EP_RX_ISO_MODE : 0);
     ep_rx_reset(rx);
@@ -1066,7 +1104,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   } else if (dir == TUSB_DIR_IN) {
     arm_in_chain(ep_num, xfer);
   } else {
-    queue_out_packet(ep_num, xfer);
+    arm_out_chain(ep_num, xfer);
   }
   return true;
 }
@@ -1099,8 +1137,8 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   } else {
     volatile USBSS_EP_RX_TypeDef *rx = usbss_ep_rx(ep_num);
     // as TX: never RB_EP_RX_CLR (endpoint-wide reset, RM 27.2.3.5), or OUT DPs get transaction errors, not STALL
-    rx->UEP_RX_CR = (uint8_t)(USBSS_EP_RX_CHAIN_CLR | CFG_TUD_WCH_USB30_MAX_BURST);
-    rx->UEP_RX_CR = (uint8_t)(USBSS_EP_RX_HALT | CFG_TUD_WCH_USB30_MAX_BURST);
+    rx->UEP_RX_CR = (uint8_t)(USBSS_EP_RX_CHAIN_CLR | 1);
+    rx->UEP_RX_CR = (uint8_t)(USBSS_EP_RX_HALT | 1);
     // An OUT NRDYed while nothing was armed (FC_ST) waits for an ERDY that HALT alone never sends, so the host never
     // sees the STALL. The RM documents ERDY_REQ for non-ERDY_AUTO mode only: requesting it here is an observed
     // workaround. Pure store: FC_ST is RW1Z.
@@ -1145,9 +1183,16 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
     // the completion ISR re-arms too: keep it out until the re-arm below
     usbd_spin_lock(false);
+    // the reset drops the chain in flight, or its pending CHAIN_IF: keep the packets it already took
+    uint16_t last_len;
+    const uint8_t npkt = rx_chain_received_pkts(rx, xfer->max_size, &last_len);
     ep_rx_reset(rx);
     if (xfer->valid) {
-      queue_out_packet(ep_num, xfer);
+      if (npkt > 0) {
+        advance_out(rhport, ep_num, npkt, last_len, false);
+      } else {
+        arm_out_chain(ep_num, xfer);
+      }
     }
     usbd_spin_unlock(false);
   }
