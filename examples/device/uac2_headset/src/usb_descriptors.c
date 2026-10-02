@@ -30,6 +30,11 @@
 
 // Unique PID per example: guarantees re-enumeration on re-flash and a fresh host driver match.
 #define USB_PID           0x401a
+#if CFG_TUD_SPEED_SUPER
+#define USB_BCD           0x0210 // an Enhanced SuperSpeed device in a USB 2.0 mode reports 2.1 (USB 3.2 9.6.1)
+#else
+#define USB_BCD           0x0200
+#endif
 
 //--------------------------------------------------------------------+
 // Device Descriptors
@@ -38,7 +43,7 @@ static tusb_desc_device_t const desc_device =
 {
     .bLength            = sizeof(tusb_desc_device_t),
     .bDescriptorType    = TUSB_DESC_DEVICE,
-    .bcdUSB             = 0x0200,
+    .bcdUSB             = USB_BCD,
 
     // Use Interface Association Descriptor (IAD) for Audio
     // As required by USB Specs IAD's subclass must be common class (2) and protocol must be IAD (1)
@@ -58,10 +63,42 @@ static tusb_desc_device_t const desc_device =
     .bNumConfigurations = 0x01
 };
 
+#if CFG_TUD_SPEED_SUPER
+// SuperSpeed device descriptor: bcdUSB >= 3.0
+static tusb_desc_device_t const desc_device_ss =
+{
+    .bLength            = sizeof(tusb_desc_device_t),
+    .bDescriptorType    = TUSB_DESC_DEVICE,
+    .bcdUSB             = 0x0320,
+
+    // Use Interface Association Descriptor (IAD) for Audio
+    // As required by USB Specs IAD's subclass must be common class (2) and protocol must be IAD (1)
+    .bDeviceClass       = TUSB_CLASS_MISC,
+    .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
+    .bDeviceProtocol    = MISC_PROTOCOL_IAD,
+    .bMaxPacketSize0    = 9, // exponent: 2^9 = 512
+
+    .idVendor           = 0xCafe,
+    .idProduct          = USB_PID,
+    .bcdDevice          = 0x0100,
+
+    .iManufacturer      = 0x01,
+    .iProduct           = 0x02,
+    .iSerialNumber      = 0x03,
+
+    .bNumConfigurations = 0x01
+};
+#endif
+
 // Invoked when received GET DEVICE DESCRIPTOR
 // Application return pointer to descriptor
 uint8_t const * tud_descriptor_device_cb(void)
 {
+#if CFG_TUD_SPEED_SUPER
+  if (tud_speed_get() == TUSB_SPEED_SUPER) {
+    return (uint8_t const *) &desc_device_ss;
+  }
+#endif
   return (uint8_t const *)&desc_device;
 }
 
@@ -150,7 +187,8 @@ uint8_t const desc_uac2_configuration[] =
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_UAC2_TOTAL_LEN, 0x00, 100),
 
     // String index, EP Out & EP In address, EP Interrupt address
-    TUD_AUDIO20_HEADSET_STEREO_DESCRIPTOR(5, EPNUM_AUDIO_OUT, EPNUM_AUDIO_IN | 0x80, EPNUM_AUDIO_INT | 0x80)
+    TUD_AUDIO20_HEADSET_STEREO_DESCRIPTOR(5, EPNUM_AUDIO_OUT, EPNUM_AUDIO_IN | 0x80, EPNUM_AUDIO_INT | 0x80,
+      TUD_AUDIO20_DESC_STD_AC_INT_EP, TUD_AUDIO20_DESC_STD_AS_ISO_EP)
 };
 
 TU_VERIFY_STATIC(sizeof(desc_uac2_configuration) == CONFIG_UAC2_TOTAL_LEN, "Incorrect size");
@@ -161,7 +199,7 @@ tusb_desc_device_qualifier_t const desc_device_qualifier =
 {
   .bLength            = sizeof(tusb_desc_device_qualifier_t),
   .bDescriptorType    = TUSB_DESC_DEVICE_QUALIFIER,
-  .bcdUSB             = 0x0200,
+  .bcdUSB             = USB_BCD,
 
   .bDeviceClass       = TUSB_CLASS_MISC,
   .bDeviceSubClass    = MISC_SUBCLASS_COMMON,
@@ -193,12 +231,51 @@ uint8_t const *tud_descriptor_other_speed_configuration_cb(uint8_t index)
 }
 #endif
 
+#if CFG_TUD_SPEED_SUPER
+// Per USB specs: SuperSpeed devices must report a BOS descriptor and every endpoint
+// descriptor must be followed by an endpoint companion descriptor
+
+#define CONFIG_UAC2_SS_TOTAL_LEN  (CONFIG_UAC2_TOTAL_LEN + 5 * TUD_SS_EP_COMP_DESC_LEN)
+
+static uint8_t const desc_uac2_ss_configuration[] =
+{
+    // Config number, interface count, string index, total length, attribute, power in mA
+    TUD_CONFIG_SS_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_UAC2_SS_TOTAL_LEN, 0x00, 96),
+
+    // String index, EP Out & EP In address, EP Interrupt address
+    TUD_AUDIO20_HEADSET_STEREO_DESCRIPTOR(5, EPNUM_AUDIO_OUT, EPNUM_AUDIO_IN | 0x80, EPNUM_AUDIO_INT | 0x80,
+      TUD_AUDIO20_DESC_STD_AC_INT_EP_SS, TUD_AUDIO20_DESC_STD_AS_ISO_EP_SS)
+};
+
+TU_VERIFY_STATIC(sizeof(desc_uac2_ss_configuration) == CONFIG_UAC2_SS_TOTAL_LEN, "Incorrect size");
+
+// BOS descriptor: USB 2.0 extension (LPM) + SuperSpeed device capability
+#define BOS_TOTAL_LEN  (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN)
+
+static uint8_t const desc_bos[] =
+{
+    TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 2),
+    TUD_BOS_SS_CAPS_DESCRIPTOR,
+};
+
+// Invoked when received GET BOS DESCRIPTOR request
+uint8_t const *tud_descriptor_bos_cb(void)
+{
+  return desc_bos;
+}
+#endif // superspeed
+
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index)
 {
   (void)index; // for multiple configurations
+#if CFG_TUD_SPEED_SUPER
+  if (tud_speed_get() == TUSB_SPEED_SUPER) {
+    return desc_uac2_ss_configuration;
+  }
+#endif
 #if TUD_OPT_HIGH_SPEED
   // Although we are highspeed, host may be fullspeed.
   if(tud_speed_get() == TUSB_SPEED_FULL) {
