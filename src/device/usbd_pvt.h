@@ -50,8 +50,17 @@ usbd_class_driver_t const* usbd_app_driver_get_cb(uint8_t* driver_count);
 typedef bool (*usbd_control_xfer_cb_t)(uint8_t rhport, uint8_t stage, tusb_control_request_t const * request);
 
 void usbd_int_set(bool enabled);
-void usbd_spin_lock(bool in_isr);
-void usbd_spin_unlock(bool in_isr);
+
+// Rules for both pairs: docs/porting.rst "Critical sections"
+void usbd_critical_enter(bool in_isr);
+void usbd_critical_exit(bool in_isr);
+
+void usbd_int_mask_enter(bool in_isr);
+void usbd_int_mask_exit(bool in_isr);
+
+// Deprecated names
+#define usbd_spin_lock   usbd_critical_enter
+#define usbd_spin_unlock usbd_critical_exit
 
 uint8_t* usbd_get_ctrl_buf(void);
 
