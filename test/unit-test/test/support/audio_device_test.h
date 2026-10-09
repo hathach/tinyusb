@@ -141,7 +141,7 @@ static void receive_packet(const uint8_t* data, uint16_t len) {
   }
   completing = true;
 #if TUP_USBD_XFER_ISR
-  TEST_ASSERT_TRUE(audiod_xfer_isr(0, EP_OUT, XFER_RESULT_SUCCESS, len));
+  TEST_ASSERT_TRUE(audiod_xfer_isr(0, EP_OUT, XFER_RESULT_SUCCESS, len, true));
 #else
   TEST_ASSERT_TRUE(audiod_xfer_cb(0, EP_OUT, XFER_RESULT_SUCCESS, len));
 #endif
