@@ -432,8 +432,9 @@ enum {
 };
 static uint8_t _usbd_rhport = RHPORT_INVALID;
 
-// USB IRQ masking without an OS: the stack owns the IRQ (on from tud_rhport_init() until tud_deinit()), and
-// usbd_int_set() masks it on top, nested. Task context only: ISR-side lock and queue calls never reach usbd_int_set().
+// Stack-owned USB IRQ (on from tud_rhport_init() until tud_deinit()); usbd_int_set() masks it on top, nested, for the
+// critical section without an OS or under ThreadX and RTX4, and for usbd_int_mask_enter(). Task context only: ISR-side
+// lock and queue calls never reach usbd_int_set().
 static bool    _usbd_int_owned;
 static uint8_t _usbd_int_depth;
 
@@ -1998,6 +1999,7 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
 //--------------------------------------------------------------------+
 
 void usbd_int_set(bool enabled) {
+  TU_ASSERT(_usbd_int_depth < UINT8_MAX, ); // saturated by a leaked mask: the IRQ stays off for good
   if (!enabled) {
     if (_usbd_int_depth++ == 0 && _usbd_int_owned) {
       dcd_int_disable(_usbd_rhport);
@@ -2010,11 +2012,31 @@ void usbd_int_set(bool enabled) {
   }
 }
 
-void usbd_spin_lock(bool in_isr) {
+void usbd_critical_enter(bool in_isr) {
   osal_spin_lock(&_usbd_spin, in_isr);
 }
-void usbd_spin_unlock(bool in_isr) {
+
+void usbd_critical_exit(bool in_isr) {
   osal_spin_unlock(&_usbd_spin, in_isr);
+}
+
+// The critical section serializes the depth update with the IRQ mask change against other task callers
+void usbd_int_mask_enter(bool in_isr) {
+  if (in_isr) {
+    return; // the USB ISR cannot preempt itself
+  }
+  usbd_critical_enter(false);
+  usbd_int_set(false);
+  usbd_critical_exit(false);
+}
+
+void usbd_int_mask_exit(bool in_isr) {
+  if (in_isr) {
+    return; // the USB ISR cannot preempt itself
+  }
+  usbd_critical_enter(false);
+  usbd_int_set(true);
+  usbd_critical_exit(false);
 }
 
 // Parse consecutive endpoint descriptors (IN & OUT)

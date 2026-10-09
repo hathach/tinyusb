@@ -42,7 +42,7 @@
   #define dcd_edpt_clear_stall      ch56x_usb2_edpt_clear_stall
 #endif
 
-#include "device/usbd_pvt.h" // usbd_spin_lock()
+#include "device/usbd_pvt.h" // usbd_critical_enter()
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-prototypes"
@@ -372,11 +372,11 @@ void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *req
   if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
       request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && request->bRequest == TUSB_REQ_SET_ADDRESS) {
     // a bus reset since this request left the device at address 0 (USB 2.0 7.1.7.5): keep it there
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     if (!ep0_superseded()) {
       R8_USB_DEV_AD = (uint8_t)request->wValue;
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
   }
 }
 
@@ -451,7 +451,7 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   TU_ASSERT(ep_num < EP_MAX, );
 
   // a stall for an abandoned control transfer must not stall the newer one
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (ep_num != 0 || !ep0_superseded()) {
     // a halt cancels the transfer (dcd.h): clear-halt must not re-arm a buffer the class reused
     xfer_status[ep_num][dir].valid = false;
@@ -462,7 +462,7 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
       EP_TX_CTRL(ep_num) = UEP_T_RES_STALL;
     }
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
@@ -474,7 +474,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   TU_ASSERT(ep_num < EP_MAX, );
 
   // a completion ISR between the valid check and the re-arm would re-arm a finished transfer with ACK
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (dir == TUSB_DIR_OUT) {
     ep_data_tog[ep_num][TUSB_DIR_OUT] = false; // clear-halt resets the toggle to DATA0
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
@@ -500,7 +500,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
       EP_TX_CTRL(ep_num) = UEP_T_RES_NAK | RB_UEP_T_TOG_0;
     }
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint8_t *buffer, uint16_t total_bytes) {
@@ -544,11 +544,11 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   // the SETUP ISR must not land between the check and the arm; a superseded stage is dropped, not
   // refused: the newer SETUP resets EP0 in usbd
   bool ret = true;
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (!ep0_superseded()) {
     ret = edpt_xfer_start(rhport, ep_num, dir, buffer, total_bytes);
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
   return ret;
 }
 
