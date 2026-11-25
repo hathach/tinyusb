@@ -137,15 +137,6 @@
     #define CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT 32
   #endif
 
-  // Errata ERR050101, listed for RT1050 (no fix), RT1015/RT1020/RT1024 (fixed in rev A1) and
-  // RT1060/RT1064 rev A (fixed in rev B); not listed for RT1010 or the RT11xx family.
-  #if !defined(CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101) && \
-      (defined(MIMXRT1015_SERIES) || defined(MIMXRT1021_SERIES) || defined(MIMXRT1024_SERIES) || \
-       defined(MIMXRT1051_SERIES) || defined(MIMXRT1052_SERIES) || defined(MIMXRT1061_SERIES) || \
-       defined(MIMXRT1062_SERIES) || defined(MIMXRT1064_SERIES))
-    #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 1
-  #endif
-
 #elif TU_CHECK_MCU(OPT_MCU_KINETIS_KL, OPT_MCU_KINETIS_K32L, OPT_MCU_KINETIS_K)
   #define TUP_USBIP_CHIPIDEA_FS
   #define TUP_USBIP_CHIPIDEA_FS_KINETIS
@@ -893,15 +884,22 @@
   #define TUP_DCD_EDPT_ISO_ALLOC
 #endif
 
-// Set by silicon whose isochronous IN endpoint can be unprimed by an IN token sent to that same
-// endpoint number on ANOTHER device sharing the host, taking one of this device's OUT endpoints
-// down with it - undetectable in software. Descriptors must then give an isochronous IN endpoint
-// a number no other device on the bus uses; a number is only safe while it stays unique, so two
-// affected boards on one hub must not pick the same one. Default 0 (no such conflict). Set it to
+// Set by silicon where, while an isochronous IN endpoint is in use, an IN token the host sends to
+// that endpoint number on ANOTHER device sharing the hub can unprime one of this device's primed OUT
+// endpoints, of any number - undetectable in software. Descriptors must then give an isochronous IN
+// endpoint a number no other device on the bus uses; a number is only safe while it stays unique, so two
+// affected boards on one hub must not pick the same one. Defaults to 1 on the parts errata ERR050101
+// lists (RT1015/RT1020/RT1024, RT1050, RT1060/RT1064; not RT1010 or RT11xx), 0 elsewhere. Set it to
 // 0 by hand on RT1015/RT1020/RT1024 rev A1 and RT1060/RT1064 rev B, which carry the fix - the
 // revision cannot be told apart at compile time, so the affected parts are assumed unfixed.
 #ifndef CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101
-  #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 0
+  #if defined(MIMXRT1015_SERIES) || defined(MIMXRT1021_SERIES) || defined(MIMXRT1024_SERIES) || \
+      defined(MIMXRT1051_SERIES) || defined(MIMXRT1052_SERIES) || defined(MIMXRT1061_SERIES) || \
+      defined(MIMXRT1062_SERIES) || defined(MIMXRT1064_SERIES)
+    #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 1
+  #else
+    #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 0
+  #endif
 #endif
 
 // Some USBIPs (SAMG, SAMX7X, PIC32, MAX3266x/MAX78002) cannot assign the same endpoint
