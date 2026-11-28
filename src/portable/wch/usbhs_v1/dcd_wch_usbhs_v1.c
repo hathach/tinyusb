@@ -388,7 +388,12 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     }
   } else {
     uint8_t tx_ctrl = USBHS_EP_T_TOG_0 | (autotog ? USBHS_EP_T_AUTOTOG : 0);
-    if (xfer->valid && autotog) {
+    if (xfer->valid && autotog && (EP_TX_CTRL(ep_num) & USBHS_EP_T_TOG_MASK) != in_pkt_tog[ep_num]) {
+      // The armed packet was ACKed (the toggle moved) and its completion is pending: keep NAKing, and make
+      // in_tog_advance() see the move so the completion queues the next packet as DATA0
+      in_pkt_tog[ep_num] = USBHS_EP_T_TOG_1;
+      tx_ctrl |= USBHS_EP_T_RES_NAK;
+    } else if (xfer->valid && autotog) {
       // The armed packet (TX_LEN and DMA address are kept) goes again as DATA0
       in_pkt_tog[ep_num] = USBHS_EP_T_TOG_0;
       tx_ctrl |= USBHS_EP_T_RES_ACK;
