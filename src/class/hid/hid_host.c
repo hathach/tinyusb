@@ -699,6 +699,9 @@ static void config_driver_mount_complete(uint8_t daddr, uint8_t idx, uint8_t con
 // Report Descriptor Parser
 //--------------------------------------------------------------------+
 
+// nesting depth of PUSH items whose Usage Page is restored by the matching POP
+#define RI_USAGE_PAGE_STACK_MAX 4
+
 uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, uint8_t arr_count,
                                         uint8_t const* desc_report, uint16_t desc_len) {
   // Report Item 6.2.2.2 USB HID 1.11
@@ -722,6 +725,17 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
   // every item takes at least one byte of the uint16_t desc_len, so the depth cannot wrap
   uint16_t ri_collection_depth = 0;
+
+  // Usage Page is a global item (HID 1.11 6.2.2.7): it stays in effect until another one replaces it, so a later
+  // top-level collection that does not repeat it uses this one
+  uint16_t ri_usage_page = 0;
+
+  // PUSH/POP save and restore the global items (HID 1.11 6.2.2.7), which includes the Usage Page. Only the Usage Page
+  // is kept, in a small fixed stack: pushes beyond it are counted so their POPs still pair up, but the page they
+  // would restore is lost and a POP of those leaves the current page. Like the collection depth, the count cannot
+  // wrap: every item takes at least one byte of the uint16_t desc_len.
+  uint16_t ri_usage_page_stack[RI_USAGE_PAGE_STACK_MAX];
+  uint16_t ri_push_depth = 0;
   while (desc_len && report_num < arr_count) {
     header.byte = *desc_report++;
     desc_len--;
@@ -763,11 +777,13 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
           case RI_MAIN_OUTPUT: break;
           case RI_MAIN_FEATURE: break;
           case RI_MAIN_COLLECTION:
+            // a top-level collection starts a new entry: it takes the usage page in effect
+            if (ri_collection_depth == 0) info->usage_page = ri_usage_page;
             ri_collection_depth++;
             break;
 
           case RI_MAIN_COLLECTION_END:
-            // ignore an unbalanced END_COLLECTION: decrementing would wrap the counter to 255
+            // ignore an unbalanced END_COLLECTION: decrementing would wrap the counter to 65535
             // and the rest of the descriptor would no longer be parsed
             if (ri_collection_depth == 0) break;
             ri_collection_depth--;
@@ -784,13 +800,11 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
       case RI_TYPE_GLOBAL:
         switch (tag) {
           case RI_GLOBAL_USAGE_PAGE:
-            // only take in account the "usage page" before REPORT ID
-            if (ri_collection_depth == 0) {
-              // zero-extend: a shorter payload must not leave a stale high byte
-              // from a previous usage page item in the same report
-              info->usage_page = 0;
-              memcpy(&info->usage_page, desc_report, TU_MIN(size, sizeof(info->usage_page)));
-            }
+            // zero-extend: a shorter payload must not leave a stale high byte from a previous usage page item
+            ri_usage_page = 0;
+            memcpy(&ri_usage_page, desc_report, TU_MIN(size, sizeof(ri_usage_page)));
+            // only report the "usage page" before REPORT ID
+            if (ri_collection_depth == 0) info->usage_page = ri_usage_page;
             break;
 
           case RI_GLOBAL_LOGICAL_MIN: break;
@@ -812,8 +826,18 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
           case RI_GLOBAL_UNIT_EXPONENT: break;
           case RI_GLOBAL_UNIT: break;
-          case RI_GLOBAL_PUSH: break;
-          case RI_GLOBAL_POP: break;
+          case RI_GLOBAL_PUSH:
+            if (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ri_usage_page_stack[ri_push_depth] = ri_usage_page;
+            ri_push_depth++;
+            break;
+
+          case RI_GLOBAL_POP:
+            // ignore an unbalanced POP
+            if (ri_push_depth > 0) {
+              ri_push_depth--;
+              if (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ri_usage_page = ri_usage_page_stack[ri_push_depth];
+            }
+            break;
 
           default: break;
         }
