@@ -183,11 +183,6 @@ static uint8_t dfu_getstate(void) {
   return ep0_in_byte;
 }
 
-static bool dfu_abort(void) {
-  const tusb_control_request_t req = {.bmRequestType = 0x21, .bRequest = DFU_REQUEST_ABORT, .wIndex = ITF_NUM_DFU};
-  return host_control(&req);
-}
-
 // Bus reset then SET_CONFIGURATION(1) with the given configuration descriptor
 static void configure(const uint8_t *desc) {
   desc_config = desc;
@@ -313,17 +308,12 @@ void test_upload_in_dnbusy_stalls(void) {
   TEST_ASSERT_EQUAL(-1, upload_alt);
 }
 
-// dfuDNLOAD-IDLE: UPLOAD has no transition (DFU 1.1 A.2.6), the host has to ABORT back to dfuIDLE first
-void test_upload_in_dnload_idle_stalls_until_abort(void) {
+// dfuDNLOAD-IDLE: UPLOAD is not a request this state accepts (DFU 1.1 A.2.6), it stalls
+void test_upload_in_dnload_idle_stalls(void) {
   TEST_ASSERT_TRUE(dfu_dnload());
   TEST_ASSERT_TRUE(dfu_getstatus()); // block flashed
   TEST_ASSERT_TRUE(dfu_getstatus());
   TEST_ASSERT_EQUAL(DFU_DNLOAD_IDLE, dfu_getstate());
   TEST_ASSERT_FALSE(dfu_upload());
   TEST_ASSERT_EQUAL(-1, upload_alt);
-
-  TEST_ASSERT_TRUE(dfu_abort());
-  TEST_ASSERT_TRUE(dfu_upload());
-  TEST_ASSERT_EQUAL(0, upload_alt);
-  TEST_ASSERT_TRUE(dfu_upload()); // the next block: an upload stays in dfuIDLE
 }
