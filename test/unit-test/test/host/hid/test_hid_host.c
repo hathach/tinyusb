@@ -444,3 +444,22 @@ void test_parse_report_descriptor_usage_page_persists(void) {
   TEST_ASSERT_EQUAL_UINT8(2, info[1].report_id);
   TEST_ASSERT_EQUAL_UINT16(0xFF00, info[2].usage_page);
 }
+
+// PUSH/POP save and restore the global items (HID 1.11 6.2.2.7), the Usage Page included: a page changed between
+// them does not leak into the next collection. An unbalanced POP is ignored.
+void test_parse_report_descriptor_usage_page_push_pop(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, // Desktop mouse, id 1
+    0xA4, 0x05, 0x09, 0xB4,                         // PUSH, Usage Page (Button), POP: Desktop again
+    0xC0,
+    0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0xC0,       // no Usage Page: Desktop from the POP
+    0xB4, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x03, 0xC0, // unbalanced POP: ignored, still Desktop
+  };
+
+  tuh_hid_report_info_t info[3];
+  TEST_ASSERT_EQUAL_UINT8(3, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(info); i++) {
+    TEST_ASSERT_EQUAL_UINT8(i + 1, info[i].report_id);
+    TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[i].usage_page);
+  }
+}
