@@ -310,8 +310,7 @@ static uint8_t dfifo_tx_count(uint8_t rhport) {
 }
 
 // TX FIFO number is the IN endpoint number
-TU_ATTR_ALWAYS_INLINE static inline bool dfifo_tx_exists(uint8_t rhport, uint8_t fnum) {
-  (void) rhport;
+TU_ATTR_ALWAYS_INLINE static inline bool dfifo_tx_exists(uint8_t fnum) {
   return _dcd_data.tx_fifo_count == 0 || fnum < _dcd_data.tx_fifo_count;
 }
 
@@ -366,7 +365,7 @@ static bool dfifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, u
       _dcd_data.rx_periodic |= (uint16_t) TU_BIT(epnum);
     }
   } else {
-    if (!dfifo_tx_exists(rhport, epnum)) {
+    if (!dfifo_tx_exists(epnum)) {
       // Only interrupt IN may open without one, e.g. arduino-esp32's never-sent CDC notification 0x85 on ESP32-S2/S3;
       // a bulk/iso data endpoint would accept bytes it can never send
       TU_ASSERT(xfer_type == TUSB_XFER_INTERRUPT);
@@ -487,7 +486,7 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
 
     // Flush the FIFO, and wait until we have confirmed it cleared.
     // TxFFlsh must not overlap another core's TX FIFO write (Databook v4.20a GRSTCTL.TxFFlsh)
-    if (dfifo_tx_exists(rhport, epnum)) {
+    if (dfifo_tx_exists(epnum)) {
       usbd_spin_lock(is_isr);
       dfifo_flush_tx(dwc2, epnum);
       usbd_spin_unlock(is_isr);
@@ -856,7 +855,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
       dwc2_dep_t* dep = &dwc2->ep[d][n];
       if (edpt_is_enabled(dep)) {
         dep->ctl |= EPCTL_SNAK | EPCTL_EPDIS;
-      } else if (d == 0 && !dfifo_tx_exists(rhport, n)) {
+      } else if (d == 0 && !dfifo_tx_exists(n)) {
         // No TX FIFO, so never enabled and never disabled above; deactivate it as edpt_disable() does
         dep->ctl &= ~EPCTL_USBAEP;
       }
@@ -892,7 +891,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
 
   usbd_spin_lock(is_isr);
 
-  if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(rhport, epnum))) {
+  if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
     ret = false;  // Endpoint is closed or has no TX FIFO
   } else {
     xfer->buffer = buffer;
@@ -933,7 +932,7 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
 
   usbd_spin_lock(is_isr);
 
-  if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(rhport, epnum))) {
+  if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
     ret = false;  // Endpoint is closed or has no TX FIFO
   } else {
     xfer->buffer = NULL;

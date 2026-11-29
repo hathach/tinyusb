@@ -631,7 +631,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   // the endpoint buffer would write past it. Failing here leaves the interface unopened, so the device is not mounted;
   // its other interfaces still open
   TU_ASSERT(ep_in_mps > 0, 0);
-  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX && (!MSCH_BOUNCE || (ep_in_mps & (ep_in_mps - 1u)) == 0)),
+  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX && (!MSCH_BOUNCE || tu_is_power_of_two(ep_in_mps))),
             0);
 
   // open in descriptor order: OUT-first devices opened IN first stalled their first READ10 on the
