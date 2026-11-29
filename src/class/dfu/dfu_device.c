@@ -273,6 +273,9 @@ bool dfu_moded_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
       case DFU_REQUEST_UPLOAD:
         if (stage == CONTROL_STAGE_SETUP) {
           TU_VERIFY(_dfu_ctx.attrs & DFU_ATTR_CAN_UPLOAD);
+          // dfuIDLE only (DFU 1.1 A.2): an upload never leaves it, this driver has no dfuUPLOAD-IDLE.
+          // In dfuDNLOAD-SYNC and dfuDNBUSY _transfer_buf still holds the download block.
+          TU_VERIFY(_dfu_ctx.state == DFU_IDLE);
           TU_VERIFY(request->wLength <= CFG_TUD_DFU_XFER_BUFSIZE);
 
           const uint16_t xfer_len = tud_dfu_upload_cb(_dfu_ctx.alt, request->wValue, _transfer_buf,
