@@ -1856,7 +1856,8 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
   (void)ff;
   (void)total_bytes;
   (void)is_isr;
-  return false;
+  // an application class driver must opt in with CFG_TUD_EDPT_XFER_FIFO=1 (see tusb_option.h); refuse loudly
+  TU_ASSERT(false);
   #endif
 }
 
