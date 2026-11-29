@@ -463,3 +463,23 @@ void test_parse_report_descriptor_usage_page_push_pop(void) {
     TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[i].usage_page);
   }
 }
+
+// The PUSH count is not capped: 256 nested PUSH items and 255 POPs leave one open, so the outer saved page
+// (Button) is not restored
+void test_parse_report_descriptor_usage_page_deep_push(void) {
+  enum { PUSHES = 256 };
+  uint8_t desc[2 + 1 + 2 + PUSHES + (PUSHES - 1) + 6];
+  uint16_t n = 0;
+  desc[n++] = 0x05; desc[n++] = 0x09;                    // Usage Page (Button)
+  desc[n++] = 0xA4;                                      // PUSH: saves Button
+  desc[n++] = 0x05; desc[n++] = 0x01;                    // Usage Page (Desktop)
+  for (uint16_t i = 0; i < PUSHES - 1; i++) desc[n++] = 0xA4; // 255 more, all saving Desktop
+  for (uint16_t i = 0; i < PUSHES - 1; i++) desc[n++] = 0xB4; // 255 POPs: the outer PUSH is still open
+  desc[n++] = 0x09; desc[n++] = 0x02; desc[n++] = 0xA1; desc[n++] = 0x01; desc[n++] = 0x85; desc[n++] = 0x01;
+  desc[n++] = 0xC0;
+  TEST_ASSERT_EQUAL(sizeof(desc), n);
+
+  tuh_hid_report_info_t info[1];
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, n));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+}

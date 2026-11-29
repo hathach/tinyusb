@@ -732,9 +732,10 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
   // PUSH/POP save and restore the global items (HID 1.11 6.2.2.7), which includes the Usage Page. Only the Usage Page
   // is kept, in a small fixed stack: pushes beyond it are counted so their POPs still pair up, but the page they
-  // would restore is lost and a POP of those leaves the current page.
+  // would restore is lost and a POP of those leaves the current page. Like the collection depth, the count cannot
+  // wrap: every item takes at least one byte of the uint16_t desc_len.
   uint16_t ri_usage_page_stack[RI_USAGE_PAGE_STACK_MAX];
-  uint8_t  ri_push_depth = 0;
+  uint16_t ri_push_depth = 0;
   while (desc_len && report_num < arr_count) {
     header.byte = *desc_report++;
     desc_len--;
@@ -827,7 +828,7 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
           case RI_GLOBAL_UNIT: break;
           case RI_GLOBAL_PUSH:
             if (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ri_usage_page_stack[ri_push_depth] = ri_usage_page;
-            if (ri_push_depth < UINT8_MAX) ri_push_depth++;
+            ri_push_depth++;
             break;
 
           case RI_GLOBAL_POP:
