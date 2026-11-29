@@ -122,8 +122,8 @@ changes in ISR time decide whether an endpoint gets every poll or none.
 The CH32V30x/CH32F20x USBHS driver shortens that path:
 
 - Its vector ``dcd_int_handler_fast()``, used by the BSPs, reads the status, NAKs a non-isochronous
-  endpoint and clears the transfer flag before any C code runs; EP0, reset and suspend take the C
-  path. ``tud_int_handler(0)`` in an ordinary handler still works; the driver's "Application
+  endpoint and clears the transfer flag before any C code runs; EP0, OUT toggle mismatches, reset
+  and suspend take the C path. ``tud_int_handler(0)`` in an ordinary handler still works; the driver's "Application
   integration" comment explains how an application uses the fast vector.
 - Without an RTOS, the task reads its event queue without masking the USB interrupt.
 
@@ -155,8 +155,9 @@ limitation; validate the application's endpoint mix, especially when using isoch
 The USBFS and USBHS device drivers both enable the ``INT_BUSY`` NAK of
 :ref:`item 2 <wch-usbhs-interrupt-starvation>`, so ISR time before the transfer flag is cleared is
 time the bus NAKs. USBFS clears the flag at the end of its ISR; the USBHS vector clears it first for
-endpoints other than EP0. SystemView records the ISR entry inside that window at every ``SYSVIEW``
-level, except for those endpoints in the USBHS vector.
+non-EP0 IN transfers and for non-EP0 OUT transfers with a matching data toggle. SystemView records
+the ISR entry inside that window at every ``SYSVIEW`` level, except for those transfers in the USBHS
+vector; a toggle-mismatched OUT (a host retransmission) is recorded before its flag is cleared.
 Levels 2-4 add records before an endpoint is re-armed, in task context or from the ISR (audio).
 Records or logging executed before the transfer flag is cleared widen the window further. Traced
 builds can therefore see more NAKs and lower throughput: compare WCH timings only between builds at
