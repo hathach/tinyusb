@@ -441,6 +441,20 @@ void test_hid_parse_report_descriptor_usage_page_push_pop(void) {
   TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_KEYBOARD, info[1].usage);
 }
 
+// A Push deeper than the saved levels is not saved: its Pop leaves the page as it is instead of restoring an older one
+void test_hid_parse_report_descriptor_usage_page_push_overflow(void) {
+  static const uint8_t desc[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, // Generic Desktop, Mouse, report ID 1
+    0xA4, 0xA4, 0xA4, 0xA4,                         //   PUSH x4 (Generic Desktop saved)
+    0x05, 0x09, 0xA4, 0x05, 0x0C, 0xB4,             //   Button page, 5th PUSH, Consumer, POP
+    0xC0, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02, 0xC0, // collection with no page of its own
+  };
+  tuh_hid_report_info_t info[3];
+
+  TEST_ASSERT_EQUAL_UINT8(2, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_CONSUMER, info[1].usage_page);
+}
+
 // 256 nested collections keep their full depth: the counter neither wraps to 0 nor closes the report one level early
 void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
   enum { NEST = 256 };

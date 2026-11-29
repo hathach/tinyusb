@@ -728,7 +728,7 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
   uint16_t ri_usage_page = 0;
 
   // Push and Pop save and restore the global items; only the usage page is tracked here.
-  // An unbalanced Push or Pop is ignored.
+  // Only the first 4 levels are saved; an unbalanced Pop is ignored.
   uint16_t ri_usage_page_stack[4];
   uint8_t  ri_stack_depth = 0;
   while (desc_len && report_num < arr_count) {
@@ -823,14 +823,21 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
           case RI_GLOBAL_UNIT_EXPONENT: break;
           case RI_GLOBAL_UNIT: break;
           case RI_GLOBAL_PUSH:
+            // count every Push, so a Pop past the saved depth matches its own Push
             if (ri_stack_depth < TU_ARRAY_SIZE(ri_usage_page_stack)) {
-              ri_usage_page_stack[ri_stack_depth++] = ri_usage_page;
+              ri_usage_page_stack[ri_stack_depth] = ri_usage_page;
+            }
+            if (ri_stack_depth < UINT8_MAX) {
+              ri_stack_depth++;
             }
             break;
 
           case RI_GLOBAL_POP:
             if (ri_stack_depth > 0) {
-              ri_usage_page = ri_usage_page_stack[--ri_stack_depth];
+              ri_stack_depth--;
+              if (ri_stack_depth < TU_ARRAY_SIZE(ri_usage_page_stack)) {
+                ri_usage_page = ri_usage_page_stack[ri_stack_depth];
+              }
             }
             break;
 
