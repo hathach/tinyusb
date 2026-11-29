@@ -1693,8 +1693,7 @@ TU_ATTR_FAST_FUNC void audiod_sof_isr(uint8_t rhport, uint32_t frame_count) {
 
     if (audio->ep_fb != 0) {
       // DCDs report every SOF, frame_count counting frames (FS) or microframes (HS), the unit of frame_shift.
-      // Exception: RUSB2 at high speed reports only each 1 ms frame boundary (microframe count frame << 3),
-      // so there a feedback endpoint needs bInterval >= 4 (frame_shift >= 3): a shorter one is still called once per 1 ms.
+      // RUSB2 at HS reports only 1 ms frames (frame << 3): an interval below 1 ms still runs once per frame there.
       uint32_t const interval = 1UL << audio->feedback.frame_shift;
       if (0 == (frame_count & (interval - 1))) {
         tud_audio_feedback_interval_isr(i, frame_count, audio->feedback.frame_shift);
