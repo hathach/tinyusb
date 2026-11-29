@@ -427,3 +427,20 @@ void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
   TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
 }
+
+// Usage Page is a global item (HID 1.11 6.2.2.7): a later top-level collection that does not repeat it uses the
+// one in effect, including one set inside the previous collection
+void test_parse_report_descriptor_usage_page_persists(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x09, 0xC0, // Desktop keyboard, id 1, Usage Page (Button)
+    0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0xC0,                         // no Usage Page: Button persists
+    0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0xC0,       // a new 2-byte page replaces it
+  };
+
+  tuh_hid_report_info_t info[3];
+  TEST_ASSERT_EQUAL_UINT8(3, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_BUTTON, info[1].usage_page);
+  TEST_ASSERT_EQUAL_UINT8(2, info[1].report_id);
+  TEST_ASSERT_EQUAL_UINT16(0xFF00, info[2].usage_page);
+}
