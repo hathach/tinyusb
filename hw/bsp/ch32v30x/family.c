@@ -65,9 +65,11 @@
 #if CFG_TUD_ENABLED && CFG_TUH_ENABLED && CFG_TUD_WCH_USBIP_USBFS && CFG_TUH_WCH_USBIP_USBFS
   #error "WCH USBFS cannot run host and device on the same controller"
 #endif
-// The legacy tusb_init() (CFG_TUSB_RHPORTx_MODE) would start both roles on the one controller at once
-#if defined(TUD_OPT_RHPORT) && defined(TUH_OPT_RHPORT) && (TUD_OPT_RHPORT == TUH_OPT_RHPORT)
-  #error "Device and host on the same port need tusb_init(rhport, &init) per role, deinit to switch"
+// The legacy tusb_init() (CFG_TUSB_RHPORTx_MODE) starts every enabled role at once: both on one port, or
+// both on USBHS whatever their port numbers, would run the one controller in both modes
+#if CFG_TUD_ENABLED && CFG_TUH_ENABLED && defined(TUD_OPT_RHPORT) && defined(TUH_OPT_RHPORT) && \
+    ((TUD_OPT_RHPORT == TUH_OPT_RHPORT) || (CFG_TUD_WCH_USBIP_USBHS && CFG_TUH_WCH_USBIP_USBHS))
+  #error "Device and host on the same controller need tusb_init(rhport, &init) per role, deinit to switch"
 #endif
 
 #define USBHS_HOST_ROLE   (CFG_TUH_ENABLED && CFG_TUH_WCH_USBIP_USBHS)
