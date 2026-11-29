@@ -425,6 +425,22 @@ void test_hid_parse_report_descriptor_usage_page_carried(void) {
   TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_KEYBOARD, info[3].usage);
 }
 
+// Pop restores the Usage Page saved by Push, an unbalanced Pop is ignored
+void test_hid_parse_report_descriptor_usage_page_push_pop(void) {
+  static const uint8_t desc[] = {
+    0xB4,                                           // POP without a PUSH
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, // Generic Desktop, Mouse, report ID 1
+    0xA4, 0x05, 0x09, 0xB4, 0xC0,                   //   PUSH, Button page, POP
+    0x09, 0x06, 0xA1, 0x01, 0x85, 0x02, 0xC0,       // Keyboard, no page of its own
+  };
+  tuh_hid_report_info_t info[3];
+
+  TEST_ASSERT_EQUAL_UINT8(2, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[1].usage_page);
+  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_KEYBOARD, info[1].usage);
+}
+
 // 256 nested collections keep their full depth: the counter neither wraps to 0 nor closes the report one level early
 void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
   enum { NEST = 256 };
@@ -437,7 +453,9 @@ void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
     desc[n++] = 0xA1; desc[n++] = 0x00; // COLLECTION (Physical)
   }
   desc[n++] = 0x85; desc[n++] = 0x01;                   // REPORT_ID (1)
-  desc[n++] = 0x06; desc[n++] = 0x00; desc[n++] = 0xFF; // USAGE_PAGE (Vendor 0xFF00), nested: must be ignored
+  desc[n++]                   = 0x06;
+  desc[n++]                   = 0x00;
+  desc[n++]                   = 0xFF;                   // USAGE_PAGE (Vendor 0xFF00), nested: too late for this report
   for (uint16_t i = 0; i < NEST - 1; i++) {
     desc[n++] = 0xC0; // END_COLLECTION, the outermost collection stays open
   }

@@ -726,6 +726,11 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
   // Usage Page is a global item (HID 1.11 6.2.2.7, 6.2.2.8): it stays in effect for all following items, in and out of
   // collections, until another Usage Page item replaces it
   uint16_t ri_usage_page = 0;
+
+  // Push and Pop save and restore the global items; only the usage page is tracked here.
+  // An unbalanced Push or Pop is ignored.
+  uint16_t ri_usage_page_stack[4];
+  uint8_t  ri_stack_depth = 0;
   while (desc_len && report_num < arr_count) {
     header.byte = *desc_report++;
     desc_len--;
@@ -817,8 +822,17 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
           case RI_GLOBAL_UNIT_EXPONENT: break;
           case RI_GLOBAL_UNIT: break;
-          case RI_GLOBAL_PUSH: break;
-          case RI_GLOBAL_POP: break;
+          case RI_GLOBAL_PUSH:
+            if (ri_stack_depth < TU_ARRAY_SIZE(ri_usage_page_stack)) {
+              ri_usage_page_stack[ri_stack_depth++] = ri_usage_page;
+            }
+            break;
+
+          case RI_GLOBAL_POP:
+            if (ri_stack_depth > 0) {
+              ri_usage_page = ri_usage_page_stack[--ri_stack_depth];
+            }
+            break;
 
           default: break;
         }
