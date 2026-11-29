@@ -1616,6 +1616,8 @@ static bool audiod_fb_params_prepare(uint8_t func_id, uint8_t alt) {
         } else if (audio->feedback.compute_method == AUDIO_FEEDBACK_METHOD_FREQUENCY_FLOAT) {
           audio->feedback.compute.float_const = (float) fb_param.sample_freq / (float) fb_param.frequency.mclk_freq * (1UL << (16 - audio->feedback.frame_shift));
         } else {
+          // FIXED, or a POWER_OF_2 request whose ratio failed the check above: the union now holds fixed
+          audio->feedback.compute_method = AUDIO_FEEDBACK_METHOD_FREQUENCY_FIXED;
           audio->feedback.compute.fixed.sample_freq = fb_param.sample_freq;
           audio->feedback.compute.fixed.mclk_freq = fb_param.frequency.mclk_freq;
         }
