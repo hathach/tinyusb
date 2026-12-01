@@ -401,8 +401,9 @@ TU_ATTR_ALWAYS_INLINE static inline bool is_hub_addr(uint8_t daddr) {
   return (CFG_TUH_HUB > 0) && (daddr > CFG_TUH_DEVICE_MAX); //-V560
 }
 
-// One out-of-line copy of each queue operation: osal_none inlines them, and usbh queues from several places
-static bool usbh_queue_send(osal_queue_t q, hcd_event_t const* event, bool in_isr) {
+// One out-of-line copy of each queue operation: osal_none inlines them, and usbh queues from several places.
+// The send is reached from hcd_event_handler(), so it is TU_ATTR_FAST_FUNC like its caller.
+TU_ATTR_FAST_FUNC static bool usbh_queue_send(osal_queue_t q, hcd_event_t const* event, bool in_isr) {
   return osal_queue_send(q, event, in_isr);
 }
 
