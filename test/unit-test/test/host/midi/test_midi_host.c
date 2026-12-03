@@ -147,6 +147,43 @@ void test_open_rejects_interrupt_packet_size_over_ep_buffer(void) {
   TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
+// An endpoint descriptor shorter than an endpoint's is rejected, not read past its bLength
+void test_open_rejects_short_endpoint(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    4, TUSB_DESC_ENDPOINT, MIDI_EP_OUT, TUSB_XFER_BULK,
+    5, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL, 1, 1};
+
+  edpt_open_count = 0;
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
+}
+
+// A CS endpoint descriptor without bNumEmbMIDIJack is rejected, not read past its bLength
+void test_open_rejects_short_cs_endpoint(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    9, TUSB_DESC_ENDPOINT, MIDI_EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(MIDI_EP_SIZE), 0, 0, 0,
+    3, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL};
+
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+}
+
+// A CS interface descriptor too short for a subtype is skipped, not read past its bLength
+void test_open_skips_cs_interface_without_subtype(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
+    2, TUSB_DESC_CS_INTERFACE};
+
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+}
+
 // An interface rejected after its IN endpoint opened leaves the slot free: the next interface given that slot must
 // not read from the rejected one's IN endpoint
 void test_open_rejected_after_in_leaves_no_stale_rx(void) {
@@ -213,6 +250,19 @@ void test_short_interface_after_audio_control_is_rejected(void) {
   midih_close(MIDI_DEV_ADDR); // free the slot setUp took
   TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *) midi_short_itf_desc,
                                   sizeof(midi_short_itf_desc)));
+}
+
+// An Audio Control interface that ends the span is rejected without reading past it. Its bLength is past the minimum,
+// so max_len passes the size check ahead of the walk.
+static const uint8_t midi_ac_only_desc[] = {
+  28, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+
+void test_audio_control_ending_the_span_is_rejected(void) {
+  midih_close(MIDI_DEV_ADDR); // free the slot setUp took
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *) midi_ac_only_desc,
+                                  sizeof(midi_ac_only_desc)));
 }
 
 // A buffer too small for a full event must not consume one from the FIFO
