@@ -955,6 +955,10 @@
       "inherits": "default single config"
     },
     {
+      "name": "adafruit_metro_esp32s3",
+      "inherits": "default single config"
+    },
+    {
       "name": "espressif_addax_1",
       "inherits": "default single config"
     },
@@ -1040,6 +1044,11 @@
       "name": "adafruit_metro_esp32s2",
       "description": "Build preset for the adafruit_metro_esp32s2 board",
       "configurePreset": "adafruit_metro_esp32s2"
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
+      "description": "Build preset for the adafruit_metro_esp32s3 board",
+      "configurePreset": "adafruit_metro_esp32s3"
     },
     {
       "name": "adafruit_metro_rp2350",
@@ -2327,6 +2336,19 @@
         {
           "type": "build",
           "name": "adafruit_metro_esp32s2"
+        }
+      ]
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "adafruit_metro_esp32s3"
+        },
+        {
+          "type": "build",
+          "name": "adafruit_metro_esp32s3"
         }
       ]
     },

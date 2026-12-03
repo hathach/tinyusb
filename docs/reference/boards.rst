@@ -70,6 +70,7 @@ adafruit_feather_esp32s2     Adafruit Feather ESP32S2          espressif  https:
 adafruit_feather_esp32s3     Adafruit Feather ESP32S3          espressif  https://www.adafruit.com/product/5323
 adafruit_magtag_29gray       Adafruit MagTag 2.9" Grayscale    espressif  https://www.adafruit.com/product/4800
 adafruit_metro_esp32s2       Adafruit Metro ESP32-S2           espressif  https://www.adafruit.com/product/4775
+adafruit_metro_esp32s3       Adafruit Metro ESP32-S3           espressif  https://www.adafruit.com/product/5500
 espressif_addax_1            Espresif Addax-1                  espressif  n/a
 espressif_c3_devkitc         Espresif C3 DevKitC               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c3/esp32-c3-devkitc-02/index.html
 espressif_c6_devkitc         Espresif C6 DevKitC               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c6/esp32-c6-devkitc-1/index.html
