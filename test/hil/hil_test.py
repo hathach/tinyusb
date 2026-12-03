@@ -869,6 +869,10 @@ def test_host_cdc_msc_hid(board):
         ser.close()
 
 
+def test_host_cdc_msc_hid_freertos(board):
+    return test_host_cdc_msc_hid(board)
+
+
 def test_host_msc_file_explorer(board):
     msc_devs = [d for d in board.get('dev_attached', []) if d.get('is_msc')]
     if not msc_devs:
