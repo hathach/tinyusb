@@ -169,7 +169,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_invalidate(const void* addr
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean_invalidate(const void* addr, uint32_t data_size) {
-  const int flag = ESP_CACHE_MSYNC_FLAG_TYPE_DATA | ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_DIR_M2C;
+  // esp_cache_msync() rejects C2M with M2C; write back then invalidate is C2M + INVALIDATE
+  const int flag = ESP_CACHE_MSYNC_FLAG_TYPE_DATA | ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE;
   data_size = round_up_to_cache_line_size(data_size);
   return ESP_OK == esp_cache_msync((void*)addr, data_size, flag);
 }
