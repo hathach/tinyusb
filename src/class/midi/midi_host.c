@@ -262,6 +262,10 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
 
           case MIDI_CS_INTERFACE_IN_JACK:
           case MIDI_CS_INTERFACE_OUT_JACK: {
+            // the application reads bJackType and bJackID through desc_jack: keep only jacks that have them
+            if (tu_desc_len(p_desc) < sizeof(midi_desc_in_jack_t)) {
+              break;
+            }
             TU_LOG_DRV("  Jack %s %s descriptor \r\n",
                        tu_desc_subtype(p_desc) == MIDI_CS_INTERFACE_IN_JACK ? "IN" : "OUT",
                        p_desc[3] == MIDI_JACK_EXTERNAL ? "External" : "Embedded");

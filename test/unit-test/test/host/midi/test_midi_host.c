@@ -99,6 +99,12 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
 static uint8_t read_xfer_ep_addr;
 static tuh_midi_mount_cb_t mount_data;
 
+static uint8_t desc_cb_jack_num;
+void tuh_midi_descriptor_cb(uint8_t idx, const tuh_midi_descriptor_cb_t *desc_cb_data) {
+  (void) idx;
+  desc_cb_jack_num = desc_cb_data->jack_num;
+}
+
 void tuh_midi_mount_cb(uint8_t idx, const tuh_midi_mount_cb_t *mount_cb_data) {
   (void) idx;
   mount_data = *mount_cb_data;
@@ -182,6 +188,22 @@ void test_open_skips_cs_interface_without_subtype(void) {
     2, TUSB_DESC_CS_INTERFACE};
 
   TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+}
+
+// Jack descriptors too short for bJackType and bJackID are not handed to the application
+void test_open_skips_short_jacks(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    6, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_IN_JACK, MIDI_JACK_EMBEDDED, 1, 0,
+    3, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_IN_JACK,
+    TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
+    3, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_OUT_JACK};
+
+  desc_cb_jack_num = 0xff;
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(1, desc_cb_jack_num);
 }
 
 // An interface rejected after its IN endpoint opened leaves the slot free: the next interface given that slot must
