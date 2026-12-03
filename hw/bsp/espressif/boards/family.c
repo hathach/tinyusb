@@ -42,6 +42,13 @@
 static led_strip_handle_t led_strip;
 #endif
 
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include <fcntl.h>
+#include <stdio.h>
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
+#endif
+
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
 #include "driver/spi_master.h"
 static void max3421_init(void);
@@ -57,6 +64,14 @@ static bool usb_init(uint8_t rhport, bool is_host);
 
 // Initialize on-board peripherals : led, button, uart and USB
 void board_init(void) {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+  // without the driver, the console flushes its TX FIFO only on '\n', so a partial line never reaches the host
+  usb_serial_jtag_driver_config_t usj_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+  usb_serial_jtag_driver_install(&usj_config);
+  usb_serial_jtag_vfs_use_driver();
+  fcntl(fileno(stdin), F_SETFL, O_NONBLOCK); // keep board_getchar() non-blocking, as it was without the driver
+#endif
+
 #ifdef NEOPIXEL_PIN
   #ifdef NEOPIXEL_POWER_PIN
   gpio_reset_pin(NEOPIXEL_POWER_PIN);
