@@ -46,8 +46,8 @@ BOARDS = {
 
 
 # the provider's refusals, pending record and receipt kinds, which a fake openocd_esp keeps real
-OPENOCD_ESP_API = ('CI_JOB_ENV', 'refusal', 'admit', 'admit_read', 'pending', 'pending_refusal', 'pending_entries',
-                   'receipt_kind', 'describe', 'latch')
+OPENOCD_ESP_API = ('CI_JOB_ENV', 'refusal', 'admit', 'is_ftdi', 'admit_read', 'pending', 'pending_refusal',
+                   'pending_entries', 'receipt_kind', 'describe', 'latch')
 
 
 def fake_openocd_esp(case, lock_dir, **operations):
@@ -173,7 +173,8 @@ class Adapters(unittest.TestCase):
         # the busy check refuses a board whose flasher it cannot look up, so a roster must not name one;
         # the provider's device lookup and /proc walk are stubbed: no host I/O
         real = self.provider.real
-        usj = types.SimpleNamespace(load_file=lambda path: types.SimpleNamespace(usj_node=lambda uid: '/dev/null'))
+        usj = types.SimpleNamespace(load_file=lambda path: types.SimpleNamespace(usj_node=lambda uid: '/dev/null',
+                                                                                 is_ftdi=lambda f: False))
         with mock.patch.object(real, '_probe_nodes', return_value=set()), \
                 mock.patch.object(real, 'esptool_port', return_value='/dev/null'), \
                 mock.patch.object(real, 'hil_load', usj), \
@@ -320,7 +321,8 @@ class OpenocdEsp(unittest.TestCase):
             return self.read_op
 
         def flash(flasher, segments, **kw):
-            admit_flash(flasher, kw['security'])
+            if not hil_util.openocd_esp().is_ftdi(flasher):
+                admit_flash(flasher, kw['security'])
             self.flashed.append((flasher, segments, kw))
             return types.SimpleNamespace(returncode=0, cleanup='done', receipts=(),
                                          session={'dir': str(self.session)})
@@ -370,6 +372,16 @@ class OpenocdEsp(unittest.TestCase):
                          (self.board['flasher']['uid'], 'esp32p4', str(hil_flash.OPENOCD_ESP_DIR), 9, True,
                           hil_util.REAP_GRACE, hil_util.verbose))
         self.assertNotIn('run', kw)       # the provider's own runner, which lists its state dir first
+
+    def test_an_ftdi_route_reads_no_security_over_esptool_and_hands_the_provider_none(self):
+        self.board['flasher'] = {'name': 'openocd_esp', 'uid': '86666369', 'args': '-f board/esp32s3-ftdi.cfg'}
+        (self.fw_dir / 'config.env').write_text(json.dumps({'IDF_TARGET': 'esp32s3'}))
+        self.assertEqual(self.flash().returncode, 0)
+        self.assertEqual(self.reads, [])
+        (flasher, segments, kw), = self.flashed
+        self.assertNotIn('security', kw)
+        self.assertEqual((kw['timeout'], kw['workdir'], kw['retains_lock']), (9, str(hil_flash.OPENOCD_ESP_DIR), True))
+        self.assertEqual([s['offset'] for s in segments], [0x2000, 0x8000, 0x10000])
 
     def real_security_read(self, cleanup):
         """The provider's own read_security over a tracked child that printed off/off evidence and

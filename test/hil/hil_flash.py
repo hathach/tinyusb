@@ -309,13 +309,17 @@ def flash_openocd_esp(board, firmware, timeout=None, *, run=None):
     the flash, which takes that read's Operation; the provider spaces its session BOOT_SETTLE from
     the security read's hard reset. `run` runs the merge-bin; the security read always takes the
     provider's own run_tracked, which lists its state dir before the child starts (write-ahead, lost
-    to a caller's runner), with this harness's REAP_GRACE and verbosity."""
+    to a caller's runner), with this harness's REAP_GRACE and verbosity. An FTDI JTAG route has no
+    ROM loader in reach: its flash session reads the eFuses itself."""
     flasher = board['flasher']
 
     def operation(p):
         chip, _ = p.admit(flasher)
         segments = p.segments_from_flash_args(Path(firmware).parent, chip, timeout=_bound(timeout),
                                               run=_runner(run))
+        if p.is_ftdi(flasher):
+            return p.flash_openocd_esp(flasher, segments, workdir=_openocd_esp_dir(), timeout=_bound(timeout),
+                                       retains_lock=True)
         read = p.read_security(flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout),
                                retains_lock=True, reap_grace=hil_util.REAP_GRACE, verbose=hil_util.verbose)
         return p.flash_openocd_esp(flasher, segments, security=read, workdir=_openocd_esp_dir(),

@@ -312,6 +312,7 @@ class Board(TypedDict):
     logger: NotRequired[str]  # "rtt": console = the debug probe's RTT channel 0, not a VCOM (rtt skill)
     toolchain: NotRequired[str]  # CI build bucket override, e.g. "riscv-gcc" (consumed by hil_ci_set_matrix.py)
     uart_uid: NotRequired[str]   # console bridge serial when the flasher probe has no CDC (e.g. J-Trace)
+    uart_if: NotRequired[int]    # console interface of a multi-port bridge (ESP-Prog's UART is 1)
 
 
 class HilConfig(TypedDict):
@@ -412,7 +413,8 @@ def open_board_console(board: Board):
         assert board['flasher']['name'].lower() == 'jlink', \
             f'{board["name"]}: "logger": "rtt" needs a jlink flasher, not {board["flasher"]["name"]}'
         return rtt.JlinkRtt(board)
-    ser = open_serial_dev(hil_util.get_serial_dev(board.get('uart_uid') or board['flasher']["uid"], None, None, 0))
+    ser = open_serial_dev(hil_util.get_serial_dev(board.get('uart_uid') or board['flasher']["uid"], None, None,
+                                                  board.get('uart_if')))
     ser.timeout = 0.1
     return ser
 

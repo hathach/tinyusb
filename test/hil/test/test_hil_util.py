@@ -5,6 +5,7 @@
 # providers it and helper/usb_observe.py hand out, so the pre-commit hil-test hook can run
 # this on GitHub's bare runner once agentrc is fetched at the pin. Run directly:
 #   python3 test/hil/test/test_hil_util.py
+import fnmatch
 import os
 import sys
 import tempfile
@@ -161,6 +162,21 @@ class UsbObserveIsTheLoadedModule(unittest.TestCase):
         provider = Path(agentrc.identity()['root']) / 'skills/hil/scripts/usb_observe.py'
         self.assertEqual(Path(usb_observe.__file__).resolve(), provider.resolve())
         self.assertIs(sys.modules['helper.usb_observe'], usb_observe)
+
+
+class SerialDev(unittest.TestCase):
+    LINKS = ['/dev/serial/by-id/usb-FTDI_Dual_RS232-HS_86666369-if00-port0',
+             '/dev/serial/by-id/usb-FTDI_Dual_RS232-HS_86666369-if01-port0']
+
+    def glob(self, pattern):
+        return [p for p in self.LINKS if fnmatch.fnmatch(p, pattern)]
+
+    def test_an_interface_picks_that_port_of_a_multi_port_bridge(self):
+        with mock.patch.object(hil_util.glob, 'glob', self.glob):
+            self.assertEqual(hil_util.get_serial_dev('86666369', None, None, 1), self.LINKS[1])
+            self.assertEqual(hil_util.get_serial_dev('86666369', None, None, None), self.LINKS[0])
+            with self.assertRaisesRegex(RuntimeError, 'want one serial device'):
+                hil_util.get_serial_dev('86666369', None, None, 2)
 
 
 class RampGaps(unittest.TestCase):
