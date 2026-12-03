@@ -104,6 +104,12 @@ void board_init(void) {
   gpio_set_level(HIL_TS3USB30_MODE_PIN, CFG_TUD_ENABLED ? HIL_TS3USB30_MODE_DEVICE : (1-HIL_TS3USB30_MODE_DEVICE));
 #endif
 
+#if CFG_TUH_ENABLED && defined(USB_HOST_VBUS_EN_PIN)
+  gpio_reset_pin(USB_HOST_VBUS_EN_PIN);
+  gpio_set_direction(USB_HOST_VBUS_EN_PIN, GPIO_MODE_OUTPUT);
+  gpio_set_level(USB_HOST_VBUS_EN_PIN, 1);
+#endif
+
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
   max3421_init();
 #endif

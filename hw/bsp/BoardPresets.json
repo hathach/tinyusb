@@ -951,6 +951,10 @@
       "inherits": "default single config"
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "inherits": "default single config"
+    },
+    {
       "name": "adafruit_metro_esp32s2",
       "inherits": "default single config"
     },
@@ -1039,6 +1043,11 @@
       "name": "adafruit_magtag_29gray",
       "description": "Build preset for the adafruit_magtag_29gray board",
       "configurePreset": "adafruit_magtag_29gray"
+    },
+    {
+      "name": "adafruit_metro_esp32p4",
+      "description": "Build preset for the adafruit_metro_esp32p4 board",
+      "configurePreset": "adafruit_metro_esp32p4"
     },
     {
       "name": "adafruit_metro_esp32s2",
@@ -2323,6 +2332,19 @@
         {
           "type": "build",
           "name": "adafruit_magtag_29gray"
+        }
+      ]
+    },
+    {
+      "name": "adafruit_metro_esp32p4",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "adafruit_metro_esp32p4"
+        },
+        {
+          "type": "build",
+          "name": "adafruit_metro_esp32p4"
         }
       ]
     },
