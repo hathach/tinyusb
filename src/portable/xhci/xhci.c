@@ -505,7 +505,11 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   switch (trb_id) {
     case TRANSFER_EVENT:
       tr_event = event_data.tr_event;
-      if (tr_event.tc_status_params.compl_code == (uint32_t)EVENT_SUCCESS) {
+      // Short Packet: the device sent less than requested, e.g. a 13-byte MSC CSW read with a
+      // full-packet buffer. The transfer ends with an Event Data TRB, so transfer_len is the
+      // number of bytes received.
+      if ((tr_event.tc_status_params.compl_code == (uint32_t)EVENT_SUCCESS) ||
+          (tr_event.tc_status_params.compl_code == (uint32_t)EVENT_SHORT_PACKET)) {
         uint32_t xfer_bytes = tr_event.tc_status_params.transfer_len;
         ep_dci = (int) event_data.tr_event.tc_ctrl_params.ep_dci;
         ep_num = DCI2EP[ep_dci - 1];

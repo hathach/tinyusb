@@ -15,6 +15,7 @@
 
 /* XHCI specific event completion codes */
 #define EVENT_SUCCESS         (1U)
+#define EVENT_SHORT_PACKET    (13U) /* !< IN transfer ended early; transfer_len holds the bytes received */
 
 #define PORTSC_REG_OFFSET     (0x00000400UL)    /*!< XHCI PORTSC register offset */
 
