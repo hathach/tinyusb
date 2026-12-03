@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -177,6 +178,34 @@ class SerialDev(unittest.TestCase):
             self.assertEqual(hil_util.get_serial_dev('86666369', None, None, None), self.LINKS[0])
             with self.assertRaisesRegex(RuntimeError, 'want one serial device'):
                 hil_util.get_serial_dev('86666369', None, None, 2)
+
+
+    def port_oe(self, locations, inodes):
+        """A stub openocd_esp whose ftdi_location and enumeration_id answer from these lists in turn."""
+        loc, ino = iter(locations), iter(inodes)
+        obs = types.SimpleNamespace(SYS_USB_DEVICES='/sys/bus/usb/devices', enumeration_id=lambda d: next(ino))
+        return types.SimpleNamespace(ftdi_location=lambda uid: next(loc), usb_observe=obs)
+
+    def test_a_port_id_picks_the_tty_under_that_interface(self):
+        ttys = {'/sys/bus/usb/devices/5-4.4:1.1/ttyUSB*': ['/sys/bus/usb/devices/5-4.4:1.1/ttyUSB3']}
+        with mock.patch.object(hil_util.glob, 'glob', lambda p: ttys.get(p, [])), \
+             mock.patch.object(hil_util, 'openocd_esp', lambda: self.port_oe(['5-4.4'] * 2, [7, 7])):
+            self.assertEqual(hil_util.get_serial_dev('port:5-4.4', None, None, 1), '/dev/ttyUSB3')
+        with mock.patch.object(hil_util.glob, 'glob', lambda p: ttys.get(p, [])), \
+             mock.patch.object(hil_util, 'openocd_esp', lambda: self.port_oe(['5-4.4'] * 2, [7, 7])), \
+             self.assertRaisesRegex(RuntimeError, 'want one tty under /sys/bus/usb/devices/5-4.4:1.0'):
+            hil_util.get_serial_dev('port:5-4.4', None, None, 0)
+        for ifnum in (None, '*', True, -1):
+            with self.subTest(ifnum=ifnum), self.assertRaisesRegex(RuntimeError, 'needs its uart_if'):
+                hil_util.get_serial_dev('port:5-4.4', None, None, ifnum)
+
+    def test_a_port_re_enumerated_during_the_lookup_is_refused(self):
+        ttys = {'/sys/bus/usb/devices/5-4.4:1.1/ttyUSB*': ['/sys/bus/usb/devices/5-4.4:1.1/ttyUSB3']}
+        # same port and devnum, a fresh enumeration: only the sysfs inode tells
+        with mock.patch.object(hil_util.glob, 'glob', lambda p: ttys.get(p, [])), \
+             mock.patch.object(hil_util, 'openocd_esp', lambda: self.port_oe(['5-4.4'] * 2, [7, 8])), \
+             self.assertRaisesRegex(RuntimeError, 're-enumerated while its tty was resolved'):
+            hil_util.get_serial_dev('port:5-4.4', None, None, 1)
 
 
 class RampGaps(unittest.TestCase):

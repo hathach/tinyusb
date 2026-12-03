@@ -200,8 +200,28 @@ def strip_workflow_markers(line: str) -> str:
     return provider().hil_process.strip_workflow_markers(line)
 
 
+def port_tty(id, ifnum):
+    """The tty of interface `ifnum` of the serial-less FTDI that `id` (`port:<bus-port>`) names, found
+    under that interface in sysfs, the same enumeration before and after the lookup."""
+    if type(ifnum) is not int or ifnum < 0:
+        raise RuntimeError(f'{id}: a port-named bridge needs its uart_if, an interface number (got {ifnum!r})')
+    oe = openocd_esp()
+    busport = oe.ftdi_location(id)
+    d = os.path.join(oe.usb_observe.SYS_USB_DEVICES, busport)
+    ino = oe.usb_observe.enumeration_id(d)
+    # usb-serial drivers (ftdi_sio) register ttyUSB<N> directly under the interface
+    ttys = [os.path.basename(t) for t in glob.glob(f'{d}:1.{ifnum}/ttyUSB*')]
+    if len(ttys) != 1:
+        raise RuntimeError(f'want one tty under {d}:1.{ifnum}, found {ttys or "none"}')
+    if ino is None or oe.ftdi_location(id) != busport or oe.usb_observe.enumeration_id(d) != ino:
+        raise RuntimeError(f'{id}: re-enumerated while its tty was resolved')
+    return f'/dev/{ttys[0]}'
+
+
 # get usb serial by id
 def get_serial_dev(id, vendor_str, product_str, ifnum):
+    if id.startswith('port:'):
+        return port_tty(id, ifnum)
     if vendor_str and product_str:
         # known vendor and product
         vendor_str = vendor_str.replace(' ', '_')
