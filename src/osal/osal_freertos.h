@@ -77,11 +77,11 @@ TU_ATTR_ALWAYS_INLINE static inline osal_task_handle_t osal_task_get_current_han
   return xTaskGetCurrentTaskHandle();
 }
 
-TU_ATTR_ALWAYS_INLINE static inline uint32_t _osal_ms2tick(uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline TickType_t _osal_ms2tick(uint32_t msec) {
   if (msec == OSAL_TIMEOUT_WAIT_FOREVER) { return portMAX_DELAY; }
   if (msec == 0) { return 0; }
 
-  uint32_t ticks = pdMS_TO_TICKS(msec);
+  TickType_t ticks = pdMS_TO_TICKS(msec);
 
   // If configTICK_RATE_HZ is less than 1000 and 1 tick > 1 ms, we still need to delay at least 1 tick
   if (ticks == 0) { ticks = 1; }

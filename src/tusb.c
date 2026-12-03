@@ -253,6 +253,12 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
       break;
 
     case TUSB_XFER_BULK:
+      if (speed == TUSB_SPEED_SUPER) {
+        // Bulk superspeed must be exactly 1024
+        spec_max  = 1024;
+        compliant = (max_packet_size == 1024);
+        break;
+      }
       spec_max = is_highspeed ? 512 : 64;
       // Bulk highspeed must be exactly 512, fullspeed 8, 16, 32 or 64
       compliant = is_highspeed ? (max_packet_size == 512)

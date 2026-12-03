@@ -795,6 +795,23 @@
   #define CFG_TUH_DWC2_DMA_ENABLE_DEFAULT 0
   #define TUP_DCD_ENDPOINT_MAX    4
 
+//--------------------------------------------------------------------+
+// Altera
+//--------------------------------------------------------------------+
+#elif TU_CHECK_MCU(OPT_MCU_SOCFPGA)
+  // rhport 0: USB0 DWC2 USB2.0 OTG, rhport 1/2: USB1 DWC3 xHCI USB2.0/USB3.1 root-hub ports
+  #define TUP_USBIP_DWC2
+  #define TUP_USBIP_DWC2_SOCFPGA
+  #define TUP_USBIP_DWC3
+  #define TUP_USBIP_XHCI
+  #define TUP_USBIP_CONTROLLER_NUM 3
+  #define TUP_RHPORT_HIGHSPEED    1
+  #define TUP_HCD_MEM_ALIGN       64
+  #define CFG_TUH_DWC2_DMA_ENABLE_DEFAULT        1
+  #define CFG_TUH_MEM_DCACHE_ENABLE_DEFAULT      1
+  #define CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT  64
+  #define TUH_EPSIZE_BULK_MAX     1024 // USB3.1 SuperSpeed
+
 #endif
 
 // External USB controller
