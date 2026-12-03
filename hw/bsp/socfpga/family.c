@@ -2,6 +2,7 @@
 #include "tusb.h"
 #include "socfpga_smmu.h"
 #include "socfpga_console.h"
+#include "socfpga_uart.h"
 #include "socfpga_interrupt.h"
 
 #include "FreeRTOSConfig.h"
@@ -85,15 +86,58 @@ void board_led_write(bool state) {
   (void) state;
 }
 
-// Blocks until a byte is received. console_read() returns 0 on success, not a byte count.
-int board_uart_read(uint8_t *buf, int len) {
-  (void) len;
-  return (console_read(buf, 1) == 0) ? 1 : 0;
+//--------------------------------------------------------------------+
+// Console input, non-blocking as board_api.h expects: board_getchar() returns -1 when no
+// byte is available. console_read() blocks until a byte arrives, so instead keep a 1-byte
+// asynchronous read pending on the console UART and collect it when its callback fires.
+// The console itself never sets a UART callback (it writes synchronously/polled).
+//--------------------------------------------------------------------+
+extern uart_handle_t hconsole_uart; // opened by console_init()
+
+static volatile bool _uart_rx_done;
+static bool          _uart_rx_pending;
+static bool          _uart_cb_set;
+static uint8_t       _uart_rx_char;
+
+static void board_uart_rx_cb(uart_op_status_t status, void *param) {
+  (void) param;
+  if (status == UART_RD_DONE) {
+    _uart_rx_done = true;
+  }
 }
 
 int board_getchar(void) {
-  uint8_t ch;
-  return board_uart_read(&ch, 1) == 1 ? ch : -1;
+  if (!_uart_cb_set) {
+    // fails with -EBUSY while a console write is in progress: try again on the next call
+    if (uart_set_callback(hconsole_uart, board_uart_rx_cb, NULL) != 0) {
+      return -1;
+    }
+    _uart_cb_set = true;
+  }
+
+  if (_uart_rx_done) {
+    _uart_rx_done    = false;
+    _uart_rx_pending = false;
+    return _uart_rx_char;
+  }
+
+  if (!_uart_rx_pending && uart_read_async(hconsole_uart, &_uart_rx_char, 1) == 0) {
+    _uart_rx_pending = true;
+  }
+
+  return -1;
+}
+
+int board_uart_read(uint8_t *buf, int len) {
+  int count = 0;
+  while (count < len) {
+    const int ch = board_getchar();
+    if (ch < 0) {
+      break;
+    }
+    buf[count++] = (uint8_t) ch;
+  }
+  return count;
 }
 
 void vApplicationMallocFailedHook(void) {
