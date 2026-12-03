@@ -959,3 +959,40 @@ void test_short_interface_after_audio_control_is_rejected(void) {
   TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_short_itf, sizeof(desc_short_itf)));
   TEST_ASSERT_EQUAL(0, opened_count);
 }
+
+// Setting 0 endpoints without CS Endpoint descriptors: the descriptor after each endpoint is parsed, not skipped
+static const uint8_t desc_alt0_no_cs_ep[] = {
+  MS_ITF_DESC(0, 0x0100),
+  7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  MS_ITF_DESC(1, 0x0200), ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, EP_SIZE, 0)
+};
+
+void test_alt0_endpoints_without_cs_endpoint_are_all_opened(void) {
+  const uint16_t alt0_len = 9 + 7 + 7 + 7;
+  TEST_ASSERT_EQUAL(alt0_len, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_no_cs_ep,
+                                          sizeof(desc_alt0_no_cs_ep)));
+  TEST_ASSERT_EQUAL(2, opened_count);
+}
+
+// A setting 0 endpoint descriptor shorter than an endpoint's is rejected, not read past its bLength
+static const uint8_t desc_alt0_short_ep[] = {
+  MS_ITF_DESC(0, 0x0100),
+  4, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK,
+  U16_TO_U8S_LE(EP_SIZE), 0, 0,
+};
+
+void test_alt0_short_endpoint_is_rejected(void) {
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_short_ep, sizeof(desc_alt0_short_ep)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+// An Audio Control interface that ends the span is rejected without reading past it
+static const uint8_t desc_ac_itf_only[] = {
+  9, TUSB_DESC_INTERFACE, ITF_AC, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+};
+
+void test_audio_control_ending_the_span_is_rejected(void) {
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_ac_itf_only, sizeof(desc_ac_itf_only)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
