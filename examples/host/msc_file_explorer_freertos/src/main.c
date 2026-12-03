@@ -110,6 +110,12 @@ static void usb_host_task(void* param) {
     .speed = TUSB_SPEED_AUTO
   };
 
+#if CFG_TUSB_MCU == OPT_MCU_SOCFPGA
+  // Agilex 5: configure the FPGA fabric (required by USB3.1) before any USB init
+  extern void board_load_bitstream(void);
+  board_load_bitstream();
+#endif
+
   if (!tusb_init(BOARD_TUH_RHPORT, &host_init)) {
     printf("Failed to init USB Host Stack\r\n");
     vTaskSuspend(NULL);
