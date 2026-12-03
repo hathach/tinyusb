@@ -107,6 +107,7 @@ void tuh_cdc_rx_cb(uint8_t idx) {
   buf[count] = 0;
 
   printf("%s", (char *) buf);
+  fflush(stdout); // flush right away, else nanolib will wait for newline
 }
 
 void tuh_cdc_mount_cb(uint8_t idx) {
