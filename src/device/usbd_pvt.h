@@ -63,6 +63,17 @@ uint8_t* usbd_get_ctrl_buf(void);
 // Open an endpoint
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
+// Maximum packets per burst for a new transfer on the selected endpoint.
+#define USBD_TRACK_EP_BURSTS (TUD_OPT_SUPER_SPEED && TUD_OPT_SS_BULK_BURST_PACKETS > 1)
+#if USBD_TRACK_EP_BURSTS
+uint8_t usbd_edpt_max_burst(uint8_t ep_addr);
+#else
+TU_ATTR_ALWAYS_INLINE static inline uint8_t usbd_edpt_max_burst(uint8_t ep_addr) {
+  (void) ep_addr;
+  return 1;
+}
+#endif
+
 // Close an endpoint
 void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr);
 
