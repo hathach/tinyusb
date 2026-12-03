@@ -79,22 +79,7 @@ void board_init(void) {
   (void) console_init(configCONSOLE_UART_ID, "115200-8N1");
 }
 
-// The example initializes BOARD_TUH_RHPORT (USB3 SS port when DWC3 is used, it owns the xHCI controller init);
-// initialize the other host ports here
-void board_init_after_tusb(void) {
-  const tusb_rhport_init_t host_init = {.role = TUSB_ROLE_HOST, .speed = TUSB_SPEED_AUTO};
-  (void) host_init;
-#if SOCFPGA_HCD_DWC3
-  if (!tusb_init(SOCFPGA_USB3_HS_PORT, &host_init)) {
-    printf("Failed to init USB3 HS port\r\n");
-  }
-#endif
-#if SOCFPGA_HCD_DWC2 && SOCFPGA_HCD_DWC3
-  if (!tusb_init(0, &host_init)) {
-    printf("Failed to init USB2 OTG port\r\n");
-  }
-#endif
-}
+void board_init_after_tusb(void) {}
 
 void board_led_write(bool state) {
   (void) state;
