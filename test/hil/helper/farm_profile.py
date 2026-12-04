@@ -44,10 +44,12 @@ def probe_name(board: dict) -> str:
 # --- the bus ----------------------------------------------------------------------------------
 def scan_usb() -> dict:
     """busport -> {'serial', 'vidpid'} for every enumerated USB device, root hubs excluded
-    (their 'serial' is a fabricated PCI address). Keyed by busport, not serial: an
-    Espressif USB-Serial-JTAG bridge and the cafe device it flashes share one (the MAC)."""
-    return {d['busport']: {'serial': d['serial'].lower(), 'vidpid': f"{d['vid']}:{d['pid']}"}
-            for d in usb_observe.usb_scan()}
+    (their 'serial' is a fabricated PCI address); 'serial' is None when the device has none or it
+    is unreadable (usb_scan drops those). Keyed by busport, not serial: an Espressif
+    USB-Serial-JTAG bridge and the cafe device it flashes share one (the MAC)."""
+    serials = {d['busport']: d['serial'].lower() for d in usb_observe.usb_scan()}
+    return {d['busport']: {'serial': serials.get(d['busport']), 'vidpid': f"{d['vid']}:{d['pid']}"}
+            for d in usb_observe.usb_devices()}
 
 
 def probe_candidates(board: dict) -> list:
@@ -55,9 +57,13 @@ def probe_candidates(board: dict) -> list:
     (usb_observe.jlink_serial_candidates: J-Link's zero padding of an all-digit serial, never
     for an all-zero uid), excluding TinyUSB DUT firmware (hil_util.is_dut_id): a probe's uid can
     coincidentally equal its DUT's (Espressif USB-Serial-JTAG bridges derive both from the
-    same MAC), and the DUT is never the probe."""
+    same MAC), and the DUT is never the probe. A `port:<busport>` uid (openocd_esp's serial-less
+    FTDI) matches the device at that busport; the provider checks it is the adapter at reset."""
     probes = {bp: dev['serial'] for bp, dev in scan_usb().items() if not hil_util.is_dut_id(dev['vidpid'])}
-    return usb_observe.jlink_serial_candidates(board['flasher']['uid'], probes)
+    uid = board['flasher']['uid']
+    if uid.startswith('port:'):
+        return [bp] if (bp := uid[len('port:'):]) in probes else []
+    return usb_observe.jlink_serial_candidates(uid, {bp: s for bp, s in probes.items() if s is not None})
 
 
 # --- inside the engine's reservation ----------------------------------------------------------
