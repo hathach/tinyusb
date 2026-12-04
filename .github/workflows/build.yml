@@ -566,6 +566,7 @@ jobs:
           merge-multiple: true
 
       - name: Test on actual hardware
+        id: hil
         # Single attempt per test (--retry 1), no in-run second pass: a broken fixture
         # fails fast instead of holding the runner (and other PRs' HIL jobs) for hours.
         env:
@@ -599,9 +600,10 @@ jobs:
           if [ -n "$RERUN_ARGS" ]; then SEL_ARGS=''; fi
           # SystemView capture of the selected roster sysview boards, before each one's final park, flashing the
           # traced image hil-build's sysview leg uploaded. Not on re-run attempts: a re-run recaptures every board,
-          # wasting shared-rig time for no report benefit.
+          # wasting shared-rig time for no report benefit. Into RUNNER_TEMP, which the runner empties for every job:
+          # the self-hosted workspace still holds an earlier job's files when this job fails before "Clean workspace".
           SV_ARGS=''
-          if [ "${{ github.run_attempt }}" = 1 ]; then SV_ARGS='--sysview-out sysview-out'; fi
+          if [ "${{ github.run_attempt }}" = 1 ]; then SV_ARGS="--sysview-out $RUNNER_TEMP/sysview-out"; fi
           python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS $SV_ARGS
 
       - &hil_report_prepare
@@ -644,14 +646,15 @@ jobs:
 
       - name: Upload SystemView captures
         # records and raw captures, base-branch pushes included: sysview-report decodes them off the rig
-        if: ${{ !cancelled() && github.run_attempt == '1' }}
+        # only after this job's test step ran: a capture is never another job's leftover
+        if: ${{ !cancelled() && github.run_attempt == '1' && steps.hil.outcome != 'skipped' }}
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: sysview-${{ matrix.display }}
           path: |
-            sysview-out/sysview-*.json
-            sysview-out/*-capture.SVDat
+            ${{ runner.temp }}/sysview-out/sysview-*.json
+            ${{ runner.temp }}/sysview-out/*-capture.SVDat
           if-no-files-found: ignore
           overwrite: true
 
