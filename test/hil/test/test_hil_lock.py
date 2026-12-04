@@ -298,8 +298,6 @@ class FailedCleanup(LockDir):
         self.ns = SimpleNamespace
         self.log, self.flashes = [], []
         patch(self, hil_test, 'log_line', self.log.append)
-        for var in hil_util.openocd_esp().CI_JOB_ENV:
-            os.environ.pop(var, None)
         patch(self, hil_test, 'max_retry', 2)
         patch(self, hil_test, 'skip_flash', False)
         patch(self, hil_test, 'reset_dut_tt', lambda board: True)

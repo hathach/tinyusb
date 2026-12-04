@@ -525,8 +525,8 @@ class EngineOpenocdEsp(EngineFixture):
     """An openocd_esp board through the engine: a reset session ended `done` leaves the board
     released, and one the provider left running (listed in its pending record, as the fake's
     latch does) stops the board, logs the receipt and releases the lock with the cleanup
-    unproven; a record that still lists it refuses the next check's reset, as a CI job does
-    (the fake refuses as the provider's _admit_session and pending_refusal do)."""
+    unproven; a record that still lists it refuses the next check's reset (the fake refuses as
+    the provider's _admit_session and pending_refusal do)."""
 
     def setUp(self):
         super().setUp()
@@ -536,12 +536,7 @@ class EngineOpenocdEsp(EngineFixture):
                                           'args': '-f board/esp32p4-builtin.cfg'})
         self.roster(self.board)
         patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:e0:c9:02', 'vidpid': '303a:1001'}})
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
         real = hil_util.openocd_esp()
-        for var in real.CI_JOB_ENV:
-            os.environ.pop(var, None)
         patch(self, hil_flash, 'OPENOCD_ESP_DIR', self.d / 'openocd_esp')
         self.sessions, self.outcomes = [], []
         serial = self.board['flasher']['uid']
@@ -636,12 +631,6 @@ class EngineOpenocdEsp(EngineFixture):
                     self.assertIn('unreadable', json.dumps(marker))
                 self.real.pending(serial).clear(lambda e: False, note='test')
                 hil_lock.resolve_restored('b', fh.cleanup_failures, evidence='test')
-
-    def test_under_a_ci_job_it_is_refused_before_any_session(self):
-        os.environ[self.real.CI_JOB_ENV[0]] = '1'
-        code, doc = self.run_engine()
-        r, = doc['rows']
-        self.assertEqual((code, r['status'], r['cleanup']['released'], self.sessions), (1, 'failed', True, []))
 
 
 class RealProcessChain(EngineFixture):

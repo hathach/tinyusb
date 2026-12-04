@@ -226,8 +226,8 @@ def openocd_esp_serial(board: dict) -> str:
 
 def openocd_esp_refused(board: dict, *, retains_lock: bool) -> str:
     """Why an entry point refuses this board's openocd_esp flasher, or '' (none, or admitted):
-    the provider's refusal, under a CI job or to a caller that does not keep the board lock
-    until its task logs a session left running (`retains_lock`). Checked before any board access."""
+    the provider's refusal to a caller that does not keep the board lock until its task logs a
+    session left running (`retains_lock`). Checked before any board access."""
     if not flashers(board, 'openocd_esp'):
         return ''
     return hil_util.openocd_esp().refusal(retains_lock=retains_lock)
@@ -243,12 +243,12 @@ def openocd_esp_entry_problem(flasher: dict) -> str:
 
 
 def _openocd_esp_session(board, operation):
-    """operation(provider), which refuses and lists what it leaves pending itself, unless the CI
-    job, the USJ's pending record or this run's latch refuses first, before any host-side esptool.
+    """operation(provider), which refuses and lists what it leaves pending itself, unless the USJ's
+    pending record or this run's latch refuses first, before any host-side esptool.
     What it leaves not proven ended, returned or on a raised `.operation` (a failed listing's
     included), goes in left_pending."""
     p, serial = hil_util.openocd_esp(), board['flasher']['uid']
-    if why := p.refusal(retains_lock=True) or p.pending_refusal(serial) or left_refusal(p, serial):
+    if why := p.pending_refusal(serial) or left_refusal(p, serial):
         raise RuntimeError(why)
     op = None
     try:

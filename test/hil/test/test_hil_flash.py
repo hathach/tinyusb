@@ -46,7 +46,7 @@ BOARDS = {
 
 
 # the provider's refusals, pending record and receipt kinds, which a fake openocd_esp keeps real
-OPENOCD_ESP_API = ('CI_JOB_ENV', 'refusal', 'admit', 'is_ftdi', 'admit_read', 'pending', 'pending_refusal',
+OPENOCD_ESP_API = ('refusal', 'admit', 'is_ftdi', 'admit_read', 'pending', 'pending_refusal',
                    'pending_entries', 'receipt_kind', 'describe', 'latch')
 
 
@@ -301,13 +301,7 @@ class OpenocdEsp(unittest.TestCase):
         self.calls, self.flashed, self.reads = [], [], []
         self.patch(hil_util, 'run_cmd', self.esptool)
         self.patch(hil_flash, 'OPENOCD_ESP_DIR', Path(td.name) / 'work')
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        for var in hil_util.openocd_esp().CI_JOB_ENV:
-            os.environ.pop(var, None)
         real = self.real = hil_util.openocd_esp()
-        self.ci_job_env = real.CI_JOB_ENV
         self.session = Path(td.name) / 'session'
         self.session.mkdir()
         self.security = {'flashEncryption': 'off', 'secureBoot': 'off', 'source': 'esptool 5.3.1 on /dev/ttyACM0'}
@@ -449,10 +443,8 @@ class OpenocdEsp(unittest.TestCase):
             self.flash()
         self.assertEqual(self.flashed, [])
 
-    def test_ci_refusal_a_pending_record_or_this_runs_latch_refuse_before_any_esptool(self):
+    def test_a_pending_record_or_this_runs_latch_refuse_before_any_esptool(self):
         self.real_security_read('done')
-        with mock.patch.dict(os.environ, {self.ci_job_env[0]: 'x'}):
-            self.refused(RuntimeError)
         serial = hil_flash.openocd_esp_serial(self.board)
         self.real.pending(serial).add([{'receipt': '/x/receipt.json'}])
         with self.assertRaisesRegex(RuntimeError, 'openocd_esp session, receipt /x/receipt.json'):
@@ -558,35 +550,13 @@ class OpenocdEspRoster(unittest.TestCase):
         self.assertIn('ERROR: openocd_esp flasher refused: b: openocd_esp takes no vid_pid',
                       hil_test_stdout(self, {'flasher': {**self.SHAPE, 'vid_pid': '0x303a 0x1001'}}))
 
-    def test_hil_test_refuses_the_route_under_a_ci_job(self):
-        # The provider still refuses a CI job, whose end kills its tracked processes.
-        for var in hil_util.openocd_esp().CI_JOB_ENV:
-            with self.subTest(var=var):
-                self.assertIn('ERROR: openocd_esp flasher refused: b: openocd_esp is refused under a CI job',
-                              hil_test_stdout(self, {'flasher': self.SHAPE}, **{var: 'true'}))
-
-    def test_hil_test_refuses_a_recovery_entry_under_a_ci_job_and_passes_an_ordinary_board(self):
-        jlink = BOARDS['jlink']
-        self.assertIn('ERROR: openocd_esp flasher refused: b: openocd_esp is refused under a CI job',
-                      hil_test_stdout(self, {'flasher': jlink, 'flasher_recover': self.RECOVER}, GITHUB_ACTIONS='true'))
-        # past the openocd_esp check, refused by the next one (an RTT console the CI build lacks)
-        out = hil_test_stdout(self, {'flasher': jlink, 'logger': 'rtt'}, GITHUB_ACTIONS='true')
-        self.assertNotIn('openocd_esp', out)
-        self.assertIn('ERROR: "logger": "rtt" board has a variant without LOGGER=rtt', out)
-
     def test_an_entry_point_that_does_not_retain_the_lock_is_refused(self):
         jlink = BOARDS['jlink']
-        with mock.patch.dict(os.environ):
-            for var in hil_util.openocd_esp().CI_JOB_ENV:
-                os.environ.pop(var, None)
-            for board in ({'flasher': self.SHAPE}, {'flasher': jlink, 'flasher_recover': self.SHAPE}):
-                self.assertIn('does not declare retains_lock=True',
-                              hil_flash.openocd_esp_refused(board, retains_lock=False))
+        for board in ({'flasher': self.SHAPE}, {'flasher': jlink, 'flasher_recover': self.SHAPE}):
+            self.assertIn('does not declare retains_lock=True', hil_flash.openocd_esp_refused(board, retains_lock=False))
+            with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'):     # a CI job is admitted like any other caller
                 self.assertEqual(hil_flash.openocd_esp_refused(board, retains_lock=True), '')
-            self.assertEqual(hil_flash.openocd_esp_refused({'flasher': jlink}, retains_lock=False), '')
-            with mock.patch.dict(os.environ, GITHUB_ACTIONS='x'):
-                self.assertIn('refused under a CI job',
-                              hil_flash.openocd_esp_refused({'flasher': self.SHAPE}, retains_lock=True))
+        self.assertEqual(hil_flash.openocd_esp_refused({'flasher': jlink}, retains_lock=False), '')
 
 
 class HilTestRefusesAMalformedPin(unittest.TestCase):
@@ -822,7 +792,7 @@ class TestUsbtestRecoveryCoverage(unittest.TestCase):
     So every board the roster runs usbtest on must have one."""
 
     # not yet demonstrated on hardware; drop a board once its recovery flasher is proven
-    PENDING = {'tinyusb.json': set(), 'hfp.json': set()}
+    PENDING = {'tinyusb.json': {'adafruit_metro_esp32s3', 'espressif_p4_function_ev'}, 'hfp.json': set()}
 
     def test_every_usbtest_board_can_be_recovered(self):
         uncovered = {}

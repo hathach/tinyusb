@@ -2943,11 +2943,6 @@ def main() -> None:
                             if (why := hil_flash.openocd_esp_entry_problem(f)))
     if bad_esp:
         _config_abort(f'openocd_esp flasher refused: {"; ".join(bad_esp)}')
-    # the refusal is the process's (a CI job), the same for every board it names
-    esp_refused = {e['name']: why for e in config_boards
-                   if (why := hil_flash.openocd_esp_refused(e, retains_lock=True))}
-    if esp_refused:
-        _config_abort(f'openocd_esp flasher refused: {", ".join(esp_refused)}: {next(iter(esp_refused.values()))}')
     # once, here: the forked workers inherit the answer, and a broken esptool fails no board's flash
     if not skip_flash and any(e['flasher']['name'].lower() == 'esptool' for e in config_boards):
         try:
