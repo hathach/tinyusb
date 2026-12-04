@@ -44,7 +44,6 @@ static led_strip_handle_t led_strip;
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
 #include <fcntl.h>
-#include <stdio.h>
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #endif
@@ -121,8 +120,8 @@ void board_init(void) {
 
 #if CFG_TUH_ENABLED && defined(USB_HOST_VBUS_EN_PIN)
   gpio_reset_pin(USB_HOST_VBUS_EN_PIN);
+  gpio_set_level(USB_HOST_VBUS_EN_PIN, 1); // before the direction, so the pin never drives the reset-time 0
   gpio_set_direction(USB_HOST_VBUS_EN_PIN, GPIO_MODE_OUTPUT);
-  gpio_set_level(USB_HOST_VBUS_EN_PIN, 1);
 #endif
 
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
