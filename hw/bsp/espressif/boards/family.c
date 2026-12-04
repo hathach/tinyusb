@@ -205,7 +205,9 @@ bool usb_init(uint8_t rhport, bool is_host) {
   // Configure USB PHY
   usb_phy_config_t phy_conf = {
     .controller = USB_PHY_CTRL_OTG,
-#if defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
+#if CONFIG_IDF_TARGET_ESP32P4
+    .target = (rhport == 1) ? USB_PHY_TARGET_UTMI : USB_PHY_TARGET_INT, // port0 is OTG FS on the internal FSLS PHY
+#elif defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
     .target = USB_PHY_TARGET_UTMI,
 #else
     .target = USB_PHY_TARGET_INT,
