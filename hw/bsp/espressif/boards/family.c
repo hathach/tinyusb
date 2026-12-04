@@ -66,9 +66,10 @@ void board_init(void) {
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
   // without the driver, the console flushes its TX FIFO only on '\n', so a partial line never reaches the host
   usb_serial_jtag_driver_config_t usj_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-  usb_serial_jtag_driver_install(&usj_config);
-  usb_serial_jtag_vfs_use_driver();
-  fcntl(fileno(stdin), F_SETFL, O_NONBLOCK); // keep board_getchar() non-blocking, as it was without the driver
+  if (usb_serial_jtag_driver_install(&usj_config) == ESP_OK) {
+    usb_serial_jtag_vfs_use_driver();
+    fcntl(fileno(stdin), F_SETFL, O_NONBLOCK); // keep board_getchar() non-blocking, as it was without the driver
+  }
 #endif
 
 #ifdef NEOPIXEL_PIN
@@ -204,10 +205,12 @@ bool usb_init(uint8_t rhport, bool is_host) {
   // Configure USB PHY
   usb_phy_config_t phy_conf = {
     .controller = USB_PHY_CTRL_OTG,
-#if CONFIG_IDF_TARGET_ESP32P4
+#if defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
+  #if CONFIG_IDF_TARGET_ESP32P4
     .target = (rhport == 1) ? USB_PHY_TARGET_UTMI : USB_PHY_TARGET_INT, // port0 is OTG FS on the internal FSLS PHY
-#elif defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
+  #else
     .target = USB_PHY_TARGET_UTMI,
+  #endif
 #else
     .target = USB_PHY_TARGET_INT,
 #endif
