@@ -73,6 +73,9 @@ endif ()
 
 get_filename_component(TINYUSB_TOP "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 
+# SoCFPGA USB application files shared by the SDK's USB apps (usb_main, msc_app, tusb_config.h)
+set(SOCFPGA_USB_APP_DIR "${SOCFPGA_SDK_SOURCE_DIR}/drivers/common/usb")
+
 # CFG_TUH_HCD_MULTI: add the sources of one host controller driver instance to TARGET, compiled with
 # TUH_HCD_NAME=<NAME> and hcd_rename.h force-included (renames its hcd_* API to hcd_<NAME>_*).
 # Pass every source of the driver, including helper sources. See hcd_rename.h.
@@ -176,8 +179,12 @@ function(socfpga_add_sdk)
       CFG_TUSB_MCU=OPT_MCU_SOCFPGA
       CFG_TUSB_OS=OPT_OS_FREERTOS
     )
+    if (NOT EXISTS "${SOCFPGA_USB_APP_DIR}/msc_app.c")
+      message(FATAL_ERROR "SoCFPGA USB app files not found in ${SOCFPGA_USB_APP_DIR}: "
+        "use an SDK that has drivers/common/usb, e.g. -DFETCHCONTENT_SOURCE_DIR_SOCFPGA_SDK=<SoCFPGA SDK>")
+    endif ()
     target_include_directories(agilex5-tinyusb INTERFACE
-      ${TINYUSB_TOP}/apps
+      ${SOCFPGA_USB_APP_DIR}
       ${TINYUSB_TOP}/src
       ${TINYUSB_TOP}/src/class/msc
     )
@@ -192,14 +199,13 @@ function(socfpga_add_sdk)
       ${CMAKE_BINARY_DIR}/socfpga-sdk/Fat-Fs EXCLUDE_FROM_ALL)
     target_link_libraries(freertos_socfpga PUBLIC freertos_plus_fat freertos_plus_fat_port)
 
-    # The SDK port builds the SDK's own tinyusb/apps/msc_app.c, which targets
-    # the SDK's TinyUSB version. Use this TinyUSB's apps/msc_app.c instead.
+    # The SDK port builds the fetched SDK's msc_app.c, which an older SDK keeps in its own tinyusb/apps for its
+    # TinyUSB version. Use the msc_app.c of SOCFPGA_USB_APP_DIR, written for this TinyUSB, instead.
     get_target_property(SOCFPGA_FAT_PORT_SRCS freertos_plus_fat_port SOURCES)
-    list(TRANSFORM SOCFPGA_FAT_PORT_SRCS REPLACE
-      "^${FREERTOS_TOP_DIR}/tinyusb/apps/msc_app.c$" "${TINYUSB_TOP}/apps/msc_app.c")
+    list(TRANSFORM SOCFPGA_FAT_PORT_SRCS REPLACE "^.*/msc_app\\.c$" "${SOCFPGA_USB_APP_DIR}/msc_app.c")
     set_property(TARGET freertos_plus_fat_port PROPERTY SOURCES ${SOCFPGA_FAT_PORT_SRCS})
 
-    # tinyusb/apps/msc_app.c (in freertos_plus_fat_port) also defines the MSC
+    # msc_app.c (in freertos_plus_fat_port) also defines the MSC
     # mount callbacks; rename them so they don't clash with the example's own.
     target_compile_definitions(freertos_plus_fat_port PRIVATE
       tuh_msc_mount_cb=apps_tuh_msc_mount_cb
@@ -224,7 +230,7 @@ if (TARGET socfpga_drivers)
     ${TINYUSB_TOP}/src
     ${TINYUSB_TOP}/src/class/msc
     ${TINYUSB_TOP}/src/common
-    ${TINYUSB_TOP}/apps
+    ${SOCFPGA_USB_APP_DIR}
     ${TINYUSB_TOP}/src/portable/synopsys/dwc3
     ${TINYUSB_TOP}/src/portable/synopsys/dwc2
     ${TINYUSB_TOP}/src/portable/xhci
@@ -247,7 +253,6 @@ function(family_configure_host_example TARGET RTOS)
     ${TINYUSB_TOP}/hw
     ${TINYUSB_TOP}/src/common
     ${TINYUSB_TOP}/src/class/msc
-    ${TINYUSB_TOP}/apps
     ${TINYUSB_TOP}/src/portable/xhci
     ${CMAKE_CURRENT_FUNCTION_LIST_DIR}
     ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/boards/${BOARD}
