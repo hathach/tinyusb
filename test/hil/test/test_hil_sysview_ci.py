@@ -56,9 +56,9 @@ class Report(unittest.TestCase):
         return next(l for l in md.splitlines() if l.startswith(f"| {label} |"))
 
     def test_delta_and_slowest_first_order(self):
-        b = board_json(funcs=[F("dcd_edpt_xfer",2000,5.9), F("tud_task",22000,7.4)],
+        b = board_json(funcs=[F("dcd_edpt_xfer",50000,5.9), F("tud_task",22000,7.4)],
                        isr=[I("ISR 83",24000,6.7)])
-        p = board_json(funcs=[F("dcd_edpt_xfer",2000,6.1), F("tud_task",22000,7.4)],
+        p = board_json(funcs=[F("dcd_edpt_xfer",50000,6.1), F("tud_task",22000,7.4)],
                        isr=[I("ISR 83",24000,6.8)])
         md = self.go([b],[p])
         self.assertIn("## ⚡ SystemView performance — HIL", md)
@@ -67,7 +67,7 @@ class Report(unittest.TestCase):
                          "| `dcd_edpt_xfer` | 5.9 → 6.1 µs | +3.4% | 11.8 → 12.2 µs | +3.4% |")
         self.assertEqual(self.row(md, "ISR 83"),
                          "| ISR 83 | 6.7 → 6.8 µs | +1.5% | 9.7 → 9.8 µs | +1.0% |")
-        self.assertLess(md.index("| `tud_task`"), md.index("| `dcd_edpt_xfer`"))  # slowest PR p50 first
+        self.assertLess(md.index("| `tud_task`"), md.index("| `dcd_edpt_xfer`"))  # slowest PR p50 first, not calls × p50
         self.assertNotIn("mermaid", md)
         self.assertNotIn("✅", md)
 
