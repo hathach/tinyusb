@@ -107,7 +107,9 @@ void tuh_cdc_rx_cb(uint8_t idx) {
   buf[count] = 0;
 
   printf("%s", (char *) buf);
+  #ifndef __ICCARM__ // TODO IAR doesn't support stream control ?
   fflush(stdout); // flush right away, else nanolib will wait for newline
+  #endif
 }
 
 void tuh_cdc_mount_cb(uint8_t idx) {
