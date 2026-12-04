@@ -317,11 +317,9 @@ def flash_openocd_esp(board, firmware, timeout=None, *, run=None):
         chip, _ = p.admit(flasher)
         segments = p.segments_from_flash_args(Path(firmware).parent, chip, timeout=_bound(timeout),
                                               run=_runner(run))
-        if p.is_ftdi(flasher):
-            return p.flash_openocd_esp(flasher, segments, workdir=_openocd_esp_dir(), timeout=_bound(timeout),
-                                       retains_lock=True)
-        read = p.read_security(flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout),
-                               retains_lock=True, reap_grace=hil_util.REAP_GRACE, verbose=hil_util.verbose)
+        read = None if p.is_ftdi(flasher) else p.read_security(
+            flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout), retains_lock=True,
+            reap_grace=hil_util.REAP_GRACE, verbose=hil_util.verbose)
         return p.flash_openocd_esp(flasher, segments, security=read, workdir=_openocd_esp_dir(),
                                    timeout=_bound(timeout), retains_lock=True)
     return _openocd_esp_session(board, operation)

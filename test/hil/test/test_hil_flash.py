@@ -379,7 +379,7 @@ class OpenocdEsp(unittest.TestCase):
         self.assertEqual(self.flash().returncode, 0)
         self.assertEqual(self.reads, [])
         (flasher, segments, kw), = self.flashed
-        self.assertNotIn('security', kw)
+        self.assertIsNone(kw['security'])
         self.assertEqual((kw['timeout'], kw['workdir'], kw['retains_lock']), (9, str(hil_flash.OPENOCD_ESP_DIR), True))
         self.assertEqual([s['offset'] for s in segments], [0x2000, 0x8000, 0x10000])
 
