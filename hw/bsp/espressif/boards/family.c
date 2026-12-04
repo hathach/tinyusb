@@ -28,6 +28,8 @@
    manufacturer: Espressif
 */
 
+#include <fcntl.h>
+
 #include "bsp/board_api.h"
 #include "board.h"
 
@@ -43,7 +45,6 @@ static led_strip_handle_t led_strip;
 #endif
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-#include <fcntl.h>
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #endif
