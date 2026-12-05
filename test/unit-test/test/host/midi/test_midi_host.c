@@ -99,10 +99,15 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
 static uint8_t read_xfer_ep_addr;
 static tuh_midi_mount_cb_t mount_data;
 
-static uint8_t desc_cb_jack_num;
+static uint8_t        desc_cb_jack_num;
+static const uint8_t *desc_cb_jack[2];
+static const uint8_t *desc_cb_header;
 void tuh_midi_descriptor_cb(uint8_t idx, const tuh_midi_descriptor_cb_t *desc_cb_data) {
   (void) idx;
   desc_cb_jack_num = desc_cb_data->jack_num;
+  desc_cb_jack[0]  = desc_cb_data->desc_jack[0];
+  desc_cb_jack[1]  = desc_cb_data->desc_jack[1];
+  desc_cb_header   = desc_cb_data->desc_header;
 }
 
 void tuh_midi_mount_cb(uint8_t idx, const tuh_midi_mount_cb_t *mount_cb_data) {
@@ -153,7 +158,7 @@ void test_open_rejects_interrupt_packet_size_over_ep_buffer(void) {
   TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
-// An endpoint descriptor shorter than an endpoint's is rejected, not read past its bLength
+// An endpoint descriptor shorter than an endpoint descriptor is rejected, not read past its bLength
 void test_open_rejects_short_endpoint(void) {
   midih_close(MIDI_DEV_ADDR);
 
@@ -176,34 +181,45 @@ void test_open_rejects_short_cs_endpoint(void) {
     9, TUSB_DESC_ENDPOINT, MIDI_EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(MIDI_EP_SIZE), 0, 0, 0,
     3, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL};
 
+  edpt_open_count = 0;
   TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
-// A CS interface descriptor too short for a subtype is skipped, not read past its bLength
+// A CS interface descriptor too short for a subtype is skipped, not read past its bLength. The span ends after it,
+// and the byte after the span would make it a second Interface Header.
 void test_open_skips_cs_interface_without_subtype(void) {
   midih_close(MIDI_DEV_ADDR);
 
   static const uint8_t desc[] = {
     TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
-    2, TUSB_DESC_CS_INTERFACE};
+    2, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_HEADER};
+  const uint16_t len = sizeof(desc) - 1;
 
-  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  desc_cb_header = NULL;
+  TEST_ASSERT_EQUAL(len, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, len));
+  TEST_ASSERT_EQUAL_PTR(desc + 9, desc_cb_header);
 }
 
-// Jack descriptors too short for bJackType and bJackID are not handed to the application
+// Jack descriptors too short for bJackType and bJackID are not handed to the application. The kept jacks are a 6-byte
+// IN jack and a 7-byte OUT jack with no input pins, the shortest each can be.
 void test_open_skips_short_jacks(void) {
   midih_close(MIDI_DEV_ADDR);
 
   static const uint8_t desc[] = {
     TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    5, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_IN_JACK, MIDI_JACK_EMBEDDED, 2,
     6, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_IN_JACK, MIDI_JACK_EMBEDDED, 1, 0,
     3, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_IN_JACK,
     TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
-    3, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_OUT_JACK};
+    3, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_OUT_JACK,
+    7, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_OUT_JACK, MIDI_JACK_EMBEDDED, 3, 0, 0};
 
   desc_cb_jack_num = 0xff;
   TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
-  TEST_ASSERT_EQUAL(1, desc_cb_jack_num);
+  TEST_ASSERT_EQUAL(2, desc_cb_jack_num);
+  TEST_ASSERT_EQUAL_PTR(desc + 9 + 7 + 5, desc_cb_jack[0]);
+  TEST_ASSERT_EQUAL_PTR(desc + sizeof(desc) - 7, desc_cb_jack[1]);
 }
 
 // An interface rejected after its IN endpoint opened leaves the slot free: the next interface given that slot must
@@ -274,8 +290,9 @@ void test_short_interface_after_audio_control_is_rejected(void) {
                                   sizeof(midi_short_itf_desc)));
 }
 
-// An Audio Control interface that ends the span is rejected without reading past it. Its bLength is past the minimum,
-// so max_len passes the size check ahead of the walk.
+// An Audio Control interface that ends the span is rejected. Its bLength is past the minimum, so max_len passes the
+// size check ahead of the walk. The result is the same with or without the bound check: only AddressSanitizer, enabled
+// for this test in project.yml, sees the read past the array.
 static const uint8_t midi_ac_only_desc[] = {
   28, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -285,6 +302,20 @@ void test_audio_control_ending_the_span_is_rejected(void) {
   midih_close(MIDI_DEV_ADDR); // free the slot setUp took
   TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *) midi_ac_only_desc,
                                   sizeof(midi_ac_only_desc)));
+}
+
+// A CS descriptor too short for a subtype after the Audio Control interface is rejected. Like the test above, only
+// AddressSanitizer sees the subtype read past the array.
+static const uint8_t midi_ac_short_cs_desc[] = {
+  26, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  2, TUSB_DESC_CS_INTERFACE,
+};
+
+void test_audio_control_short_cs_header_is_rejected(void) {
+  midih_close(MIDI_DEV_ADDR); // free the slot setUp took
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *) midi_ac_short_cs_desc,
+                                  sizeof(midi_ac_short_cs_desc)));
 }
 
 // A buffer too small for a full event must not consume one from the FIFO
