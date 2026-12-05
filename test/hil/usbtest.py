@@ -248,6 +248,13 @@ def recover_hang(board_json, fw, proc, dev):
     return True
 
 
+def recovery_left() -> dict:
+    """What recover_hang's openocd_esp operation left not proven ended, by USJ serial
+    (hil_flash.left_pending): this process's latch ends with it, and the provider's record can
+    clear an entry before the parent checks the board, so the --json result hands it on."""
+    return getattr(sys.modules.get('hil_flash'), 'left_pending', {})
+
+
 def strays_on(serial):
     """D-state testusb processes holding the usbfs node of the device with this serial.
 
@@ -469,6 +476,7 @@ def main():
                           'passed': ran - len(failed) - len(notrun),
                           'failed': len(failed), 'notrun': len(notrun),
                           'wedged': bool(unrecovered_hang),
+                          'left_pending': recovery_left(),
                           'cases': results}, indent=2))
     else:
         print(f"{ran - len(failed) - len(notrun)}/{ran} passed"

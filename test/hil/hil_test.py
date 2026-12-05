@@ -1755,8 +1755,27 @@ def test_device_usbtest(board):
         raise TestFail(f'usbtest did not run: {detail}',
                        metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
 
+    latch_usbtest_left(board, data.get('left_pending', {}))
     return _usbtest_verdict(board, data, out, passed, failed, recovery,
                             _rec_flasher)
+
+
+def latch_usbtest_left(board: Board, left) -> None:
+    """Keep in this run's hil_flash.left_pending what the battery's hang recovery left not proven
+    ended (usbtest.py's `left_pending`, by USJ serial), so cleanup_pending stops the board and
+    pending_evidence names it after the provider's record clears it. A field of another shape is
+    kept as one unreceipted entry under the board's USJ, as hil_flash keeps an operation's."""
+    kinds = ('receipts', 'retained', 'unrecheckable')
+    if not (isinstance(left, dict) and all(
+            isinstance(e, dict) and set(e) <= set(kinds) and all(isinstance(v, list) for v in e.values())
+            for e in left.values())):
+        serial = board['flasher'].get('uid', '')
+        left = {serial: {'unrecheckable': [
+            {'unreceipted': f'usbtest.py left_pending of another shape: {left!r:.200}', 'serial': serial}]}}
+    for serial, evidence in left.items():
+        kept = hil_flash.left_pending.setdefault(serial, {k: [] for k in kinds})
+        for kind, entries in evidence.items():
+            kept[kind] += [r for r in entries if r not in kept[kind]]
 
 
 def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: int,
