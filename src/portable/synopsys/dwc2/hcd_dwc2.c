@@ -2138,8 +2138,9 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
 #endif
 
   if (CFG_TUH_MEM_DCACHE_ENABLE && ep_dir == TUSB_DIR_IN && buflen > 0 && dma_host_enabled(dwc2)) {
-    // CPU-written lines in the IN buffer may be evicted during DMA, overwriting received data
-    hcd_dcache_clean_invalidate(buffer, buflen);
+    // drop dirty lines so they are not evicted during DMA and overwrite received data.
+    // buffer must be cache-line aligned and padded, so no other data shares these lines
+    hcd_dcache_invalidate(buffer, buflen);
   }
 
   edpt->buffer = buffer;
