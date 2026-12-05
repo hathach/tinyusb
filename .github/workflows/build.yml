@@ -675,7 +675,6 @@ jobs:
     timeout-minutes: 75
     env:
       HIL_JSON: test/hil/tinyusb.json
-      # hil_test.py refuses an openocd_esp board under a CI job (hathach/tinyusb#4256)
       TEST_ARGS: '--flasher esptool --flasher openocd_esp'
     steps:
       - name: Set HIL report dir (per run+job; persists across run attempts)

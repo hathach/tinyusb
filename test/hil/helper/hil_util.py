@@ -202,17 +202,26 @@ def strip_workflow_markers(line: str) -> str:
 
 # get usb serial by id
 def get_serial_dev(id, vendor_str, product_str, ifnum):
+    if id.startswith('port:'):
+        return openocd_esp().ftdi_tty(id, ifnum)
     if vendor_str and product_str:
         # known vendor and product
         vendor_str = vendor_str.replace(' ', '_')
         product_str = product_str.replace(' ', '_')
         return f'/dev/serial/by-id/usb-{vendor_str}_{product_str}_{id}-if{ifnum:02d}'
-    else:
+    elif ifnum is None:
         # just use id: mostly for cp210x/ftdi flasher
         pattern = f'/dev/serial/by-id/usb-*_{id}-if*'
         port_list = glob.glob(pattern)
         if len(port_list) == 0:
             raise RuntimeError(f'No serial device found for {pattern}')
+        return port_list[0]
+    else:
+        # a bridge with several ports (FT2232H: if00 JTAG, if01 UART), its links ending -ifNN or -ifNN-portM
+        pattern = f'/dev/serial/by-id/usb-*_{id}-if{ifnum:02d}*'
+        port_list = glob.glob(pattern)
+        if len(port_list) != 1:
+            raise RuntimeError(f'want one serial device for {pattern}, found {port_list or "none"}')
         return port_list[0]
 
 
