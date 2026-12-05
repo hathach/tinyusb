@@ -63,11 +63,12 @@ def probe_candidates(board: dict) -> list:
     scan = {bp: dev for bp, dev in scan_usb().items() if not hil_util.is_dut_id(dev['vidpid'])}
     probes = {bp: dev['serial'] for bp, dev in scan.items()}
     uid = board['flasher']['uid']
-    if uid == 'port:any':
-        ftdi = {':'.join(ids) for ids in hil_util.openocd_esp().FTDI_VID_PIDS}
+    esp = hil_util.openocd_esp() if board['flasher']['name'] == 'openocd_esp' else None
+    if esp and uid == esp.PORT_ANY:
+        ftdi = {':'.join(ids) for ids in esp.FTDI_VID_PIDS}
         return [bp for bp, dev in scan.items() if dev['serial'] is None and dev['vidpid'] in ftdi]
-    if uid.startswith('port:'):
-        return [bp] if (bp := uid[len('port:'):]) in probes else []
+    if esp and esp.is_port_uid(uid):
+        return [bp] if (bp := uid[len(esp.PORT_UID):]) in probes else []
     return usb_observe.jlink_serial_candidates(uid, {bp: s for bp, s in probes.items() if s is not None})
 
 

@@ -65,6 +65,8 @@ def recovery_reserve(flasher: dict) -> int:
     import hil_flash
     name = (flasher.get('name') or '').lower()
     step = RECOVER_RESET_TIMEOUT if hil_flash.reset_primitive(name) else RECOVER_FLASH_TIMEOUT
+    if name == 'openocd_esp':
+        step += _hu().openocd_esp().CLEANUP_TIMEOUT    # its timeout bounds init; reset run and shutdown get this on top
     return (WEDGE_CONFIRM_S + step + _hu().REAP_GRACE + RECOVER_SETTLE + RECOVER_REAP
             + RECOVER_OVERHEAD)
 

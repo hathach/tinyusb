@@ -205,9 +205,9 @@ def rom_reset_esptool(board: Board, timeout=None, *, run=None) -> subprocess.Com
 
 
 # -------------------------------------------------------------
-# openocd_esp: the chip's built-in USB-Serial/JTAG through openocd-esp32 (the provider's
-# hil_openocd_esp, the `hil` skill's Flashers). Convoy-safe on an FTDI route only, so usbtest's
-# hang recovery resets through that, never through a USB-Serial/JTAG route.
+# openocd_esp: openocd-esp32 over the chip's built-in USB-Serial/JTAG or an FTDI JTAG adapter (the
+# provider's hil_openocd_esp, the `hil` skill's Flashers). Convoy-safe on an FTDI route only, so
+# usbtest's hang recovery resets through that, never through a USB-Serial/JTAG route.
 # -------------------------------------------------------------
 # What an operation leaves not proven ended is listed in the provider's per-USJ pending record
 # (pending(serial)), which refuses every later flash, reset and security read on that USJ. The

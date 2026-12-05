@@ -157,8 +157,8 @@ class Probe(unittest.TestCase):
     def bus(self, devices):
         patch(self, farm_profile, 'scan_usb', lambda: {bp: {'serial': s, 'vidpid': vp} for bp, s, vp in devices})
 
-    def candidates(self, uid):
-        return farm_profile.probe_candidates(dict(BOARD, flasher={'name': 'jlink', 'uid': uid}))
+    def candidates(self, uid, flasher='jlink'):
+        return farm_profile.probe_candidates(dict(BOARD, flasher={'name': flasher, 'uid': uid}))
 
     def test_a_cafe_device_sharing_the_probe_serial_is_never_the_probe(self):
         # an Espressif USB-Serial-JTAG and its DUT share the MAC serial
@@ -189,17 +189,18 @@ class Probe(unittest.TestCase):
     def test_a_port_uid_names_the_serial_less_adapter_at_its_busport(self):
         # ESP32-S2-Kaluga-1's FT2232 has no EEPROM, so openocd_esp names it port:<busport>
         self.bus([('21-1.3', None, '0403:6010'), ('21-1.4', '7cdfa100a60a', '303a:1001')])
-        self.assertEqual(self.candidates('port:21-1.3'), ['21-1.3'])
+        self.assertEqual(self.candidates('port:21-1.3', 'openocd_esp'), ['21-1.3'])
         self.bus([('21-1.4', '7cdfa100a60a', '303a:1001')])
-        self.assertEqual(self.candidates('port:21-1.3'), [])
+        self.assertEqual(self.candidates('port:21-1.3', 'openocd_esp'), [])
         self.bus([('21-1.3', None, 'cafe:4001')])
-        self.assertEqual(self.candidates('port:21-1.3'), [])
+        self.assertEqual(self.candidates('port:21-1.3', 'openocd_esp'), [])
 
     def test_port_any_names_every_serial_less_ftdi_adapter(self):
         self.bus([('21-1.3', None, '0403:6010'), ('5-4.4', '86666369', '0403:6010'), ('7-1', None, 'cafe:4001')])
-        self.assertEqual(self.candidates('port:any'), ['21-1.3'])
+        self.assertEqual(self.candidates('port:any', 'openocd_esp'), ['21-1.3'])
+        self.assertEqual(self.candidates('port:any'), [])        # a port uid names nothing for another flasher
         self.bus([('5-4.4', '86666369', '0403:6010')])
-        self.assertEqual(self.candidates('port:any'), [])
+        self.assertEqual(self.candidates('port:any', 'openocd_esp'), [])
 
     def test_the_scan_keeps_a_device_without_a_readable_serial(self):
         patch(self, farm_profile.usb_observe, 'usb_devices', lambda: [

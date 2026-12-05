@@ -47,7 +47,8 @@ BOARDS = {
 
 # the provider's refusals, pending record and receipt kinds, which a fake openocd_esp keeps real
 OPENOCD_ESP_API = ('refusal', 'admit', 'is_ftdi', 'admit_read', 'pending', 'pending_refusal',
-                   'pending_entries', 'receipt_kind', 'describe', 'latch')
+                   'pending_entries', 'receipt_kind', 'describe', 'latch', 'PORT_ANY', 'PORT_UID', 'is_port_uid',
+                   'FTDI_VID_PIDS', 'CLEANUP_TIMEOUT')
 
 
 def fake_openocd_esp(case, lock_dir, **operations):
@@ -793,17 +794,22 @@ class TestUsbtestRecoveryCoverage(unittest.TestCase):
     flasher (usbtest.recover_hang); every other board stays wedged for the rest of the run.
     So every board the roster runs usbtest on must have one."""
 
-    # not yet demonstrated on hardware; drop a board once its recovery flasher is proven
+    # no convoy-safe recovery flasher yet: the P4's openocd_esp USB-Serial/JTAG route is not one
     PENDING = {'tinyusb.json': {'espressif_p4_function_ev'}, 'hfp.json': set()}
+    # a convoy-safe recovery flasher not yet demonstrated freeing a hung testusb on hardware
+    UNPROVEN = {'tinyusb.json': {'adafruit_metro_esp32s3'}, 'hfp.json': set()}
 
     def test_every_usbtest_board_can_be_recovered(self):
-        uncovered = {}
+        uncovered, eligible = {}, {}
         for name in self.PENDING:
             with open(os.path.join(REPO, 'test/hil', name)) as f:
                 boards = hil_util.hil_boards().resolve_roster(json.load(f))['boards']
-            uncovered[name] = {b['name'] for b in boards if 'device/usbtest' in change_impact.board_tests(b)
-                               and not hil_flash.convoy_safe(hil_flash.recover_flasher(b))}
+            usbtest = [b for b in boards if 'device/usbtest' in change_impact.board_tests(b)]
+            uncovered[name] = {b['name'] for b in usbtest if not hil_flash.convoy_safe(hil_flash.recover_flasher(b))}
+            eligible[name] = {b['name'] for b in usbtest} - uncovered[name]
         self.assertEqual(uncovered, self.PENDING)
+        for name, boards in self.UNPROVEN.items():
+            self.assertLessEqual(boards, eligible[name], name)
 
 
 if __name__ == '__main__':
