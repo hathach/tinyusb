@@ -58,9 +58,14 @@ def probe_candidates(board: dict) -> list:
     for an all-zero uid), excluding TinyUSB DUT firmware (hil_util.is_dut_id): a probe's uid can
     coincidentally equal its DUT's (Espressif USB-Serial-JTAG bridges derive both from the
     same MAC), and the DUT is never the probe. A `port:<busport>` uid (openocd_esp's serial-less
-    FTDI) matches the device at that busport; the provider checks it is the adapter at reset."""
-    probes = {bp: dev['serial'] for bp, dev in scan_usb().items() if not hil_util.is_dut_id(dev['vidpid'])}
+    FTDI) matches the device at that busport, `port:any` every serial-less FTDI JTAG adapter; the
+    provider checks it is the adapter at reset."""
+    scan = {bp: dev for bp, dev in scan_usb().items() if not hil_util.is_dut_id(dev['vidpid'])}
+    probes = {bp: dev['serial'] for bp, dev in scan.items()}
     uid = board['flasher']['uid']
+    if uid == 'port:any':
+        ftdi = {':'.join(ids) for ids in hil_util.openocd_esp().FTDI_VID_PIDS}
+        return [bp for bp, dev in scan.items() if dev['serial'] is None and dev['vidpid'] in ftdi]
     if uid.startswith('port:'):
         return [bp] if (bp := uid[len('port:'):]) in probes else []
     return usb_observe.jlink_serial_candidates(uid, {bp: s for bp, s in probes.items() if s is not None})

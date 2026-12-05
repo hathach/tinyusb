@@ -469,8 +469,10 @@ class OpenocdEsp(unittest.TestCase):
         self.flash()
         self.assertFalse(self.session.exists())
 
-    def test_never_convoy_safe(self):
-        self.assertFalse(hil_flash.convoy_safe(self.board['flasher']))
+    def test_convoy_safe_on_an_ftdi_route_only(self):
+        usj = self.board['flasher']
+        ftdi = {**usj, 'uid': 'port:any', 'args': '-f board/esp32s2-kaluga-1.cfg'}
+        self.assertEqual((hil_flash.convoy_safe(usj), hil_flash.convoy_safe(ftdi)), (False, True))
 
 
 class ReceiptOrigins(unittest.TestCase):
@@ -792,7 +794,7 @@ class TestUsbtestRecoveryCoverage(unittest.TestCase):
     So every board the roster runs usbtest on must have one."""
 
     # not yet demonstrated on hardware; drop a board once its recovery flasher is proven
-    PENDING = {'tinyusb.json': {'adafruit_metro_esp32s3', 'espressif_p4_function_ev'}, 'hfp.json': set()}
+    PENDING = {'tinyusb.json': {'espressif_p4_function_ev'}, 'hfp.json': set()}
 
     def test_every_usbtest_board_can_be_recovered(self):
         uncovered = {}

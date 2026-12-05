@@ -195,6 +195,12 @@ class Probe(unittest.TestCase):
         self.bus([('21-1.3', None, 'cafe:4001')])
         self.assertEqual(self.candidates('port:21-1.3'), [])
 
+    def test_port_any_names_every_serial_less_ftdi_adapter(self):
+        self.bus([('21-1.3', None, '0403:6010'), ('5-4.4', '86666369', '0403:6010'), ('7-1', None, 'cafe:4001')])
+        self.assertEqual(self.candidates('port:any'), ['21-1.3'])
+        self.bus([('5-4.4', '86666369', '0403:6010')])
+        self.assertEqual(self.candidates('port:any'), [])
+
     def test_the_scan_keeps_a_device_without_a_readable_serial(self):
         patch(self, farm_profile.usb_observe, 'usb_devices', lambda: [
             {'busport': '21-1.3', 'vid': '0403', 'pid': '6010'}, {'busport': '1-1', 'vid': '1366', 'pid': '0101'}])

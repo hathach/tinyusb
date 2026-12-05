@@ -70,7 +70,7 @@
             "uid": "7CDFA100A60A",
             "flasher": {
                 "name": "openocd_esp",
-                "uid": "port:21-1.3",
+                "uid": "port:any",
                 "args": "-f board/esp32s2-kaluga-1.cfg"
             },
             "uart_if": 1,
