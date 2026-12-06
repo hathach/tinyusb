@@ -470,10 +470,10 @@ class OpenocdEsp(unittest.TestCase):
         self.flash()
         self.assertFalse(self.session.exists())
 
-    def test_convoy_safe_on_an_ftdi_route_only(self):
+    def test_convoy_safe_on_either_route(self):
         usj = self.board['flasher']
         ftdi = {**usj, 'uid': 'port:any', 'args': '-f board/esp32s2-kaluga-1.cfg'}
-        self.assertEqual((hil_flash.convoy_safe(usj), hil_flash.convoy_safe(ftdi)), (False, True))
+        self.assertEqual((hil_flash.convoy_safe(usj), hil_flash.convoy_safe(ftdi)), (True, True))
 
 
 class ReceiptOrigins(unittest.TestCase):
@@ -879,10 +879,10 @@ class TestUsbtestRecoveryCoverage(unittest.TestCase):
     flasher (usbtest.recover_hang); every other board stays wedged for the rest of the run.
     So every board the roster runs usbtest on must have one."""
 
-    # no convoy-safe recovery flasher yet: the P4's openocd_esp USB-Serial/JTAG route is not one
-    PENDING = {'tinyusb.json': {'espressif_p4_function_ev'}, 'hfp.json': set()}
+    # no convoy-safe recovery flasher yet
+    PENDING = {'tinyusb.json': set(), 'hfp.json': set()}
     # a convoy-safe recovery flasher not yet demonstrated freeing a hung testusb on hardware
-    UNPROVEN = {'tinyusb.json': {'adafruit_metro_esp32s3'}, 'hfp.json': set()}
+    UNPROVEN = {'tinyusb.json': {'adafruit_metro_esp32s3', 'espressif_p4_function_ev'}, 'hfp.json': set()}
 
     def test_every_usbtest_board_can_be_recovered(self):
         uncovered, eligible = {}, {}
