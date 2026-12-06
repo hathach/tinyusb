@@ -279,14 +279,19 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
             break;
           }
 
-          case MIDI_CS_INTERFACE_ELEMENT:
+          case MIDI_CS_INTERFACE_ELEMENT: {
             // 10 + 2*bNrInputPins + bElCapsSize bytes, and bElCapsSize is at least 1
             if (tu_desc_len(p_desc) < 5 || tu_desc_len(p_desc) < 11 + 2 * p_desc[4]) {
+              break;
+            }
+            const uint8_t el_caps_size = p_desc[8 + 2 * p_desc[4]];
+            if (el_caps_size == 0 || tu_desc_len(p_desc) < 10 + 2 * p_desc[4] + el_caps_size) {
               break;
             }
             TU_LOG_DRV("  Element descriptor\r\n");
             desc_cb.desc_element = p_desc;
             break;
+          }
 
           default:
             TU_LOG_DRV("  Unknown CS Interface sub-type %u\r\n", tu_desc_subtype(p_desc));
