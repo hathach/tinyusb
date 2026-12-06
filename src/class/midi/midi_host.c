@@ -256,6 +256,10 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
         }
         switch (tu_desc_subtype(p_desc)) {
           case MIDI_CS_INTERFACE_HEADER:
+            // the application reads bcdMSC and wTotalLength through desc_header
+            if (tu_desc_len(p_desc) < sizeof(midi_desc_header_t)) {
+              break;
+            }
             TU_LOG_DRV("  Interface Header descriptor\r\n");
             desc_cb.desc_header = p_desc;
             break;
@@ -276,6 +280,10 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
           }
 
           case MIDI_CS_INTERFACE_ELEMENT:
+            // 10 + 2*bNrInputPins + bElCapsSize bytes, and bElCapsSize is at least 1
+            if (tu_desc_len(p_desc) < 5 || tu_desc_len(p_desc) < 11 + 2 * p_desc[4]) {
+              break;
+            }
             TU_LOG_DRV("  Element descriptor\r\n");
             desc_cb.desc_element = p_desc;
             break;

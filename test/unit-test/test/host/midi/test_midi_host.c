@@ -102,12 +102,14 @@ static tuh_midi_mount_cb_t mount_data;
 static uint8_t        desc_cb_jack_num;
 static const uint8_t *desc_cb_jack[2];
 static const uint8_t *desc_cb_header;
+static const uint8_t *desc_cb_element;
 void tuh_midi_descriptor_cb(uint8_t idx, const tuh_midi_descriptor_cb_t *desc_cb_data) {
   (void) idx;
   desc_cb_jack_num = desc_cb_data->jack_num;
   desc_cb_jack[0]  = desc_cb_data->desc_jack[0];
   desc_cb_jack[1]  = desc_cb_data->desc_jack[1];
   desc_cb_header   = desc_cb_data->desc_header;
+  desc_cb_element  = desc_cb_data->desc_element;
 }
 
 void tuh_midi_mount_cb(uint8_t idx, const tuh_midi_mount_cb_t *mount_cb_data) {
@@ -220,6 +222,39 @@ void test_open_skips_short_jacks(void) {
   TEST_ASSERT_EQUAL(2, desc_cb_jack_num);
   TEST_ASSERT_EQUAL_PTR(desc + 9 + 7 + 5, desc_cb_jack[0]);
   TEST_ASSERT_EQUAL_PTR(desc + sizeof(desc) - 7, desc_cb_jack[1]);
+}
+
+// A header descriptor too short for bcdMSC and wTotalLength is not handed to the application
+void test_open_skips_short_header(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    6, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), 0,
+    TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
+
+  desc_cb_header = NULL;
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_PTR(desc + 9, desc_cb_header);
+}
+
+// An element descriptor is 10 + 2*bNrInputPins + bElCapsSize bytes with bElCapsSize >= 1. The kept one is the shortest
+// it can be (no input pins, 11 bytes). The skipped ones are too short to hold bNrInputPins, too short with no input
+// pins, and too short for the two input pins they declare.
+void test_open_skips_short_elements(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    11, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_ELEMENT, 1, 0, 1, 0, 0, 1, 0x01, 0,
+    4, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_ELEMENT, 2,
+    10, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_ELEMENT, 3, 0, 1, 0, 0, 1, 0x01,
+    13, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_ELEMENT, 4, 2, 1, 1, 2, 1, 1, 0, 0, 1,
+    TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
+
+  desc_cb_element = NULL;
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_PTR(desc + 9 + 7, desc_cb_element);
 }
 
 // An interface rejected after its IN endpoint opened leaves the slot free: the next interface given that slot must
