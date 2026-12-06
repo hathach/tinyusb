@@ -39,7 +39,11 @@
                     "device/mtp",
                     "device/usbtest"
                 ]
-            }
+            },
+            "variant": [
+                { "name": "adafruit_metro_esp32s3", "flags": "" },
+                { "name": "adafruit_metro_esp32s3-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
         },
         {
             "name": "adafruit_metro_esp32p4",
@@ -84,7 +88,11 @@
                     "host/msc_file_explorer_freertos",
                     "host/cdc_msc_hid_freertos"
                 ]
-            }
+            },
+            "variant": [
+                { "name": "espressif_kaluga_1", "flags": "" },
+                { "name": "espressif_kaluga_1-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
         },
         {
             "name": "espressif_p4_function_ev",
