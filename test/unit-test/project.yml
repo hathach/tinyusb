@@ -303,11 +303,6 @@
     :compile:
       :test_mtp_fs_example: # bsp/board_api.h for the example it compiles in place
         - -I../../hw
-      :test_midi_host: # descriptor parser tests that read past a span only show up under ASan
-        - -fsanitize=address
-    :link:
-      :test_midi_host:
-        - -fsanitize=address
 # :flags:
 #   :release:
 #     :compile:         # Add '-Wall' and '--02' to compilation of all files in release target

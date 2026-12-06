@@ -291,8 +291,8 @@ void test_short_interface_after_audio_control_is_rejected(void) {
 }
 
 // An Audio Control interface that ends the span is rejected. Its bLength is past the minimum, so max_len passes the
-// size check ahead of the walk. The result is the same with or without the bound check: only AddressSanitizer, enabled
-// for this test in project.yml, sees the read past the array.
+// size check ahead of the walk. The result is the same with or without the bound check: only AddressSanitizer
+// (ceedling --mixin=asan.yml) sees the read past the array.
 static const uint8_t midi_ac_only_desc[] = {
   28, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
