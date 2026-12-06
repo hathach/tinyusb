@@ -959,3 +959,95 @@ void test_short_interface_after_audio_control_is_rejected(void) {
   TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_short_itf, sizeof(desc_short_itf)));
   TEST_ASSERT_EQUAL(0, opened_count);
 }
+
+// USB MIDI 1.0 setting 0 endpoint in its 9-byte form, with bRefresh and bSynchAddress
+#define ALT0_EP9(_addr) 9, TUSB_DESC_ENDPOINT, _addr, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0, 0, 0
+
+// Setting 0 endpoints without CS Endpoint descriptors: the descriptor after each endpoint is parsed, not skipped
+#define ALT0_NO_CS_EP MS_ITF_DESC(0, 0x0100), ALT0_EP9(EP_OUT), ALT0_EP9(EP_IN)
+static const uint8_t desc_alt0_no_cs_ep[] = {
+  ALT0_NO_CS_EP,
+  MS_ITF_DESC(1, 0x0200), ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, EP_SIZE, 0)
+};
+
+void test_alt0_endpoints_without_cs_endpoint_are_all_opened(void) {
+  const uint16_t alt0_len = sizeof((const uint8_t[]){ALT0_NO_CS_EP});
+  TEST_ASSERT_EQUAL(alt0_len, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_no_cs_ep,
+                                          sizeof(desc_alt0_no_cs_ep)));
+  TEST_ASSERT_EQUAL(2, opened_count);
+}
+
+// A setting 0 endpoint descriptor shorter than an endpoint descriptor is rejected, not read past its bLength
+static const uint8_t desc_alt0_short_ep[] = {
+  MS_ITF_DESC(0, 0x0100),
+  4, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK,
+  U16_TO_U8S_LE(EP_SIZE), 0, 0,
+};
+
+void test_alt0_short_endpoint_is_rejected(void) {
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_short_ep, sizeof(desc_alt0_short_ep)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+// Setting 1 endpoints without CS Endpoint descriptors: the IN after the OUT is parsed, not skipped
+static const uint8_t desc_alt1_no_cs_ep[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT0_EP_DESC(EP_IN),
+  MS_ITF_DESC(1, 0x0200),
+  7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(EP_INT_SIZE), 1
+};
+
+void test_alt1_endpoints_without_cs_endpoint_are_all_used(void) {
+  enumerate(1, desc_alt1_no_cs_ep, sizeof(desc_alt1_no_cs_ep));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
+  TEST_ASSERT_NOT_NULL(find_opened(0x02, 0));
+  TEST_ASSERT_NOT_NULL(find_opened(0x82, 0));
+}
+
+// A setting 0 CS Endpoint too short for bNumEmbMIDIJack gives no cable count, not the next descriptor's bLength
+static const uint8_t desc_alt0_short_cs_ep[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100),
+  ALT0_EP9(EP_OUT),
+  3, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL,
+  ALT0_EP9(EP_IN), 5, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL, 1, 1,
+  MS_ITF_DESC(1, 0x0200)
+};
+
+void test_alt0_short_cs_endpoint_has_no_cables(void) {
+  enumerate(1, desc_alt0_short_cs_ep, sizeof(desc_alt0_short_cs_ep));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(0, last_mount.alt_setting_active);
+  TEST_ASSERT_EQUAL(0, last_mount.tx_cable_count);
+  TEST_ASSERT_EQUAL(1, last_mount.rx_cable_count);
+}
+
+// A setting 1 CS Interface Header too short for bcdMSC is not read for it: here the byte after it would say 0x02
+static const uint8_t desc_alt1_short_header[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT0_EP_DESC(EP_IN),
+  9, TUSB_DESC_INTERFACE, ITF_MS, 1, 2, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_MIDI_STREAMING, 0, 0,
+  4, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_HEADER, 0x00,
+  2, TUSB_DESC_CS_INTERFACE,
+  ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, EP_SIZE, 0)
+};
+
+void test_alt1_short_header_is_not_read_for_bcdmsc(void) {
+  enumerate(1, desc_alt1_short_header, sizeof(desc_alt1_short_header));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(0, last_mount.protocol_version);
+}
+
+// An Audio Control interface that ends the span is rejected. Whatever the byte after the span is, the result is the
+// same with or without the bound check: only AddressSanitizer (ceedling --mixin=asan.yml) sees the read past the
+// array.
+static const uint8_t desc_ac_itf_only[] = {
+  9, TUSB_DESC_INTERFACE, ITF_AC, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+};
+
+void test_audio_control_ending_the_span_is_rejected(void) {
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_ac_itf_only, sizeof(desc_ac_itf_only)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}

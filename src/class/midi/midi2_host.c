@@ -244,6 +244,8 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
 
       case TUSB_DESC_ENDPOINT: {
         const tusb_desc_endpoint_t *p_ep = (const tusb_desc_endpoint_t *) p_desc;
+        // the loop condition already bounds bLength within desc_end
+        TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), NULL);
 
         // tuh_edpt_open() bounds bulk to TUH_EPSIZE_BULK_MAX, interrupt and isochronous can still exceed _midi2_epbuf,
         // or, for IN, not be the power of 2 the receive stream needs
@@ -263,13 +265,17 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
           tu_fifo_clear(&p_midi->ep_stream.tx.ff);
         }
 
-        p_desc = tu_desc_next(p_desc);
-        if (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_CS_ENDPOINT) {
-          const midi_desc_cs_endpoint_t *p_csep = (const midi_desc_cs_endpoint_t *) p_desc;
-          if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT) {
-            tx_cable_count = p_csep->bNumEmbMIDIJack;
-          } else {
-            rx_cable_count = p_csep->bNumEmbMIDIJack;
+        // a CS Endpoint descriptor that follows is taken along; anything else is left for the loop
+        const uint8_t *p_cs = tu_desc_next(p_desc);
+        if (tu_desc_in_bounds(p_cs, desc_end) && tu_desc_type(p_cs) == TUSB_DESC_CS_ENDPOINT) {
+          p_desc = p_cs;
+          if (tu_desc_len(p_desc) >= sizeof(midi_desc_cs_endpoint_t)) {
+            const midi_desc_cs_endpoint_t *p_csep = (const midi_desc_cs_endpoint_t *) p_desc;
+            if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT) {
+              tx_cable_count = p_csep->bNumEmbMIDIJack;
+            } else {
+              rx_cable_count = p_csep->bNumEmbMIDIJack;
+            }
           }
         }
         break;
@@ -508,7 +514,7 @@ static const uint8_t* midih2_parse_descriptors_alt1(midih2_interface_t *p_midi,
         break;
 
       case TUSB_DESC_CS_INTERFACE:
-        if (tu_desc_subtype(p_desc) == MIDI_CS_INTERFACE_HEADER) {
+        if (tu_desc_len(p_desc) >= 5 && tu_desc_subtype(p_desc) == MIDI_CS_INTERFACE_HEADER) {
           // bcdMSC at offset 3-4 in CS Interface Header
           const uint8_t *bcd_ptr = p_desc + 3;
           p_midi->bcdMSC_lo = bcd_ptr[0];
@@ -524,9 +530,11 @@ static const uint8_t* midih2_parse_descriptors_alt1(midih2_interface_t *p_midi,
         // the loop condition already bounds bLength within desc_end
         TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), NULL);
         TU_VERIFY(midih2_parse_alt1_endpoint(p_midi, p_ep), NULL);
-        p_desc = tu_desc_next(p_desc);
 
-        if (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_CS_ENDPOINT) {
+        // a CS Endpoint descriptor that follows is taken along; anything else is left for the loop
+        const uint8_t *p_cs = tu_desc_next(p_desc);
+        if (tu_desc_in_bounds(p_cs, desc_end) && tu_desc_type(p_cs) == TUSB_DESC_CS_ENDPOINT) {
+          p_desc = p_cs;
           // MIDI 2.0 CS Endpoint General 2.0: bNumGrpTrmBlk at offset 3
           if (p_desc[0] >= 4 && p_desc[2] == MIDI_CS_ENDPOINT_GENERAL_2_0) {
             uint8_t num_grp_trm_blk = p_desc[3];
@@ -615,7 +623,7 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
   if (AUDIO_SUBCLASS_CONTROL == desc_itf->bInterfaceSubClass) {
     const uint8_t *p_desc = tu_desc_next((const uint8_t *)desc_itf);
     // Skip CS_INTERFACE header
-    TU_VERIFY(tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE, 0);
+    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE, 0);
     p_desc = tu_desc_next(p_desc);
     desc_itf = (const tusb_desc_interface_t *) p_desc;
     // Skip until we find MIDI Streaming interface. A short interface descriptor ends the walk before
