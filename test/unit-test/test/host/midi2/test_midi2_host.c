@@ -1041,8 +1041,8 @@ void test_alt1_short_header_is_not_read_for_bcdmsc(void) {
 }
 
 // An Audio Control interface that ends the span is rejected. Whatever the byte after the span is, the result is the
-// same with or without the bound check: only AddressSanitizer, enabled for this test in project.yml, sees the read past
-// the array.
+// same with or without the bound check: only AddressSanitizer (ceedling --mixin=asan.yml) sees the read past the
+// array.
 static const uint8_t desc_ac_itf_only[] = {
   9, TUSB_DESC_INTERFACE, ITF_AC, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
 };
