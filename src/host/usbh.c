@@ -241,7 +241,7 @@ typedef struct {
   osal_task_handle_t task_hdl;  // host task handle, lazy-captured on first tuh_task_ext()
 #endif
   bool task_stop;               // set in the usbh task by the call tuh_task_stop() queues, consumed by tuh_task_ext()
-  bool ctrl_cancelling;         // control_xfer_cancel_device() is completing a closed device's transfers
+  bool ctrl_cancelling;         // a removing device's control transfers are being failed: cancel or stale dispatch
 } usbh_data_t;
 
 static uint8_t _usbh_controller_id = TUSB_INDEX_INVALID_8;
@@ -1062,7 +1062,7 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   TU_ASSERT(!(xfer->complete_cb == NULL &&
               osal_task_get_current_handle() == _usbh_data.task_hdl));
 #else
-  // from a callback of control_xfer_cancel_device(): usbh_task_run() does nothing then, so it would never complete
+  // from a callback failing a removing device's transfer: usbh_task_run() does nothing then, so it would never complete
   TU_VERIFY(!(xfer->complete_cb == NULL && _usbh_data.ctrl_cancelling));
 #endif
 
@@ -1208,7 +1208,11 @@ static void control_xfer_dispatch_pending(void) {
     }
 
     if (is_stale) {
+      // its callback may drive tuh_task(), which must not process events while the removal is in progress
+      const bool was_cancelling  = _usbh_data.ctrl_cancelling;
+      _usbh_data.ctrl_cancelling = true;
       control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED, &xfer);
+      _usbh_data.ctrl_cancelling = was_cancelling;
       continue;
     }
 

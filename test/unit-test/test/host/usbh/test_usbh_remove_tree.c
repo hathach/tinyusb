@@ -89,6 +89,7 @@ static uint8_t peer_close_daddr; // closed from the first tuh_umount_cb(), befor
 static bool    peer_close_ok;
 static uint8_t peer_ep_state_after_close;
 static uint8_t peer_abort_count;
+static bool    umount_task_tried;
 
 void remove_tree_umount_observer(uint8_t daddr) {
   log_event(EV_UMOUNT, daddr, XFER_RESULT_INVALID);
@@ -106,6 +107,9 @@ void remove_tree_umount_observer(uint8_t daddr) {
   if (umount_edpt_abort_tried) {
     umount_edpt_abort_ok        = tuh_edpt_abort_xfer(daddr, 0x81);
     umount_ep_state_after_abort = get_device(daddr)->ep_status[1][TUSB_DIR_IN];
+  }
+  if (umount_task_tried && umount_count == 0) {
+    (void) tuh_task_ext(0, false);
   }
   if (umount_count == 0) {
     if (peer_close_daddr != 0) {
@@ -234,6 +238,7 @@ void setUp(void) {
   peer_close_ok             = true;
   peer_ep_state_after_close = 0xFF;
   peer_abort_count          = 0;
+  umount_task_tried         = false;
   hcd_edpt_open_count  = 0;
   hcd_edpt_abort_count = 0;
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
@@ -244,6 +249,14 @@ void setUp(void) {
 }
 
 void tearDown(void) {
+  if (_usbh_q != NULL) {
+    osal_queue_delete(_usbh_q);
+    _usbh_q = NULL;
+  }
+  if (_usbh_daq != NULL) {
+    osal_queue_delete(_usbh_daq);
+    _usbh_daq = NULL;
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -515,6 +528,53 @@ void test_remove_edpt_close_of_unclosed_sibling_reaches_hcd(void) {
   TEST_ASSERT_EQUAL(1, peer_abort_count);
   TEST_ASSERT_EQUAL(0, peer_ep_state_after_close);
   TEST_ASSERT_FALSE(peer_close_ok); // reached usbh.c's weak hcd_edpt_close(), which fails
+  assert_removed(DEV_A);
+  assert_removed(DEV_B);
+}
+
+static uint8_t event_func_count;
+static uint8_t event_func_count_in_stale_cb;
+
+static void count_event_func(void* param) {
+  (void) param;
+  event_func_count++;
+}
+
+static void drive_task_from_stale_cb(const tuh_xfer_t *xfer) {
+  if (xfer->user_data != 0xB1) {
+    xfer_hook = drive_task_from_stale_cb; // not the request failed from dispatch yet
+    return;
+  }
+  (void) tuh_task_ext(0, false);
+  event_func_count_in_stale_cb = event_func_count;
+}
+
+// A queued request of a removing device failed from dispatch, itself reached through another device's
+// tuh_umount_cb() driving tuh_task(): its callback driving tuh_task() must process no event
+void test_remove_stale_dispatch_callback_drives_task(void) {
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  attach(DEV_B, HUB_1, 2);
+  _usbh_controller_id = RHPORT; // tuh_inited(), so tuh_task() would run
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  _usbh_daq           = osal_queue_create(&_usbh_daqdef);
+  TEST_ASSERT_NOT_NULL(_usbh_q);
+  TEST_ASSERT_NOT_NULL(_usbh_daq);
+  const hcd_event_t func_event = {
+    .rhport = RHPORT, .event_id = USBH_EVENT_FUNC_CALL, .func_call = {.func = count_event_func, .param = NULL}};
+  TEST_ASSERT_TRUE(osal_queue_send(_usbh_q, &func_event, false));
+  event_func_count             = 0;
+  event_func_count_in_stale_cb = 0xFF;
+
+  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1)); // queued, failed from dispatch in DEV_A's tuh_umount_cb()
+  xfer_hook         = drive_task_from_stale_cb;
+  umount_task_tried = true;
+
+  remove_device_tree(RHPORT, 0, 0);
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+  TEST_ASSERT_EQUAL(0, event_func_count_in_stale_cb);
   assert_removed(DEV_A);
   assert_removed(DEV_B);
 }
