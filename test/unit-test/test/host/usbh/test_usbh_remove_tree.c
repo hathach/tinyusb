@@ -244,10 +244,14 @@ void test_edpt_close_after_deinit_is_refused(void) {
 }
 
 static bool dev0_cb_xfer_ok;
+static bool dev0_cb_dev_a_connected;
+static bool dev0_cb_hub_connected;
 
 static void dev0_fail_cb_sync_xfer(tuh_xfer_t *xfer) {
   (void) xfer;
-  dev0_cb_xfer_ok = sync_set_feature(DEV_A);
+  dev0_cb_dev_a_connected = tuh_connected(DEV_A);
+  dev0_cb_hub_connected   = tuh_connected(HUB_1);
+  dev0_cb_xfer_ok         = sync_set_feature(DEV_A);
 }
 
 // dev0's failed control transfer completes during tuh_deinit(): its callback must already see the port's addressed
@@ -261,10 +265,14 @@ void test_deinit_dev0_cb_sees_port_devices_removing(void) {
   _usbh_data.ctrl_xfer_info.daddr       = 0;
   _usbh_data.ctrl_xfer_info.stage       = CONTROL_STAGE_DATA;
   _usbh_data.ctrl_xfer_info.complete_cb = dev0_fail_cb_sync_xfer;
-  dev0_cb_xfer_ok = true;
+  dev0_cb_xfer_ok         = true;
+  dev0_cb_dev_a_connected = true;
+  dev0_cb_hub_connected   = true;
 
   TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
 
+  TEST_ASSERT_FALSE(dev0_cb_dev_a_connected);
+  TEST_ASSERT_FALSE(dev0_cb_hub_connected);
   TEST_ASSERT_FALSE(dev0_cb_xfer_ok);
   assert_removed(DEV_A);
   assert_removed(HUB_1);
