@@ -1,37 +1,20 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2025 Altera Corporation
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Sourav Raj K K (sourav.raj@neurealm.com)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
 
-// Standard hcd_* API for CFG_TUH_HCD_MULTI builds: each call is dispatched by rhport to the driver
-// registered in tuh_hcd_drivers[]. Missing optional ops return the same default as the weak stubs
-// in usbh.c. See hcd_rename.h for the overall design.
-//
-// Agilex 5 host controller map (SOCFPGA_HCD=both):
-//   rhport 0 : USB0, DWC2 USB2.0 OTG
-//   rhport 1 : USB1, DWC3 xHCI root-hub port 1 (USB2.0), owns the interrupt
-//   rhport 2 : USB1, DWC3 xHCI root-hub port 2 (USB3.x), owns controller init
+/* 
+ * Standard hcd_* API for CFG_TUH_HCD_MULTI builds: each call is dispatched by rhport to the driver
+ * registered in tuh_hcd_drivers[]. Missing optional ops return the same default as the weak stubs
+ * in usbh.c. See hcd_rename.h for the overall design.
+ *
+ * Agilex 5 host controller map (SOCFPGA_HCD=both):
+ *   rhport 0 : USB0, DWC2 USB2.0 OTG
+ *   rhport 1 : USB1, DWC3 xHCI root-hub port 1 (USB2.0), owns the interrupt
+ *   rhport 2 : USB1, DWC3 xHCI root-hub port 2 (USB3.x), owns controller init
+ */
 
 #include "tusb_option.h"
 

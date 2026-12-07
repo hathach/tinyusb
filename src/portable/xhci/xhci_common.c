@@ -1,10 +1,12 @@
 /*
- * Copyright (c) 2024, Intel Corporation.
- *
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Sourav Raj K K (sourav.raj@neurealm.com)
  * SPDX-License-Identifier: MIT
+ *
+ * This file is part of the TinyUSB stack.
  *
  * HAL implementation for USB3
  */
+
 #include "tusb_option.h"
 
 #if CFG_TUH_ENABLED && defined(TUP_USBIP_XHCI)

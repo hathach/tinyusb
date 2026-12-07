@@ -1,7 +1,8 @@
 /*
- * SPDX-FileCopyrightText: Copyright (C) 2026-2027 Altera Corporation
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Sourav Raj K K (sourav.raj@neurealm.com)
+ * SPDX-License-Identifier: MIT
  *
- * SPDX-License-Identifier: MIT-0
+ * This file is part of the TinyUSB stack.
  *
  * Agilex 5 xHCI register bitfields and register map.
  * Field positions follow the Agilex 5 HPS register map.

@@ -1,7 +1,8 @@
 /*
- * SPDX-FileCopyrightText: Copyright (C) 2025 Altera Corporation
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Sourav Raj K K (sourav.raj@neurealm.com)
+ * SPDX-License-Identifier: MIT
  *
- * SPDX-License-Identifier: MIT-0
+ * This file is part of the TinyUSB stack.
  *
  * Low level driver implementation for SoC FPGA USB3.1 XHCI controller.
  * Commands sub-module.

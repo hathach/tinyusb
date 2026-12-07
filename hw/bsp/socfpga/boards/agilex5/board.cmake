@@ -1,3 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Sourav Raj K K (sourav.raj@neurealm.com)
+# SPDX-License-Identifier: MIT
+#
+# This file is part of the TinyUSB stack.
+
 set(MCU_VARIANT agilex5)
 #set(JLINK_DEVICE )
 
