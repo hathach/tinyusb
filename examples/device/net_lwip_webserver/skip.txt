@@ -25,3 +25,4 @@ board:dk_s124
 #family:lpc55
 family:nuc126
 family:nuc100_120
+mcu:AGILEX5

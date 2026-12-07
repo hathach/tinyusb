@@ -3461,7 +3461,6 @@
           "xhci/xhci_rings.c"
         ],
         "roles": [
-          "device",
           "host"
         ]
       }

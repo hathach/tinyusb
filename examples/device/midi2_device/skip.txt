@@ -1,2 +1,3 @@
 mcu:SAMD11
 board:spresense
+mcu:AGILEX5
