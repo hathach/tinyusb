@@ -51,9 +51,9 @@
 //--------------------------------------------------------------------+
 
 // ep[0] is the default control pipe of address 0, the rest are allocated on open: control
-// plus about three endpoints for every device and hub
+// plus four data endpoints for every device and hub
 #ifndef CFG_TUH_WCH_USBFS_ENDPOINT_MAX
-  #define CFG_TUH_WCH_USBFS_ENDPOINT_MAX (1 + 4 * (CFG_TUH_DEVICE_MAX + CFG_TUH_HUB))
+  #define CFG_TUH_WCH_USBFS_ENDPOINT_MAX (1 + 5 * (CFG_TUH_DEVICE_MAX + CFG_TUH_HUB))
 #endif
 TU_VERIFY_STATIC(CFG_TUH_WCH_USBFS_ENDPOINT_MAX <= 127, "ep[] index is int8_t");
 
@@ -733,11 +733,13 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep
   uint16_t const mps = tu_edpt_packet_size(ep_desc);
   TU_ASSERT(mps > 0);
 
-  // FS isochronous: 2^(bInterval-1) frames, up to 128 here; interrupt: bInterval frames
+  // FS isochronous: 2^(bInterval-1) frames, polled at least every 128 frames, which USB 2.0
+  // allows ("must be prepared to handle poll rates faster than the one specified");
+  // interrupt: bInterval frames
   uint8_t interval = 1;
   if (xfer_type == TUSB_XFER_ISOCHRONOUS) {
-    TU_VERIFY(ep_desc->bInterval >= 1 && ep_desc->bInterval <= 8);
-    interval = (uint8_t)(1u << (ep_desc->bInterval - 1));
+    TU_VERIFY(ep_desc->bInterval >= 1 && ep_desc->bInterval <= 16);
+    interval = (uint8_t)(1u << (tu_min8(ep_desc->bInterval, 8) - 1));
   } else if (xfer_type == TUSB_XFER_INTERRUPT && ep_desc->bInterval) {
     interval = ep_desc->bInterval;
   }
