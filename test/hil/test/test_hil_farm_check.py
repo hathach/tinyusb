@@ -434,7 +434,7 @@ class Retain(unittest.TestCase):
         self.addCleanup(td.cleanup)
         patch(self, hil_lock, 'BOARD_LOCK_DIR', td.name)
         self.oe = fake_openocd_esp(self, td.name)
-        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                           'args': '-f board/esp32p4-builtin.cfg'})
         self.pending = self.oe.pending(self.board['flasher']['uid'])
 
@@ -556,10 +556,10 @@ class EngineOpenocdEsp(EngineFixture):
         super().setUp()
         self.RECEIPT = str(self.d / 'receipt.json')
         patch(self, eng.hil_process, 'run_tracked', lambda *a, **kw: self.fail('ran a tracked child'))
-        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                           'args': '-f board/esp32p4-builtin.cfg'})
         self.roster(self.board)
-        patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:e0:c9:02', 'vidpid': '303a:1001'}})
+        patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:00:00:01', 'vidpid': '303a:1001'}})
         real = hil_util.openocd_esp()
         patch(self, hil_flash, 'OPENOCD_ESP_DIR', self.d / 'openocd_esp')
         self.sessions, self.outcomes = [], []

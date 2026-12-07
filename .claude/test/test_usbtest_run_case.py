@@ -43,7 +43,7 @@ ROSTER = {
         {'name': 'noflasher', 'uid': 'UID9', 'tests': {'only': ['device/usbtest']}},
         {'name': 'nouid', 'flasher': {'name': 'jlink', 'uid': 'P6x'}, 'tests': {'only': ['device/usbtest']}},
         {'name': 'esp', 'uid': 'UID10', 'tests': {'only': ['device/usbtest']},
-         'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02', 'args': '-f board/esp32p4-builtin.cfg'}},
+         'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01', 'args': '-f board/esp32p4-builtin.cfg'}},
     ],
     'boards-skip': [{'name': 'parked', 'uid': 'UID3', 'flasher': {'name': 'jlink', 'uid': 'P7x'}}],
 }
