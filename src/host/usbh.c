@@ -651,7 +651,11 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   // Init host controller
   _usbh_controller_id = rhport;
-  TU_ASSERT(hcd_init(rhport, rh_init));
+  const bool hcd_ok = hcd_init(rhport, rh_init);
+  if (!hcd_ok) {
+    _usbh_controller_id = TUSB_INDEX_INVALID_8; // else a retry would skip init as already active
+  }
+  TU_ASSERT(hcd_ok);
   hcd_int_enable(rhport);
 
   return true;

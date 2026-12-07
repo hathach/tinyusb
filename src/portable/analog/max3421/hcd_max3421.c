@@ -871,7 +871,7 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
   if (!_hcd_data.running || !edpt_lock(rhport)) {
-    return true; // nothing survives hcd_deinit()
+    return false; // no transfer survives hcd_deinit()
   }
 
   // looked up under the lock: the handler may complete the transfer while this waits for it
