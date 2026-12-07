@@ -1078,6 +1078,8 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   // that becomes IDLE between the check and the enqueue can't strand an async
   // request in a queue nothing else drains.
   const bool is_nonblocking = (xfer->complete_cb != NULL);
+  // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
+  TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
   while (true) {
     TU_VERIFY(tuh_connected(daddr));
     bool claimed = false;

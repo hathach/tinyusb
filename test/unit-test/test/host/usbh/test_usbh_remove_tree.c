@@ -16,6 +16,7 @@ TEST_SOURCE_FILE("usbh_test_hcd_stubs.c")
 
 enum {
   RHPORT = 0,
+  RHPORT_OTHER = 1,
   DEV_A  = 1,
   DEV_B  = 2,
   DEV_D  = 3,
@@ -32,6 +33,22 @@ static uint8_t umount_count_at_hcd_deinit;
 static bool    umount_runs_task;
 static bool    umount_runs_deinit;
 static bool    event_ready_in_umount;
+static uint8_t umount_sync_xfer_daddr;
+static bool    umount_sync_xfer_ok;
+static uint8_t setup_send_count;
+
+static bool sync_set_feature(uint8_t daddr) {
+  static const tusb_control_request_t request = {
+    .bmRequestType_bit = {
+      .recipient = TUSB_REQ_RCPT_DEVICE,
+      .type      = TUSB_REQ_TYPE_STANDARD,
+      .direction = TUSB_DIR_OUT
+    },
+    .bRequest = TUSB_REQ_SET_FEATURE,
+  };
+  tuh_xfer_t sync_xfer = { .daddr = daddr, .ep_addr = 0, .setup = &request };
+  return tuh_control_xfer(&sync_xfer);
+}
 
 void remove_tree_hcd_deinit_observer(void) {
   umount_count_at_hcd_deinit = umount_count;
@@ -53,6 +70,9 @@ void remove_tree_umount_observer(uint8_t daddr) {
   if (umount_runs_deinit) {
     (void) tuh_deinit(RHPORT);
   }
+  if (umount_sync_xfer_daddr != 0) {
+    umount_sync_xfer_ok = sync_set_feature(umount_sync_xfer_daddr);
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -62,6 +82,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   (void) rhport;
   (void) daddr;
   (void) setup_packet;
+  setup_send_count++;
   return true;
 }
 
@@ -103,6 +124,9 @@ void setUp(void) {
   umount_runs_task           = false;
   umount_runs_deinit         = false;
   event_ready_in_umount      = false;
+  umount_sync_xfer_daddr     = 0;
+  umount_sync_xfer_ok        = false;
+  setup_send_count           = 0;
   tu_memclr(connected_at_first_umount, sizeof(connected_at_first_umount));
 }
 
@@ -223,16 +247,7 @@ static bool dev0_cb_xfer_ok;
 
 static void dev0_fail_cb_sync_xfer(tuh_xfer_t *xfer) {
   (void) xfer;
-  static const tusb_control_request_t request = {
-    .bmRequestType_bit = {
-      .recipient = TUSB_REQ_RCPT_DEVICE,
-      .type      = TUSB_REQ_TYPE_STANDARD,
-      .direction = TUSB_DIR_OUT
-    },
-    .bRequest = TUSB_REQ_SET_FEATURE,
-  };
-  tuh_xfer_t sync_xfer = { .daddr = DEV_A, .ep_addr = 0, .setup = &request };
-  dev0_cb_xfer_ok = tuh_control_xfer(&sync_xfer);
+  dev0_cb_xfer_ok = sync_set_feature(DEV_A);
 }
 
 // dev0's failed control transfer completes during tuh_deinit(): its callback must already see the port's addressed
@@ -253,4 +268,23 @@ void test_deinit_dev0_cb_sees_port_devices_removing(void) {
   TEST_ASSERT_FALSE(dev0_cb_xfer_ok);
   assert_removed(DEV_A);
   assert_removed(HUB_1);
+}
+
+// a sync transfer from an unmount callback during tuh_deinit() to a device still connected elsewhere could never
+// complete, since the task loop it polls is skipped: it must be refused before reaching the controller
+void test_deinit_umount_sync_xfer_is_refused(void) {
+  _usbh_controller_id = RHPORT;
+  attach(DEV_A, 0, 0);
+  attach(DEV_B, 0, 0);
+  get_device(DEV_B)->bus_info.rhport = RHPORT_OTHER;
+  umount_sync_xfer_daddr = DEV_B;
+  umount_sync_xfer_ok    = true;
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_EQUAL(1, umount_count);
+  TEST_ASSERT_FALSE(umount_sync_xfer_ok);
+  TEST_ASSERT_EQUAL(0, setup_send_count);
+  assert_removed(DEV_A);
+  TEST_ASSERT_TRUE(tuh_connected(DEV_B));
 }
