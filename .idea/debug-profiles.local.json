@@ -1,0 +1,647 @@
+{
+  "debug-profiles": [
+    {
+      "id": "b1da2fb0-ed04-4a63-b409-e1928d650650",
+      "type": "generic-gdbserver",
+      "name": "esp32s2",
+      "server": {
+        "executable": "/home/hathach/.espressif/tools/openocd-esp32/v0.12.0-esp32-20241016/openocd-esp32/bin/openocd",
+        "arguments": [
+          "-f",
+          "board/esp32s2-kaluga-1.cfg"
+        ]
+      },
+      "device": {
+        "download": "never",
+        "isConsoleEnabled": false,
+        "resetCommand": "monitor reset halt"
+      },
+      "gdb": {
+        "executable": "/home/hathach/.espressif/tools/xtensa-esp-elf-gdb/14.2_20240403/xtensa-esp-elf-gdb/bin/xtensa-esp32s2-elf-gdb",
+        "persistentSession": false,
+        "gdbRemoteString": "tcp::3333"
+      }
+    },
+    {
+      "id": "303fbde4-e832-4799-a2c9-7ee4c634ca4a",
+      "type": "generic-gdbserver",
+      "name": "rp2040",
+      "server": {
+        "executable": "/usr/local/bin/openocd",
+        "arguments": [
+          "-f",
+          "interface/cmsis-dap.cfg",
+          "-f",
+          "target/rp2040.cfg",
+          "-c",
+          "adapter speed 5000"
+        ]
+      },
+      "device": {
+        "download": "updated"
+      },
+      "gdb": {
+        "persistentSession": false,
+        "gdbRemoteString": "tcp::3333"
+      }
+    },
+    {
+      "id": "cf6f4103-5088-4a91-ba50-cbf29eecbd12",
+      "type": "generic-gdbserver",
+      "name": "rp2350",
+      "server": {
+        "executable": "/usr/local/bin/openocd",
+        "arguments": [
+          "-f",
+          "interface/cmsis-dap.cfg",
+          "-f",
+          "target/rp2350.cfg",
+          "-c",
+          "adapter speed 5000"
+        ]
+      },
+      "device": {
+        "download": "updated"
+      },
+      "gdb": {
+        "persistentSession": false,
+        "gdbRemoteString": "tcp::3333"
+      }
+    },
+    {
+      "id": "ff7f270c-9b4e-4179-b090-55bac8face9e",
+      "type": "generic-gdbserver",
+      "name": "wch-riscv",
+      "server": {
+        "executable": "openocd",
+        "arguments": [
+          "-f",
+          "target/wch-riscv.cfg"
+        ],
+        "workingDir": "$CMakeProjectDir$"
+      },
+      "device": {
+        "download": "updated",
+        "resetCommand": "monitor reset init; resume 0x08000000"
+      },
+      "gdb": {
+        "persistentSession": false,
+        "gdbRemoteString": "tcp::3333"
+      }
+    },
+    {
+      "id": "e120937a-3cc3-4ae7-922a-5285261225cd",
+      "type": "jlink",
+      "name": "AT32F423VCT7",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "AT32F423VCT7",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "6d856943-ff29-42f3-9b53-226992c21a54",
+      "type": "jlink",
+      "name": "at32f403acgu7",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "AT32F403ACGU7",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "b124493b-0b8b-4418-80b6-382a3edd3d64",
+      "type": "jlink",
+      "name": "lpc1769",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "LPC1769",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "3202e466-04b2-4647-b546-af51c72540bb",
+      "type": "jlink",
+      "name": "lpc43s67",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "LPC43S67_M4",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "e8ed5630-526c-402b-85b4-744d374059b6",
+      "type": "jlink",
+      "name": "lpc55s28",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "LPC55S28"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "73305c91-5aa8-4a3d-afa9-bdd3d742596b",
+      "type": "jlink",
+      "name": "lpc55s69",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "LPC55S69_M33_0",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "d210b1d8-c2ce-4fa5-a1d0-a13af5c68328",
+      "type": "jlink",
+      "name": "max32690",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "MAX32690",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "523860dd-74ef-4a2c-8030-39af53a9337a",
+      "type": "jlink",
+      "name": "mcxa153",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "MCXA153"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "11490c2c-22b4-46fe-b330-74deca51c3d0",
+      "type": "jlink",
+      "name": "nrf52833",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "nRF52833_xxAA",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "80b02847-6600-4c8f-840d-84af1550eed2",
+      "type": "jlink",
+      "name": "nrf52840",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "nRF52840_xxAA"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "bc745c71-c834-445e-8173-4c4a09f33e0c",
+      "type": "jlink",
+      "name": "nrf5340",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "nRF5340_xxAA_APP",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "d258e652-1f45-4864-82eb-afa0372d1c74",
+      "type": "jlink",
+      "name": "nrf54lm20",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "nRF54LM20A_M33",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "62d76030-a10b-406b-9de7-f992f343f148",
+      "type": "jlink",
+      "name": "ra6m1",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "R7FA6M1AD",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "d06df58f-7dd5-4f39-8bf2-195271524e6b",
+      "type": "jlink",
+      "name": "ra6m5",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "R7FA6M5BH",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "2caa3bb0-224c-4fae-bb2f-8675761b615a",
+      "type": "jlink",
+      "name": "rt1011",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "MIMXRT1011xxx5A"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "ed6921aa-1428-44f0-80a3-02a6b3b1bda8",
+      "type": "jlink",
+      "name": "rt1060",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "MIMXRT1062xxx6A"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "5d9a3f65-54a2-4538-9c5b-ec5fd3492fcd",
+      "type": "jlink",
+      "name": "rt1064",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "MIMXRT1064xxx6A"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "d51a2302-de90-4c80-ad10-c2be77b61833",
+      "type": "jlink",
+      "name": "rt1170",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "MIMXRT1176xxxA_M7",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "8300ef36-6960-4b3a-bd1a-f711e0b1bffb",
+      "type": "jlink",
+      "name": "sam21",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "ATSAMD21G18A"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "e4df4d14-ff46-4a8a-8088-4edf0d3c3eba",
+      "type": "jlink",
+      "name": "sam51",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "ATSAMD51J19A"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "d7696466-9d69-4bb7-8cfa-4df7dcee2a8b",
+      "type": "jlink",
+      "name": "sam70",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "ATSAME70Q21B",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "6af9bc44-e7a7-4498-817b-1777e3b75dca",
+      "type": "jlink",
+      "name": "stm32f072",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32F072RB",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "eed39e4c-a976-4d07-a955-7a8852c446fa",
+      "type": "jlink",
+      "name": "stm32f303",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32F303VC",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "5b9c4ac6-85ab-44bd-8619-08d0b49a1f1b",
+      "type": "jlink",
+      "name": "stm32f407",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32F407VG",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "ee765a35-7516-465b-b74e-ecac045b14e4",
+      "type": "jlink",
+      "name": "stm32f411",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32F411VE",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "a8a8eb88-7fa4-4734-b5a2-66840373bcb6",
+      "type": "jlink",
+      "name": "stm32f769",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32F769NI",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "b4c361ec-8454-4ef5-9567-e86a048c21a6",
+      "type": "jlink",
+      "name": "stm32h563",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32H562ZI",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "0d431305-0f69-4b06-bacd-9b8a2753cdc8",
+      "type": "jlink",
+      "name": "stm32h743",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32H743XI",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "60801e11-70e2-449f-8c93-f27ee6dcec90",
+      "type": "jlink",
+      "name": "stm32h7s3",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32H7S3L8",
+        "frequency": "16000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "039c8102-2709-45e3-bd78-11ee5132755c",
+      "type": "jlink",
+      "name": "stm32l053",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32L053R8",
+        "frequency": "12000"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "3a175904-42b8-4e43-b5c5-ece336a23cb1",
+      "type": "jlink",
+      "name": "stm32l476",
+      "server": {
+        "executable": "/usr/bin/JLinkGDBServerCLExe",
+        "device": "STM32L476VG"
+      },
+      "device": {
+        "isConsoleEnabled": true,
+        "consolePort": 19021
+      },
+      "gdb": {
+        "persistentSession": false,
+        "isLiveWatchesEnabled": true
+      }
+    },
+    {
+      "id": "1d08eb6e-ed16-46c2-aa31-e7fa8b82d557",
+      "type": "esp-idf",
+      "name": "s3"
+    }
+  ]
+}

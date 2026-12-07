@@ -306,8 +306,7 @@ static void handler_lock_wait(void) {
 }
 
 // Keep the interrupt handler, task or ISR, off the endpoint table. INT is masked under spi_mutex like an SPI frame,
-// so unmasking it cannot land inside another task's frame. False, holding nothing, once hcd_deinit() deleted spi_mutex;
-// callers check running before too, as handler_lock_wait()'s spin lock can unmask INT (OS none).
+// so unmasking it cannot land inside another task's frame. False, holding nothing, once hcd_deinit() deleted spi_mutex.
 static bool edpt_lock(uint8_t rhport) {
   handler_lock_wait();
   if (!_hcd_data.running) {
@@ -620,7 +619,6 @@ bool hcd_deinit(uint8_t rhport) {
 
   // Masking INT does not stop a task-context handler: wait for it to leave. One entering later, or resuming after an
   // unlocked event post, sees running false and returns without touching the chip.
-  // tuh_deinit() closes its devices after this: they must not take the deleted spi_mutex or unmask INT again.
   handler_lock_wait();
   _hcd_data.running = false;
   handler_unlock(false);
@@ -685,7 +683,7 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 // HCD closes all opened endpoints belong to this device
 // usbh then releases their buffers without hcd_edpt_abort_xfer()/hcd_edpt_close(), so no transfer may survive this
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  if (!_hcd_data.running || !edpt_lock(rhport)) {
+  if (!edpt_lock(rhport)) {
     return;
   }
   max3421_ep_t* ep0 = &_hcd_data.ep[0];
@@ -734,7 +732,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * e
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   tusb_dir_t const ep_dir = tu_edpt_dir(ep_addr);
-  TU_VERIFY(_hcd_data.running && edpt_lock(rhport));
+  TU_VERIFY(edpt_lock(rhport));
 
   max3421_ep_t * ep = find_ep_not_addr0(daddr, ep_num, ep_dir);
   if (ep != NULL) {
@@ -846,7 +844,7 @@ static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  TU_VERIFY(_hcd_data.running && edpt_lock(rhport));
+  TU_VERIFY(edpt_lock(rhport));
 
   // looked up under the lock: device close frees endpoints under it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
@@ -870,9 +868,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  if (!_hcd_data.running || !edpt_lock(rhport)) {
-    return false; // no transfer survives hcd_deinit()
-  }
+  TU_VERIFY(edpt_lock(rhport)); // no transfer survives hcd_deinit()
 
   // looked up under the lock: the handler may complete the transfer while this waits for it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
@@ -891,7 +887,7 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
-  TU_VERIFY(_hcd_data.running && edpt_lock(rhport));
+  TU_VERIFY(edpt_lock(rhport));
 
   max3421_ep_t* ep = find_opened_ep(daddr, 0, 0);
   if (ep != NULL) {
