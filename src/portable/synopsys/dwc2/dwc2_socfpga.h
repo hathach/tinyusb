@@ -168,8 +168,7 @@ static inline void dwc2_phy_update(dwc2_regs_t* dwc2, uint8_t hs_phy_type) {
 }
 
 #if( USB_GPIO_TOGGLE == 1 )
-static inline bool is_pin_gpio(uint8_t pin)
-{
+static inline bool is_pin_gpio(uint8_t pin) {
   uint32_t val;
   val = RD_REG32(PINMUX_REG(pin));
   val &= PINMUX_MASK;
@@ -179,8 +178,7 @@ static inline bool is_pin_gpio(uint8_t pin)
 /*
  * @brief Configure the pin as gpio in pinmux
  */
-static inline void config_pinmux(uint8_t pin)
-{
+static inline void config_pinmux(uint8_t pin) {
   uint32_t reg_val;
   if (is_pin_gpio(pin) == false)
   {
@@ -192,8 +190,7 @@ static inline void config_pinmux(uint8_t pin)
 }
 
 // gpio reset for socfpga usb2 controller
-static inline int usb2_gpio_reset()
-{
+static inline int usb2_gpio_reset() {
   #define GPIO_USB_RESET GPIO1_PIN4
 
   gpio_handle_t led;

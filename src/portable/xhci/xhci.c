@@ -185,7 +185,7 @@ void hcd_int_enable(uint8_t rhport) {
 
 void hcd_int_disable(uint8_t rhport) {
   (void) rhport;
-  /* disable_xhci_interrupts(); */
+  disable_xhci_interrupts();
 }
 
 //--------------------------------------------------------------------+

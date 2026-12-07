@@ -4,7 +4,6 @@
 # This file is part of the TinyUSB stack.
 
 set(MCU_VARIANT agilex5)
-#set(JLINK_DEVICE )
 
 set(LD_FILE_GNU ${CMAKE_CURRENT_LIST_DIR}/agilex5.ld)
 
