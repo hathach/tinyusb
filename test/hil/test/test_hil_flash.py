@@ -41,7 +41,7 @@ BOARDS = {
     'lm4flash': {'name': 'lm4flash', 'uid': 'S1', 'args': ''},
     'pyocd': {'name': 'pyocd', 'uid': 'S1', 'vid_pid': '0x1fc9 0x0090', 'args': '-t lpc55s28'},
     'esptool': {'name': 'esptool', 'uid': 'S1', 'args': '--baud 921600'},
-    'openocd_esp': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02', 'args': '-f board/esp32p4-builtin.cfg'},
+    'openocd_esp': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01', 'args': '-f board/esp32p4-builtin.cfg'},
 }
 
 
@@ -614,7 +614,7 @@ class UsbtestRecoveryLeft(unittest.TestCase):
 class OpenocdEspRoster(unittest.TestCase):
     """The roster lint is the provider's admission: the documented shape passes, a vid_pid,
     other args or a missing uid fail, in hil_test before any board is touched."""
-    SHAPE = {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02', 'args': '-f board/esp32p4-builtin.cfg'}
+    SHAPE = {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01', 'args': '-f board/esp32p4-builtin.cfg'}
     RECOVER = {k: v for k, v in SHAPE.items() if k != 'uid'}   # a recovery entry reaches the primary's probe
 
     def test_the_documented_shape_is_admitted(self):
