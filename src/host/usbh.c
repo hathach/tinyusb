@@ -243,6 +243,7 @@ typedef struct {
   osal_task_handle_t task_hdl;  // host task handle, lazy-captured on first tuh_task_ext()
 #endif
   bool task_stop;               // set in the usbh task by the call tuh_task_stop() queues, consumed by tuh_task_ext()
+  bool deinit_removing;         // tuh_deinit() is removing its devices
 } usbh_data_t;
 
 static uint8_t _usbh_controller_id = TUSB_INDEX_INVALID_8;
@@ -658,17 +659,20 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 }
 
 bool tuh_deinit(uint8_t rhport) {
-  if (!tuh_rhport_is_active(rhport)) {
+  if (!tuh_rhport_is_active(rhport) || _usbh_data.deinit_removing) {
     return true;
   }
+
+  // remove all devices on this rhport, dev0 included, as an unplug of the whole port does, while the controller is up
+  hcd_event_t remove_event = { .rhport = rhport, .event_id = HCD_EVENT_DEVICE_REMOVE }; // hub_addr = hub_port = 0
+  _usbh_data.deinit_removing = true;
+  process_remove_event(&remove_event);
+  _usbh_data.deinit_removing = false;
 
   // deinit host controller
   hcd_int_disable(rhport);
   TU_ASSERT(hcd_deinit(rhport));
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
-
-  // remove all devices on this rhport (hub_addr = 0, hub_port = 0)
-  remove_device_tree(rhport, 0, 0);
 
   // deinit host stack if no controller is active
   if (!tuh_inited()) {
@@ -883,8 +887,9 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
 // stoppable is false for the stack's own polling (sync control transfers without a scheduler), which must not
 // consume a stop meant for the application's tuh_task() loop
 static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
-  // Skip if stack is not initialized
-  if (!tuh_inited()) {
+  // Skip if stack is not initialized, or from tuh_umount_cb() in tuh_deinit(): a queued event for the port would tear
+  // down again, or enumerate on, a controller being stopped
+  if (!tuh_inited() || _usbh_data.deinit_removing) {
     return true;
   }
 
@@ -1550,6 +1555,7 @@ bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
   const uint8_t epnum = tu_edpt_number(ep_addr);
   const uint8_t dir   = tu_edpt_dir(ep_addr);
   TU_VERIFY(0 != epnum); // cannot close EP0
+  TU_VERIFY(tuh_inited()); // tuh_deinit() closed every endpoint before hcd_deinit()
   if (!tuh_edpt_abort_xfer(daddr, ep_addr)) { // abort any pending transfer
     // the HCD had none to abort, but the endpoint is closing: release it all the same
     usbh_device_t* dev = get_device(daddr);

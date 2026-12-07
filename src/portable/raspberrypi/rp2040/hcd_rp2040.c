@@ -43,8 +43,8 @@
 static hw_endpoint_t  ep_pool[USB_MAX_ENDPOINTS];
 static hw_endpoint_t *epx = &ep_pool[0]; // current active endpoint
 
-// Between hcd_init() and hcd_deinit(). tuh_deinit() calls hcd_deinit() before it removes the devices, so
-// hcd_device_close() can come after rp2usb_deinit() has freed the lock it would take.
+// Between hcd_init() and hcd_deinit(): hcd_device_close() or hcd_edpt_open() outside it would take the lock
+// rp2usb_deinit() freed.
 static bool hcd_running = false;
 
   #ifndef HAS_STOP_EPX_ON_NAK
@@ -1171,7 +1171,7 @@ bool hcd_deinit(uint8_t rhport) {
   unreset_block_wait(RESETS_RESET_USBCTRL_BITS);
 
   // The controller is reset, so no transfer is under way: forget every endpoint while the lock still exists, and
-  // let the hcd_device_close() calls tuh_deinit() makes next return at once
+  // let a later hcd_device_close() return at once
   rp2usb_critical_enter();
   hcd_running = false;
   memset(&ep_pool, 0, sizeof(ep_pool));
@@ -1267,8 +1267,7 @@ void hcd_int_disable(uint8_t rhport) {
 //--------------------------------------------------------------------+
 bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t *ep_desc) {
   (void)rhport;
-  // not after hcd_deinit() (e.g. from tuh_umount_cb()): an endpoint opened now would lead a later transfer to the
-  // freed rp2usb_lock
+  // not after hcd_deinit(): an endpoint opened now would lead a later transfer to the freed rp2usb_lock
   TU_VERIFY(hcd_running);
   pico_trace("hcd_edpt_open dev_addr %d, ep_addr %d\n", dev_addr, ep_desc->bEndpointAddress);
   hw_endpoint_t *ep;

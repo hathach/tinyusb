@@ -28,6 +28,13 @@ TU_VERIFY_STATIC(CFG_TUH_DEVICE_MAX == 3 && CFG_TUH_HUB == 2, "tree layout needs
 static uint8_t umount_count;
 static uint8_t first_umount_daddr;
 static bool    connected_at_first_umount[TOTAL_DEVICES + 1];
+static uint8_t umount_count_at_hcd_deinit;
+static bool    umount_runs_task;
+static bool    umount_runs_deinit;
+
+void remove_tree_hcd_deinit_observer(void) {
+  umount_count_at_hcd_deinit = umount_count;
+}
 
 // tuh_umount_cb() is where an application may drive tuh_task(): snapshot what it would see there
 void remove_tree_umount_observer(uint8_t daddr) {
@@ -38,6 +45,12 @@ void remove_tree_umount_observer(uint8_t daddr) {
     }
   }
   umount_count++;
+  if (umount_runs_task) {
+    (void) tuh_task_ext(0, false);
+  }
+  if (umount_runs_deinit) {
+    (void) tuh_deinit(RHPORT);
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -82,8 +95,11 @@ void setUp(void) {
   _app_driver_count = 0;
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
 
-  umount_count       = 0;
-  first_umount_daddr = 0;
+  umount_count               = 0;
+  first_umount_daddr         = 0;
+  umount_count_at_hcd_deinit = 0xFF;
+  umount_runs_task           = false;
+  umount_runs_deinit         = false;
   tu_memclr(connected_at_first_umount, sizeof(connected_at_first_umount));
 }
 
@@ -134,4 +150,67 @@ void test_remove_nested_hub_marks_subtree_only(void) {
   assert_removed(HUB_2);
   TEST_ASSERT_TRUE(tuh_connected(DEV_D));
   TEST_ASSERT_TRUE(tuh_connected(HUB_1));
+}
+
+// tuh_deinit() tears its devices down as an unplug does, before hcd_deinit(): umount and class close see a live HCD
+void test_deinit_removes_devices_before_hcd_deinit(void) {
+  _usbh_controller_id = RHPORT;
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_EQUAL(1, umount_count);
+  TEST_ASSERT_EQUAL(1, umount_count_at_hcd_deinit);
+  assert_removed(DEV_A);
+  assert_removed(HUB_1);
+  TEST_ASSERT_FALSE(tuh_inited());
+}
+
+// an unmount callback running tuh_task() during tuh_deinit() must not process a queued removal of the same port,
+// which would unmount and close again the device being torn down
+void test_deinit_umount_task_skips_queued_removal(void) {
+  _usbh_controller_id = RHPORT;
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  attach(DEV_A, 0, 0);
+  hcd_event_device_remove(RHPORT, false);
+  umount_runs_task = true;
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_EQUAL(1, umount_count);
+  assert_removed(DEV_A);
+}
+
+// tuh_deinit() from an unmount callback during tuh_deinit() must not remove the device being torn down again
+void test_deinit_from_umount_cb_is_ignored(void) {
+  _usbh_controller_id = RHPORT;
+  attach(DEV_A, 0, 0);
+  umount_runs_deinit = true;
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_EQUAL(1, umount_count);
+  TEST_ASSERT_EQUAL(1, umount_count_at_hcd_deinit);
+  assert_removed(DEV_A);
+}
+
+// an address 0 enumeration on the port goes with it: no control transfer to dev0 may reach the stopped controller
+void test_deinit_closes_enumerating_dev0(void) {
+  _usbh_controller_id          = RHPORT;
+  _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus.rhport   = RHPORT;
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_FALSE(tuh_connected(0));
+}
+
+// an application closing an endpoint of a device tuh_deinit() removed must not reach the stopped controller
+void test_edpt_close_after_deinit_is_refused(void) {
+  _usbh_controller_id = RHPORT;
+  attach(DEV_A, 0, 0);
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_FALSE(tuh_edpt_close(DEV_A, 0x81));
 }
