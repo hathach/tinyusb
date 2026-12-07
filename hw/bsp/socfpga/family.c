@@ -5,6 +5,10 @@
  * This file is part of the TinyUSB stack.
  */
 
+/* metadata:
+   manufacturer: Altera
+*/
+
 #include "bsp/board_api.h"
 #include "tusb.h"
 #include "socfpga_smmu.h"
