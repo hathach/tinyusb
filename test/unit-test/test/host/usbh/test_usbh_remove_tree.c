@@ -31,6 +31,7 @@ static bool    connected_at_first_umount[TOTAL_DEVICES + 1];
 static uint8_t umount_count_at_hcd_deinit;
 static bool    umount_runs_task;
 static bool    umount_runs_deinit;
+static bool    event_ready_in_umount;
 
 void remove_tree_hcd_deinit_observer(void) {
   umount_count_at_hcd_deinit = umount_count;
@@ -46,6 +47,7 @@ void remove_tree_umount_observer(uint8_t daddr) {
   }
   umount_count++;
   if (umount_runs_task) {
+    event_ready_in_umount = tuh_task_event_ready();
     (void) tuh_task_ext(0, false);
   }
   if (umount_runs_deinit) {
@@ -100,6 +102,7 @@ void setUp(void) {
   umount_count_at_hcd_deinit = 0xFF;
   umount_runs_task           = false;
   umount_runs_deinit         = false;
+  event_ready_in_umount      = false;
   tu_memclr(connected_at_first_umount, sizeof(connected_at_first_umount));
 }
 
@@ -179,6 +182,7 @@ void test_deinit_umount_task_skips_queued_removal(void) {
   TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
 
   TEST_ASSERT_EQUAL(1, umount_count);
+  TEST_ASSERT_FALSE(event_ready_in_umount); // a drain loop on tuh_task_event_ready() must end
   assert_removed(DEV_A);
 }
 

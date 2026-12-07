@@ -726,8 +726,8 @@ bool tuh_deinit(uint8_t rhport) {
 }
 
 bool tuh_task_event_ready(void) {
-  if (!tuh_inited()) {
-    return false; // Skip if tusb stack is not initialized
+  if (!tuh_inited() || _usbh_data.deinit_removing) {
+    return false; // not initialized, or tuh_deinit() is removing devices: tuh_task() skips
   }
   if (!osal_queue_empty(_usbh_q)) {
     return true;
