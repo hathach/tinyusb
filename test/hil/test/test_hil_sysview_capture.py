@@ -134,7 +134,7 @@ class SysviewCapture(unittest.TestCase):
                 self.assertEqual((err, r['capture']['status'], r['capture']['park_error']), (0, 'failed', None))
 
     def test_refused_beside_a_pending_provider_cleanup(self):
-        serial = '30:ED:A0:E0:C9:02'
+        serial = '30:ED:A0:00:00:01'
         self.board['flasher'] = {'name': 'openocd_esp', 'uid': serial, 'args': '-f board/esp32p4-builtin.cfg'}
         hil_util.openocd_esp().pending(serial).add([{'receipt': '/x/receipt.json'}])
         capture, error, flashed = hil_test._sysview_capture(self.board, BOARD)

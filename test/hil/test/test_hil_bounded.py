@@ -1409,7 +1409,7 @@ class CleanupPendingAtTheVariantBoundary(unittest.TestCase):
             hil_test.hil_util.openocd_esp().pending(board['flasher']['uid']).add([{'receipt': '/x/receipt.json'}])
             return 0, 'pass', None
 
-        board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02'}, 'tests': [],
+        board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01'}, 'tests': [],
                  'variant': [{'name': 'v1'}, {'name': 'v2'}]}
         with mock.patch.object(hil_test, 'skip_flash', False), \
              mock.patch.object(hil_test, 'shuffle_seed', None), \
