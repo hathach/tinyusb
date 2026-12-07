@@ -306,7 +306,7 @@ class FailedCleanup(LockDir):
         patch(self, hil_flash, 'OPENOCD_ESP_DIR', hil_test.Path(self.dir) / 'openocd_esp')
         patch(self, hil_test, 'test_device_cdc_msc', lambda board: None)
         self.board = {'name': BOARD, 'uid': 'ABC123', 'tests': {'only': ['device/cdc_msc']},
-                      'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+                      'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                   'args': '-f board/esp32p4-builtin.cfg'}}
         self.lock = BOARD
         self.real = hil_util.openocd_esp()
