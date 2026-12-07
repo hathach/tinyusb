@@ -951,7 +951,15 @@
       "inherits": "default single config"
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "inherits": "default single config"
+    },
+    {
       "name": "adafruit_metro_esp32s2",
+      "inherits": "default single config"
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
       "inherits": "default single config"
     },
     {
@@ -980,6 +988,10 @@
     },
     {
       "name": "espressif_s31_function_core",
+      "inherits": "default single config"
+    },
+    {
+      "name": "espressif_s31_korvo_1",
       "inherits": "default single config"
     },
     {
@@ -1037,9 +1049,19 @@
       "configurePreset": "adafruit_magtag_29gray"
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "description": "Build preset for the adafruit_metro_esp32p4 board",
+      "configurePreset": "adafruit_metro_esp32p4"
+    },
+    {
       "name": "adafruit_metro_esp32s2",
       "description": "Build preset for the adafruit_metro_esp32s2 board",
       "configurePreset": "adafruit_metro_esp32s2"
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
+      "description": "Build preset for the adafruit_metro_esp32s3 board",
+      "configurePreset": "adafruit_metro_esp32s3"
     },
     {
       "name": "adafruit_metro_rp2350",
@@ -1310,6 +1332,11 @@
       "name": "espressif_s31_function_core",
       "description": "Build preset for the espressif_s31_function_core board",
       "configurePreset": "espressif_s31_function_core"
+    },
+    {
+      "name": "espressif_s31_korvo_1",
+      "description": "Build preset for the espressif_s31_korvo_1 board",
+      "configurePreset": "espressif_s31_korvo_1"
     },
     {
       "name": "espressif_s3_devkitc",
@@ -2318,6 +2345,19 @@
       ]
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "adafruit_metro_esp32p4"
+        },
+        {
+          "type": "build",
+          "name": "adafruit_metro_esp32p4"
+        }
+      ]
+    },
+    {
       "name": "adafruit_metro_esp32s2",
       "steps": [
         {
@@ -2327,6 +2367,19 @@
         {
           "type": "build",
           "name": "adafruit_metro_esp32s2"
+        }
+      ]
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "adafruit_metro_esp32s3"
+        },
+        {
+          "type": "build",
+          "name": "adafruit_metro_esp32s3"
         }
       ]
     },
@@ -3029,6 +3082,19 @@
         {
           "type": "build",
           "name": "espressif_s31_function_core"
+        }
+      ]
+    },
+    {
+      "name": "espressif_s31_korvo_1",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "espressif_s31_korvo_1"
+        },
+        {
+          "type": "build",
+          "name": "espressif_s31_korvo_1"
         }
       ]
     },

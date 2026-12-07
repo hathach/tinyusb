@@ -96,12 +96,6 @@ class Rig:
             patcher = mock.patch.object(obj, name, value)
             patcher.start()
             test.addCleanup(patcher.stop)
-        # the suite runs under CI too, whose job variables would preempt run_case's own openocd_esp refusal
-        patcher = mock.patch.dict(os.environ)
-        patcher.start()
-        test.addCleanup(patcher.stop)
-        for var in run_case.hil_util.openocd_esp().CI_JOB_ENV:
-            os.environ.pop(var, None)
 
     def run(self, *argv):
         out, err = io.StringIO(), io.StringIO()
