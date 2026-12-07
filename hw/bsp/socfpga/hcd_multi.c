@@ -5,7 +5,7 @@
  * This file is part of the TinyUSB stack.
  */
 
-/* 
+/*
  * Standard hcd_* API for CFG_TUH_HCD_MULTI builds: each call is dispatched by rhport to the driver
  * registered in tuh_hcd_drivers[]. Missing optional ops return the same default as the weak stubs
  * in usbh.c. See hcd_rename.h for the overall design.
