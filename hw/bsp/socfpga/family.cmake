@@ -79,7 +79,7 @@ endif ()
 get_filename_component(TINYUSB_TOP "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 
 # SoCFPGA USB application files shared by the SDK's USB apps (usb_main, msc_app, tusb_config.h)
-set(SOCFPGA_USB_APP_DIR "${SOCFPGA_SDK_SOURCE_DIR}/drivers/common/usb")
+set(SOCFPGA_USB_APP_DIR "${SOCFPGA_SDK_SOURCE_DIR}/drivers/usb")
 
 # CFG_TUH_HCD_MULTI: add the sources of one host controller driver instance to TARGET, compiled with
 # TUH_HCD_NAME=<NAME> and hcd_rename.h force-included (renames its hcd_* API to hcd_<NAME>_*).
@@ -186,7 +186,7 @@ function(socfpga_add_sdk)
     )
     if (NOT EXISTS "${SOCFPGA_USB_APP_DIR}/msc_app.c")
       message(FATAL_ERROR "SoCFPGA USB app files not found in ${SOCFPGA_USB_APP_DIR}: "
-        "use an SDK that has drivers/common/usb, e.g. -DFETCHCONTENT_SOURCE_DIR_SOCFPGA_SDK=<SoCFPGA SDK>")
+        "use an SDK that has drivers/usb, e.g. -DFETCHCONTENT_SOURCE_DIR_SOCFPGA_SDK=<SoCFPGA SDK>")
     endif ()
     target_include_directories(agilex5-tinyusb INTERFACE
       ${SOCFPGA_USB_APP_DIR}
