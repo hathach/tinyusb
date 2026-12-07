@@ -160,7 +160,6 @@ enum {
 enum {
   EP_STATE_IDLE        = 0,
   EP_STATE_COMPLETE    = 1,
-  EP_STATE_ABORTING    = 2,
   EP_STATE_ATTEMPT_1   = 3, // Number of attempts to transfer in a frame. Incremented after each NAK
   EP_STATE_ATTEMPT_MAX = 15
 };
@@ -221,6 +220,8 @@ typedef struct {
 
   bool busy_lock; // busy transferring
   bool running;   // between hcd_init() and hcd_deinit()
+  bool hxfrdn_pending; // HXFR written, its HXFRDN not handled yet
+  bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
   volatile uint8_t handler_waiters; // tasks waiting in handler_lock_wait()
   max3421_ep_t* deferred_ep; // its NAK retry was deferred for a waiter: the next frame resumes round-robin after it
 
@@ -305,11 +306,17 @@ static void handler_lock_wait(void) {
 }
 
 // Keep the interrupt handler, task or ISR, off the endpoint table. INT is masked under spi_mutex like an SPI frame,
-// so unmasking it cannot land inside another task's frame.
-static void edpt_lock(uint8_t rhport) {
+// so unmasking it cannot land inside another task's frame. False, holding nothing, once hcd_deinit() deleted spi_mutex;
+// callers check running before too, as handler_lock_wait()'s spin lock can unmask INT (OS none).
+static bool edpt_lock(uint8_t rhport) {
   handler_lock_wait();
+  if (!_hcd_data.running) {
+    handler_unlock(false);
+    return false;
+  }
   (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   tuh_max3421_int_api(rhport, false);
+  return true;
 }
 
 static void edpt_unlock(uint8_t rhport) {
@@ -374,6 +381,7 @@ TU_ATTR_ALWAYS_INLINE static inline void peraddr_write(uint8_t rhport, uint8_t d
 
 TU_ATTR_ALWAYS_INLINE static inline void hxfr_write(uint8_t rhport, uint8_t data, bool in_isr) {
   _hcd_data.hxfr = data;
+  _hcd_data.hxfrdn_pending = true;
   reg_write(rhport, HXFR_ADDR, data, in_isr);
 }
 
@@ -451,6 +459,17 @@ TU_ATTR_ALWAYS_INLINE static inline max3421_ep_t * find_opened_ep(uint8_t daddr,
   }else{
     return find_ep_not_addr0(daddr, ep_num, ep_dir);
   }
+}
+
+TU_ATTR_ALWAYS_INLINE static inline uint8_t hxfr_dir(uint8_t hxfr) {
+  return (uint8_t) ((hxfr & (HXFR_SETUP | HXFR_OUT_NIN)) ? TUSB_DIR_OUT : TUSB_DIR_IN);
+}
+
+// Whether ep owns the transaction in flight, whose HXFRDN is still to come. Caller keeps the handler out.
+// Not busy_lock: it stays set after HXFRDN until the next transaction starts, e.g. over xfer_complete_isr()'s post.
+static bool is_xact_in_flight(max3421_ep_t const * ep) {
+  return _hcd_data.hxfrdn_pending &&
+         ep == find_opened_ep(_hcd_data.peraddr, _hcd_data.hxfr_bm.ep_num, hxfr_dir(_hcd_data.hxfr));
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void sndfifo_owner_clear(void) {
@@ -539,10 +558,12 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   _hcd_data.peraddr = 0xff; // invalid
 
 #if OSAL_MUTEX_REQUIRED
-  _hcd_data.spi_mutex = osal_mutex_create(&_hcd_data.spi_mutexdef);
   if (_handler_mutex == NULL) {
     _handler_mutex = osal_mutex_create(&_handler_mutexdef);
   }
+  TU_ASSERT(_handler_mutex != NULL);
+  _hcd_data.spi_mutex = osal_mutex_create(&_hcd_data.spi_mutexdef);
+  TU_ASSERT(_hcd_data.spi_mutex != NULL);
 #endif
   _hcd_data.running = true;
 
@@ -664,14 +685,16 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 // HCD closes all opened endpoints belong to this device
 // usbh then releases their buffers without hcd_edpt_abort_xfer()/hcd_edpt_close(), so no transfer may survive this
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  if (!_hcd_data.running) {
+  if (!_hcd_data.running || !edpt_lock(rhport)) {
     return;
   }
-  edpt_lock(rhport);
   max3421_ep_t* ep0 = &_hcd_data.ep[0];
-  if (dev_addr == 0 && EP_STATE_ATTEMPT_1 <= ep0->state && ep0->state <= EP_STATE_ATTEMPT_MAX) {
-    // ep[0] stays allocated, and the lookup of an in-flight addr0 transfer always finds it: abort, so its HXFRDN ends it
-    ep0->state = EP_STATE_ABORTING;
+  if (dev_addr == 0) {
+    // ep[0] stays allocated, and the lookup of an in-flight addr0 transfer always finds it: its HXFRDN must be dropped
+    if (is_xact_in_flight(ep0)) {
+      _hcd_data.xact_aborted = true;
+    }
+    ep0->state = EP_STATE_IDLE;
   }
   free_ep(dev_addr);
   edpt_unlock(rhport);
@@ -711,9 +734,8 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * e
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   tusb_dir_t const ep_dir = tu_edpt_dir(ep_addr);
-  TU_VERIFY(_hcd_data.running);
+  TU_VERIFY(_hcd_data.running && edpt_lock(rhport));
 
-  edpt_lock(rhport);
   max3421_ep_t * ep = find_ep_not_addr0(daddr, ep_num, ep_dir);
   if (ep != NULL) {
     sndfifo_owner_release(ep);
@@ -808,55 +830,58 @@ static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool 
   }
 }
 
+// Queue ep's transfer, whose fields the caller set under edpt_lock(), and start it if the bus is idle
+static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
+  ep->xferred_len = 0;
+  ep->state = EP_STATE_ATTEMPT_1;
+
+  // edpt_lock() keeps the handler and other submitters off busy_lock; a usbh spin lock would unmask INT (OS none)
+  if (!_hcd_data.busy_lock) {
+    _hcd_data.busy_lock = true;
+    xact_generic(rhport, ep, true, true); // in_isr = true: edpt_lock() already holds spi_mutex and masks INT
+  }
+}
+
 // Submit a transfer, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
+  TU_VERIFY(_hcd_data.running && edpt_lock(rhport));
+
+  // looked up under the lock: device close frees endpoints under it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
-  TU_VERIFY(ep);
+  if (ep != NULL) {
+    if (ep_num == 0) {
+      // control transfer can switch direction
+      ep->hxfr_bm.is_out = ep_dir ? 0 : 1;
+      ep->hxfr_bm.is_setup = 0;
+      ep->data_toggle = 1;
+    }
 
-  if (ep_num == 0) {
-    // control transfer can switch direction
-    ep->hxfr_bm.is_out = ep_dir ? 0 : 1;
-    ep->hxfr_bm.is_setup = 0;
-    ep->data_toggle = 1;
+    ep->buf = buffer;
+    ep->total_len = buflen;
+    xfer_start_locked(rhport, ep);
   }
+  edpt_unlock(rhport);
 
-  ep->buf = buffer;
-  ep->total_len = buflen;
-  ep->xferred_len = 0;
-  ep->state = EP_STATE_ATTEMPT_1;
-
-  bool has_xfer = false;
-
-  usbh_spin_lock(false);
-  if (!_hcd_data.busy_lock) {
-    _hcd_data.busy_lock = true;
-    has_xfer = true;
-  }
-  usbh_spin_unlock(false);
-
-  // carry out transfer if not busy
-  if (has_xfer) {
-    xact_generic(rhport, ep, true, false);
-  }
-
-  return true;
+  return ep != NULL;
 }
 
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  if (!_hcd_data.running) {
+  if (!_hcd_data.running || !edpt_lock(rhport)) {
     return true; // nothing survives hcd_deinit()
   }
 
   // looked up under the lock: the handler may complete the transfer while this waits for it
-  edpt_lock(rhport);
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
   const bool pending = (ep != NULL) && EP_STATE_ATTEMPT_1 <= ep->state && ep->state <= EP_STATE_ATTEMPT_MAX;
   if (pending) {
-    ep->state = EP_STATE_ABORTING;
+    if (is_xact_in_flight(ep)) {
+      _hcd_data.xact_aborted = true; // its HXFRDN may come after a new transfer on ep
+    }
+    ep->state = EP_STATE_IDLE;
     sndfifo_owner_release(ep); // a NAKed OUT waiting for the next frame gets no HXFRDN to release it
   }
   edpt_unlock(rhport);
@@ -866,32 +891,19 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
-  (void) rhport;
+  TU_VERIFY(_hcd_data.running && edpt_lock(rhport));
 
   max3421_ep_t* ep = find_opened_ep(daddr, 0, 0);
-  TU_ASSERT(ep);
-
-  ep->hxfr_bm.is_out = 1;
-  ep->hxfr_bm.is_setup = 1;
-  ep->buf = (uint8_t*)(uintptr_t) setup_packet;
-  ep->total_len = 8;
-  ep->xferred_len = 0;
-  ep->state = EP_STATE_ATTEMPT_1;
-
-  bool has_xfer = false;
-
-  usbh_spin_lock(false);
-  if (!_hcd_data.busy_lock) {
-    _hcd_data.busy_lock = true;
-    has_xfer = true;
+  if (ep != NULL) {
+    ep->hxfr_bm.is_out = 1;
+    ep->hxfr_bm.is_setup = 1;
+    ep->buf = (uint8_t*)(uintptr_t) setup_packet;
+    ep->total_len = 8;
+    xfer_start_locked(rhport, ep);
   }
-  usbh_spin_unlock(false);
+  edpt_unlock(rhport);
 
-  // carry out transfer if not busy
-  if (has_xfer) {
-    xact_setup(rhport, ep, false);
-  }
-
+  TU_ASSERT(ep != NULL);
   return true;
 }
 
@@ -1001,24 +1013,28 @@ static void xfer_complete_isr(uint8_t rhport, max3421_ep_t *ep, xfer_result_t re
 }
 
 static void handle_xfer_done(uint8_t rhport, bool in_isr) {
+  _hcd_data.hxfrdn_pending = false;
   const uint8_t hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
   const uint8_t hresult = hrsl & HRSL_RESULT_MASK;
   const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
   const uint8_t hxfr_type = _hcd_data.hxfr & 0xf0;
-  const uint8_t ep_dir = ((hxfr_type & HXFR_SETUP) || (hxfr_type & HXFR_OUT_NIN)) ? 0 : 1;
+  const uint8_t ep_dir = hxfr_dir(_hcd_data.hxfr);
 
   max3421_ep_t *ep = find_opened_ep(_hcd_data.peraddr, ep_num, ep_dir);
   if (ep == NULL) {
     // closed while its transaction was in flight, whose HXFRDN still arrives: drop the result, keep scheduling
+    _hcd_data.xact_aborted = false;
     xact_next_pending(rhport, &_hcd_data.ep[0], in_isr);
     return;
   }
 
-  if (ep->state == EP_STATE_ABORTING) {
-    // aborted while its transaction was in flight: its buffer may be released, drop the result, keep the toggle in sync
-    save_data_toggle(ep, hrsl);
-    ep->state = EP_STATE_IDLE;
-    sndfifo_owner_release(ep);
+  if (_hcd_data.xact_aborted) {
+    // aborted while in flight: its buffer may be released and ep may hold a new transfer, drop the result.
+    // The abort released its SNDFIFO owner, and no transaction started since.
+    _hcd_data.xact_aborted = false;
+    if (ep_num != 0) {
+      save_data_toggle(ep, hrsl); // keep the toggle in sync; a control transfer sets its own per stage
+    }
     xact_next_pending(rhport, ep, in_isr);
     return;
   }
@@ -1199,10 +1215,8 @@ static void handle_int(uint8_t rhport, bool in_isr) {
   while (hirq & (HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
     if (hirq & HIRQ_RCVDAV_IRQ) {
       const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
-      max3421_ep_t* ep = find_opened_ep(_hcd_data.peraddr, ep_num, 1);
-      if (ep != NULL && ep->state == EP_STATE_ABORTING) {
-        ep = NULL; // its buffer may be released: handle_xfer_done() drops the result
-      }
+      // an aborted transaction's buffer may be released: handle_xfer_done() drops its result
+      max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : find_opened_ep(_hcd_data.peraddr, ep_num, 1);
       uint8_t xact_len = 0;
 
       // RCVDAV_IRQ can trigger 2 times (dual buffered)
