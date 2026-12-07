@@ -388,7 +388,8 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
 static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size);
 static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
 static void control_xfer_dispatch_pending(void);
-static void control_xfer_complete(uint8_t daddr, xfer_result_t result, const usbh_pending_ctrl_t* pending);
+static void control_xfer_complete(uint8_t daddr, xfer_result_t result);
+static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending);
 static void control_xfer_cancel_device(uint8_t daddr);
 static void control_xfer_timeout_expired(void);
 
@@ -696,7 +697,7 @@ bool tuh_deinit(uint8_t rhport) {
     // aren't stranded.
     usbh_pending_ctrl_t pending;
     while (tu_fifo_read_n(&_usbh_pending_ctrl_q, &pending, sizeof(pending)) == sizeof(pending)) {
-      control_xfer_complete(pending.daddr, XFER_RESULT_FAILED, &pending);
+      control_xfer_cancel_pending(&pending);
     }
     tu_fifo_clear(&_usbh_pending_ctrl_q);
 
@@ -1211,7 +1212,7 @@ static void control_xfer_dispatch_pending(void) {
       // its callback may drive tuh_task(), which must not process events while the removal is in progress
       const bool was_cancelling  = _usbh_data.ctrl_cancelling;
       _usbh_data.ctrl_cancelling = true;
-      control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED, &xfer);
+      control_xfer_cancel_pending(&xfer);
       _usbh_data.ctrl_cancelling = was_cancelling;
       continue;
     }
@@ -1225,7 +1226,7 @@ static void control_xfer_dispatch_pending(void) {
     }
 
     // complete callback as FAILED and continue with next pending xfer
-    control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED, NULL);
+    control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
   }
 }
 
@@ -1259,45 +1260,56 @@ static void control_xfer_cancel_device(uint8_t daddr) {
   _usbh_data.ctrl_cancelling = true;
 
   if (daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE) {
-    control_xfer_complete(daddr, XFER_RESULT_FAILED, NULL);
+    control_xfer_complete(daddr, XFER_RESULT_FAILED);
   }
 
   usbh_pending_ctrl_t pending;
   while (control_xfer_dequeue_device(daddr, &pending)) {
-    control_xfer_complete(daddr, XFER_RESULT_FAILED, &pending);
+    control_xfer_cancel_pending(&pending);
   }
 
   _usbh_data.ctrl_cancelling = was_cancelling;
 }
 
-// The only place a control transfer's callback is invoked. pending is NULL for the transfer in the slot, which is
-// released here; otherwise it is a request taken off the FIFO, never started.
-static void control_xfer_complete(uint8_t daddr, xfer_result_t result, const usbh_pending_ctrl_t* pending) {
+// Complete the transfer in the control slot and release the slot
+static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
   TU_LOG_USBH("\r\n");
   const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
 
   // duplicate xfer since user can execute control transfer within callback
-  tusb_control_request_t const request = (pending != NULL) ? pending->setup : _usbh_epbuf.request;
+  tusb_control_request_t const request = _usbh_epbuf.request;
   tuh_xfer_t xfer_temp = {
     .daddr       = daddr,
     .ep_addr     = 0,
     .result      = result,
-    .setup       = &request
+    .setup       = &request,
+    .actual_len  = (uint32_t) ctrl_info->actual_len,
+    .buffer      = ctrl_info->buffer,
+    .complete_cb = ctrl_info->complete_cb,
+    .user_data   = ctrl_info->user_data
   };
 
-  if (pending != NULL) {
-    xfer_temp.buffer      = pending->buffer;
-    xfer_temp.complete_cb = pending->complete_cb;
-    xfer_temp.user_data   = pending->user_data;
-  } else {
-    xfer_temp.actual_len  = (uint32_t) ctrl_info->actual_len;
-    xfer_temp.buffer      = ctrl_info->buffer;
-    xfer_temp.complete_cb = ctrl_info->complete_cb;
-    xfer_temp.user_data   = ctrl_info->user_data;
+  // set to IDLE before callback since cb can invoke another transfer
+  control_xfer_set_stage(CONTROL_STAGE_IDLE);
 
-    // set to IDLE before callback since cb can invoke another transfer
-    control_xfer_set_stage(CONTROL_STAGE_IDLE);
+  if (xfer_temp.complete_cb != NULL) {
+    xfer_temp.complete_cb(&xfer_temp);
   }
+}
+
+// Fail a request already taken off the FIFO, never sent: its device is removed or the host deinits. The control slot
+// is not touched, it may hold another device's transfer.
+static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending) {
+  tuh_xfer_t xfer_temp = {
+    .daddr       = pending->daddr,
+    .ep_addr     = 0,
+    .result      = XFER_RESULT_FAILED,
+    .setup       = &pending->setup,
+    .actual_len  = 0,
+    .buffer      = pending->buffer,
+    .complete_cb = pending->complete_cb,
+    .user_data   = pending->user_data
+  };
 
   if (xfer_temp.complete_cb != NULL) {
     xfer_temp.complete_cb(&xfer_temp);
@@ -1321,7 +1333,7 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
     case XFER_RESULT_STALLED:
       TU_LOG_USBH("[%u:%u] Control STALLED, xferred_bytes = %" PRIu32 "\r\n", rhport, daddr, xferred_bytes);
       TU_LOG_BUF_USBH(request, 8);
-      control_xfer_complete(daddr, result, NULL);
+      control_xfer_complete(daddr, result);
     break;
 
     case XFER_RESULT_FAILED:
@@ -1334,13 +1346,13 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
         (void) osal_mutex_unlock(_usbh_mutex);
 
         if (!hcd_setup_send(rhport, daddr, (uint8_t const *) request)) {
-          control_xfer_complete(daddr, XFER_RESULT_FAILED, NULL);
+          control_xfer_complete(daddr, XFER_RESULT_FAILED);
           return false;
         }
       } else {
         TU_LOG_USBH("[%u:%u] Control FAILED, xferred_bytes = %" PRIu32 "\r\n", rhport, daddr, xferred_bytes);
         TU_LOG_BUF_USBH(request, 8);
-        control_xfer_complete(daddr, result, NULL);
+        control_xfer_complete(daddr, result);
       }
     break;
 
@@ -1352,7 +1364,7 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
             control_xfer_set_stage(CONTROL_STAGE_DATA);
             const uint8_t ep_data = tu_edpt_addr(0, request->bmRequestType_bit.direction);
             if (!hcd_edpt_xfer_traced(rhport, daddr, ep_data, ctrl_info->buffer, request->wLength)) {
-              control_xfer_complete(daddr, XFER_RESULT_FAILED, NULL);
+              control_xfer_complete(daddr, XFER_RESULT_FAILED);
               return false;
             }
             return true;
@@ -1370,7 +1382,7 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
             control_xfer_set_stage(CONTROL_STAGE_ACK);
             const uint8_t ep_status = tu_edpt_addr(0, 1 - request->bmRequestType_bit.direction);
             if (!hcd_edpt_xfer_traced(rhport, daddr, ep_status, NULL, 0)) {
-              control_xfer_complete(daddr, XFER_RESULT_FAILED, NULL);
+              control_xfer_complete(daddr, XFER_RESULT_FAILED);
               return false;
             }
             break;
@@ -1387,7 +1399,7 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
             }
           }
 
-          control_xfer_complete(daddr, result, NULL);
+          control_xfer_complete(daddr, result);
           break;
         }
 
@@ -1439,7 +1451,7 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
     const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
     TU_VERIFY(daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE);
     hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
-    control_xfer_complete(daddr, XFER_RESULT_ABORTED, NULL);
+    control_xfer_complete(daddr, XFER_RESULT_ABORTED);
   } else {
     usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev);
@@ -2699,7 +2711,7 @@ static void control_xfer_timeout_expired(void) {
   const uint8_t rhport = usbh_get_rhport(daddr);
   TU_LOG_USBH("[%u:%u] Control transfer timed out after %u ms\r\n", rhport, daddr, (unsigned) CFG_TUH_CONTROL_TIMEOUT_MS);
   hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
-  control_xfer_complete(daddr, XFER_RESULT_TIMEOUT, NULL);
+  control_xfer_complete(daddr, XFER_RESULT_TIMEOUT);
 }
 
 // End the current enumeration; on failure also close the half-enumerated device.
