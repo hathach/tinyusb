@@ -214,3 +214,39 @@ void test_edpt_close_after_deinit_is_refused(void) {
 
   TEST_ASSERT_FALSE(tuh_edpt_close(DEV_A, 0x81));
 }
+
+static bool dev0_cb_xfer_ok;
+
+static void dev0_fail_cb_sync_xfer(tuh_xfer_t *xfer) {
+  (void) xfer;
+  static const tusb_control_request_t request = {
+    .bmRequestType_bit = {
+      .recipient = TUSB_REQ_RCPT_DEVICE,
+      .type      = TUSB_REQ_TYPE_STANDARD,
+      .direction = TUSB_DIR_OUT
+    },
+    .bRequest = TUSB_REQ_SET_FEATURE,
+  };
+  tuh_xfer_t sync_xfer = { .daddr = DEV_A, .ep_addr = 0, .setup = &request };
+  dev0_cb_xfer_ok = tuh_control_xfer(&sync_xfer);
+}
+
+// dev0's failed control transfer completes during tuh_deinit(): its callback must already see the port's addressed
+// devices as unplugged, since a sync transfer to one could never complete while the task loop is skipped
+void test_deinit_dev0_cb_sees_port_devices_removing(void) {
+  _usbh_controller_id = RHPORT;
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus = (tuh_bus_info_t) { .rhport = RHPORT, .hub_addr = HUB_1, .hub_port = 2 };
+  _usbh_data.ctrl_xfer_info.daddr       = 0;
+  _usbh_data.ctrl_xfer_info.stage       = CONTROL_STAGE_DATA;
+  _usbh_data.ctrl_xfer_info.complete_cb = dev0_fail_cb_sync_xfer;
+  dev0_cb_xfer_ok = true;
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_FALSE(dev0_cb_xfer_ok);
+  assert_removed(DEV_A);
+  assert_removed(HUB_1);
+}

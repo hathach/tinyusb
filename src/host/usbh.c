@@ -385,6 +385,7 @@ TU_ATTR_ALWAYS_INLINE static inline usbh_class_driver_t const *get_driver(uint8_
 static void enum_new_device(hcd_event_t* event);
 static void enum_delay_async(uintptr_t state);
 static void process_remove_event(hcd_event_t *event);
+static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 
 static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size);
@@ -1833,6 +1834,8 @@ static void process_remove_event(hcd_event_t *event) {
   // hub_addr = 0 is the whole roothub port: dev0 goes with it even if it sits behind a downstream
   // hub. Without this, enumerating_daddr stays 0 forever and every later attach is deferred.
   if (dev0_enumerating && event->connection.hub_addr == 0 && event->connection.hub_port == 0) {
+    // dev0's failed transfer callback must already see the port's devices as unplugged
+    mark_device_tree_removing(event->rhport, 0, 0);
     usbh_device_close(dev0_bus->rhport, 0);
   }
 
