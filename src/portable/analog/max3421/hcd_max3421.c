@@ -1188,6 +1188,12 @@ static void handle_int(uint8_t rhport, bool in_isr) {
 
 // Interrupt handler
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
+#if OSAL_MUTEX_REQUIRED
+  // before the first hcd_init(), e.g. a warm MAX3421's INT; once created the mutex is never deleted
+  if (!in_isr && _handler_mutex == NULL) {
+    return;
+  }
+#endif
   handler_lock(in_isr);
   if (_hcd_data.inited) { // a task-context handler may have waited out hcd_deinit()
     handle_int(rhport, in_isr);
