@@ -37,6 +37,16 @@ static uint8_t umount_sync_xfer_daddr;
 static bool    umount_sync_xfer_ok;
 static uint8_t setup_send_count;
 
+extern uint8_t hcd_edpt_open_count;
+
+static const tusb_desc_endpoint_t bulk_in_desc = {
+  .bLength          = sizeof(tusb_desc_endpoint_t),
+  .bDescriptorType  = TUSB_DESC_ENDPOINT,
+  .bEndpointAddress = 0x81,
+  .bmAttributes     = { .xfer = TUSB_XFER_BULK },
+  .wMaxPacketSize   = 64,
+};
+
 static bool sync_set_feature(uint8_t daddr) {
   static const tusb_control_request_t request = {
     .bmRequestType_bit = {
@@ -127,6 +137,7 @@ void setUp(void) {
   umount_sync_xfer_daddr     = 0;
   umount_sync_xfer_ok        = false;
   setup_send_count           = 0;
+  hcd_edpt_open_count        = 0;
   tu_memclr(connected_at_first_umount, sizeof(connected_at_first_umount));
 }
 
@@ -241,6 +252,26 @@ void test_edpt_close_after_deinit_is_refused(void) {
   TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
 
   TEST_ASSERT_FALSE(tuh_edpt_close(DEV_A, 0x81));
+}
+
+void test_edpt_open_before_init_is_refused(void) {
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+  attach(DEV_A, 0, 0);
+
+  TEST_ASSERT_FALSE(tuh_edpt_open(DEV_A, &bulk_in_desc));
+  TEST_ASSERT_EQUAL(0, hcd_edpt_open_count);
+}
+
+// an application opening an endpoint after tuh_deinit() must not reach the stopped controller
+void test_edpt_open_after_deinit_is_refused(void) {
+  _usbh_controller_id = RHPORT;
+  attach(DEV_A, 0, 0);
+  TEST_ASSERT_TRUE(tuh_edpt_open(DEV_A, &bulk_in_desc));
+  TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_FALSE(tuh_edpt_open(DEV_A, &bulk_in_desc));
+  TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
 }
 
 static bool dev0_cb_xfer_ok;
