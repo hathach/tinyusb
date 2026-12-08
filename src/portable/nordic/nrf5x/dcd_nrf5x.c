@@ -1123,14 +1123,14 @@ void tusb_hal_nrf_power_event(uint32_t event) {
   switch (event) {
     case USB_EVT_DETECTED:
       if (!NRF_USBD->ENABLE) {
-        // Prepare for receiving READY event: disable interrupt since we will blocking wait
+        // Prepare for receiving READY event: disable interrupt since we will poll for it.
         NRF_USBD->INTENCLR = USBD_INTEN_USBEVENT_Msk;
         NRF_USBD->EVENTCAUSE = USBD_EVENTCAUSE_READY_Msk;
         __ISB();
         __DSB(); // for sync
 
-#ifdef NRF52_SERIES // NRF53 does not need this errata
-        // ERRATA 171, 187, 166
+#ifdef NRF52_SERIES // NRF53 does not need these errata
+        // ERRATA 187, 171
         if (nrf52_errata_187()) {
           // CRITICAL_REGION_ENTER();
           if (*((volatile uint32_t*) (0x4006EC00)) == 0x00000000) {
@@ -1156,7 +1156,7 @@ void tusb_hal_nrf_power_event(uint32_t event) {
         }
 #endif
 
-        // Enable the peripheral (will cause Ready event)
+        // Enable the peripheral (will cause READY event)
         NRF_USBD->ENABLE = 1;
         __ISB();
         __DSB(); // for sync
