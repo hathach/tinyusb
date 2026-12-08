@@ -129,7 +129,7 @@ void tuh_mount_cb (uint8_t daddr);
 // void tuh_mount_failed_cb (uint8_t daddr);
 
 // Whether an enumeration is in progress, and on which hub port (hub_addr 0: the root port). Only one device is
-// enumerated at a time; others wait for it. hub_addr and hub_port may be NULL.
+// enumerated at a time; others wait for it. hub_addr and hub_port may be NULL. False before the host is started.
 bool tuh_enum_busy(uint8_t *hub_addr, uint8_t *hub_port);
 
 // Reasons for tuh_enum_failed_cb()

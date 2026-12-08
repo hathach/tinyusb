@@ -558,15 +558,31 @@ void test_enum_busy_reports_the_port_until_enumeration_ends(void) {
   };
   uint8_t hub_addr = 0xff;
   uint8_t hub_port = 0xff;
-  _usbh_data.dev0_bus.hub_addr = 0;
-  _usbh_data.dev0_bus.hub_port = 0;
+  _usbh_controller_id          = RHPORT; // tuh_inited()
+  _usbh_data.dev0_bus.hub_addr = CFG_TUH_DEVICE_MAX + 1;
+  _usbh_data.dev0_bus.hub_port = 3;
 
   TEST_ASSERT_TRUE(tuh_enum_busy(&hub_addr, &hub_port));
-  TEST_ASSERT_EQUAL(0, hub_addr);
-  TEST_ASSERT_EQUAL(0, hub_port);
+  TEST_ASSERT_EQUAL(CFG_TUH_DEVICE_MAX + 1, hub_addr);
+  TEST_ASSERT_EQUAL(3, hub_port);
   TEST_ASSERT_TRUE(tuh_enum_busy(NULL, NULL));
+  _usbh_data.dev0_bus.hub_addr = 0; // the device fails on the root port, so no hub port is disabled
+  _usbh_data.dev0_bus.hub_port = 0;
 
   run_enumeration(DADDR, ENUM_GET_FULL_CONFIG_DESC, desc_cfg9, sizeof(desc_cfg9));
 
   TEST_ASSERT_FALSE(tuh_enum_busy(&hub_addr, &hub_port));
+}
+
+// before the host is started _usbh_data is all zero: not read as an enumeration at address 0
+void test_enum_busy_false_before_host_started(void) {
+  uint8_t hub_addr = 0xff;
+  uint8_t hub_port = 0xff;
+  tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+  TEST_ASSERT_FALSE(tuh_enum_busy(&hub_addr, &hub_port));
+  TEST_ASSERT_FALSE(tuh_enum_busy(NULL, NULL));
+  TEST_ASSERT_EQUAL(0xff, hub_addr);
+  TEST_ASSERT_EQUAL(0xff, hub_port);
 }

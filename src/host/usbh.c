@@ -2189,7 +2189,8 @@ static void enum_new_device(hcd_event_t *event) {
 
 // Whether an enumeration is in progress, and on which hub port (hub_addr 0: the root port).
 bool tuh_enum_busy(uint8_t *hub_addr, uint8_t *hub_port) {
-  if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8) {
+  // before the host is started _usbh_data is all zero, which would read as address 0 being enumerated
+  if (!tuh_inited() || _usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8) {
     return false;
   }
   if (hub_addr != NULL) {
