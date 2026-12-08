@@ -9,7 +9,7 @@ else ()
   FetchContent_Declare(
     socfpga_sdk
     GIT_REPOSITORY https://github.com/Ignitarium-Software/freertos-socfpga.git
-    GIT_TAG v26.1.1
+    GIT_TAG dd7e281ef2f2500222f00c2edf6daed71eb543f4
   )
 
   FetchContent_GetProperties(socfpga_sdk)
