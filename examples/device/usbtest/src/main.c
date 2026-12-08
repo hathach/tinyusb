@@ -43,6 +43,20 @@
 #include "tusb.h"
 #include "usb_descriptors.h"
 
+#if CFG_TUSB_MCU == OPT_MCU_NRF5X && CFG_TUSB_OS == OPT_OS_NONE
+
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-align"
+#endif
+
+#include "nrfx.h"
+
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF PROTYPES
 //--------------------------------------------------------------------+
@@ -87,6 +101,51 @@ void usbtest_task(void* param);
 void freertos_init(void);
 #endif
 
+#if CFG_TUSB_MCU == OPT_MCU_NRF5X && CFG_TUSB_OS == OPT_OS_NONE
+extern void tusb_hal_nrf_power_event(uint32_t event);
+
+// Exercise the real power-event handler before serving USB requests. The existing
+// HIL usbtest battery can only enumerate the device after all checks have passed.
+static bool nrf5x_power_event_test(void) {
+  enum {
+    USB_EVT_DETECTED = 0,
+    USB_EVT_REMOVED = 1,
+    USB_EVT_READY = 2
+  };
+
+  // Wait for the initial power READY notification (VBUS may arrive after boot).
+  while (!NRF_USBD->USBPULLUP) {
+    led_blinking_task(NULL);
+  }
+  TU_VERIFY(NRF_USBD->ENABLE && !(NRF_USBD->EVENTCAUSE & USBD_EVENTCAUSE_READY_Msk));
+
+  // Duplicate DETECTED must not restart an enabled peripheral.
+  tud_disconnect();
+  tusb_time_delay_ms_api(20);
+  tusb_hal_nrf_power_event(USB_EVT_DETECTED);
+  TU_VERIFY(NRF_USBD->ENABLE && !NRF_USBD->USBPULLUP);
+  TU_VERIFY(!(NRF_USBD->EVENTCAUSE & USBD_EVENTCAUSE_READY_Msk));
+
+  // Duplicate power READY with the peripheral READY cause already consumed.
+  // With the pull-up off, the old handler gets stuck waiting for EVENTCAUSE.READY.
+  tusb_hal_nrf_power_event(USB_EVT_READY);
+  TU_VERIFY(NRF_USBD->ENABLE && NRF_USBD->USBPULLUP);
+
+  // Simulate removal while VBUS is still present, followed by a stale READY.
+  tusb_hal_nrf_power_event(USB_EVT_REMOVED);
+  TU_VERIFY(!NRF_USBD->ENABLE && !NRF_USBD->USBPULLUP);
+  TU_VERIFY(!(NRF_USBD->EVENTCAUSE & USBD_EVENTCAUSE_READY_Msk));
+  tusb_hal_nrf_power_event(USB_EVT_READY);
+  TU_VERIFY(!NRF_USBD->ENABLE && !NRF_USBD->USBPULLUP);
+
+  // Restore normal operation so HIL can enumerate and exercise the endpoints.
+  tusb_time_delay_ms_api(20);
+  tusb_hal_nrf_power_event(USB_EVT_DETECTED);
+  tusb_hal_nrf_power_event(USB_EVT_READY);
+  return NRF_USBD->ENABLE && NRF_USBD->USBPULLUP && !(NRF_USBD->EVENTCAUSE & USBD_EVENTCAUSE_READY_Msk);
+}
+#endif
+
 /*------------- MAIN -------------*/
 int main(void) {
   board_init();
@@ -103,6 +162,13 @@ int main(void) {
   tusb_init(BOARD_TUD_RHPORT, &dev_init);
 
   board_init_after_tusb();
+
+#if CFG_TUSB_MCU == OPT_MCU_NRF5X && CFG_TUSB_OS == OPT_OS_NONE
+  if (!nrf5x_power_event_test()) {
+    printf("nrf5x power event regression failed\r\n");
+    while (1) {} // Fail HIL enumeration instead of silently skipping the regression.
+  }
+#endif
 
   while (1) {
     tud_task(); // tinyusb device task
