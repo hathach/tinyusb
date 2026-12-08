@@ -11,7 +11,6 @@
 
 #include "host/hcd.h"
 #include "host/usbh.h"
-#include "host/usbh_pvt.h"
 
 //--------------------------------------------------------------------+
 //
@@ -276,8 +275,8 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
   }
 }
 
-// A BSP may run the interrupt handler in a task (in_isr = false), which masking INT does not stop once it runs.
-// With max_nak = 0, unbounded immediate NAK retries can keep a task-context handler holding this lock.
+// Serializes a task-context interrupt handler (e.g. ESP32), which masking INT cannot stop once it runs, with task
+// work. ISR calls skip it: task-side code masks INT instead. With max_nak = 0, NAK retries can hold it indefinitely.
 static void handler_lock(bool in_isr) {
   if (!in_isr) {
     (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
@@ -290,15 +289,16 @@ static void handler_unlock(bool in_isr) {
   }
 }
 
-// Keep the interrupt handler, task or ISR, off the endpoint table. INT is masked under spi_mutex like an SPI frame,
-// so unmasking it cannot land inside another task's frame. usbh makes no endpoint call after hcd_deinit().
-static void edpt_lock(uint8_t rhport) {
+// Keep the interrupt handler, task or ISR, off driver state. INT is masked under spi_mutex like an SPI frame, so
+// unmasking it cannot land inside another task's frame. Masking is core-local: see tuh_max3421_int_api().
+// usbh makes no endpoint call after hcd_deinit().
+static void max3421_driver_lock(uint8_t rhport) {
   handler_lock(false);
   (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   tuh_max3421_int_api(rhport, false);
 }
 
-static void edpt_unlock(uint8_t rhport) {
+static void max3421_driver_unlock(uint8_t rhport) {
   tuh_max3421_int_api(rhport, true);
   (void) osal_mutex_unlock(_hcd_data.spi_mutex);
   handler_unlock(false);
@@ -658,7 +658,7 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 // HCD closes all opened endpoints belong to this device
 // usbh then releases their buffers without hcd_edpt_abort_xfer()/hcd_edpt_close(), so no transfer may survive this
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  edpt_lock(rhport);
+  max3421_driver_lock(rhport);
   max3421_ep_t* ep0 = &_hcd_data.ep[0];
   if (dev_addr == 0) {
     // ep[0] stays allocated, and the lookup of an in-flight addr0 transfer always finds it: its HXFRDN must be dropped
@@ -668,7 +668,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
     ep0->state = EP_STATE_IDLE;
   }
   free_ep(dev_addr);
-  edpt_unlock(rhport);
+  max3421_driver_unlock(rhport);
 }
 
 //--------------------------------------------------------------------+
@@ -705,13 +705,13 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * e
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   tusb_dir_t const ep_dir = tu_edpt_dir(ep_addr);
-  edpt_lock(rhport);
+  max3421_driver_lock(rhport);
 
   max3421_ep_t * ep = find_ep_not_addr0(daddr, ep_num, ep_dir);
   if (ep != NULL) {
     tu_memclr(ep, sizeof(max3421_ep_t));
   }
-  edpt_unlock(rhport);
+  max3421_driver_unlock(rhport);
 
   return ep != NULL; // false if not opened
 }
@@ -800,7 +800,7 @@ static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool 
   }
 }
 
-// Queue ep's transfer, whose fields the caller set under edpt_lock(), and start it if the bus is idle
+// Queue ep's transfer, whose fields the caller set under max3421_driver_lock(), and start it if the bus is idle
 static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
   // HXFR alone resends a non-ACKed SNDFIFO packet: one ep left behind must not pass as this transfer's NAK retry
   if (is_sndfifo_owner(ep)) {
@@ -809,10 +809,9 @@ static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
   ep->xferred_len = 0;
   ep->state = EP_STATE_ATTEMPT_1;
 
-  // edpt_lock() keeps the handler and other submitters off busy_lock; a usbh spin lock would unmask INT (OS none)
   if (!_hcd_data.busy_lock) {
     _hcd_data.busy_lock = true;
-    xact_generic(rhport, ep, true, true); // in_isr = true: edpt_lock() already holds spi_mutex and masks INT
+    xact_generic(rhport, ep, true, true); // in_isr = true: max3421_driver_lock() holds spi_mutex and masks INT
   }
 }
 
@@ -820,7 +819,7 @@ static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  edpt_lock(rhport);
+  max3421_driver_lock(rhport);
 
   // looked up under the lock: device close frees endpoints under it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
@@ -836,7 +835,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
     ep->total_len = buflen;
     xfer_start_locked(rhport, ep);
   }
-  edpt_unlock(rhport);
+  max3421_driver_unlock(rhport);
 
   return ep != NULL;
 }
@@ -844,7 +843,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  edpt_lock(rhport);
+  max3421_driver_lock(rhport);
 
   // looked up under the lock: the handler may complete the transfer while this waits for it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
@@ -855,14 +854,14 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
     }
     ep->state = EP_STATE_IDLE;
   }
-  edpt_unlock(rhport);
+  max3421_driver_unlock(rhport);
 
   return pending; // false once completed: its queued event releases the endpoint
 }
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
-  edpt_lock(rhport);
+  max3421_driver_lock(rhport);
 
   max3421_ep_t* ep = find_opened_ep(daddr, 0, 0);
   if (ep != NULL) {
@@ -872,7 +871,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
     ep->total_len = 8;
     xfer_start_locked(rhport, ep);
   }
-  edpt_unlock(rhport);
+  max3421_driver_unlock(rhport);
 
   TU_ASSERT(ep != NULL);
   return true;
@@ -949,9 +948,7 @@ static void xact_next_pending(uint8_t rhport, max3421_ep_t *cur_ep, bool in_isr)
     xact_generic(rhport, next_ep, true, in_isr);
   }else {
     // no more pending
-    usbh_spin_lock(in_isr);
     _hcd_data.busy_lock = false;
-    usbh_spin_unlock(in_isr);
   }
 }
 
@@ -1021,9 +1018,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
         xact_generic(rhport, next_ep, true, in_isr);
       } else {
         // no more pending in this frame -> clear busy
-        usbh_spin_lock(in_isr);
         _hcd_data.busy_lock = false;
-        usbh_spin_unlock(in_isr);
       }
       return;
 
@@ -1130,19 +1125,9 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
 
     // start usb transfer if not busy
-    if (ep_retry != NULL) {
-      bool has_xfer = false;
-
-      usbh_spin_lock(in_isr);
-      if (!_hcd_data.busy_lock) {
-        _hcd_data.busy_lock = true;
-        has_xfer = true;
-      }
-      usbh_spin_unlock(in_isr);
-
-      if (has_xfer) {
-        xact_generic(rhport, ep_retry, true, in_isr);
-      }
+    if (ep_retry != NULL && !_hcd_data.busy_lock) {
+      _hcd_data.busy_lock = true;
+      xact_generic(rhport, ep_retry, true, in_isr);
     }
   }
 
