@@ -320,7 +320,8 @@ static void config_get_hub_descriptor(tuh_xfer_t* xfer) {
     get_hub_itf(daddr)->mtt = false;
   }
 
-  // Get Hub Descriptor
+  // Get Hub Descriptor: the descriptor type goes in the high byte of wValue (USB 2.0 11.24.2.5). Some hubs, e.g. the
+  // VIA VL817 (2109:2817), STALL a request with type 0, and then none of their ports would be served
   tusb_control_request_t const request = {
     .bmRequestType_bit = {
       .recipient = TUSB_REQ_RCPT_DEVICE,
@@ -328,7 +329,7 @@ static void config_get_hub_descriptor(tuh_xfer_t* xfer) {
       .direction = TUSB_DIR_IN
     },
     .bRequest = HUB_REQUEST_GET_DESCRIPTOR,
-    .wValue   = 0,
+    .wValue   = HUB_DESC_TYPE_HUB << 8,
     .wIndex   = 0,
     .wLength  = sizeof(hub_desc_cs_t)
   };
