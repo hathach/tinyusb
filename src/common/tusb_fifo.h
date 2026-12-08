@@ -27,10 +27,10 @@ extern "C" {
 #endif
 
 // tu_fifo <-> hardware FIFO copies (tu_hwfifo_write_from_fifo/tu_hwfifo_read_to_fifo): only device FIFO
-// transfers make them, the host stack moves linear buffers (tu_hwfifo_read/tu_hwfifo_write)
-#ifndef CFG_TUSB_FIFO_HWFIFO_XFER
-  #define CFG_TUSB_FIFO_HWFIFO_XFER (CFG_TUSB_FIFO_HWFIFO_API && CFG_TUD_EDPT_XFER_FIFO)
-#endif
+// transfers make them, the host stack moves linear buffers (tu_hwfifo_read/tu_hwfifo_write). Derived from the two
+// options above, not an option itself: overriding it would drop the access mode while FIFO transfers are in use,
+// or ask for a hardware FIFO API that is not built
+#define CFG_TUSB_FIFO_HWFIFO_XFER (CFG_TUSB_FIFO_HWFIFO_API && CFG_TUD_EDPT_XFER_FIFO)
 
 #ifndef CFG_TUSB_FIFO_HWFIFO_DATA_STRIDE
   #define CFG_TUSB_FIFO_HWFIFO_DATA_STRIDE 0

@@ -427,3 +427,59 @@ void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
   TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
 }
+
+// Usage Page is a global item (HID 1.11 6.2.2.7): a later top-level collection that does not repeat it uses the
+// one in effect, including one set inside the previous collection
+void test_parse_report_descriptor_usage_page_persists(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x09, 0xC0, // Desktop keyboard, id 1, Usage Page (Button)
+    0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0xC0,                         // no Usage Page: Button persists
+    0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0xC0,       // a new 2-byte page replaces it
+  };
+
+  tuh_hid_report_info_t info[3];
+  TEST_ASSERT_EQUAL_UINT8(3, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_BUTTON, info[1].usage_page);
+  TEST_ASSERT_EQUAL_UINT8(2, info[1].report_id);
+  TEST_ASSERT_EQUAL_UINT16(0xFF00, info[2].usage_page);
+}
+
+// PUSH/POP save and restore the global items (HID 1.11 6.2.2.7), the Usage Page included: a page changed between
+// them does not leak into the next collection. An unbalanced POP is ignored.
+void test_parse_report_descriptor_usage_page_push_pop(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, // Desktop mouse, id 1
+    0xA4, 0x05, 0x09, 0xB4,                         // PUSH, Usage Page (Button), POP: Desktop again
+    0xC0,
+    0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0xC0,       // no Usage Page: Desktop from the POP
+    0xB4, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x03, 0xC0, // unbalanced POP: ignored, still Desktop
+  };
+
+  tuh_hid_report_info_t info[3];
+  TEST_ASSERT_EQUAL_UINT8(3, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(info); i++) {
+    TEST_ASSERT_EQUAL_UINT8(i + 1, info[i].report_id);
+    TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[i].usage_page);
+  }
+}
+
+// The PUSH count is not capped: 256 nested PUSH items and 255 POPs leave one open, so the outer saved page
+// (Button) is not restored
+void test_parse_report_descriptor_usage_page_deep_push(void) {
+  enum { PUSHES = 256 };
+  uint8_t desc[2 + 1 + 2 + PUSHES + (PUSHES - 1) + 6];
+  uint16_t n = 0;
+  desc[n++] = 0x05; desc[n++] = 0x09;                    // Usage Page (Button)
+  desc[n++] = 0xA4;                                      // PUSH: saves Button
+  desc[n++] = 0x05; desc[n++] = 0x01;                    // Usage Page (Desktop)
+  for (uint16_t i = 0; i < PUSHES - 1; i++) desc[n++] = 0xA4; // 255 more, all saving Desktop
+  for (uint16_t i = 0; i < PUSHES - 1; i++) desc[n++] = 0xB4; // 255 POPs: the outer PUSH is still open
+  desc[n++] = 0x09; desc[n++] = 0x02; desc[n++] = 0xA1; desc[n++] = 0x01; desc[n++] = 0x85; desc[n++] = 0x01;
+  desc[n++] = 0xC0;
+  TEST_ASSERT_EQUAL(sizeof(desc), n);
+
+  tuh_hid_report_info_t info[1];
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, n));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+}

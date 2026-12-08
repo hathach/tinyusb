@@ -9,6 +9,7 @@ libFuzzer harnesses for the device and host stacks, built with CMake on the host
 | `net`       | device stack + CDC and ECM/RNDIS                                   |
 | `net_ncm`   | the NCM receive validator alone                                    |
 | `usbh_enum` | host configuration enumeration with synthetic control completions  |
+| `hid_parse` | host HID report descriptor parser and its carried Usage Page       |
 
 The device synthetic controller never completes a transfer, so only bus events and SETUP packets reach the stack; see
 `.oss-scanner/threat_model.md` for the current limits.
