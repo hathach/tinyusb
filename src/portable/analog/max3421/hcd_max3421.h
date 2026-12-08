@@ -24,6 +24,8 @@ extern void tuh_max3421_spi_cs_api(uint8_t rhport, bool active);
 extern bool tuh_max3421_spi_xfer_api(uint8_t rhport, uint8_t const* tx_buf, uint8_t* rx_buf, size_t xfer_bytes);
 
 // API to enable/disable MAX3421 INTR pin interrupt
+// Direct ISR handling requires task-side MAX3421 HCD and register accesses on the IRQ's core.
+// Otherwise defer handling to a task and call tuh_int_handler(rhport, false).
 extern void tuh_max3421_int_api(uint8_t rhport, bool enabled);
 
 //--------------------------------------------------------------------+

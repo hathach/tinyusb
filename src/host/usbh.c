@@ -242,6 +242,7 @@ typedef struct {
 #endif
   bool task_stop;               // set in the usbh task by the call tuh_task_stop() queues, consumed by tuh_task_ext()
   bool ctrl_cancelling;         // a removing device's control transfers are being failed: cancel or stale dispatch
+  bool deinit_teardown;         // tuh_deinit() is tearing down its port: tuh_task() and tuh_deinit() return at once
 } usbh_data_t;
 
 static uint8_t _usbh_controller_id = TUSB_INDEX_INVALID_8;
@@ -383,6 +384,7 @@ TU_ATTR_ALWAYS_INLINE static inline usbh_class_driver_t const *get_driver(uint8_
 static void enum_new_device(hcd_event_t* event);
 static void enum_delay_async(uintptr_t state);
 static void process_remove_event(hcd_event_t *event);
+static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 
 static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size);
@@ -662,17 +664,20 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 }
 
 bool tuh_deinit(uint8_t rhport) {
-  if (!tuh_rhport_is_active(rhport)) {
+  if (!tuh_rhport_is_active(rhport) || _usbh_data.deinit_teardown) {
     return true;
   }
+
+  // remove all devices on this rhport, dev0 included, as an unplug of the whole port does, while the controller is up
+  hcd_event_t remove_event = { .rhport = rhport, .event_id = HCD_EVENT_DEVICE_REMOVE }; // hub_addr = hub_port = 0
+  _usbh_data.deinit_teardown = true;
+  process_remove_event(&remove_event);
+  _usbh_data.deinit_teardown = false;
 
   // deinit host controller
   hcd_int_disable(rhport);
   TU_ASSERT(hcd_deinit(rhport));
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
-
-  // remove all devices on this rhport (hub_addr = 0, hub_port = 0)
-  remove_device_tree(rhport, 0, 0);
 
   // deinit host stack if no controller is active
   if (!tuh_inited()) {
@@ -693,8 +698,7 @@ bool tuh_deinit(uint8_t rhport) {
     _usbh_daq = NULL;
   #endif
 
-    // Fire FAILED cb for any queued async control xfer (dev0's, the others went with their device) so callers
-    // aren't stranded.
+    // Fire FAILED cb for any queued async control xfer the removal above left so callers aren't stranded.
     usbh_pending_ctrl_t pending;
     while (tu_fifo_read_n(&_usbh_pending_ctrl_q, &pending, sizeof(pending)) == sizeof(pending)) {
       control_xfer_cancel_pending(&pending);
@@ -714,8 +718,8 @@ bool tuh_deinit(uint8_t rhport) {
 }
 
 bool tuh_task_event_ready(void) {
-  if (!tuh_inited()) {
-    return false; // Skip if tusb stack is not initialized
+  if (!tuh_inited() || _usbh_data.deinit_teardown) {
+    return false; // not initialized, or tuh_deinit() is removing devices: tuh_task() skips
   }
   if (!osal_queue_empty(_usbh_q)) {
     return true;
@@ -876,8 +880,9 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
 // stoppable is false for the stack's own polling (sync control transfers without a scheduler), which must not
 // consume a stop meant for the application's tuh_task() loop
 static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
-  // Skip if stack is not initialized
-  if (!tuh_inited()) {
+  // Skip if stack is not initialized, or from tuh_umount_cb() in tuh_deinit(): a queued event for the port would tear
+  // down again, or enumerate on, a controller being stopped
+  if (!tuh_inited() || _usbh_data.deinit_teardown) {
     return true;
   }
 
@@ -1074,6 +1079,8 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   // that becomes IDLE between the check and the enqueue can't strand an async
   // request in a queue nothing else drains.
   const bool is_nonblocking = (xfer->complete_cb != NULL);
+  // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
+  TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
   while (true) {
     bool claimed = false;
     bool is_queued = false;
@@ -1626,6 +1633,7 @@ static void edpt_fix_fullspeed_bulk_size(tusb_desc_endpoint_t *desc_ep, tusb_spe
 }
 
 bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
+  TU_VERIFY(tuh_inited());
   // removing: hcd_device_close() ran or is about to, nothing would free an endpoint opened now
   const usbh_device_t* dev = get_device(dev_addr);
   TU_VERIFY(dev == NULL || !dev->removing);
@@ -1639,6 +1647,7 @@ bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
   const uint8_t epnum = tu_edpt_number(ep_addr);
   const uint8_t dir   = tu_edpt_dir(ep_addr);
   TU_VERIFY(0 != epnum); // cannot close EP0
+  TU_VERIFY(tuh_inited()); // tuh_deinit() closed every endpoint before hcd_deinit()
   usbh_device_t* dev = get_device(daddr);
   if (dev != NULL && dev->hcd_closed) {
     // hcd_device_close() already closed it, e.g. called from tuh_umount_cb(): only usbh's state is left to release.
@@ -1922,6 +1931,8 @@ static void process_remove_event(hcd_event_t *event) {
   // hub_addr = 0 is the whole roothub port: dev0 goes with it even if it sits behind a downstream
   // hub. Without this, enumerating_daddr stays 0 forever and every later attach is deferred.
   if (dev0_enumerating && event->connection.hub_addr == 0 && event->connection.hub_port == 0) {
+    // dev0's failed transfer callback must already see the port's devices as unplugged
+    mark_device_tree_removing(event->rhport, 0, 0);
     usbh_device_close(dev0_bus->rhport, 0);
   }
 

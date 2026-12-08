@@ -58,18 +58,9 @@
             ]
         },
         {
-            "name": "espressif_kaluga_1",
-            "uid": "7CDFA100A60A",
-            "flasher": {
-                "name": "openocd_esp",
-                "uid": "port:any",
-                "args": "-f board/esp32s2-kaluga-1.cfg"
-            },
-            "uart_if": 1,
-            "dev_attached": [
-                { "vid_pid": "1a86:55d4", "serial": "52D2005402", "is_cdc": true },
-                { "vid_pid": "048d:04d2", "serial": "\u0409", "is_msc": true, "block_size": 512, "block_count": 30720000, "msc_inquiry": "General  UDisk            5.00" }
-            ],
+            "name": "espressif_s3_devkitm",
+            "uid": "84F703C084E4",
+            "probe": "3ea619acd1cdeb11a0a0b806e93fd3f1",
             "tests": {
                 "only": [
                     "host/device_info",
@@ -78,8 +69,8 @@
                 ]
             },
             "variant": [
-                { "name": "espressif_kaluga_1", "flags": "" },
-                { "name": "espressif_kaluga_1-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+                { "name": "espressif_s3_devkitm", "flags": "" },
+                { "name": "espressif_s3_devkitm-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
             ]
         },
         {

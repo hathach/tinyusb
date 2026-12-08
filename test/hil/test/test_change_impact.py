@@ -395,7 +395,7 @@ class TestRealRosterPortFamilies(unittest.TestCase):
     """Regression for port_families() missing espressif's dwc2 reference, which
     lives in a component CMakeLists.txt rather than family.cmake/family.mk."""
     def test_dwc2_change_selects_espressif_boards(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -475,6 +475,123 @@ class TestOptionGatedPort(unittest.TestCase):
         self.assertEqual(s['boards'], {})
 
 
+class TestFamilyOptionOnlyPorts(unittest.TestCase):
+    """FAMILY_OPTION_ONLY_PORTS: espressif and rp2040 compile hcd_max3421.c only for boards with
+    MAX3421_HOST, so a max3421 change selects no native-host board of theirs. The guards pin the
+    CMake structure that invariant rests on; a failing guard means re-review the table entry."""
+    MAX3421 = 'portable/analog/max3421'
+    LIB = 'tinyusb_host_max3421'
+    WARN_LOOP_BODY = (
+        'get_target_property(TINYUSB_SOURCES ${TINYUSB_TARGET} INTERFACE_SOURCES)',
+        'set_source_files_properties(${TINYUSB_SOURCES} PROPERTIES COMPILE_OPTIONS '
+        '"${WARN_FLAGS_${CMAKE_C_COMPILER_ID}}")',
+    )
+
+    def espressif_violations(self, text):
+        return [l for l, opts in change_impact.cmake_option_scopes(text)
+                if self.MAX3421 in l and 'MAX3421_HOST' not in opts]
+
+    def rp2040_violations(self, text):
+        bad, in_sources, in_loop = [], False, False
+        for line, opts in change_impact.cmake_option_scopes(text):
+            gated = 'MAX3421_HOST' in opts
+            if 'tinyusb_host_${' in line:
+                bad.append(line)                       # a constructed name hides the links from this guard
+            if line.startswith(f'target_sources({self.LIB} INTERFACE'):
+                in_sources = True
+            elif in_sources and line.startswith(')'):
+                in_sources = False
+            elif self.MAX3421 in line and not in_sources:
+                bad.append(line)
+            if line.startswith('foreach(TINYUSB_TARGET'):
+                in_loop = True
+            elif line.startswith('endforeach('):
+                in_loop = False
+            elif in_loop and line not in self.WARN_LOOP_BODY:
+                bad.append(line)                       # the warn-flags loop only sets compile options
+            if self.LIB in line and not (
+                    re.match(rf'(add_library|target_\w+)\({self.LIB} INTERFACE', line) or
+                    line.startswith('foreach(TINYUSB_TARGET IN ITEMS') or
+                    (gated and line.startswith('target_link_libraries(${TARGET} PUBLIC'))):
+                bad.append(line)
+        return bad
+
+    def test_table_matches_referencing_families(self):
+        self.assertEqual(change_impact.port_families('analog/max3421', REPO),
+                         change_impact.FAMILY_OPTION_ONLY_PORTS['analog/max3421'])
+
+    def test_table_ports_have_the_shared_option_gate(self):
+        # the table drops those families from HIL selection: their option boards are reached through
+        # family_support.cmake's gate alone, which must be the option the guards below check
+        for port in change_impact.FAMILY_OPTION_ONLY_PORTS:
+            self.assertIn('MAX3421_HOST', change_impact.port_option_gates(REPO).get(port, set()), port)
+
+    def test_espressif_reference_is_gated(self):
+        text = _read(os.path.join(REPO, 'hw/bsp/espressif/components/tinyusb_src/CMakeLists.txt'))
+        self.assertIn(self.MAX3421, text)
+        self.assertEqual(self.espressif_violations(text), [])
+
+    def test_rp2040_library_link_is_gated(self):
+        text = _read(os.path.join(REPO, 'hw/bsp/rp2040/family.cmake'))
+        self.assertIn(self.MAX3421, text)
+        self.assertEqual(self.rp2040_violations(text), [])
+
+    def test_guards_catch_an_ungated_path(self):
+        esp = _read(os.path.join(REPO, 'hw/bsp/espressif/components/tinyusb_src/CMakeLists.txt'))
+        self.assertTrue(self.espressif_violations(
+            esp + '\nlist(APPEND srcs ${tusb_src}/portable/analog/max3421/hcd_max3421.c)\n'))
+        rp = _read(os.path.join(REPO, 'hw/bsp/rp2040/family.cmake'))
+        for extra in (f'target_link_libraries(${{TARGET}} PUBLIC {self.LIB})',
+                      'set(c max3421)\ntarget_link_libraries(${TARGET} PUBLIC tinyusb_host_${c})',
+                      'target_sources(${TARGET} PUBLIC ${TOP}/src/portable/analog/max3421/hcd_max3421.c)'):
+            self.assertTrue(self.rp2040_violations(rp + '\n' + extra + '\n'), extra)
+        loop = self.WARN_LOOP_BODY[0]
+        self.assertEqual(rp.count(loop), 1)
+        self.assertTrue(self.rp2040_violations(
+            rp.replace(loop, loop + '\ntarget_sources(${TARGET} PRIVATE ${TINYUSB_SOURCES})')))
+
+    NATIVE_ROSTER = [('test/hil/opt.json', [
+        {'name': 'espressif_kaluga_1', 'uid': 'n1', 'flasher': {'name': 'esptool'},
+         'tests': {'device': True, 'host': True, 'dual': True}},
+        {'name': 'raspberry_pi_pico', 'uid': 'n2', 'flasher': {'name': 'openocd'},
+         'tests': {'device': True, 'host': True, 'dual': True}},
+        {'name': 'adafruit_feather_esp32s3', 'uid': 'n3', 'flasher': {'name': 'esptool'},
+         'tests': {'device': False, 'host': True, 'dual': False}},
+        {'name': 'feather_rp2040_max3421', 'uid': 'n4', 'flasher': {'name': 'openocd'},
+         'tests': {'device': False, 'host': True, 'dual': False}},
+        {'name': 'raspberry_pi_pico2', 'uid': 'n5', 'flasher': {'name': 'openocd'},
+         'variant': [{'name': 'raspberry_pi_pico2', 'defines': ['MAX3421_HOST=1']}],
+         'tests': {'device': True, 'host': True, 'dual': True}},
+    ])]
+
+    def test_native_host_family_boards_not_selected(self):
+        s = change_impact.classify(['src/portable/analog/max3421/hcd_max3421.c'], REPO, self.NATIVE_ROSTER)
+        self.assertFalse(s['full'])
+        self.assertEqual(set(s['boards']),
+                         {'adafruit_feather_esp32s3', 'feather_rp2040_max3421', 'raspberry_pi_pico2'})
+        self.assertEqual(set(s['families']), {'espressif', 'rp2040'})   # metadata unchanged
+
+    def test_other_ports_of_those_families_unchanged(self):
+        s = change_impact.classify(['src/portable/raspberrypi/rp2040/hcd_rp2040.c',
+                                    'src/portable/analog/max3421/hcd_max3421.c'], REPO, self.NATIVE_ROSTER)
+        self.assertIn('raspberry_pi_pico', s['boards'])
+        self.assertNotIn('espressif_kaluga_1', s['boards'])
+
+    def test_real_roster_selects_only_option_boards(self):
+        on_roster(self, 'metro_m4_express')
+        rosters = real_rosters()
+        s = change_impact.classify(['src/portable/analog/max3421/hcd_max3421.c'], REPO, rosters)
+        for _, entries in rosters:
+            for b in entries:
+                if b['name'] in s['boards']:
+                    self.assertIn('MAX3421_HOST', change_impact.board_options(b, REPO), b['name'])
+
+    def test_build_selection_keeps_families(self):
+        b = change_impact.classify_build(['src/portable/analog/max3421/hcd_max3421.c'], REPO)
+        for fam in ('espressif', 'rp2040'):
+            self.assertIn('host/device_info', b['family_examples'][fam])
+
+
 class TestPortFamiliesCmakeOnly(unittest.TestCase):
     """port_families() is CMake-only (HIL CI never builds with Make) and matches on
     'port_dir/' so a port dir is not a prefix of a sibling."""
@@ -549,7 +666,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
     """Regression for roster-only-list tests (e.g. espressif's hid_composite_freertos)
     being invisible to the selector because it only knew the shared hil_util lists."""
     def test_only_list_example_change_selects_it(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['examples/device/hid_composite_freertos/src/main.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -558,7 +675,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
     def test_dual_mode_example_change_selects_only_list_boards(self):
         # cdc_msc_throughput is not a *_freertos example: espressif builds it only via
         # build.py's extra list, and selects it only via the roster only-list
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['examples/device/cdc_msc_throughput/src/main.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -567,7 +684,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
             ['examples/device/cdc_msc_throughput/src/main.c'], REPO)['families'])
 
     def test_class_change_includes_only_list_boards(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/class/hid/hid_device.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -580,7 +697,7 @@ class TestPortAndCoreRoleUseExtras(unittest.TestCase):
     or device-stack change doesn't silently drop espressif's only-list tests
     (e.g. hid_composite_freertos) that aren't in the shared device_tests list."""
     def test_dcd_change_includes_only_list_test(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -593,7 +710,7 @@ class TestPortAndCoreRoleUseExtras(unittest.TestCase):
             self.assertIn('device/usbtest', tests)
 
     def test_core_device_change_includes_only_list_test(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/device/usbd.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
