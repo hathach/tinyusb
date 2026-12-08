@@ -219,7 +219,7 @@ typedef struct {
 
   bool xact_busy; // transaction in flight or handler owns starting the next one
   bool inited;    // between hcd_init() and hcd_deinit()
-  bool hxfrdn_pending; // HXFR written, its HXFRDN not handled yet
+  bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
 #if OSAL_MUTEX_REQUIRED
@@ -457,7 +457,7 @@ TU_ATTR_ALWAYS_INLINE static inline void sndfifo_owner_clear(void) {
 }
 
 // By (daddr, hxfr), not slot: a closed endpoint reopened, or a control endpoint's stage, is the same owner
-TU_ATTR_ALWAYS_INLINE static inline bool is_sndfifo_owner(max3421_ep_t const * ep) {
+TU_ATTR_ALWAYS_INLINE static inline bool sndfifo_is_owner(max3421_ep_t const * ep) {
   return ep->daddr == _hcd_data.sndfifo_owner.daddr && ep->hxfr == _hcd_data.sndfifo_owner.hxfr;
 }
 
@@ -747,7 +747,7 @@ static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_i
   }
 
   // Only write to sndfifo and sdnbc register if it is not a NAKed retry
-  if (!is_sndfifo_owner(ep)) {
+  if (!sndfifo_is_owner(ep)) {
     // skip SNDBAV IRQ check, overwrite sndfifo if needed
     const uint8_t xact_len = (uint8_t) tu_min16(ep->total_len - ep->xferred_len, ep->packet_size);
     hwfifo_send(rhport, ep->buf, xact_len, in_isr);
@@ -800,10 +800,10 @@ static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool 
   }
 }
 
-// Queue ep's transfer, whose fields the caller set under max3421_driver_lock(), and start it if the bus is idle
-static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
+// Queue ep's transfer and start its first transaction if idle. Caller holds max3421_driver_lock().
+static void xfer_start(uint8_t rhport, max3421_ep_t *ep) {
   // HXFR alone resends a non-ACKed SNDFIFO packet: one ep left behind must not pass as this transfer's NAK retry
-  if (is_sndfifo_owner(ep)) {
+  if (sndfifo_is_owner(ep)) {
     sndfifo_owner_clear();
   }
   ep->xferred_len = 0;
@@ -833,7 +833,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
 
     ep->buf = buffer;
     ep->total_len = buflen;
-    xfer_start_locked(rhport, ep);
+    xfer_start(rhport, ep);
   }
   max3421_driver_unlock(rhport);
 
@@ -869,7 +869,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
     ep->hxfr_bm.is_setup = 1;
     ep->buf = (uint8_t*)(uintptr_t) setup_packet;
     ep->total_len = 8;
-    xfer_start_locked(rhport, ep);
+    xfer_start(rhport, ep);
   }
   max3421_driver_unlock(rhport);
 
@@ -981,7 +981,6 @@ static void xfer_complete_isr(uint8_t rhport, max3421_ep_t *ep, xfer_result_t re
 }
 
 static void handle_xfer_done(uint8_t rhport, bool in_isr) {
-  _hcd_data.hxfrdn_pending = false;
   const uint8_t hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
   const uint8_t hresult = hrsl & HRSL_RESULT_MASK;
   const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
@@ -1170,6 +1169,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
 
     if (hirq & HIRQ_HXFRDN_IRQ) {
       hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
+      _hcd_data.hxfrdn_pending = false;
       handle_xfer_done(rhport, in_isr);
       if (!_hcd_data.inited) {
         return; // hcd_deinit() ran while it posted an event unlocked
