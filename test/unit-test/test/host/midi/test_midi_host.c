@@ -160,7 +160,7 @@ void test_open_rejects_interrupt_packet_size_over_ep_buffer(void) {
   TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
-// An endpoint descriptor shorter than an endpoint descriptor is rejected, not read past its bLength
+// An endpoint descriptor shorter than sizeof(tusb_desc_endpoint_t) (7 bytes) is rejected, not read past its bLength
 void test_open_rejects_short_endpoint(void) {
   midih_close(MIDI_DEV_ADDR);
 
@@ -188,18 +188,17 @@ void test_open_rejects_short_cs_endpoint(void) {
   TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
-// A CS interface descriptor too short for a subtype is skipped, not read past its bLength. The span ends after it,
-// and the byte after the span would make it a second Interface Header.
+// A CS interface descriptor too short for a subtype is skipped, not read past its bLength. It ends the array, so
+// without the check the subtype read is out of bounds, which fails this test in the ASan build (asan.yml).
 void test_open_skips_cs_interface_without_subtype(void) {
   midih_close(MIDI_DEV_ADDR);
 
   static const uint8_t desc[] = {
     TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
-    2, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_HEADER};
-  const uint16_t len = sizeof(desc) - 1;
+    2, TUSB_DESC_CS_INTERFACE};
 
   desc_cb_header = NULL;
-  TEST_ASSERT_EQUAL(len, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, len));
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
   TEST_ASSERT_EQUAL_PTR(desc + 9, desc_cb_header);
 }
 
@@ -257,6 +256,33 @@ void test_open_skips_short_elements(void) {
   desc_cb_element = NULL;
   TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
   TEST_ASSERT_EQUAL_PTR(desc + 9 + 7, desc_cb_element);
+}
+
+// Element descriptors that end the array: one too short to hold bNrInputPins, one too short for the input pin it
+// declares. Without the bNrInputPins check, reading bNrInputPins or bElCapsSize is out of bounds, which fails these
+// tests in the ASan build (asan.yml).
+void test_open_skips_element_without_input_pin_count(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
+    4, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_ELEMENT, 1};
+
+  desc_cb_element = NULL;
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_NULL(desc_cb_element);
+}
+
+void test_open_skips_element_shorter_than_its_input_pins(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
+    5, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_ELEMENT, 1, 1};
+
+  desc_cb_element = NULL;
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_NULL(desc_cb_element);
 }
 
 // An interface rejected after its IN endpoint opened leaves the slot free: the next interface given that slot must
