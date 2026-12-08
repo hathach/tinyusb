@@ -128,6 +128,10 @@ void tuh_mount_cb (uint8_t daddr);
 // Invoked when a device failed to mount during enumeration process
 // void tuh_mount_failed_cb (uint8_t daddr);
 
+// Whether an enumeration is in progress, and on which hub port (hub_addr 0: the root port). Only one device is
+// enumerated at a time; others wait for it. hub_addr and hub_port may be NULL.
+bool tuh_enum_busy(uint8_t *hub_addr, uint8_t *hub_port);
+
 // Reasons for tuh_enum_failed_cb()
 enum {
   TUH_ENUM_FAIL_NO_ADDRESS = 1,  // no free address: raise CFG_TUH_DEVICE_MAX or CFG_TUH_HUB

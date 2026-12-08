@@ -514,3 +514,23 @@ void test_enum_refused_binding_keeps_later_driver_of_new_attempt(void) {
   TEST_ASSERT_TRUE(get_device(DADDR)->connected);
   TEST_ASSERT_EQUAL(DADDR, _usbh_data.enumerating_daddr);
 }
+
+// the port being enumerated is reported until the enumeration ends
+void test_enum_busy_reports_the_port_until_enumeration_ends(void) {
+  static const uint8_t desc_cfg9[9] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(CFG_TUH_ENUMERATION_BUFSIZE + 1), 1, 1, 0, 0x80, 50
+  };
+  uint8_t hub_addr = 0xff;
+  uint8_t hub_port = 0xff;
+  _usbh_data.dev0_bus.hub_addr = 0;
+  _usbh_data.dev0_bus.hub_port = 0;
+
+  TEST_ASSERT_TRUE(tuh_enum_busy(&hub_addr, &hub_port));
+  TEST_ASSERT_EQUAL(0, hub_addr);
+  TEST_ASSERT_EQUAL(0, hub_port);
+  TEST_ASSERT_TRUE(tuh_enum_busy(NULL, NULL));
+
+  run_enumeration(DADDR, ENUM_GET_FULL_CONFIG_DESC, desc_cfg9, sizeof(desc_cfg9));
+
+  TEST_ASSERT_FALSE(tuh_enum_busy(&hub_addr, &hub_port));
+}
