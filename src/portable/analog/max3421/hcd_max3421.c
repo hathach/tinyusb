@@ -222,8 +222,6 @@ typedef struct {
   bool inited;    // between hcd_init() and hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not handled yet
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
-  volatile uint8_t handler_waiters; // tasks waiting in handler_lock_wait()
-  max3421_ep_t* deferred_ep; // its NAK retry was deferred for a waiter: the next frame resumes round-robin after it
 
 #if OSAL_MUTEX_REQUIRED
   OSAL_MUTEX_DEF(spi_mutexdef);
@@ -278,7 +276,8 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
   }
 }
 
-// A BSP may run the interrupt handler in a task (in_isr = false), which masking INT does not stop once it runs
+// A BSP may run the interrupt handler in a task (in_isr = false), which masking INT does not stop once it runs.
+// Immediate NAK retries can keep a task-context handler holding this lock and block lower-priority waiters.
 static void handler_lock(bool in_isr) {
   if (!in_isr) {
     (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
@@ -291,24 +290,10 @@ static void handler_unlock(bool in_isr) {
   }
 }
 
-// For a task outside the handler. A task-context handler retries a NAKed transaction without returning: while the
-// count is non-zero it defers that retry to the next frame, so the waiter gets in.
-static void handler_lock_wait(void) {
-  usbh_spin_lock(false);
-  _hcd_data.handler_waiters++;
-  usbh_spin_unlock(false);
-
-  handler_lock(false);
-
-  usbh_spin_lock(false);
-  _hcd_data.handler_waiters--;
-  usbh_spin_unlock(false);
-}
-
 // Keep the interrupt handler, task or ISR, off the endpoint table. INT is masked under spi_mutex like an SPI frame,
 // so unmasking it cannot land inside another task's frame. usbh makes no endpoint call after hcd_deinit().
 static void edpt_lock(uint8_t rhport) {
-  handler_lock_wait();
+  handler_lock(false);
   (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   tuh_max3421_int_api(rhport, false);
 }
@@ -609,7 +594,7 @@ bool hcd_deinit(uint8_t rhport) {
 
   // Masking INT does not stop a task-context handler: wait for it to leave. One entering later, or resuming after an
   // unlocked event post, sees inited false and returns without touching the chip.
-  handler_lock_wait();
+  handler_lock(false);
   _hcd_data.inited = false;
   handler_unlock(false);
 
@@ -1020,39 +1005,30 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
 
   xfer_result_t xfer_result;
   switch(hresult) {
-    case HRSL_NAK: {
-      // a task-context handler would loop here on immediate retries, holding the lock a waiting task needs
-      const bool defer_retry = !in_isr && _hcd_data.handler_waiters > 0;
-      if (defer_retry) {
-        save_data_toggle(ep, hrsl); // a restart restores it, and may come after other packets of this transfer
-      } else if (ep_num == 0) {
+    case HRSL_NAK:
+      if (ep_num == 0) {
         // control endpoint -> retry immediately and return
         hxfr_write(rhport, _hcd_data.hxfr, in_isr);
         return;
       }
       if (EP_STATE_ATTEMPT_1 <= ep->state && ep->state < EP_STATE_ATTEMPT_MAX) {
-        ep->state++; // > EP_STATE_ATTEMPT_1: the next frame restarts it
+        ep->state++;
       }
 
-      // deferred: switching endpoints would keep it looping too, while two endpoints NAK without limit (max_nak = 0)
-      max3421_ep_t * next_ep = defer_retry ? NULL : find_next_pending_ep(ep);
+      max3421_ep_t * next_ep = find_next_pending_ep(ep);
       if (ep == next_ep) {
         // this endpoint is only one pending -> retry immediately
         hxfr_write(rhport, _hcd_data.hxfr, in_isr);
-      } else if (next_ep != NULL) {
+      } else if (next_ep) {
         // switch to next pending endpoint
         xact_generic(rhport, next_ep, true, in_isr);
       } else {
-        // no more pending in this frame, or deferred -> clear busy
-        if (defer_retry) {
-          _hcd_data.deferred_ep = ep;
-        }
+        // no more pending in this frame -> clear busy
         usbh_spin_lock(in_isr);
         _hcd_data.busy_lock = false;
         usbh_spin_unlock(in_isr);
       }
       return;
-    }
 
     case HRSL_BAD_REQ:
       // occurred when initialized without any pending transfer. Skip for now
@@ -1154,12 +1130,6 @@ static void handle_int(uint8_t rhport, bool in_isr) {
           ep_retry = ep;
         }
       }
-    }
-
-    if (_hcd_data.deferred_ep != NULL) {
-      // round-robin, so a waiter held over frames starves no endpoint; also finds ones left at EP_STATE_ATTEMPT_1
-      ep_retry = find_next_pending_ep(_hcd_data.deferred_ep);
-      _hcd_data.deferred_ep = NULL;
     }
 
     // start usb transfer if not busy
