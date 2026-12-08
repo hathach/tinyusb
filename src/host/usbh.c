@@ -2239,6 +2239,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
 
   uint16_t langid = 0x0409; // default is English
   bool is_enum_failed = false;
+  uint8_t fail_reason = 0; // TUH_ENUM_FAIL_*: given up for lack of resources
 
   switch (state) {
   #if CFG_TUH_HUB
@@ -2328,7 +2329,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       const uint8_t new_addr = enum_get_new_address(desc_device->bDeviceClass == TUSB_CLASS_HUB);
       if (new_addr == 0) {
         TU_LOG_USBH("No free device address\r\n");
-        tuh_enum_failed_cb(dev0_bus->rhport, dev0_bus->hub_addr, dev0_bus->hub_port, TUH_ENUM_FAIL_NO_ADDRESS);
+        fail_reason = TUH_ENUM_FAIL_NO_ADDRESS;
         is_enum_failed = true;
         break;
       }
@@ -2462,7 +2463,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
 
       if (total_len > CFG_TUH_ENUMERATION_BUFSIZE) {
         TU_LOG_USBH("Configuration wTotalLength %u exceeds CFG_TUH_ENUMERATION_BUFSIZE\r\n", total_len);
-        tuh_enum_failed_cb(dev0_bus->rhport, dev0_bus->hub_addr, dev0_bus->hub_port, TUH_ENUM_FAIL_CONFIG_TOO_LONG);
+        fail_reason = TUH_ENUM_FAIL_CONFIG_TOO_LONG;
         is_enum_failed = true;
         break;
       }
@@ -2553,7 +2554,13 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   }
 
   if (is_enum_failed) {
+    const tuh_bus_info_t failed_bus = *dev0_bus; // enum_full_complete() may start the next enumeration
     enum_full_complete(false);
+    // Tell the application once this attempt has ended, so nothing here runs after a callback that drives the usbh task
+    // (and may start the next enumeration). A root port attachment is retried: only its last attempt is reported.
+    if (fail_reason != 0 && (failed_bus.hub_addr != 0 || _usbh_data.root_retry_count == 0)) {
+      tuh_enum_failed_cb(failed_bus.rhport, failed_bus.hub_addr, failed_bus.hub_port, fail_reason);
+    }
   }
 }
 
