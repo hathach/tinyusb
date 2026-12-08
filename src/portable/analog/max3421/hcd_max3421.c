@@ -277,7 +277,7 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
 }
 
 // A BSP may run the interrupt handler in a task (in_isr = false), which masking INT does not stop once it runs.
-// Immediate NAK retries can keep a task-context handler holding this lock and block lower-priority waiters.
+// With max_nak = 0, unbounded immediate NAK retries can keep a task-context handler holding this lock.
 static void handler_lock(bool in_isr) {
   if (!in_isr) {
     (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
@@ -1006,11 +1006,8 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   xfer_result_t xfer_result;
   switch(hresult) {
     case HRSL_NAK:
-      if (ep_num == 0) {
-        // control endpoint -> retry immediately and return
-        hxfr_write(rhport, _hcd_data.hxfr, in_isr);
-        return;
-      }
+      // a frame restart or endpoint switch restores the toggle from ep: save it now, mid-transfer
+      save_data_toggle(ep, hrsl);
       if (EP_STATE_ATTEMPT_1 <= ep->state && ep->state < EP_STATE_ATTEMPT_MAX) {
         ep->state++;
       }
