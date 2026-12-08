@@ -31,6 +31,7 @@ static uint32_t time_millis_now(void) {
 TEST_SOURCE_FILE("tusb.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
 TEST_SOURCE_FILE("usbh_test_hcd_stubs.c")
+TEST_SOURCE_FILE("usbh_enum_failed_cb_stub.c")
 
 enum {
   RHPORT    = 0,
@@ -248,7 +249,16 @@ static void second_child_set_address(uint8_t hub_port) {
 //--------------------------------------------------------------------+
 // Setup
 //--------------------------------------------------------------------+
+extern uint8_t enum_failed_count;
+extern uint8_t enum_failed_rhport;
+extern uint8_t enum_failed_hub_addr;
+extern uint8_t enum_failed_hub_port;
+extern uint8_t enum_failed_reason;
+extern bool    enum_failed_busy;
+void enum_failed_reset(void);
+
 void setUp(void) {
+  enum_failed_reset();
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
     clear_device(&_usbh_devices[i]);
@@ -665,4 +675,56 @@ void test_hub_addressed_child_teardown_attach_keeps_its_port(void) {
   TEST_ASSERT_EQUAL(HUB_PORT, tu_le16toh(last_setup.wIndex));
   TEST_ASSERT_EQUAL(HUB_PORT, get_device(CHILD_ADDR)->bus_info.hub_port);
   TEST_ASSERT_FALSE(child_addr_free());
+}
+
+// a child on a hub port with every address taken: the application is told that hub and port, after the attempt ended
+void test_hub_child_no_free_address_reports_its_port(void) {
+  static const uint8_t desc_dev8[8] = {18, TUSB_DESC_DEVICE, U16_TO_U8S_LE(0x0200), 0, 0, 0, 64};
+  for (uint8_t daddr = 1; daddr <= CFG_TUH_DEVICE_MAX; daddr++) {
+    get_device(daddr)->connected = 1;
+  }
+  memcpy(_usbh_epbuf.ctrl, desc_dev8, sizeof(desc_dev8));
+
+  tuh_xfer_t xfer = {
+    .daddr = 0, .result = XFER_RESULT_SUCCESS, .actual_len = sizeof(desc_dev8), .user_data = ENUM_SET_ADDR
+  };
+  process_enumeration(&xfer);
+
+  assert_port_disabled();
+  TEST_ASSERT_EQUAL(1, enum_failed_count);
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_NO_ADDRESS, enum_failed_reason);
+  TEST_ASSERT_EQUAL(RHPORT, enum_failed_rhport);
+  TEST_ASSERT_EQUAL(HUB_ADDR, enum_failed_hub_addr);
+  TEST_ASSERT_EQUAL(HUB_PORT, enum_failed_hub_port);
+  TEST_ASSERT_FALSE(enum_failed_busy);
+}
+
+// an addressed child on a hub port with a configuration too long for the buffer: that hub and port are reported
+void test_hub_addressed_child_config_too_long_reports_its_port(void) {
+  static const uint8_t desc_cfg9[9] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(CFG_TUH_ENUMERATION_BUFSIZE + 1), 1, 1, 0, 0x80, 50
+  };
+  static const tusb_control_request_t req_get_config = {
+    .bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_DESCRIPTOR, .wValue = TUSB_DESC_CONFIGURATION << 8, .wLength = 9
+  };
+  usbh_device_t *child = get_device(CHILD_ADDR);
+  child->bus_info      = _usbh_data.dev0_bus;
+  child->connected     = 1;
+  child->addressed     = 1;
+  _usbh_data.enumerating_daddr = CHILD_ADDR;
+  memcpy(_usbh_epbuf.ctrl, desc_cfg9, sizeof(desc_cfg9));
+
+  tuh_xfer_t xfer = {
+    .daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .setup = &req_get_config, .actual_len = sizeof(desc_cfg9),
+    .user_data = ENUM_GET_FULL_CONFIG_DESC
+  };
+  process_enumeration(&xfer);
+
+  assert_port_disabled();
+  TEST_ASSERT_EQUAL(1, enum_failed_count);
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_CONFIG_TOO_LONG, enum_failed_reason);
+  TEST_ASSERT_EQUAL(RHPORT, enum_failed_rhport);
+  TEST_ASSERT_EQUAL(HUB_ADDR, enum_failed_hub_addr);
+  TEST_ASSERT_EQUAL(HUB_PORT, enum_failed_hub_port);
+  TEST_ASSERT_FALSE(enum_failed_busy);
 }

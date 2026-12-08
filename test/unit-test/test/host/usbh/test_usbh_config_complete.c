@@ -11,6 +11,7 @@
 TEST_SOURCE_FILE("tusb.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
 TEST_SOURCE_FILE("usbh_config_complete_callbacks.c")
+TEST_SOURCE_FILE("usbh_enum_failed_cb_stub.c")
 TEST_SOURCE_FILE("usbh_test_hcd_stubs.c")
 
 enum {
@@ -18,10 +19,18 @@ enum {
   DADDR      = 1,
   OTHER_ADDR = 2,
   ITF_COUNT  = 2,
+  ROOT_PORT2 = 1, // a second root port, for the location reported by tuh_enum_failed_cb()
 };
 
 uint8_t mount_cb_count;
 uint8_t umount_cb_count;
+extern uint8_t enum_failed_count;
+extern uint8_t enum_failed_rhport;
+extern uint8_t enum_failed_hub_addr;
+extern uint8_t enum_failed_hub_port;
+extern uint8_t enum_failed_reason;
+extern bool    enum_failed_busy;
+void enum_failed_reset(void);
 
 static uint8_t set_config_count;
 static uint8_t close_count;
@@ -164,6 +173,7 @@ void setUp(void) {
 
   mount_cb_count   = 0;
   umount_cb_count  = 0;
+  enum_failed_reset();
   set_config_count = 0;
   close_count      = 0;
   open_count       = 0;
@@ -406,10 +416,39 @@ void test_enum_no_free_address_ends_enumeration(void) {
     get_device(daddr)->connected = 1;
   }
   _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus.rhport   = ROOT_PORT2;
+  _usbh_data.root_retry_rhport = ROOT_PORT2;
+  _usbh_controller_id          = ROOT_PORT2; // tuh_inited(), for tuh_enum_busy() in the callback
 
   run_enumeration(0, ENUM_SET_ADDR, desc_dev8, sizeof(desc_dev8));
 
   assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(1, enum_failed_count);
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_NO_ADDRESS, enum_failed_reason);
+  TEST_ASSERT_EQUAL(ROOT_PORT2, enum_failed_rhport);
+  TEST_ASSERT_EQUAL(0, enum_failed_hub_addr); // the root port
+  TEST_ASSERT_EQUAL(0, enum_failed_hub_port);
+  TEST_ASSERT_FALSE(enum_failed_busy); // called after the attempt ended
+}
+
+// a root port attachment is retried: the application hears of it once, when no retry is left
+void test_enum_no_free_address_reported_once_after_root_retries(void) {
+  static const uint8_t desc_dev8[8] = {18, TUSB_DESC_DEVICE, U16_TO_U8S_LE(0x0200), 0, 0, 0, 64};
+  for (uint8_t daddr = 1; daddr <= CFG_TUH_DEVICE_MAX; daddr++) {
+    get_device(daddr)->connected = 1;
+  }
+  _usbh_data.dev0_bus.rhport = RHPORT;
+  _usbh_q = osal_queue_create(&_usbh_qdef); // a retry posts an attach event
+  memcpy(_usbh_epbuf.ctrl, desc_dev8, sizeof(desc_dev8));
+
+  for (uint8_t attempt = 0; attempt <= USBH_ENUM_ROOT_RETRY_MAX; attempt++) {
+    _usbh_data.enumerating_daddr = 0; // the retry (or the first attempt) reaches SET_ADDRESS again
+    tuh_xfer_t xfer = {.daddr = 0, .result = XFER_RESULT_SUCCESS, .actual_len = sizeof(desc_dev8), .user_data = ENUM_SET_ADDR};
+    process_enumeration(&xfer);
+    assert_enumeration_ended();
+    TEST_ASSERT_EQUAL(attempt < USBH_ENUM_ROOT_RETRY_MAX ? 0 : 1, enum_failed_count);
+  }
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_NO_ADDRESS, enum_failed_reason);
 }
 
 // a configuration larger than the enumeration buffer is not read, and fails the device
@@ -418,10 +457,20 @@ void test_enum_config_larger_than_buffer_ends_enumeration(void) {
     9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(CFG_TUH_ENUMERATION_BUFSIZE + 1), 1, 1, 0, 0x80, 50
   };
 
+  _usbh_data.dev0_bus.rhport   = ROOT_PORT2;
+  _usbh_data.root_retry_rhport = ROOT_PORT2;
+  _usbh_controller_id          = ROOT_PORT2;
+
   run_enumeration(DADDR, ENUM_GET_FULL_CONFIG_DESC, desc_cfg9, sizeof(desc_cfg9));
 
   assert_enumeration_ended();
   TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+  TEST_ASSERT_EQUAL(1, enum_failed_count);
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_CONFIG_TOO_LONG, enum_failed_reason);
+  TEST_ASSERT_EQUAL(ROOT_PORT2, enum_failed_rhport);
+  TEST_ASSERT_EQUAL(0, enum_failed_hub_addr);
+  TEST_ASSERT_EQUAL(0, enum_failed_hub_port);
+  TEST_ASSERT_FALSE(enum_failed_busy);
 }
 
 // a vendor interface whose endpoint is beyond ep_status: the driver opens it but the binding is refused
@@ -439,6 +488,13 @@ void test_enum_refused_binding_closes_driver_and_ends_enumeration(void) {
   TEST_ASSERT_EQUAL(1, close_count);
   TEST_ASSERT_EQUAL(0, set_config_count);
   TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+}
+
+// a binding refused by the driver is not a lack of resources: the application is not told
+void test_enum_refused_binding_is_not_reported_as_failed(void) {
+  run_enumeration(DADDR, ENUM_CONFIG_DRIVER, desc_cfg_refused_binding, sizeof(desc_cfg_refused_binding));
+
+  TEST_ASSERT_EQUAL(0, enum_failed_count);
 }
 
 // a close callback that drives the usbh task (a sync transfer on OS_NONE) handles the unplug and the next attach: the
@@ -493,4 +549,40 @@ void test_enum_refused_binding_keeps_later_driver_of_new_attempt(void) {
   TEST_ASSERT_TRUE(second_itf_open);
   TEST_ASSERT_TRUE(get_device(DADDR)->connected);
   TEST_ASSERT_EQUAL(DADDR, _usbh_data.enumerating_daddr);
+}
+
+// the port being enumerated is reported until the enumeration ends
+void test_enum_busy_reports_the_port_until_enumeration_ends(void) {
+  static const uint8_t desc_cfg9[9] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(CFG_TUH_ENUMERATION_BUFSIZE + 1), 1, 1, 0, 0x80, 50
+  };
+  uint8_t hub_addr = 0xff;
+  uint8_t hub_port = 0xff;
+  _usbh_controller_id          = RHPORT; // tuh_inited()
+  _usbh_data.dev0_bus.hub_addr = CFG_TUH_DEVICE_MAX + 1;
+  _usbh_data.dev0_bus.hub_port = 3;
+
+  TEST_ASSERT_TRUE(tuh_enum_busy(&hub_addr, &hub_port));
+  TEST_ASSERT_EQUAL(CFG_TUH_DEVICE_MAX + 1, hub_addr);
+  TEST_ASSERT_EQUAL(3, hub_port);
+  TEST_ASSERT_TRUE(tuh_enum_busy(NULL, NULL));
+  _usbh_data.dev0_bus.hub_addr = 0; // the device fails on the root port, so no hub port is disabled
+  _usbh_data.dev0_bus.hub_port = 0;
+
+  run_enumeration(DADDR, ENUM_GET_FULL_CONFIG_DESC, desc_cfg9, sizeof(desc_cfg9));
+
+  TEST_ASSERT_FALSE(tuh_enum_busy(&hub_addr, &hub_port));
+}
+
+// before the host is started _usbh_data is all zero: not read as an enumeration at address 0
+void test_enum_busy_false_before_host_started(void) {
+  uint8_t hub_addr = 0xff;
+  uint8_t hub_port = 0xff;
+  tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+  TEST_ASSERT_FALSE(tuh_enum_busy(&hub_addr, &hub_port));
+  TEST_ASSERT_FALSE(tuh_enum_busy(NULL, NULL));
+  TEST_ASSERT_EQUAL(0xff, hub_addr);
+  TEST_ASSERT_EQUAL(0xff, hub_port);
 }
