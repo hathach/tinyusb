@@ -220,6 +220,7 @@ typedef struct {
   bool xact_busy; // transaction in flight or handler owns starting the next one
   bool inited;    // between hcd_init() and hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
+  max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
 #if OSAL_MUTEX_REQUIRED
@@ -447,8 +448,15 @@ TU_ATTR_ALWAYS_INLINE static inline uint8_t hxfr_dir(uint8_t hxfr) {
 // Whether ep owns the transaction in flight, whose HXFRDN is still to come. Caller keeps the handler out.
 // Not xact_busy: it stays set after HXFRDN until the next transaction starts, e.g. over xfer_complete_isr()'s post.
 static bool is_xact_in_flight(max3421_ep_t const * ep) {
-  return _hcd_data.hxfrdn_pending &&
-         ep == find_opened_ep(_hcd_data.peraddr, _hcd_data.hxfr_bm.ep_num, hxfr_dir(_hcd_data.hxfr));
+  return _hcd_data.hxfrdn_pending && ep == _hcd_data.xact_ep;
+}
+
+// By slot, not (daddr, ep, dir): a closed endpoint reopened must not receive its predecessor's in-flight result
+static void ep_clear(max3421_ep_t* ep) {
+  if (ep == _hcd_data.xact_ep) {
+    _hcd_data.xact_ep = NULL;
+  }
+  tu_memclr(ep, sizeof(max3421_ep_t));
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void sndfifo_owner_clear(void) {
@@ -466,7 +474,7 @@ static void free_ep(uint8_t daddr) {
   for (size_t i=1; i<CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
     max3421_ep_t* ep = &_hcd_data.ep[i];
     if (ep->daddr == daddr) {
-      tu_memclr(ep, sizeof(max3421_ep_t));
+      ep_clear(ep);
     }
   }
 }
@@ -659,9 +667,9 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 // usbh then releases their buffers without hcd_edpt_abort_xfer()/hcd_edpt_close(), so no transfer may survive this
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   max3421_driver_lock(rhport);
-  max3421_ep_t* ep0 = &_hcd_data.ep[0];
   if (dev_addr == 0) {
-    // ep[0] stays allocated, and the lookup of an in-flight addr0 transfer always finds it: its HXFRDN must be dropped
+    max3421_ep_t* ep0 = &_hcd_data.ep[0];
+    // ep[0] stays allocated, so freeing does not drop its in-flight HXFRDN: abort it
     if (is_xact_in_flight(ep0)) {
       _hcd_data.xact_aborted = true;
     }
@@ -709,7 +717,7 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 
   max3421_ep_t * ep = find_ep_not_addr0(daddr, ep_num, ep_dir);
   if (ep != NULL) {
-    tu_memclr(ep, sizeof(max3421_ep_t));
+    ep_clear(ep);
   }
   max3421_driver_unlock(rhport);
 
@@ -777,6 +785,7 @@ static void xact_setup(uint8_t rhport, max3421_ep_t *ep, bool in_isr) {
 }
 
 static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_isr) {
+  _hcd_data.xact_ep = ep; // NAK retries and further packets of this transfer keep it
   if (ep->hxfr_bm.ep_num == 0 ) {
     // setup
     if (ep->hxfr_bm.is_setup) {
@@ -847,7 +856,9 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 
   // looked up under the lock: the handler may complete the transfer while this waits for it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
-  const bool pending = (ep != NULL) && EP_STATE_ATTEMPT_1 <= ep->state && ep->state <= EP_STATE_ATTEMPT_MAX;
+  // COMPLETE with its HXFRDN still to come counts: that HXFRDN would complete the transfer after this abort
+  const bool pending = (ep != NULL) && (ep->state >= EP_STATE_ATTEMPT_1 ||
+                                        (ep->state == EP_STATE_COMPLETE && is_xact_in_flight(ep)));
   if (pending) {
     if (is_xact_in_flight(ep)) {
       _hcd_data.xact_aborted = true; // its HXFRDN may come after a new transfer on ep
@@ -987,7 +998,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   const uint8_t hxfr_type = _hcd_data.hxfr & 0xf0;
   const uint8_t ep_dir = hxfr_dir(_hcd_data.hxfr);
 
-  max3421_ep_t *ep = find_opened_ep(_hcd_data.peraddr, ep_num, ep_dir);
+  max3421_ep_t *ep = _hcd_data.xact_ep;
   if (ep == NULL || _hcd_data.xact_aborted) {
     // closed or aborted while in flight: its buffer may be released and an aborted ep may hold a new transfer, so drop
     // the result and keep scheduling. Its SNDFIFO owner is released when a transfer on its (daddr, hxfr) starts.
@@ -1141,9 +1152,8 @@ static void handle_int(uint8_t rhport, bool in_isr) {
   // not call this handler again. So we need to loop until all IRQ are cleared
   while (hirq & (HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
     if (hirq & HIRQ_RCVDAV_IRQ) {
-      const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
       // an aborted transaction's buffer may be released: handle_xfer_done() drops its result
-      max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : find_opened_ep(_hcd_data.peraddr, ep_num, 1);
+      max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : _hcd_data.xact_ep;
       uint8_t xact_len = 0;
 
       // RCVDAV_IRQ can trigger 2 times (dual buffered)
