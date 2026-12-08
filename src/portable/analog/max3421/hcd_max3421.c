@@ -219,7 +219,7 @@ typedef struct {
   }sndfifo_owner;
 
   bool busy_lock; // busy transferring
-  bool running;   // between hcd_init() and hcd_deinit()
+  bool inited;    // between hcd_init() and hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not handled yet
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
   volatile uint8_t handler_waiters; // tasks waiting in handler_lock_wait()
@@ -554,7 +554,7 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   _hcd_data.spi_mutex = osal_mutex_create(&_hcd_data.spi_mutexdef);
   TU_ASSERT(_hcd_data.spi_mutex != NULL);
 #endif
-  _hcd_data.running = true;
+  _hcd_data.inited = true;
 
   // full duplex, interrupt negative edge
   reg_write(rhport, PINCTL_ADDR, _tuh_cfg.pinctl | PINCTL_FDUPSPI, false);
@@ -608,9 +608,9 @@ bool hcd_deinit(uint8_t rhport) {
   tuh_max3421_int_api(rhport, false);
 
   // Masking INT does not stop a task-context handler: wait for it to leave. One entering later, or resuming after an
-  // unlocked event post, sees running false and returns without touching the chip.
+  // unlocked event post, sees inited false and returns without touching the chip.
   handler_lock_wait();
-  _hcd_data.running = false;
+  _hcd_data.inited = false;
   handler_unlock(false);
 
   // reset max3421 and power down
@@ -923,7 +923,7 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
       handler_unlock(in_isr); // see xfer_complete_isr()
       hcd_event_device_remove(rhport, in_isr);
       handler_lock(in_isr);
-      if (_hcd_data.running) {
+      if (_hcd_data.inited) {
         reg_write(rhport, HCTL_ADDR, 0, in_isr);
       }
       break;
@@ -993,7 +993,7 @@ static void xfer_complete_isr(uint8_t rhport, max3421_ep_t *ep, xfer_result_t re
   hcd_event_xfer_complete(daddr, ep_addr, xferred_len, result, in_isr);
   handler_lock(in_isr);
 
-  if (_hcd_data.running) {
+  if (_hcd_data.inited) {
     xact_next_pending(rhport, ep, in_isr); // ep may be freed by now, only its slot is used
   }
 }
@@ -1181,7 +1181,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
 
   if (hirq & HIRQ_CONDET_IRQ) {
     handle_connect_irq(rhport, in_isr);
-    if (!_hcd_data.running) {
+    if (!_hcd_data.inited) {
       return; // hcd_deinit() ran while it posted an event unlocked
     }
   }
@@ -1219,7 +1219,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     if (hirq & HIRQ_HXFRDN_IRQ) {
       hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
       handle_xfer_done(rhport, in_isr);
-      if (!_hcd_data.running) {
+      if (!_hcd_data.inited) {
         return; // hcd_deinit() ran while it posted an event unlocked
       }
     }
@@ -1237,7 +1237,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
 // Interrupt handler
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
   handler_lock(in_isr);
-  if (_hcd_data.running) { // a task-context handler may have waited out hcd_deinit()
+  if (_hcd_data.inited) { // a task-context handler may have waited out hcd_deinit()
     handle_int(rhport, in_isr);
   }
   handler_unlock(in_isr);
