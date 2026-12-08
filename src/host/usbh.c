@@ -95,6 +95,13 @@ TU_ATTR_WEAK void tuh_mount_cb(uint8_t daddr) {
   (void) daddr;
 }
 
+TU_ATTR_WEAK void tuh_enum_failed_cb(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port, uint8_t reason) {
+  (void) rhport;
+  (void) hub_addr;
+  (void) hub_port;
+  (void) reason;
+}
+
 TU_ATTR_WEAK void tuh_umount_cb(uint8_t daddr) {
   (void) daddr;
 }
@@ -2307,6 +2314,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       const uint8_t new_addr = enum_get_new_address(desc_device->bDeviceClass == TUSB_CLASS_HUB);
       if (new_addr == 0) {
         TU_LOG_USBH("No free device address\r\n");
+        tuh_enum_failed_cb(dev0_bus->rhport, dev0_bus->hub_addr, dev0_bus->hub_port, TUH_ENUM_FAIL_NO_ADDRESS);
         is_enum_failed = true;
         break;
       }
@@ -2440,6 +2448,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
 
       if (total_len > CFG_TUH_ENUMERATION_BUFSIZE) {
         TU_LOG_USBH("Configuration wTotalLength %u exceeds CFG_TUH_ENUMERATION_BUFSIZE\r\n", total_len);
+        tuh_enum_failed_cb(dev0_bus->rhport, dev0_bus->hub_addr, dev0_bus->hub_port, TUH_ENUM_FAIL_CONFIG_TOO_LONG);
         is_enum_failed = true;
         break;
       }

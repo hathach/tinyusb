@@ -22,6 +22,10 @@ enum {
 
 uint8_t mount_cb_count;
 uint8_t umount_cb_count;
+uint8_t enum_failed_count;
+uint8_t enum_failed_reason;
+uint8_t enum_failed_hub_addr;
+uint8_t enum_failed_hub_port;
 
 static uint8_t set_config_count;
 static uint8_t close_count;
@@ -164,6 +168,10 @@ void setUp(void) {
 
   mount_cb_count   = 0;
   umount_cb_count  = 0;
+  enum_failed_count    = 0;
+  enum_failed_reason   = 0;
+  enum_failed_hub_addr = 0xff;
+  enum_failed_hub_port = 0xff;
   set_config_count = 0;
   close_count      = 0;
   open_count       = 0;
@@ -410,6 +418,9 @@ void test_enum_no_free_address_ends_enumeration(void) {
   run_enumeration(0, ENUM_SET_ADDR, desc_dev8, sizeof(desc_dev8));
 
   assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(1, enum_failed_count);
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_NO_ADDRESS, enum_failed_reason);
+  TEST_ASSERT_EQUAL(0, enum_failed_hub_addr);
 }
 
 // a configuration larger than the enumeration buffer is not read, and fails the device
@@ -422,6 +433,8 @@ void test_enum_config_larger_than_buffer_ends_enumeration(void) {
 
   assert_enumeration_ended();
   TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+  TEST_ASSERT_EQUAL(1, enum_failed_count);
+  TEST_ASSERT_EQUAL(TUH_ENUM_FAIL_CONFIG_TOO_LONG, enum_failed_reason);
 }
 
 // a vendor interface whose endpoint is beyond ep_status: the driver opens it but the binding is refused
@@ -439,6 +452,13 @@ void test_enum_refused_binding_closes_driver_and_ends_enumeration(void) {
   TEST_ASSERT_EQUAL(1, close_count);
   TEST_ASSERT_EQUAL(0, set_config_count);
   TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+}
+
+// a binding refused by the driver is not a lack of resources: the application is not told
+void test_enum_refused_binding_is_not_reported_as_failed(void) {
+  run_enumeration(DADDR, ENUM_CONFIG_DRIVER, desc_cfg_refused_binding, sizeof(desc_cfg_refused_binding));
+
+  TEST_ASSERT_EQUAL(0, enum_failed_count);
 }
 
 // a close callback that drives the usbh task (a sync transfer on OS_NONE) handles the unplug and the next attach: the
