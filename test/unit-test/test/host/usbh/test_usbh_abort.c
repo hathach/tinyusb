@@ -153,8 +153,9 @@ void setUp(void) {
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
     clear_device(&_usbh_devices[i]);
   }
-  _app_driver       = &fake_driver;
-  _app_driver_count = 1;
+  _app_driver         = &fake_driver;
+  _app_driver_count   = 1;
+  _usbh_controller_id = RHPORT;
 
   hcd_abort_result = true;
   hcd_abort_count  = 0;
