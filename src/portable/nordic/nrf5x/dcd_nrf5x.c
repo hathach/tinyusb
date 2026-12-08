@@ -1163,47 +1163,52 @@ void tusb_hal_nrf_power_event(uint32_t event) {
 
         // Enable HFCLK
         hfclk_enable();
+
+        // Wait for peripheral readiness only after enabling USBD.
+        // USB power READY events may be received more than once.
+        while (!(USBD_EVENTCAUSE_READY_Msk & NRF_USBD->EVENTCAUSE)) {}
+
+        NRF_USBD->EVENTCAUSE = USBD_EVENTCAUSE_READY_Msk;
+        __ISB();
+        __DSB(); // for sync
+
+#ifdef NRF52_SERIES
+        if (nrf52_errata_171()) {
+          // CRITICAL_REGION_ENTER();
+          if (*((volatile uint32_t*) (0x4006EC00)) == 0x00000000) {
+            *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
+            *((volatile uint32_t*) (0x4006EC14)) = 0x00000000;
+            *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
+          } else {
+            *((volatile uint32_t*) (0x4006EC14)) = 0x00000000;
+          }
+          // CRITICAL_REGION_EXIT();
+        }
+
+        if (nrf52_errata_187()) {
+          // CRITICAL_REGION_ENTER();
+          if (*((volatile uint32_t*) (0x4006EC00)) == 0x00000000) {
+            *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
+            *((volatile uint32_t*) (0x4006ED14)) = 0x00000000;
+            *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
+          } else {
+            *((volatile uint32_t*) (0x4006ED14)) = 0x00000000;
+          }
+          // CRITICAL_REGION_EXIT();
+        }
+#endif
       }
       break;
 
     case USB_EVT_READY:
-      // Skip if pull-up is enabled and HCLK is already running.
-      // Application probably call this more than necessary.
+      // Ignore READY if the peripheral is disabled.
+      if (!NRF_USBD->ENABLE) break;
+
+      // Skip if pull-up is enabled and HFCLK is already running.
+      // Application may call this more than necessary.
       if (NRF_USBD->USBPULLUP && hfclk_running()) break;
 
-      // Waiting for USBD peripheral enabled
-      while (!(USBD_EVENTCAUSE_READY_Msk & NRF_USBD->EVENTCAUSE)) {}
-
-      NRF_USBD->EVENTCAUSE = USBD_EVENTCAUSE_READY_Msk;
-      __ISB();
-      __DSB(); // for sync
-
 #ifdef NRF52_SERIES
-      if (nrf52_errata_171()) {
-        // CRITICAL_REGION_ENTER();
-        if (*((volatile uint32_t*) (0x4006EC00)) == 0x00000000) {
-          *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
-          *((volatile uint32_t*) (0x4006EC14)) = 0x00000000;
-          *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
-        } else {
-          *((volatile uint32_t*) (0x4006EC14)) = 0x00000000;
-        }
-
-        // CRITICAL_REGION_EXIT();
-      }
-
-      if (nrf52_errata_187()) {
-        // CRITICAL_REGION_ENTER();
-        if (*((volatile uint32_t*) (0x4006EC00)) == 0x00000000) {
-          *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
-          *((volatile uint32_t*) (0x4006ED14)) = 0x00000000;
-          *((volatile uint32_t*) (0x4006EC00)) = 0x00009375;
-        } else {
-          *((volatile uint32_t*) (0x4006ED14)) = 0x00000000;
-        }
-        // CRITICAL_REGION_EXIT();
-      }
-
       if (nrf52_errata_166()) {
         *((volatile uint32_t*) (NRF_USBD_BASE + 0x800)) = 0x7E3;
         *((volatile uint32_t*) (NRF_USBD_BASE + 0x804)) = 0x40;
