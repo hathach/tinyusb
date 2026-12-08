@@ -217,7 +217,7 @@ typedef struct {
     uint8_t hxfr;
   }sndfifo_owner;
 
-  bool busy_lock; // busy transferring
+  bool xact_busy; // transaction in flight or handler owns starting the next one
   bool inited;    // between hcd_init() and hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not handled yet
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
@@ -445,7 +445,7 @@ TU_ATTR_ALWAYS_INLINE static inline uint8_t hxfr_dir(uint8_t hxfr) {
 }
 
 // Whether ep owns the transaction in flight, whose HXFRDN is still to come. Caller keeps the handler out.
-// Not busy_lock: it stays set after HXFRDN until the next transaction starts, e.g. over xfer_complete_isr()'s post.
+// Not xact_busy: it stays set after HXFRDN until the next transaction starts, e.g. over xfer_complete_isr()'s post.
 static bool is_xact_in_flight(max3421_ep_t const * ep) {
   return _hcd_data.hxfrdn_pending &&
          ep == find_opened_ep(_hcd_data.peraddr, _hcd_data.hxfr_bm.ep_num, hxfr_dir(_hcd_data.hxfr));
@@ -809,8 +809,8 @@ static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
   ep->xferred_len = 0;
   ep->state = EP_STATE_ATTEMPT_1;
 
-  if (!_hcd_data.busy_lock) {
-    _hcd_data.busy_lock = true;
+  if (!_hcd_data.xact_busy) {
+    _hcd_data.xact_busy = true;
     xact_generic(rhport, ep, true, true); // in_isr = true: max3421_driver_lock() holds spi_mutex and masks INT
   }
 }
@@ -948,7 +948,7 @@ static void xact_next_pending(uint8_t rhport, max3421_ep_t *cur_ep, bool in_isr)
     xact_generic(rhport, next_ep, true, in_isr);
   }else {
     // no more pending
-    _hcd_data.busy_lock = false;
+    _hcd_data.xact_busy = false;
   }
 }
 
@@ -1018,7 +1018,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
         xact_generic(rhport, next_ep, true, in_isr);
       } else {
         // no more pending in this frame -> clear busy
-        _hcd_data.busy_lock = false;
+        _hcd_data.xact_busy = false;
       }
       return;
 
@@ -1125,8 +1125,8 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
 
     // start usb transfer if not busy
-    if (ep_retry != NULL && !_hcd_data.busy_lock) {
-      _hcd_data.busy_lock = true;
+    if (ep_retry != NULL && !_hcd_data.xact_busy) {
+      _hcd_data.xact_busy = true;
       xact_generic(rhport, ep_retry, true, in_isr);
     }
   }
