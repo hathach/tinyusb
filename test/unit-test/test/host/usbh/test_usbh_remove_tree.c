@@ -5,9 +5,8 @@
 
 #include "unity.h"
 
-// Route usbh.c's endpoint HCD calls to this suite: open and abort are counted below, close lands on usbh.c's weak
-// default, which fails, so a successful tuh_edpt_close() proves it made no HCD call.
-#define hcd_edpt_open       counted_hcd_edpt_open
+// Route usbh.c's endpoint HCD calls to this suite: abort is counted below, open by the shared stub, close lands on
+// usbh.c's weak default, which fails, so a successful tuh_edpt_close() proves it made no HCD call.
 #define hcd_edpt_abort_xfer counted_hcd_edpt_abort_xfer
 #define hcd_edpt_close      weak_hcd_edpt_close
 
@@ -96,7 +95,7 @@ static const tusb_desc_endpoint_t bulk_in_desc = {
   .wMaxPacketSize   = 64,
   .bInterval        = 0};
 
-static uint8_t hcd_edpt_open_count;
+extern uint8_t hcd_edpt_open_count;
 static uint8_t hcd_edpt_abort_count;
 
 // tuh_umount_cb() is where an application may drive tuh_task(): snapshot what it would see there
@@ -171,14 +170,6 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   return true;
 }
 
-
-bool counted_hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep_desc) {
-  (void) rhport;
-  (void) daddr;
-  (void) ep_desc;
-  hcd_edpt_open_count++;
-  return true;
-}
 
 bool counted_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   (void) rhport;

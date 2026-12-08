@@ -698,7 +698,8 @@ bool tuh_deinit(uint8_t rhport) {
     _usbh_daq = NULL;
   #endif
 
-    // Fire FAILED cb for any queued async control xfer the removal above left so callers aren't stranded.
+    // Fire FAILED cb for any async control xfer still queued, e.g. for a device on another rhport, so callers aren't
+    // stranded.
     usbh_pending_ctrl_t pending;
     while (tu_fifo_read_n(&_usbh_pending_ctrl_q, &pending, sizeof(pending)) == sizeof(pending)) {
       control_xfer_cancel_pending(&pending);
