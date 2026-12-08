@@ -240,23 +240,23 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t round_up_to_cache_line_size(uint32_
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean(void const* addr, uint32_t data_size) {
   const uintptr_t addr32 = (uintptr_t) addr;
-    data_size = round_up_to_cache_line_size(data_size);
-    cache_force_write_back((uint32_t *) addr32, (int32_t) data_size);
+  data_size = round_up_to_cache_line_size(data_size);
+  cache_force_write_back((uint32_t *) addr32, (int32_t) data_size);
   return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_invalidate(void const* addr, uint32_t data_size) {
   const uintptr_t addr32 = (uintptr_t) addr;
-    data_size = round_up_to_cache_line_size(data_size);
-    cache_force_invalidate((uint32_t *) addr32, (int32_t) data_size);
+  data_size = round_up_to_cache_line_size(data_size);
+  cache_force_invalidate((uint32_t *) addr32, (int32_t) data_size);
   return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean_invalidate(void const* addr, uint32_t data_size) {
   const uintptr_t addr32 = (uintptr_t) addr;
-    data_size = round_up_to_cache_line_size(data_size);
-    cache_force_invalidate((uint32_t *) addr32, (int32_t) data_size);
-    cache_force_write_back((uint32_t *) addr32, (int32_t) data_size);
+  data_size = round_up_to_cache_line_size(data_size);
+  cache_force_invalidate((uint32_t *) addr32, (int32_t) data_size);
+  cache_force_write_back((uint32_t *) addr32, (int32_t) data_size);
   return true;
 }
 #endif
