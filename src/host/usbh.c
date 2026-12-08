@@ -247,6 +247,7 @@ typedef struct {
   uint8_t enum_attempt;       // enumeration attempts used for the current attach
   uint8_t enum_xfer_retry;    // resends used for the current enumeration request, see enum_xfer_retry()
   uint8_t enum_gen;           // bumped when an enumeration attempt starts, carried by its requests: enum_user_data()
+  uint8_t enum_fail_reason;   // TUH_ENUM_FAIL_* of the attempt being given up, reported once it has ended
   uint8_t attach_debouncing_bm;  // bitmask for roothub port attach debouncing
   uint8_t attach_teardown;    // an attach event is tearing down what was on its port
   uint8_t root_retry_count;   // root port re-enumerations used for the current attachment
@@ -2338,6 +2339,7 @@ static void enum_new_device(hcd_event_t *event) {
   dev0_bus->hub_port       = event->connection.hub_port;
   _usbh_data.enum_attempt  = 0;
   _usbh_data.enum_xfer_retry = 0;
+  _usbh_data.enum_fail_reason = 0;
   _usbh_data.enum_gen++;
   usbh_defer_func_ms_async(ENUM_DEBOUNCING_DELAY_MS, enum_delay_async, ENUM_AFTER_DEBOUNCING_DELAY);
 }
@@ -2492,7 +2494,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       const uint8_t new_addr = enum_get_new_address(desc_device->bDeviceClass == TUSB_CLASS_HUB);
       if (new_addr == 0) {
         TU_LOG1("No free device address\r\n");
-        tuh_enum_failed_cb(dev0_bus->rhport, dev0_bus->hub_addr, dev0_bus->hub_port, TUH_ENUM_FAIL_NO_ADDRESS);
+        _usbh_data.enum_fail_reason = TUH_ENUM_FAIL_NO_ADDRESS;
         is_enum_failed = true;
         break;
       }
@@ -2628,7 +2630,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
 
       if (total_len > CFG_TUH_ENUMERATION_BUFSIZE) {
         TU_LOG1("Configuration wTotalLength %u exceeds CFG_TUH_ENUMERATION_BUFSIZE\r\n", total_len);
-        tuh_enum_failed_cb(dev0_bus->rhport, dev0_bus->hub_addr, dev0_bus->hub_port, TUH_ENUM_FAIL_CONFIG_TOO_LONG);
+        _usbh_data.enum_fail_reason = TUH_ENUM_FAIL_CONFIG_TOO_LONG;
         is_enum_failed = true;
         break;
       }
@@ -2709,7 +2711,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   }
 
   if (is_enum_failed) {
-    enum_failed();
+    enum_failed(); // tuh_enum_failed_cb() is called from enum_full_complete(), once the attempt has ended
   }
 }
 
@@ -2954,6 +2956,9 @@ static void enum_full_complete(bool success) {
   // defensive: the next enumeration would rewrite dev0_bus, but the teardown's cancel callbacks cannot start one, as
   // usbh_task_run() skips while ctrl_cancelling
   const tuh_bus_info_t dev0_bus = _usbh_data.dev0_bus;
+  const uint8_t fail_reason = success ? 0 : _usbh_data.enum_fail_reason;
+  _usbh_data.enum_fail_reason = 0;
+  bool root_retried = false;
   enum_teardown(success);
 
   #if CFG_TUH_HUB
@@ -2986,9 +2991,17 @@ static void enum_full_complete(bool success) {
       _usbh_data.root_retry_count++;
       TU_LOG_USBH("Retry root port enumeration %u/%u\r\n", _usbh_data.root_retry_count, USBH_ENUM_ROOT_RETRY_MAX);
       hcd_event_device_attach(rhport, false);
+      root_retried = true;
     } else {
       _usbh_data.root_retry_count = 0; // give up on this attach, but allow a later one to retry again
     }
+  }
+
+  // Told last, once the attempt has ended (for a hub child, once its port is disabled), so nothing here runs after a
+  // callback that drives the usbh task and may start the next enumeration. A root port attachment that is retried is
+  // reported only for its last attempt.
+  if (fail_reason != 0 && !root_retried) {
+    tuh_enum_failed_cb(dev0_bus.rhport, dev0_bus.hub_addr, dev0_bus.hub_port, fail_reason);
   }
 }
 
