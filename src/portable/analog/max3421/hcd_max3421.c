@@ -306,16 +306,11 @@ static void handler_lock_wait(void) {
 }
 
 // Keep the interrupt handler, task or ISR, off the endpoint table. INT is masked under spi_mutex like an SPI frame,
-// so unmasking it cannot land inside another task's frame. False, holding nothing, once hcd_deinit() deleted spi_mutex.
-static bool edpt_lock(uint8_t rhport) {
+// so unmasking it cannot land inside another task's frame. usbh makes no endpoint call after hcd_deinit().
+static void edpt_lock(uint8_t rhport) {
   handler_lock_wait();
-  if (!_hcd_data.running) {
-    handler_unlock(false);
-    return false;
-  }
   (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   tuh_max3421_int_api(rhport, false);
-  return true;
 }
 
 static void edpt_unlock(uint8_t rhport) {
@@ -476,18 +471,13 @@ TU_ATTR_ALWAYS_INLINE static inline void sndfifo_owner_clear(void) {
   _hcd_data.sndfifo_owner.hxfr = 0xff;
 }
 
-// HXFR alone resends a non-ACKed SNDFIFO packet: once ep's transfer is gone, its packet must not pass as a NAK retry
-TU_ATTR_ALWAYS_INLINE static inline void sndfifo_owner_release(max3421_ep_t const * ep) {
-  if (ep->daddr == _hcd_data.sndfifo_owner.daddr && ep->hxfr == _hcd_data.sndfifo_owner.hxfr) {
-    sndfifo_owner_clear();
-  }
+// By (daddr, hxfr), not slot: a closed endpoint reopened, or a control endpoint's stage, is the same owner
+TU_ATTR_ALWAYS_INLINE static inline bool is_sndfifo_owner(max3421_ep_t const * ep) {
+  return ep->daddr == _hcd_data.sndfifo_owner.daddr && ep->hxfr == _hcd_data.sndfifo_owner.hxfr;
 }
 
 // free all endpoints belong to device address
 static void free_ep(uint8_t daddr) {
-  if (_hcd_data.sndfifo_owner.daddr == daddr) {
-    sndfifo_owner_clear(); // by address: a control endpoint's hxfr changes with its stage
-  }
   for (size_t i=1; i<CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
     max3421_ep_t* ep = &_hcd_data.ep[i];
     if (ep->daddr == daddr) {
@@ -683,9 +673,7 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 // HCD closes all opened endpoints belong to this device
 // usbh then releases their buffers without hcd_edpt_abort_xfer()/hcd_edpt_close(), so no transfer may survive this
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  if (!edpt_lock(rhport)) {
-    return;
-  }
+  edpt_lock(rhport);
   max3421_ep_t* ep0 = &_hcd_data.ep[0];
   if (dev_addr == 0) {
     // ep[0] stays allocated, and the lookup of an in-flight addr0 transfer always finds it: its HXFRDN must be dropped
@@ -732,11 +720,10 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * e
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   tusb_dir_t const ep_dir = tu_edpt_dir(ep_addr);
-  TU_VERIFY(edpt_lock(rhport));
+  edpt_lock(rhport);
 
   max3421_ep_t * ep = find_ep_not_addr0(daddr, ep_num, ep_dir);
   if (ep != NULL) {
-    sndfifo_owner_release(ep);
     tu_memclr(ep, sizeof(max3421_ep_t));
   }
   edpt_unlock(rhport);
@@ -775,7 +762,7 @@ static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_i
   }
 
   // Only write to sndfifo and sdnbc register if it is not a NAKed retry
-  if (!(ep->daddr == _hcd_data.sndfifo_owner.daddr && ep->hxfr == _hcd_data.sndfifo_owner.hxfr)) {
+  if (!is_sndfifo_owner(ep)) {
     // skip SNDBAV IRQ check, overwrite sndfifo if needed
     const uint8_t xact_len = (uint8_t) tu_min16(ep->total_len - ep->xferred_len, ep->packet_size);
     hwfifo_send(rhport, ep->buf, xact_len, in_isr);
@@ -830,6 +817,10 @@ static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool 
 
 // Queue ep's transfer, whose fields the caller set under edpt_lock(), and start it if the bus is idle
 static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
+  // HXFR alone resends a non-ACKed SNDFIFO packet: one ep left behind must not pass as this transfer's NAK retry
+  if (is_sndfifo_owner(ep)) {
+    sndfifo_owner_clear();
+  }
   ep->xferred_len = 0;
   ep->state = EP_STATE_ATTEMPT_1;
 
@@ -844,7 +835,7 @@ static void xfer_start_locked(uint8_t rhport, max3421_ep_t *ep) {
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  TU_VERIFY(edpt_lock(rhport));
+  edpt_lock(rhport);
 
   // looked up under the lock: device close frees endpoints under it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
@@ -868,7 +859,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
-  TU_VERIFY(edpt_lock(rhport)); // no transfer survives hcd_deinit()
+  edpt_lock(rhport);
 
   // looked up under the lock: the handler may complete the transfer while this waits for it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
@@ -878,7 +869,6 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
       _hcd_data.xact_aborted = true; // its HXFRDN may come after a new transfer on ep
     }
     ep->state = EP_STATE_IDLE;
-    sndfifo_owner_release(ep); // a NAKed OUT waiting for the next frame gets no HXFRDN to release it
   }
   edpt_unlock(rhport);
 
@@ -887,7 +877,7 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
-  TU_VERIFY(edpt_lock(rhport));
+  edpt_lock(rhport);
 
   max3421_ep_t* ep = find_opened_ep(daddr, 0, 0);
   if (ep != NULL) {
@@ -1017,21 +1007,14 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   const uint8_t ep_dir = hxfr_dir(_hcd_data.hxfr);
 
   max3421_ep_t *ep = find_opened_ep(_hcd_data.peraddr, ep_num, ep_dir);
-  if (ep == NULL) {
-    // closed while its transaction was in flight, whose HXFRDN still arrives: drop the result, keep scheduling
+  if (ep == NULL || _hcd_data.xact_aborted) {
+    // closed or aborted while in flight: its buffer may be released and an aborted ep may hold a new transfer, so drop
+    // the result and keep scheduling. Its SNDFIFO owner is released when a transfer on its (daddr, hxfr) starts.
     _hcd_data.xact_aborted = false;
-    xact_next_pending(rhport, &_hcd_data.ep[0], in_isr);
-    return;
-  }
-
-  if (_hcd_data.xact_aborted) {
-    // aborted while in flight: its buffer may be released and ep may hold a new transfer, drop the result.
-    // The abort released its SNDFIFO owner, and no transaction started since.
-    _hcd_data.xact_aborted = false;
-    if (ep_num != 0) {
+    if (ep != NULL && ep_num != 0) {
       save_data_toggle(ep, hrsl); // keep the toggle in sync; a control transfer sets its own per stage
     }
-    xact_next_pending(rhport, ep, in_isr);
+    xact_next_pending(rhport, (ep != NULL) ? ep : &_hcd_data.ep[0], in_isr);
     return;
   }
 
@@ -1090,9 +1073,6 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   }
 
   if (xfer_result != XFER_RESULT_SUCCESS) {
-    if (!ep_dir && !(hxfr_type & (HXFR_SETUP | HXFR_HS))) {
-      sndfifo_owner_clear(); // the failed packet stays committed in SNDFIFO: it must not pass as a NAK retry
-    }
     xfer_complete_isr(rhport, ep, xfer_result, hrsl, in_isr);
     return;
   }
