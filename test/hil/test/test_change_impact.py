@@ -395,7 +395,7 @@ class TestRealRosterPortFamilies(unittest.TestCase):
     """Regression for port_families() missing espressif's dwc2 reference, which
     lives in a component CMakeLists.txt rather than family.cmake/family.mk."""
     def test_dwc2_change_selects_espressif_boards(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -666,7 +666,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
     """Regression for roster-only-list tests (e.g. espressif's hid_composite_freertos)
     being invisible to the selector because it only knew the shared hil_util lists."""
     def test_only_list_example_change_selects_it(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['examples/device/hid_composite_freertos/src/main.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -675,7 +675,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
     def test_dual_mode_example_change_selects_only_list_boards(self):
         # cdc_msc_throughput is not a *_freertos example: espressif builds it only via
         # build.py's extra list, and selects it only via the roster only-list
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['examples/device/cdc_msc_throughput/src/main.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -684,7 +684,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
             ['examples/device/cdc_msc_throughput/src/main.c'], REPO)['families'])
 
     def test_class_change_includes_only_list_boards(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/class/hid/hid_device.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -697,7 +697,7 @@ class TestPortAndCoreRoleUseExtras(unittest.TestCase):
     or device-stack change doesn't silently drop espressif's only-list tests
     (e.g. hid_composite_freertos) that aren't in the shared device_tests list."""
     def test_dcd_change_includes_only_list_test(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -710,7 +710,7 @@ class TestPortAndCoreRoleUseExtras(unittest.TestCase):
             self.assertIn('device/usbtest', tests)
 
     def test_core_device_change_includes_only_list_test(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/device/usbd.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
