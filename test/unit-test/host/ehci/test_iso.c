@@ -51,6 +51,8 @@ static bool controller_running;
 static unsigned doorbell_delay;           // FRINDEX reads until a rung doorbell is answered; 0 never answers
 static unsigned doorbell_reads;
 static unsigned doorbell_answers;
+static ehci_qhd_t const* watched_qhd;     // whether it was unlinked when the first doorbell was answered
+static bool watched_unlinked_at_first_answer;
 
 // While running, each FRINDEX read moves one microframe and a rung doorbell is answered after doorbell_delay reads,
 // so a wait has to poll for it.
@@ -58,7 +60,9 @@ static uint32_t controller_tick(void) {
   if (controller_running) {
     if (regs.command_bm.async_adv_doorbell && doorbell_delay && ++doorbell_reads == doorbell_delay) {
       doorbell_reads = 0;
-      doorbell_answers++;
+      if (doorbell_answers++ == 0 && watched_qhd != NULL) {
+        watched_unlinked_at_first_answer = watched_qhd->removing;
+      }
       regs.command_bm.async_adv_doorbell = 0;
       regs.status_bm.async_adv = 1;
     }
@@ -121,6 +125,8 @@ static void reset(uint8_t root_speed) {
   doorbell_delay = 2;
   doorbell_reads = 0;
   doorbell_answers = 0;
+  watched_qhd = NULL;
+  watched_unlinked_at_first_answer = false;
 #if EHCI_ISO_FIXTURE_HUBS
   // Hubs are multi-TT unless a test reopens one as single-TT.
   open_hub(HUB_A, true);
@@ -715,10 +721,11 @@ static void test_close_waits(void) {
   // a doorbell still pending at entry is answered before the unlink, then the one rung after it
   async_fixture();
   assert(hcd_edpt_open(0, 1, &bulk_desc));
+  watched_qhd = edpt_find(1, 0x02).qhd;
   regs.command_bm.async_adv_doorbell = 1;
   controller_running = true;
   hcd_device_close(0, 1);
-  assert(doorbell_answers == 2 && !regs.command_bm.async_adv_doorbell);
+  assert(doorbell_answers == 2 && !watched_unlinked_at_first_answer && !regs.command_bm.async_adv_doorbell);
 
   // periodic: the close still waits until FRINDEX is past a whole frame
   async_fixture();
@@ -726,6 +733,7 @@ static void test_close_waits(void) {
   ehci_qhd_t* intr_qhd = edpt_find(1, 0x81).qhd;
   controller_running = true;
   hcd_device_close(0, 1);
+  controller_running = false;
   assert(period_unlink_settled(&regs) && intr_qhd->used && intr_qhd->attached_qtd->used);
 
   // no periodic removal pending, or one already settled: no frame wait
