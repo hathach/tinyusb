@@ -468,7 +468,7 @@ bool usbh_defer_func_ms_async(uint32_t ms, tusb_defer_func_t func, uintptr_t par
 static void usbh_device_close(uint8_t rhport, uint8_t daddr) {
   hcd_device_close(rhport, daddr);
 
-  // under the mutex tuh_control_xfer() admits under: a producer queued before this (drained below) or is refused
+  // tuh_control_xfer() admits under this mutex
   (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   usbh_device_t* dev = get_device(daddr);
   if (dev != NULL) {
@@ -1219,10 +1219,9 @@ static void control_xfer_dispatch_pending(void) {
 
     if (is_stale) {
       // its callback may drive tuh_task(), which must not process events while the removal is in progress
-      const bool was_cancelling  = _usbh_data.ctrl_cancelling;
       _usbh_data.ctrl_cancelling = true;
       control_xfer_cancel_pending(&xfer);
-      _usbh_data.ctrl_cancelling = was_cancelling;
+      _usbh_data.ctrl_cancelling = false; // only usbh_task_run() dispatches, never while cancelling
       continue;
     }
 
@@ -1572,8 +1571,7 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t* bu
   // Attempt to transfer on a busy endpoint, sound like an race condition !
   TU_ASSERT((*ep_state & TU_EDPT_STATE_BUSY) == 0);
 
-  // removing: unplugged, closed in the HCD or about to be, e.g. a class advancing a transfer from tuh_umount_cb().
-  // Ends the claim.
+  // removing: unplugged, closed in the HCD or about to be, e.g. a class advancing a transfer from tuh_umount_cb()
   if (dev->removing) {
     *ep_state &= (uint8_t) ~TU_EDPT_STATE_CLAIMED;
     return false;
@@ -1651,16 +1649,14 @@ bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
   TU_VERIFY(0 != epnum); // cannot close EP0
   TU_VERIFY(tuh_inited()); // tuh_deinit() closed every endpoint before hcd_deinit()
   usbh_device_t* dev = get_device(daddr);
-  if (dev != NULL && dev->removing) {
-    // hcd_device_close() ran or is about to and closes the endpoint: only usbh's state is left to release
-    edpt_release_busy(dev, epnum, dir);
-    return true;
-  }
   if (!tuh_edpt_abort_xfer(daddr, ep_addr)) { // abort any pending transfer
     // the HCD had none to abort, but the endpoint is closing: release it all the same
     if (dev != NULL && (dev->ep_status[epnum][dir] & TU_EDPT_STATE_BUSY)) {
       edpt_release_busy(dev, epnum, dir);
     }
+  }
+  if (dev != NULL && dev->removing) {
+    return true; // hcd_device_close() ran or is about to and closes the endpoint
   }
   return hcd_edpt_close(usbh_get_rhport(daddr), daddr, ep_addr);
 }
@@ -1984,9 +1980,7 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
           (hub_port == 0 || dev->bus_info.hub_port == hub_port)) {
         TU_LOG_USBH("[%u:%u:%u] unplugged address = %u\r\n", rhport, hub_addr, hub_port, daddr);
 
-        // Close it in the HCD and fail its control transfers first: their callbacks run before tuh_umount_cb(), with
-        // class state intact. Class close() makes no HCD call; for a removing device usbh refuses new transfers and
-        // endpoint opens, and endpoint abort and close leave the HCD to this close.
+        // first, so its control callbacks run before tuh_umount_cb() with class state intact
         usbh_device_close(rhport, daddr);
 
         #if CFG_TUH_HUB

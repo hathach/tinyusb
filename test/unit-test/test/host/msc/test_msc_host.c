@@ -1024,9 +1024,7 @@ void test_msc_host_enum_get_max_lun_submit_fail(void) {
 // usbh fails the in-flight Get Max LUN before closing the driver, and has already ended the enumeration
 void test_msc_host_enum_unplug_during_get_max_lun(void) {
   device_connected = false;
-  tuh_xfer_t ctrl = ctrl_xfer;
-  ctrl.result = XFER_RESULT_FAILED;
-  ctrl.complete_cb(&ctrl);
+  complete_ctrl(XFER_RESULT_FAILED);
   msch_close(DADDR);
 
   TEST_ASSERT_EQUAL(0, xfer_count);

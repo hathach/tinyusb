@@ -176,7 +176,6 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   return true;
 }
 
-
 void counted_hcd_device_close(uint8_t rhport, uint8_t daddr) {
   (void) rhport;
   hcd_device_close_count[daddr]++;
@@ -475,6 +474,16 @@ static void count_event_func(void* param) {
   event_func_count++;
 }
 
+// init usbh far enough for tuh_task() to run, with one function-call event queued
+static void queue_func_event(void) {
+  _usbh_controller_id = RHPORT;
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  TEST_ASSERT_NOT_NULL(_usbh_q);
+  const hcd_event_t func_event = {
+    .rhport = RHPORT, .event_id = USBH_EVENT_FUNC_CALL, .func_call = {.func = count_event_func, .param = NULL}};
+  TEST_ASSERT_TRUE(osal_queue_send(_usbh_q, &func_event, false));
+}
+
 static bool event_ready_in_cancel;
 static bool event_ready_drained;
 
@@ -496,12 +505,7 @@ void test_remove_cancel_callback_event_ready_is_false(void) {
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
   attach(DEV_B, HUB_1, 2);
-  _usbh_controller_id = RHPORT; // tuh_inited(), so tuh_task() would run
-  _usbh_q             = osal_queue_create(&_usbh_qdef);
-  TEST_ASSERT_NOT_NULL(_usbh_q);
-  const hcd_event_t func_event = {
-    .rhport = RHPORT, .event_id = USBH_EVENT_FUNC_CALL, .func_call = {.func = count_event_func, .param = NULL}};
-  TEST_ASSERT_TRUE(osal_queue_send(_usbh_q, &func_event, false));
+  queue_func_event();
   event_func_count      = 0;
   event_ready_in_cancel = true;
   event_ready_drained   = false;
@@ -517,7 +521,6 @@ void test_remove_cancel_callback_event_ready_is_false(void) {
   TEST_ASSERT_TRUE(event_ready_drained);
   TEST_ASSERT_EQUAL(0, event_func_count);
   TEST_ASSERT_TRUE(tuh_task_event_ready()); // after the cancel, the queued event is reported again
-  _usbh_controller_id = TUSB_INDEX_INVALID_8;
 }
 
 // dev0 unplugged while enumerating: its queued request fails with the one in flight
@@ -658,14 +661,9 @@ void test_remove_stale_dispatch_callback_drives_task(void) {
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
   attach(DEV_B, HUB_1, 2);
-  _usbh_controller_id = RHPORT; // tuh_inited(), so tuh_task() would run
-  _usbh_q             = osal_queue_create(&_usbh_qdef);
-  _usbh_daq           = osal_queue_create(&_usbh_daqdef);
-  TEST_ASSERT_NOT_NULL(_usbh_q);
+  queue_func_event();
+  _usbh_daq = osal_queue_create(&_usbh_daqdef);
   TEST_ASSERT_NOT_NULL(_usbh_daq);
-  const hcd_event_t func_event = {
-    .rhport = RHPORT, .event_id = USBH_EVENT_FUNC_CALL, .func_call = {.func = count_event_func, .param = NULL}};
-  TEST_ASSERT_TRUE(osal_queue_send(_usbh_q, &func_event, false));
   event_func_count             = 0;
   event_func_count_in_stale_cb = 0xFF;
 
