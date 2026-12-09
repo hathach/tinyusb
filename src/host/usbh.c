@@ -719,8 +719,8 @@ bool tuh_deinit(uint8_t rhport) {
 }
 
 bool tuh_task_event_ready(void) {
-  if (!tuh_inited() || _usbh_data.deinit_teardown) {
-    return false; // not initialized, or tuh_deinit() is removing devices: tuh_task() skips
+  if (!tuh_inited() || _usbh_data.deinit_teardown || _usbh_data.ctrl_cancelling) {
+    return false; // not initialized, tuh_deinit() is removing devices, or a cancel callback runs: tuh_task() skips
   }
   if (!osal_queue_empty(_usbh_q)) {
     return true;
@@ -2240,7 +2240,9 @@ static void enum_new_device(hcd_event_t *event) {
 static void process_enumeration(tuh_xfer_t *xfer) {
   // usbh_device_close() ends an attempt without bumping enum_gen. A request still in flight then, e.g. the parent hub's
   // PORT_RESET (sent to the hub, so xfer->daddr can't tell), must not run the next stage or complete the attempt again.
-  if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 ||
+  // Nor one completing while the device is marked for removal, e.g. from a sibling's tuh_umount_cb() driving tuh_task():
+  // its usbh_device_close() follows in the same removal.
+  if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 || !tuh_connected(_usbh_data.enumerating_daddr) ||
       (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen) {
     TU_LOG_USBH("Drop a request of an ended enumeration attempt\r\n");
     return;

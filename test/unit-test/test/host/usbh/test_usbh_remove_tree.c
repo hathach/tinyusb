@@ -114,6 +114,7 @@ static bool    peer_close_ok;
 static uint8_t peer_ep_state_after_close;
 static uint8_t peer_abort_count;
 static bool    umount_task_tried;
+static bool    dev_b_configured_after_task;
 
 void remove_tree_umount_observer(uint8_t daddr) {
   log_event(EV_UMOUNT, daddr, XFER_RESULT_INVALID);
@@ -134,6 +135,7 @@ void remove_tree_umount_observer(uint8_t daddr) {
   }
   if (umount_task_tried && umount_count == 0) {
     (void) tuh_task_ext(0, false);
+    dev_b_configured_after_task = get_device(DEV_B)->configured;
   }
   if (umount_count == 0) {
     if (peer_close_daddr != 0) {
@@ -266,6 +268,7 @@ void setUp(void) {
   peer_ep_state_after_close = 0xFF;
   peer_abort_count          = 0;
   umount_task_tried         = false;
+  dev_b_configured_after_task = false;
   hcd_edpt_open_count  = 0;
   hcd_edpt_abort_count = 0;
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
@@ -454,6 +457,58 @@ void test_remove_cancel_callback_drives_task(void) {
   TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
 }
 
+static uint8_t event_func_count;
+
+static void count_event_func(void* param) {
+  (void) param;
+  event_func_count++;
+}
+
+static bool event_ready_in_cancel;
+static bool event_ready_drained;
+
+// as an application would wait in a callback without an RTOS; bounded so a regression fails instead of hanging
+static void drain_task_from_cancel(const tuh_xfer_t *xfer) {
+  (void) xfer;
+  event_ready_in_cancel = tuh_task_event_ready();
+  uint8_t rounds = 0;
+  while (tuh_task_event_ready() && rounds < 4) {
+    (void) tuh_task_ext(0, false);
+    rounds++;
+  }
+  event_ready_drained = !tuh_task_event_ready();
+}
+
+// A cancel callback draining with while (tuh_task_event_ready()) tuh_task() must end: tuh_task() processes nothing
+// there, neither the queued event nor another device's queued request
+void test_remove_cancel_callback_event_ready_is_false(void) {
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  attach(DEV_B, HUB_1, 2);
+  _usbh_controller_id = RHPORT; // tuh_inited(), so tuh_task() would run
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  TEST_ASSERT_NOT_NULL(_usbh_q);
+  const hcd_event_t func_event = {
+    .rhport = RHPORT, .event_id = USBH_EVENT_FUNC_CALL, .func_call = {.func = count_event_func, .param = NULL}};
+  TEST_ASSERT_TRUE(osal_queue_send(_usbh_q, &func_event, false));
+  event_func_count      = 0;
+  event_ready_in_cancel = true;
+  event_ready_drained   = false;
+
+  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
+  xfer_hook = drain_task_from_cancel;
+
+  remove_device_tree(RHPORT, HUB_1, 1);
+
+  assert_event(0, EV_XFER, 0xA1);
+  TEST_ASSERT_FALSE(event_ready_in_cancel);
+  TEST_ASSERT_TRUE(event_ready_drained);
+  TEST_ASSERT_EQUAL(0, event_func_count);
+  TEST_ASSERT_TRUE(tuh_task_event_ready()); // after the cancel, the queued event is reported again
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+}
+
 // dev0 unplugged while enumerating: its queued request fails with the one in flight
 void test_remove_dev0_fails_queued_xfers(void) {
   _usbh_data.enumerating_daddr = 0;
@@ -569,13 +624,7 @@ void test_remove_edpt_close_of_unclosed_sibling_reaches_hcd(void) {
   assert_removed(DEV_B);
 }
 
-static uint8_t event_func_count;
 static uint8_t event_func_count_in_stale_cb;
-
-static void count_event_func(void* param) {
-  (void) param;
-  event_func_count++;
-}
 
 static void drive_task_from_stale_cb(const tuh_xfer_t *xfer) {
   if (xfer->user_data != 0xB1) {
@@ -612,6 +661,48 @@ void test_remove_stale_dispatch_callback_drives_task(void) {
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
 
   TEST_ASSERT_EQUAL(0, event_func_count_in_stale_cb);
+  assert_removed(DEV_A);
+  assert_removed(DEV_B);
+}
+
+// A device enumerating behind the unplugged hub, its SET_CONFIGURATION status stage completing from a sibling's
+// tuh_umount_cb() driving tuh_task(): enumeration must stop there, not configure and mount a device being torn down
+void test_remove_enumerating_device_set_config_ack_from_umount_task(void) {
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  attach(DEV_B, HUB_1, 2);
+  get_device(DEV_B)->configured = 0;
+  get_device(DEV_B)->mounted    = 0;
+  _usbh_controller_id          = RHPORT; // tuh_inited(), so tuh_task() would run
+  _usbh_q                      = osal_queue_create(&_usbh_qdef);
+  TEST_ASSERT_NOT_NULL(_usbh_q);
+  _usbh_data.enumerating_daddr = DEV_B;
+  _usbh_data.dev0_bus          = (tuh_bus_info_t) {.rhport = RHPORT, .hub_addr = HUB_1, .hub_port = 2};
+
+  // a configuration without interfaces: without the stop, enumeration would complete and mount DEV_B
+  static const tusb_desc_configuration_t desc_cfg = {
+    .bLength = sizeof(tusb_desc_configuration_t), .bDescriptorType = TUSB_DESC_CONFIGURATION,
+    .wTotalLength = sizeof(tusb_desc_configuration_t), .bConfigurationValue = 1};
+  memcpy(_usbh_epbuf.ctrl, &desc_cfg, sizeof(desc_cfg));
+  static const tusb_control_request_t set_config = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1, .wIndex = 0, .wLength = 0};
+  _usbh_epbuf.request = set_config;
+  usbh_ctrl_xfer_info_t *ctrl_info = &_usbh_data.ctrl_xfer_info;
+  ctrl_info->daddr       = DEV_B;
+  ctrl_info->stage       = CONTROL_STAGE_ACK;
+  ctrl_info->complete_cb = process_enumeration;
+  ctrl_info->user_data   = enum_ud(ENUM_CONFIG_DRIVER);
+  hcd_event_xfer_complete(DEV_B, 0x80, 0, XFER_RESULT_SUCCESS, false);
+  umount_task_tried = true;
+
+  remove_device_tree(RHPORT, HUB_1, 0);
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+  TEST_ASSERT_EQUAL(1, umount_count); // DEV_A only: DEV_B was never mounted
+  TEST_ASSERT_EQUAL(DEV_A, first_umount_daddr);
+  TEST_ASSERT_FALSE(dev_b_configured_after_task);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, ctrl_info->stage); // the ACK was delivered, not cancelled later
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
   assert_removed(DEV_A);
   assert_removed(DEV_B);
 }

@@ -187,7 +187,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool tuh_task(void) {
 // returns false (no OS, RT-Thread, RTX4, Mynewt...): retry. Also returns false if not initialized
 bool tuh_task_stop(void);
 
-// Check if there is pending events need processing by tuh_task(); false while tuh_deinit() removes its devices
+// Check if there is pending events need processing by tuh_task(); false while tuh_deinit() removes its devices, and
+// in the control transfer callbacks a device removal fails, where tuh_task() processes nothing
 bool tuh_task_event_ready(void);
 
 #ifndef TUSB_HCD_H_
