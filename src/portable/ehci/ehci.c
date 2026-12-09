@@ -304,7 +304,7 @@ TU_ATTR_ALWAYS_INLINE static inline ehci_link_t* list_next (ehci_link_t const *p
 TU_ATTR_ALWAYS_INLINE static inline void list_insert (ehci_link_t *current, ehci_link_t *entry, uint8_t type);
 TU_ATTR_ALWAYS_INLINE static inline void list_remove(ehci_link_t* head, ehci_link_t* prev, ehci_qhd_t* qhd);
 static bool list_remove_qhd_by_addr(ehci_link_t *list_head, uint8_t dev_addr, uint8_t ep_addr);
-TU_ATTR_ALWAYS_INLINE static inline void async_advance_isr(uint8_t rhport);
+static void async_advance_isr(uint8_t rhport);
 
 #if EHCI_ISO_ENABLED
 static bool iso_ep_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const* desc);
@@ -750,11 +750,10 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
     // interrupt endpoint
     list_head = list_get_period_head(rhport, qhd->interval_ms);
   } else {
+    TU_VERIFY(async_doorbell_wait(rhport, ehci_data.regs));
     list_head = (ehci_link_t *) list_get_async_head(rhport);
   }
 
-  // an unanswered earlier doorbell's IAA would free this QH before the controller released it
-  TU_VERIFY(is_period || async_doorbell_wait(rhport, ehci_data.regs));
   list_remove_qhd_by_addr(list_head, daddr, ep_addr);
   if (!is_period) {
     // the QH and its TD are freed once the async advance interrupt occurs
@@ -1334,8 +1333,7 @@ static bool iso_stop(uint8_t rhport, iso_ep_t* ep, bool close) {
 // async_advance is handshake between usb stack & ehci controller.
 // This isr mean it is safe to modify previously removed queue head from async list.
 // In tinyusb, queue head is only removed when device is unplugged.
-TU_ATTR_ALWAYS_INLINE static inline
-void async_advance_isr(uint8_t rhport) {
+static void async_advance_isr(uint8_t rhport) {
   (void) rhport;
 
   for (uint32_t i = 0; i < QHD_MAX; i++) {

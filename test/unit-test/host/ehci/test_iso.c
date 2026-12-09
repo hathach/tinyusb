@@ -602,21 +602,27 @@ static void test_qtd_retirement(void) {
   assert(events == 1);
 }
 
-// Closing a device or endpoint with a transfer in flight frees its qTD.
-static void test_close_frees_qtd(void) {
+static tusb_desc_endpoint_t const bulk_desc = {
+  .bLength = sizeof(tusb_desc_endpoint_t), .bDescriptorType = TUSB_DESC_ENDPOINT,
+  .bEndpointAddress = 0x02, .bmAttributes = {.xfer = TUSB_XFER_BULK},
+  .wMaxPacketSize = 512, .bInterval = 0
+};
+
+// High-speed device 1 and an empty async list, which hcd_init() would otherwise set up.
+static void async_fixture(void) {
   reset(TUSB_SPEED_HIGH);
   ehci_qhd_t* async_head = list_get_async_head(0);
   async_head->next.address = (uint32_t) (uintptr_t) async_head | (EHCI_QTYPE_QHD << 1);
   buses[1].speed = TUSB_SPEED_HIGH;
+}
+
+// Closing a device or endpoint with a transfer in flight frees its qTD.
+static void test_close_frees_qtd(void) {
+  async_fixture();
   tusb_desc_endpoint_t const intr_desc = {
     .bLength = sizeof(intr_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
     .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
     .wMaxPacketSize = 64, .bInterval = 4
-  };
-  tusb_desc_endpoint_t const bulk_desc = {
-    .bLength = sizeof(bulk_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x02, .bmAttributes = {.xfer = TUSB_XFER_BULK},
-    .wMaxPacketSize = 512, .bInterval = 0
   };
 
   // More attach/detach cycles than there are qTDs.
@@ -676,15 +682,7 @@ static void test_close_frees_qtd(void) {
 // The doorbell counts as answered once the controller cleared it; an IAA the ISR has not handled yet is handled in
 // place, so it cannot free a later removal. A periodic unlink settles a whole frame later.
 static void test_close_waits(void) {
-  reset(TUSB_SPEED_HIGH);
-  ehci_qhd_t* async_head = list_get_async_head(0);
-  async_head->next.address = (uint32_t) (uintptr_t) async_head | (EHCI_QTYPE_QHD << 1);
-  buses[1].speed = TUSB_SPEED_HIGH;
-  tusb_desc_endpoint_t const bulk_desc = {
-    .bLength = sizeof(bulk_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x02, .bmAttributes = {.xfer = TUSB_XFER_BULK},
-    .wMaxPacketSize = 512, .bInterval = 0
-  };
+  async_fixture();
   assert(async_doorbell_wait(0, &regs));
 
   regs.status_bm.async_status = 1;
@@ -703,7 +701,6 @@ static void test_close_waits(void) {
   regs.status_bm.hc_halted = 1;
   assert(async_doorbell_wait(0, &regs));
   regs.status_bm.hc_halted = 0;
-  regs.command_bm.async_adv_doorbell = 0;
 
   ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 8u);
   assert(!period_unlink_settled(&regs));
