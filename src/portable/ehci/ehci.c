@@ -530,6 +530,7 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   // Async doorbell (EHCI 4.8.2 for operational details)
   regs->command_bm.async_adv_doorbell = 1;
   async_doorbell_wait(regs);
+  // wait only while a periodic QH removal is pending and not yet settled
   for (uint32_t guard = 0; ehci_data.period_unlink_pending && !period_unlink_settled(regs) && guard < 0x100000u;
        guard++) {}
 }
