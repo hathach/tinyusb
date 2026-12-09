@@ -626,9 +626,9 @@ static void test_close_frees_qtd(void) {
     ehci_qtd_t* intr_qtd = edpt_find(1, 0x81).qhd->attached_qtd;
     ehci_qtd_t* bulk_qtd = edpt_find(1, 0x02).qhd->attached_qtd;
     regs.command_bm.async_adv_doorbell = 0;
-    regs.status_bm.hc_halted = 1; // nothing models the controller answering the doorbell or FRINDEX: skip the waits
+    // async schedule running; nothing models the controller answering or FRINDEX, so the waits end on their guard
+    regs.status_bm.async_status = 1;
     hcd_device_close(0, 1);
-    regs.status_bm.hc_halted = 0;
     assert(regs.command_bm.async_adv_doorbell);
     assert(intr_qtd->used && bulk_qtd->used); // async waits for the async advance, periodic for a frame
     async_advance_isr(0);
@@ -647,6 +647,12 @@ static void test_close_frees_qtd(void) {
   regs.command_bm.async_adv_doorbell = 0;
   assert(hcd_edpt_close(0, 1, 0x02));
   assert(regs.command_bm.async_adv_doorbell && qhd->removing && qtd->used);
+  // not rung while the async schedule is off (EHCI Table 2-9)
+  regs.command_bm.async_adv_doorbell = 0;
+  regs.status_bm.async_status = 0;
+  assert(hcd_edpt_open(0, 1, &bulk_desc));
+  assert(hcd_edpt_close(0, 1, 0x02) && !regs.command_bm.async_adv_doorbell);
+  regs.status_bm.async_status = 1;
   async_advance_isr(0);
   assert(!qhd->used && !qtd->used);
 
@@ -667,25 +673,27 @@ static void test_close_frees_qtd(void) {
   assert(events == 0);
 }
 
-// Device close returns only once the controller answered the doorbell and a frame passed a periodic unlink.
+// The doorbell counts as answered once the controller cleared it and the IAA it raised was handled; a periodic unlink
+// settles a whole frame later.
 static void test_close_waits(void) {
   reset(TUSB_SPEED_HIGH);
-  regs.command_bm.async_adv_doorbell = 0;
   assert(async_doorbell_wait(&regs));
+  regs.status_bm.async_adv = 1; // answered, IAA not yet handled: async_advance_isr() could still free a new removal
+  assert(!async_doorbell_wait(&regs)); // FRINDEX never moves: the guard ends the wait
+  regs.status_bm.async_adv = 0;
   regs.command_bm.async_adv_doorbell = 1;
-  assert(!async_doorbell_wait(&regs)); // FRINDEX and the doorbell never move: the guard ends the wait
+  assert(!async_doorbell_wait(&regs));
   regs.status_bm.hc_halted = 1;
   assert(async_doorbell_wait(&regs));
   regs.status_bm.hc_halted = 0;
 
-  ehci_data.period_unlink_pending = true;
+  ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 8u);
+  assert(!period_unlink_settled(&regs));
   ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 9u);
-  period_unlink_wait(&regs);
+  assert(period_unlink_settled(&regs));
   ehci_data.period_unlink_frindex = (uint16_t) regs.frame_index;
   regs.status_bm.hc_halted = 1;
-  period_unlink_wait(&regs);
-  regs.status_bm.hc_halted = 0;
-  ehci_data.period_unlink_pending = false;
+  assert(period_unlink_settled(&regs));
 }
 
 #if EHCI_ISO_ENABLED
