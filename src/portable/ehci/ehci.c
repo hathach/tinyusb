@@ -488,7 +488,8 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   return (tusb_speed_t) ehci_data.regs->portsc_bm.nxp_port_speed; // NXP specific port speed
 }
 
-// Close all opened endpoint belong to this device
+// Close all opened endpoint belong to this device. Unlinked with each schedule stopped, so on return the controller no
+// longer runs the device's transfers: usbh then releases its endpoints without an HCD abort.
 void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   // skip dev0
   if (daddr == 0) {
@@ -503,16 +504,28 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   }
 #endif
 
+  ehci_registers_t* regs = ehci_data.regs;
+  ehci_qhd_t* async_head = list_get_async_head(rhport);
+
   // Remove from async list all endpoints of this device
-  list_remove_qhd_by_addr((ehci_link_t *) list_get_async_head(rhport), daddr, TUSB_INDEX_INVALID_8);
+  (void) ehci_disable_schedule(regs, false);
+  list_remove_qhd_by_addr((ehci_link_t *) async_head, daddr, TUSB_INDEX_INVALID_8);
+  if (!regs->command_bm.async_enable && !regs->status_bm.async_status) {
+    // the restart begins at ASYNCLISTADDR, which may hold a removed QH; writable only while stopped (EHCI 4.8)
+    regs->async_list_addr = (uint32_t) async_head;
+  }
+  ehci_enable_schedule(regs, false);
 
   // Remove from all interval period list of this device
+  (void) ehci_disable_schedule(regs, true);
   for (uint8_t i = 0; i < TU_ARRAY_SIZE(ehci_data.period_head_arr); i++) {
     list_remove_qhd_by_addr((ehci_link_t *) &ehci_data.period_head_arr[i], daddr, TUSB_INDEX_INVALID_8);
   }
+  ehci_enable_schedule(regs, true);
 
-  // Async doorbell (EHCI 4.8.2 for operational details)
-  ehci_data.regs->command_bm.async_adv_doorbell = 1;
+  // Async doorbell (EHCI 4.8.2 for operational details), not while the async schedule is still off (EHCI Table 2-9)
+  (void) ehci_schedule_wait(regs, false, true);
+  regs->command_bm.async_adv_doorbell = 1;
 }
 
 static void init_periodic_list(uint8_t rhport) {

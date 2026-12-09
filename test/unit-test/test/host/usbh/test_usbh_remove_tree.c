@@ -101,6 +101,7 @@ static uint8_t hcd_edpt_abort_count;
 // tuh_umount_cb() is where an application may drive tuh_task(): snapshot what it would see there
 static bool umount_xfer_tried;
 static bool umount_xfer_ok;
+static uint8_t umount_ep_state_after_xfer;
 static bool umount_edpt_open_tried;
 static bool umount_edpt_open_ok;
 static bool umount_edpt_close_tried;
@@ -120,7 +121,8 @@ void remove_tree_umount_observer(uint8_t daddr) {
   log_event(EV_UMOUNT, daddr, XFER_RESULT_INVALID);
   if (umount_xfer_tried) {
     static uint8_t buf[8];
-    umount_xfer_ok = usbh_edpt_xfer(daddr, 0x81, buf, sizeof(buf));
+    umount_xfer_ok             = usbh_edpt_xfer(daddr, 0x81, buf, sizeof(buf));
+    umount_ep_state_after_xfer = get_device(daddr)->ep_status[1][TUSB_DIR_IN];
   }
   if (umount_edpt_open_tried) {
     umount_edpt_open_ok = tuh_edpt_open(daddr, &bulk_in_desc);
@@ -255,6 +257,7 @@ void setUp(void) {
   xfer_hook   = NULL;
   umount_xfer_tried = false;
   umount_xfer_ok    = false;
+  umount_ep_state_after_xfer = 0xFF;
   umount_edpt_open_tried  = false;
   umount_edpt_open_ok     = false;
   umount_edpt_close_tried = false;
@@ -533,11 +536,14 @@ void test_remove_refuses_endpoint_xfer_from_umount_cb(void) {
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
   umount_xfer_tried = true;
+  umount_xfer_ok    = true;
   get_device(DEV_A)->ep_status[1][TUSB_DIR_IN] = TU_EDPT_STATE_CLAIMED;
 
   remove_device_tree(RHPORT, HUB_1, 1);
 
+  assert_event(0, EV_UMOUNT, DEV_A);
   TEST_ASSERT_FALSE(umount_xfer_ok);
+  TEST_ASSERT_EQUAL(0, umount_ep_state_after_xfer);
   assert_removed(DEV_A);
 }
 

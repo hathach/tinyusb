@@ -1083,6 +1083,7 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
   TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
   while (true) {
+    TU_VERIFY(tuh_connected(daddr)); // before the lock: tuh_deinit() removes every device, then deletes the mutex
     bool claimed = false;
     bool is_queued = false;
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
