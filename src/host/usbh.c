@@ -1087,29 +1087,31 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     // under the mutex usbh_device_close() takes, so nothing is queued for a device after its drain
     const bool connected = tuh_connected(daddr);
-    if (connected && ctrl_info->stage == CONTROL_STAGE_IDLE) {
-      ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
-      ctrl_info->expired_events = 0;
-      ctrl_info->stage        = CONTROL_STAGE_SETUP;
-      ctrl_info->daddr        = daddr;
-      ctrl_info->actual_len   = 0;
-      ctrl_info->failed_count = 0;
+    if (connected) {
+      if (ctrl_info->stage == CONTROL_STAGE_IDLE) {
+        ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
+        ctrl_info->expired_events = 0;
+        ctrl_info->stage        = CONTROL_STAGE_SETUP;
+        ctrl_info->daddr        = daddr;
+        ctrl_info->actual_len   = 0;
+        ctrl_info->failed_count = 0;
 
-      ctrl_info->buffer       = xfer->buffer;
-      ctrl_info->complete_cb  = xfer->complete_cb;
-      ctrl_info->user_data    = xfer->user_data;
-      _usbh_epbuf.request     = (*xfer->setup);
-      claimed = true;
-    } else if (connected && is_nonblocking) {
-      // Async + busy: queue the transfer.
-      const usbh_pending_ctrl_t entry = {
-        .setup       = *xfer->setup,
-        .buffer      = xfer->buffer,
-        .complete_cb = xfer->complete_cb,
-        .user_data   = xfer->user_data,
-        .daddr       = daddr
-      };
-      is_queued = tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)) == sizeof(entry);
+        ctrl_info->buffer       = xfer->buffer;
+        ctrl_info->complete_cb  = xfer->complete_cb;
+        ctrl_info->user_data    = xfer->user_data;
+        _usbh_epbuf.request     = (*xfer->setup);
+        claimed = true;
+      } else if (is_nonblocking) {
+        // Async + busy: queue the transfer.
+        const usbh_pending_ctrl_t entry = {
+          .setup       = *xfer->setup,
+          .buffer      = xfer->buffer,
+          .complete_cb = xfer->complete_cb,
+          .user_data   = xfer->user_data,
+          .daddr       = daddr
+        };
+        is_queued = tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)) == sizeof(entry);
+      }
     }
 
     (void) osal_mutex_unlock(_usbh_mutex);
