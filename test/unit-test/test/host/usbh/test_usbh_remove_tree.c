@@ -5,8 +5,9 @@
 
 #include "unity.h"
 
-// Route usbh.c's endpoint HCD calls to this suite: abort is counted below, open by the shared stub, close lands on
-// usbh.c's weak default, which fails, so a successful tuh_edpt_close() proves it made no HCD call.
+// Route usbh.c's HCD calls to this suite: device close and abort are counted below, open by the shared stub, endpoint
+// close lands on usbh.c's weak default, which fails, so a successful tuh_edpt_close() proves it made no HCD call.
+#define hcd_device_close    counted_hcd_device_close
 #define hcd_edpt_abort_xfer counted_hcd_edpt_abort_xfer
 #define hcd_edpt_close      weak_hcd_edpt_close
 
@@ -97,6 +98,7 @@ static const tusb_desc_endpoint_t bulk_in_desc = {
 
 extern uint8_t hcd_edpt_open_count;
 static uint8_t hcd_edpt_abort_count;
+static uint8_t hcd_device_close_count[TOTAL_DEVICES + 1]; // by address, dev0 included
 
 // tuh_umount_cb() is where an application may drive tuh_task(): snapshot what it would see there
 static bool umount_xfer_tried;
@@ -174,6 +176,11 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   return true;
 }
 
+
+void counted_hcd_device_close(uint8_t rhport, uint8_t daddr) {
+  (void) rhport;
+  hcd_device_close_count[daddr]++;
+}
 
 bool counted_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   (void) rhport;
@@ -274,6 +281,7 @@ void setUp(void) {
   dev_b_configured_after_task = false;
   hcd_edpt_open_count  = 0;
   hcd_edpt_abort_count = 0;
+  tu_memclr(hcd_device_close_count, sizeof(hcd_device_close_count));
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
 
   umount_count               = 0;
@@ -611,8 +619,8 @@ void test_remove_edpt_abort_from_umount_cb_skips_hcd(void) {
 }
 
 // A sibling marked for removal but not yet closed in the HCD: tuh_edpt_close() on it from another device's
-// tuh_umount_cb() must abort and close in the HCD, or the controller could still fill a buffer the caller released
-void test_remove_edpt_close_of_unclosed_sibling_reaches_hcd(void) {
+// tuh_umount_cb() releases usbh's state only, and its own hcd_device_close() follows in the same removal
+void test_remove_edpt_close_of_unclosed_sibling_skips_hcd(void) {
   _usbh_controller_id = RHPORT; // tuh_inited(): endpoint open and close refuse before init
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
@@ -623,9 +631,12 @@ void test_remove_edpt_close_of_unclosed_sibling_reaches_hcd(void) {
   remove_device_tree(RHPORT, 0, 0);
 
   TEST_ASSERT_EQUAL(DEV_A, first_umount_daddr);
-  TEST_ASSERT_EQUAL(1, peer_abort_count);
+  TEST_ASSERT_EQUAL(0, peer_abort_count);
   TEST_ASSERT_EQUAL(0, peer_ep_state_after_close);
-  TEST_ASSERT_FALSE(peer_close_ok); // reached usbh.c's weak hcd_edpt_close(), which fails
+  TEST_ASSERT_TRUE(peer_close_ok);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[DEV_A]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[DEV_B]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[HUB_1]);
   assert_removed(DEV_A);
   assert_removed(DEV_B);
 }
@@ -828,6 +839,9 @@ void test_deinit_dev0_cb_sees_port_devices_removing(void) {
   TEST_ASSERT_FALSE(dev0_cb_dev_a_connected);
   TEST_ASSERT_FALSE(dev0_cb_hub_connected);
   TEST_ASSERT_FALSE(dev0_cb_xfer_ok);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[0]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[DEV_A]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[HUB_1]);
   assert_removed(DEV_A);
   assert_removed(HUB_1);
 }
