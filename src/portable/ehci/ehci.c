@@ -502,10 +502,12 @@ static bool async_doorbell_wait(uint8_t rhport, ehci_registers_t* regs) {
       return false;
     }
   }
+  hcd_int_disable(rhport); // the ISR would reclaim the same QHs under this
   if (regs->status_bm.async_adv) {
-    async_advance_isr(rhport); // idempotent if the ISR runs it too
+    async_advance_isr(rhport);
     regs->status = EHCI_INT_MASK_ASYNC_ADVANCE;
   }
+  hcd_int_enable(rhport);
   return true;
 }
 
