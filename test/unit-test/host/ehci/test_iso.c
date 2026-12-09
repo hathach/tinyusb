@@ -11,7 +11,11 @@
 #define TU_VERIFY_STATIC(condition, ...) \
   enum { TU_XSTRCAT(_verify_static_, TU_COUNTER) = 1 / (!!((condition) || sizeof(void*) == 8)) }
 #include "portable/ehci/ehci.h"
+// Every FRINDEX read in the driver calls controller_tick(), which returns 1, so a test can run the controller.
+static uint32_t controller_tick(void);
+#define frame_index frame_index * controller_tick()
 #include "portable/ehci/ehci.c"
+#undef frame_index
 
 // Hub addresses as the stack assigns them. Fixture hubs are opened through the
 // real hub driver, linked only into ISO builds with hubs.
@@ -43,6 +47,19 @@ static hcd_event_t event;
 static unsigned events;
 static hcd_event_t terminal_events[16];
 static uint8_t buffer[8192] TU_ATTR_ALIGNED(4096);
+static bool controller_running;
+
+// While running, each FRINDEX read moves one microframe and answers a rung doorbell.
+static uint32_t controller_tick(void) {
+  if (controller_running) {
+    if (regs.command_bm.async_adv_doorbell) {
+      regs.command_bm.async_adv_doorbell = 0;
+      regs.status_bm.async_adv = 1;
+    }
+    regs.frame_index++;
+  }
+  return 1;
+}
 
 void hcd_int_enable(uint8_t rhport) { (void) rhport; }
 void hcd_int_disable(uint8_t rhport) { (void) rhport; }
@@ -709,6 +726,27 @@ static void test_close_waits(void) {
   ehci_data.period_unlink_frindex = (uint16_t) regs.frame_index;
   regs.status_bm.hc_halted = 1;
   assert(period_unlink_settled(&regs));
+
+  // With the controller running, device close returns only once the doorbell is answered and a whole frame has
+  // passed: the async QH and qTD are free, the periodic ones reclaimed by the next allocation.
+  async_fixture();
+  regs.status_bm.async_status = 1;
+  tusb_desc_endpoint_t const intr_desc = {
+    .bLength = sizeof(intr_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
+    .wMaxPacketSize = 64, .bInterval = 4
+  };
+  assert(hcd_edpt_open(0, 1, &bulk_desc) && hcd_edpt_xfer(0, 1, 0x02, buffer, 512));
+  assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_xfer(0, 1, 0x81, buffer + 512, 64));
+  ehci_qhd_t* bulk_qhd = edpt_find(1, 0x02).qhd;
+  ehci_qtd_t* bulk_qtd = bulk_qhd->attached_qtd;
+  ehci_qhd_t* intr_qhd = edpt_find(1, 0x81).qhd;
+  ehci_qtd_t* intr_qtd = intr_qhd->attached_qtd;
+  controller_running = true;
+  hcd_device_close(0, 1);
+  controller_running = false;
+  assert(!bulk_qhd->used && !bulk_qtd->used);
+  assert(qtd_find_free() != NULL && !intr_qhd->used && !intr_qtd->used);
 }
 
 #if EHCI_ISO_ENABLED
