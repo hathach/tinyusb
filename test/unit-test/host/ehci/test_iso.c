@@ -48,16 +48,28 @@ static unsigned events;
 static hcd_event_t terminal_events[16];
 static uint8_t buffer[8192] TU_ATTR_ALIGNED(4096);
 static bool controller_running;
+static unsigned doorbell_delay;           // FRINDEX reads until a rung doorbell is answered; 0 never answers
+static unsigned doorbell_reads;
+static unsigned doorbell_answers;
+static bool isr_on_answer;                // the ISR handles and acknowledges IAA as soon as it is set
+static ehci_qhd_t const* watched_qhd;     // records whether it was unlinked when the first doorbell was answered
+static bool watched_unlinked_at_first_answer;
 
-// While running, each FRINDEX read moves one microframe; a rung doorbell is answered on the second read, so a wait
-// has to poll for it.
+// While running, each FRINDEX read moves one microframe and a rung doorbell is answered after doorbell_delay reads,
+// so a wait has to poll for it.
 static uint32_t controller_tick(void) {
-  static unsigned doorbell_reads;
   if (controller_running) {
-    if (regs.command_bm.async_adv_doorbell && ++doorbell_reads == 2) {
+    if (regs.command_bm.async_adv_doorbell && doorbell_delay && ++doorbell_reads == doorbell_delay) {
       doorbell_reads = 0;
+      if (doorbell_answers++ == 0 && watched_qhd != NULL) {
+        watched_unlinked_at_first_answer = watched_qhd->removing;
+      }
       regs.command_bm.async_adv_doorbell = 0;
       regs.status_bm.async_adv = 1;
+      if (isr_on_answer) {
+        async_advance_isr(0);
+        regs.status_bm.async_adv = 0;
+      }
     }
     regs.frame_index++;
   }
@@ -114,6 +126,13 @@ static void reset(uint8_t root_speed) {
   regs.command_bm.int_threshold = 8;
   init_periodic_list(0);
   events = 0;
+  controller_running = false;
+  doorbell_delay = 2;
+  doorbell_reads = 0;
+  doorbell_answers = 0;
+  isr_on_answer = false;
+  watched_qhd = NULL;
+  watched_unlinked_at_first_answer = false;
 #if EHCI_ISO_FIXTURE_HUBS
   // Hubs are multi-TT unless a test reopens one as single-TT.
   open_hub(HUB_A, true);
@@ -652,8 +671,7 @@ static void test_close_frees_qtd(void) {
     ehci_qtd_t* intr_qtd = edpt_find(1, 0x81).qhd->attached_qtd;
     ehci_qtd_t* bulk_qtd = edpt_find(1, 0x02).qhd->attached_qtd;
     regs.command_bm.async_adv_doorbell = 0;
-    // async schedule running; nothing models the controller answering or FRINDEX, so the waits end on their guard
-    regs.status_bm.async_status = 1;
+    // nothing models the controller answering or FRINDEX, so the waits end on their guard
     hcd_device_close(0, 1);
     assert(regs.command_bm.async_adv_doorbell);
     assert(intr_qtd->used && bulk_qtd->used); // async waits for the async advance, periodic for a frame
@@ -673,12 +691,6 @@ static void test_close_frees_qtd(void) {
   regs.command_bm.async_adv_doorbell = 0;
   assert(hcd_edpt_close(0, 1, 0x02));
   assert(regs.command_bm.async_adv_doorbell && qhd->removing && qtd->used);
-  // not rung while the async schedule is off (EHCI Table 2-9)
-  regs.command_bm.async_adv_doorbell = 0;
-  regs.status_bm.async_status = 0;
-  assert(hcd_edpt_open(0, 1, &bulk_desc));
-  assert(hcd_edpt_close(0, 1, 0x02) && !regs.command_bm.async_adv_doorbell);
-  regs.status_bm.async_status = 1;
   async_advance_isr(0);
   assert(!qhd->used && !qtd->used);
 
@@ -699,52 +711,117 @@ static void test_close_frees_qtd(void) {
   assert(events == 0);
 }
 
-// The doorbell counts as answered once the controller cleared it; an IAA the ISR has not handled yet is handled in
-// place, so it cannot free a later removal. A periodic unlink settles a whole frame later.
+static tusb_desc_endpoint_t const ep0_desc = {
+  .bLength = sizeof(tusb_desc_endpoint_t), .bDescriptorType = TUSB_DESC_ENDPOINT,
+  .bEndpointAddress = 0x00, .bmAttributes = {.xfer = TUSB_XFER_CONTROL},
+  .wMaxPacketSize = 64, .bInterval = 0
+};
+
+// Device close returns only once the controller answered a doorbell rung after the unlink and, for periodic QHs, a
+// whole frame has passed. It frees nothing itself: the ISR and allocation reclaim as before.
 static void test_close_waits(void) {
+  // async only, answer delayed: the close polls for it
   async_fixture();
-  assert(async_doorbell_wait(0, &regs));
+  assert(hcd_edpt_open(0, 1, &bulk_desc) && hcd_edpt_xfer(0, 1, 0x02, buffer, 512));
+  ehci_qhd_t* bulk_qhd = edpt_find(1, 0x02).qhd;
+  ehci_qtd_t* bulk_qtd = bulk_qhd->attached_qtd;
+  controller_running = true;
+  doorbell_delay = 5;
+  hcd_device_close(0, 1);
+  assert(doorbell_answers == 1 && !regs.command_bm.async_adv_doorbell && regs.status_bm.async_adv);
+  assert(bulk_qhd->removing && bulk_qhd->used && bulk_qtd->used && events == 0);
+  async_advance_isr(0);
+  assert(!bulk_qhd->used && !bulk_qtd->used);
 
-  regs.status_bm.async_status = 1;
+  // ep0 control IN in flight: its dedicated QH is unlinked and the close waits the same way
+  async_fixture();
+  uint8_t const setup[8] = {0x80, TUSB_REQ_GET_DESCRIPTOR, 0x00, TUSB_DESC_STRING, 0x09, 0x04, 64, 0};
+  assert(hcd_edpt_open(0, 1, &ep0_desc) && hcd_setup_send(0, 1, setup));
+  assert(hcd_edpt_xfer(0, 1, 0x80, buffer, 64));
+  controller_running = true;
+  doorbell_delay = 5;
+  hcd_device_close(0, 1);
+  assert(doorbell_answers == 1 && !regs.command_bm.async_adv_doorbell);
+  assert(qhd_control(1)->removing && list_get_async_head(0)->next.address ==
+                                         ((uint32_t) (uintptr_t) list_get_async_head(0) | (EHCI_QTYPE_QHD << 1)));
+
+  // a doorbell still pending at entry is answered before the unlink, then one rung after it is answered
+  async_fixture();
   assert(hcd_edpt_open(0, 1, &bulk_desc));
-  ehci_qhd_t* qhd = edpt_find(1, 0x02).qhd;
-  assert(hcd_edpt_close(0, 1, 0x02) && qhd->removing && regs.command_bm.async_adv_doorbell);
-  regs.command_bm.async_adv_doorbell = 0; // answered, IAA not handled yet
-  regs.status_bm.async_adv = 1;
-  assert(async_doorbell_wait(0, &regs) && !qhd->used);
-
-  regs.status = 0;
+  watched_qhd = edpt_find(1, 0x02).qhd;
   regs.command_bm.async_adv_doorbell = 1;
-  assert(!async_doorbell_wait(0, &regs)); // FRINDEX never moves: the bound ends the wait
-  assert(hcd_edpt_open(0, 1, &bulk_desc));
-  assert(!hcd_edpt_close(0, 1, 0x02) && edpt_find(1, 0x02).qhd != NULL); // nothing unlinked behind it
-  regs.status_bm.hc_halted = 1;
-  assert(async_doorbell_wait(0, &regs));
-  regs.status_bm.hc_halted = 0;
+  controller_running = true;
+  hcd_device_close(0, 1);
+  assert(doorbell_answers == 2 && !watched_unlinked_at_first_answer && watched_qhd->removing);
+  assert(!regs.command_bm.async_adv_doorbell);
 
+  // the ISR acknowledging IAA before the close polls: the wait reads the doorbell bit, not the IAA status
+  async_fixture();
+  assert(hcd_edpt_open(0, 1, &bulk_desc));
+  bulk_qhd = edpt_find(1, 0x02).qhd;
+  controller_running = true;
+  isr_on_answer = true;
+  hcd_device_close(0, 1);
+  assert(doorbell_answers == 1 && !regs.status_bm.async_adv && !bulk_qhd->used);
+
+  // periodic only, doorbell answered at once: the close still waits until FRINDEX is past a whole frame
+  async_fixture();
+  assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_xfer(0, 1, 0x81, buffer, 64));
+  ehci_qhd_t* intr_qhd = edpt_find(1, 0x81).qhd;
+  ehci_qtd_t* intr_qtd = intr_qhd->attached_qtd;
+  controller_running = true;
+  doorbell_delay = 1;
+  hcd_device_close(0, 1);
+  controller_running = false;
+  assert(period_unlink_settled(&regs));
+  assert(intr_qhd->used && intr_qtd->used); // reclaimed by the next allocation
+  assert(qtd_find_free() != NULL && !intr_qhd->used && !intr_qtd->used);
+
+  // no periodic removal pending, or one already settled: no frame wait
+  async_fixture();
+  controller_running = true;
+  doorbell_delay = 1;
+  uint32_t frindex = regs.frame_index;
+  hcd_device_close(0, 1);
+  assert(regs.frame_index - frindex < 8u); // the doorbell waits' reads only
+  ehci_data.period_unlink_pending = true;
+  ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 9u);
+  frindex = regs.frame_index;
+  hcd_device_close(0, 1);
+  assert(regs.frame_index - frindex < 8u);
+  // another device's unsettled removal is waited out too
+  ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 3u);
+  hcd_device_close(0, 1);
+  assert(period_unlink_settled(&regs));
+
+  // bounds: no answer while FRINDEX moves; FRINDEX frozen; halted
+  async_fixture();
+  regs.command_bm.async_adv_doorbell = 1;
+  controller_running = true;
+  doorbell_delay = 0;
+  frindex = regs.frame_index;
+  assert(!async_doorbell_wait(&regs) && regs.frame_index - frindex > 16u && regs.frame_index - frindex < 20u);
+  controller_running = false;
+  assert(!async_doorbell_wait(&regs));
+  regs.status_bm.hc_halted = 1;
+  assert(async_doorbell_wait(&regs));
+  regs.status_bm.hc_halted = 0;
+  regs.command_bm.async_adv_doorbell = 0;
+  assert(async_doorbell_wait(&regs));
+
+  // periodic settling: past a whole frame, across the FRINDEX wrap, or halted
   ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 8u);
   assert(!period_unlink_settled(&regs));
   ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 9u);
   assert(period_unlink_settled(&regs));
+  regs.frame_index = 5;
+  ehci_data.period_unlink_frindex = 0x3ffd;
+  assert(!period_unlink_settled(&regs));
+  ehci_data.period_unlink_frindex = 0x3ffc;
+  assert(period_unlink_settled(&regs));
   ehci_data.period_unlink_frindex = (uint16_t) regs.frame_index;
   regs.status_bm.hc_halted = 1;
   assert(period_unlink_settled(&regs));
-
-  // With the controller running, device close returns only once the doorbell is answered and a whole frame has
-  // passed: the async QH and qTD are free, the periodic ones reclaimed by the next allocation.
-  async_fixture();
-  regs.status_bm.async_status = 1;
-  assert(hcd_edpt_open(0, 1, &bulk_desc) && hcd_edpt_xfer(0, 1, 0x02, buffer, 512));
-  assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_xfer(0, 1, 0x81, buffer + 512, 64));
-  ehci_qhd_t* bulk_qhd = edpt_find(1, 0x02).qhd;
-  ehci_qtd_t* bulk_qtd = bulk_qhd->attached_qtd;
-  ehci_qhd_t* intr_qhd = edpt_find(1, 0x81).qhd;
-  ehci_qtd_t* intr_qtd = intr_qhd->attached_qtd;
-  controller_running = true;
-  hcd_device_close(0, 1);
-  controller_running = false;
-  assert(!bulk_qhd->used && !bulk_qtd->used);
-  assert(qtd_find_free() != NULL && !intr_qhd->used && !intr_qtd->used);
 }
 
 #if EHCI_ISO_ENABLED
