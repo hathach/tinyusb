@@ -626,7 +626,9 @@ static void test_close_frees_qtd(void) {
     ehci_qtd_t* intr_qtd = edpt_find(1, 0x81).qhd->attached_qtd;
     ehci_qtd_t* bulk_qtd = edpt_find(1, 0x02).qhd->attached_qtd;
     regs.command_bm.async_adv_doorbell = 0;
+    regs.status_bm.hc_halted = 1; // nothing models the controller answering the doorbell or FRINDEX: skip the waits
     hcd_device_close(0, 1);
+    regs.status_bm.hc_halted = 0;
     assert(regs.command_bm.async_adv_doorbell);
     assert(intr_qtd->used && bulk_qtd->used); // async waits for the async advance, periodic for a frame
     async_advance_isr(0);
@@ -665,40 +667,25 @@ static void test_close_frees_qtd(void) {
   assert(events == 0);
 }
 
-// Device close pauses the periodic schedule only to unlink the device's own interrupt QHs.
-static void test_close_periodic_pause(void) {
+// Device close returns only once the controller answered the doorbell and a frame passed a periodic unlink.
+static void test_close_waits(void) {
   reset(TUSB_SPEED_HIGH);
-  ehci_qhd_t* async_head = list_get_async_head(0);
-  async_head->next.address = (uint32_t) (uintptr_t) async_head | (EHCI_QTYPE_QHD << 1);
-  buses[1].speed = TUSB_SPEED_HIGH;
-  buses[2].speed = TUSB_SPEED_HIGH;
-  tusb_desc_endpoint_t const intr_desc = {
-    .bLength = sizeof(intr_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
-    .wMaxPacketSize = 64, .bInterval = 4
-  };
-  tusb_desc_endpoint_t const bulk_desc = {
-    .bLength = sizeof(bulk_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x02, .bmAttributes = {.xfer = TUSB_XFER_BULK},
-    .wMaxPacketSize = 512, .bInterval = 0
-  };
-  assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_xfer(0, 1, 0x81, buffer, 64));
-  assert(hcd_edpt_open(0, 2, &bulk_desc) && hcd_edpt_xfer(0, 2, 0x02, buffer + 64, 512));
-  ehci_qhd_t* intr_qhd = edpt_find(1, 0x81).qhd;
-  ehci_qtd_t* intr_qtd = intr_qhd->attached_qtd;
+  regs.command_bm.async_adv_doorbell = 0;
+  assert(async_doorbell_wait(&regs));
+  regs.command_bm.async_adv_doorbell = 1;
+  assert(!async_doorbell_wait(&regs)); // FRINDEX and the doorbell never move: the guard ends the wait
+  regs.status_bm.hc_halted = 1;
+  assert(async_doorbell_wait(&regs));
+  regs.status_bm.hc_halted = 0;
 
-  hcd_device_close(0, 2);
-  assert(!regs.command_bm.periodic_enable); // the schedule was never toggled
-  assert(regs.command_bm.async_enable && regs.command_bm.async_adv_doorbell);
-  assert(!intr_qhd->removing && edpt_find(1, 0x81).qhd == intr_qhd);
-
-  hcd_device_close(0, 1);
-  assert(regs.command_bm.periodic_enable); // paused for the unlink, then restarted
-  assert(intr_qhd->removing && intr_qtd->used && edpt_find(1, 0x81).qhd == NULL);
-  async_advance_isr(0);
-  regs.frame_index += 9;
-  assert(qtd_find_free() != NULL && !intr_qtd->used && !intr_qhd->used);
-  assert(events == 0);
+  ehci_data.period_unlink_pending = true;
+  ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 9u);
+  period_unlink_wait(&regs);
+  ehci_data.period_unlink_frindex = (uint16_t) regs.frame_index;
+  regs.status_bm.hc_halted = 1;
+  period_unlink_wait(&regs);
+  regs.status_bm.hc_halted = 0;
+  ehci_data.period_unlink_pending = false;
 }
 
 #if EHCI_ISO_ENABLED
@@ -1277,7 +1264,7 @@ int main(void) {
   test_endpoint_lookup();
   test_qtd_retirement();
   test_close_frees_qtd();
-  test_close_periodic_pause();
+  test_close_waits();
 #if EHCI_ISO_ENABLED
   test_shared_pools();
   test_sparse_iso_pool();

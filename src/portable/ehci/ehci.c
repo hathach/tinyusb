@@ -488,23 +488,33 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   return (tusb_speed_t) ehci_data.regs->portsc_bm.nxp_port_speed; // NXP specific port speed
 }
 
-static bool period_has_device_qhd(uint8_t daddr) {
-  for (uint32_t i = 0; i < QHD_MAX; i++) {
-#if EHCI_ISO_ENABLED
-    if (qhd_is_iso(i)) {
-      continue;
-    }
-#endif
-    ehci_qhd_t const* qhd = &ehci_data.qhd_pool[i].qhd;
-    if (qhd->used && !qhd->removing && qhd->dev_addr == daddr && qhd_is_periodic(qhd)) {
+// The controller clears the doorbell after setting USBSTS.IAA, once it holds no state of the QHs removed before it was
+// rung (EHCI Table 2-9, 4.8.2). Bounded like ehci_schedule_wait(); a halted controller holds nothing.
+static bool async_doorbell_wait(ehci_registers_t const* regs) {
+  uint32_t const start = regs->frame_index;
+  for (uint32_t guard = 0; guard < 0x100000u; guard++) {
+    if (!regs->command_bm.async_adv_doorbell || regs->status_bm.hc_halted) {
       return true;
+    }
+    if (((regs->frame_index - start) & 0x3fffu) > 16u) {
+      return false;
     }
   }
   return false;
 }
 
-// Close all opened endpoint belong to this device. Unlinked with each schedule stopped, so on return the controller no
-// longer runs the device's transfers and their buffers can be reused.
+// The periodic schedule has no handshake and may stay cached for a frame (EHCI 4.7.2.1): wait for the same bound
+// period_reclaim() frees removed periodic QHs at.
+static void period_unlink_wait(ehci_registers_t const* regs) {
+  for (uint32_t guard = 0; ehci_data.period_unlink_pending && guard < 0x100000u; guard++) {
+    if (regs->status_bm.hc_halted || ((regs->frame_index - ehci_data.period_unlink_frindex) & 0x3fffu) > 8u) {
+      return;
+    }
+  }
+}
+
+// Close all opened endpoint belong to this device. On return the controller no longer holds its QHs, so the buffers
+// of their transfers can be reused, also for a device still attached, e.g. from tuh_deinit().
 void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   // skip dev0
   if (daddr == 0) {
@@ -520,30 +530,22 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
 #endif
 
   ehci_registers_t* regs = ehci_data.regs;
-  ehci_qhd_t* async_head = list_get_async_head(rhport);
+
+  // An earlier doorbell must be answered before it is rung again (EHCI 4.8.2)
+  (void) async_doorbell_wait(regs);
 
   // Remove from async list all endpoints of this device
-  (void) ehci_disable_schedule(regs, false);
-  list_remove_qhd_by_addr((ehci_link_t *) async_head, daddr, TUSB_INDEX_INVALID_8);
-  if (!regs->command_bm.async_enable && !regs->status_bm.async_status) {
-    // the restart begins at ASYNCLISTADDR, which may hold a removed QH; writable only while stopped (EHCI 4.8)
-    regs->async_list_addr = (uint32_t) async_head;
-  }
-  ehci_enable_schedule(regs, false);
+  list_remove_qhd_by_addr((ehci_link_t *) list_get_async_head(rhport), daddr, TUSB_INDEX_INVALID_8);
 
-  // Remove from all interval period list of this device. Stopping the shared schedule skips every device's periodic
-  // slots for a frame or more (EHCI 4.6), so stop it only when this device has a linked interrupt QH.
-  if (period_has_device_qhd(daddr)) {
-    (void) ehci_disable_schedule(regs, true);
-    for (uint8_t i = 0; i < TU_ARRAY_SIZE(ehci_data.period_head_arr); i++) {
-      list_remove_qhd_by_addr((ehci_link_t *) &ehci_data.period_head_arr[i], daddr, TUSB_INDEX_INVALID_8);
-    }
-    ehci_enable_schedule(regs, true);
+  // Remove from all interval period list of this device
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(ehci_data.period_head_arr); i++) {
+    list_remove_qhd_by_addr((ehci_link_t *) &ehci_data.period_head_arr[i], daddr, TUSB_INDEX_INVALID_8);
   }
 
-  // Async doorbell (EHCI 4.8.2 for operational details), not while the async schedule is still off (EHCI Table 2-9)
-  (void) ehci_schedule_wait(regs, false, true);
+  // Async doorbell (EHCI 4.8.2 for operational details)
   regs->command_bm.async_adv_doorbell = 1;
+  (void) async_doorbell_wait(regs);
+  period_unlink_wait(regs);
 }
 
 static void init_periodic_list(uint8_t rhport) {
