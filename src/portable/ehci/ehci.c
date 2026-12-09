@@ -304,6 +304,7 @@ TU_ATTR_ALWAYS_INLINE static inline ehci_link_t* list_next (ehci_link_t const *p
 TU_ATTR_ALWAYS_INLINE static inline void list_insert (ehci_link_t *current, ehci_link_t *entry, uint8_t type);
 TU_ATTR_ALWAYS_INLINE static inline void list_remove(ehci_link_t* head, ehci_link_t* prev, ehci_qhd_t* qhd);
 static bool list_remove_qhd_by_addr(ehci_link_t *list_head, uint8_t dev_addr, uint8_t ep_addr);
+TU_ATTR_ALWAYS_INLINE static inline void async_advance_isr(uint8_t rhport);
 
 #if EHCI_ISO_ENABLED
 static bool iso_ep_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const* desc);
@@ -491,21 +492,21 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   return (tusb_speed_t) ehci_data.regs->portsc_bm.nxp_port_speed; // NXP specific port speed
 }
 
-// Wait until the doorbell is answered and its IAA handled: the controller clears the doorbell after setting USBSTS.IAA,
-// once it holds no state of the QHs removed before it was rung (EHCI Table 2-9, 4.8.2), and hcd_int_handler()
-// acknowledges IAA after async_advance_isr() freed them. Bounded like ehci_schedule_wait(); a halted controller holds
-// nothing.
-static bool async_doorbell_wait(ehci_registers_t const* regs) {
+// Wait until the controller answered the doorbell, i.e. holds no state of the QHs removed before it was rung (EHCI
+// Table 2-9, 4.8.2), and reclaim them here if hcd_int_handler() has not yet: that IAA would otherwise also free QHs
+// removed after this returns. Bounded like ehci_schedule_wait(); a halted controller holds nothing.
+static bool async_doorbell_wait(uint8_t rhport, ehci_registers_t* regs) {
   uint32_t const start = regs->frame_index;
-  for (uint32_t guard = 0; guard < 0x100000u; guard++) {
-    if ((!regs->command_bm.async_adv_doorbell && !regs->status_bm.async_adv) || regs->status_bm.hc_halted) {
-      return true;
-    }
-    if (((regs->frame_index - start) & 0x3fffu) > 16u) {
+  for (uint32_t guard = 0; regs->command_bm.async_adv_doorbell && !regs->status_bm.hc_halted; guard++) {
+    if (guard >= 0x100000u || ((regs->frame_index - start) & 0x3fffu) > 16u) {
       return false;
     }
   }
-  return false;
+  if (regs->status_bm.async_adv) {
+    async_advance_isr(rhport); // idempotent if the ISR runs it too
+    regs->status = EHCI_INT_MASK_ASYNC_ADVANCE;
+  }
+  return true;
 }
 
 // Ring for QHs unlinked after async_doorbell_wait(): any IAA frees every removed async QH (async_advance_isr), so an
@@ -520,6 +521,7 @@ static void async_doorbell_ring(ehci_registers_t* regs) {
 // Close all opened endpoint belong to this device. On return the controller no longer holds its QHs, so the buffers
 // of their transfers can be reused, also for a device still attached, e.g. on an enumeration failure: the async
 // doorbell handshake (EHCI 4.8.2), and a whole frame for periodic QHs, which have no handshake (EHCI 4.7.2.1).
+// Best effort: a controller that stops answering or counting frames ends the waits on their bound.
 void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   // skip dev0
   if (daddr == 0) {
@@ -535,7 +537,7 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
 #endif
 
   ehci_registers_t* regs = ehci_data.regs;
-  (void) async_doorbell_wait(regs);
+  (void) async_doorbell_wait(rhport, regs);
 
   // Remove from async list all endpoints of this device
   list_remove_qhd_by_addr((ehci_link_t *) list_get_async_head(rhport), daddr, TUSB_INDEX_INVALID_8);
@@ -548,7 +550,7 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   }
 
   async_doorbell_ring(regs);
-  (void) async_doorbell_wait(regs);
+  (void) async_doorbell_wait(rhport, regs);
   for (uint32_t guard = 0; period_removed && !period_unlink_settled(regs) && guard < 0x100000u; guard++) {}
 }
 
@@ -749,9 +751,8 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
     list_head = (ehci_link_t *) list_get_async_head(rhport);
   }
 
-  if (!is_period) {
-    (void) async_doorbell_wait(ehci_data.regs);
-  }
+  // an unanswered earlier doorbell's IAA would free this QH before the controller released it
+  TU_VERIFY(is_period || async_doorbell_wait(rhport, ehci_data.regs));
   list_remove_qhd_by_addr(list_head, daddr, ep_addr);
   if (!is_period) {
     // the QH and its TD are freed once the async advance interrupt occurs

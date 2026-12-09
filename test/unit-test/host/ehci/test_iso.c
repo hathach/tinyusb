@@ -673,19 +673,37 @@ static void test_close_frees_qtd(void) {
   assert(events == 0);
 }
 
-// The doorbell counts as answered once the controller cleared it and the IAA it raised was handled; a periodic unlink
-// settles a whole frame later.
+// The doorbell counts as answered once the controller cleared it; an IAA the ISR has not handled yet is handled in
+// place, so it cannot free a later removal. A periodic unlink settles a whole frame later.
 static void test_close_waits(void) {
   reset(TUSB_SPEED_HIGH);
-  assert(async_doorbell_wait(&regs));
-  regs.status_bm.async_adv = 1; // answered, IAA not yet handled: async_advance_isr() could still free a new removal
-  assert(!async_doorbell_wait(&regs)); // FRINDEX never moves: the guard ends the wait
-  regs.status_bm.async_adv = 0;
+  ehci_qhd_t* async_head = list_get_async_head(0);
+  async_head->next.address = (uint32_t) (uintptr_t) async_head | (EHCI_QTYPE_QHD << 1);
+  buses[1].speed = TUSB_SPEED_HIGH;
+  tusb_desc_endpoint_t const bulk_desc = {
+    .bLength = sizeof(bulk_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = 0x02, .bmAttributes = {.xfer = TUSB_XFER_BULK},
+    .wMaxPacketSize = 512, .bInterval = 0
+  };
+  assert(async_doorbell_wait(0, &regs));
+
+  regs.status_bm.async_status = 1;
+  assert(hcd_edpt_open(0, 1, &bulk_desc));
+  ehci_qhd_t* qhd = edpt_find(1, 0x02).qhd;
+  assert(hcd_edpt_close(0, 1, 0x02) && qhd->removing && regs.command_bm.async_adv_doorbell);
+  regs.command_bm.async_adv_doorbell = 0; // answered, IAA not handled yet
+  regs.status_bm.async_adv = 1;
+  assert(async_doorbell_wait(0, &regs) && !qhd->used);
+
+  regs.status = 0;
   regs.command_bm.async_adv_doorbell = 1;
-  assert(!async_doorbell_wait(&regs));
+  assert(!async_doorbell_wait(0, &regs)); // FRINDEX never moves: the bound ends the wait
+  assert(hcd_edpt_open(0, 1, &bulk_desc));
+  assert(!hcd_edpt_close(0, 1, 0x02) && edpt_find(1, 0x02).qhd != NULL); // nothing unlinked behind it
   regs.status_bm.hc_halted = 1;
-  assert(async_doorbell_wait(&regs));
+  assert(async_doorbell_wait(0, &regs));
   regs.status_bm.hc_halted = 0;
+  regs.command_bm.async_adv_doorbell = 0;
 
   ehci_data.period_unlink_frindex = (uint16_t) (regs.frame_index - 8u);
   assert(!period_unlink_settled(&regs));
