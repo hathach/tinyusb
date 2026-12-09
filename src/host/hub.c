@@ -404,6 +404,11 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
   (void) xferred_bytes;
   (void) ep_addr;
 
+  // removing, delivered before hub_close(): usbh refuses its transfers, so there is nothing to read or re-arm
+  if (!tuh_connected(daddr)) {
+    return true;
+  }
+
   bool processed = false; // true if new status is processed
   hub_interface_t* p_hub = get_hub_itf(daddr);
 

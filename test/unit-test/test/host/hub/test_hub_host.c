@@ -510,6 +510,20 @@ void test_status_failed_on_unplug_does_not_rearm(void) {
   TEST_ASSERT_EQUAL(polls, poll_count);
 }
 
+// a removing hub's poll completes before hub_close(), e.g. from a child's tuh_umount_cb() driving tuh_task(): usbh
+// refuses its transfers, so neither a status read nor a re-arm is attempted
+void test_poll_on_unplug_does_not_rearm(void) {
+  configure_hub(HUB_A, 4);
+  device_connected = false;
+
+  fail_polls(HUB_A, XFER_RESULT_FAILED, 1);
+  poll_buf[0] = TU_BIT(1);
+  TEST_ASSERT_TRUE(hub_xfer_cb(HUB_A, EP_IN, XFER_RESULT_SUCCESS, 1));
+
+  TEST_ASSERT_EQUAL(0, poll_count);
+  TEST_ASSERT_EQUAL(0, ctrl_count);
+}
+
 //--------------------------------------------------------------------+
 // Stuck status-change poll recovery
 //--------------------------------------------------------------------+
