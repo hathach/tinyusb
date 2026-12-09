@@ -49,10 +49,13 @@ static hcd_event_t terminal_events[16];
 static uint8_t buffer[8192] TU_ATTR_ALIGNED(4096);
 static bool controller_running;
 
-// While running, each FRINDEX read moves one microframe and answers a rung doorbell.
+// While running, each FRINDEX read moves one microframe; a rung doorbell is answered on the second read, so a wait
+// has to poll for it.
 static uint32_t controller_tick(void) {
+  static unsigned doorbell_reads;
   if (controller_running) {
-    if (regs.command_bm.async_adv_doorbell) {
+    if (regs.command_bm.async_adv_doorbell && ++doorbell_reads == 2) {
+      doorbell_reads = 0;
       regs.command_bm.async_adv_doorbell = 0;
       regs.status_bm.async_adv = 1;
     }
@@ -625,6 +628,12 @@ static tusb_desc_endpoint_t const bulk_desc = {
   .wMaxPacketSize = 512, .bInterval = 0
 };
 
+static tusb_desc_endpoint_t const intr_desc = {
+  .bLength = sizeof(tusb_desc_endpoint_t), .bDescriptorType = TUSB_DESC_ENDPOINT,
+  .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
+  .wMaxPacketSize = 64, .bInterval = 4
+};
+
 // High-speed device 1 and an empty async list, which hcd_init() would otherwise set up.
 static void async_fixture(void) {
   reset(TUSB_SPEED_HIGH);
@@ -636,12 +645,6 @@ static void async_fixture(void) {
 // Closing a device or endpoint with a transfer in flight frees its qTD.
 static void test_close_frees_qtd(void) {
   async_fixture();
-  tusb_desc_endpoint_t const intr_desc = {
-    .bLength = sizeof(intr_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
-    .wMaxPacketSize = 64, .bInterval = 4
-  };
-
   // More attach/detach cycles than there are qTDs.
   for (size_t i = 0; i <= QTD_MAX; i++) {
     assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_open(0, 1, &bulk_desc));
@@ -731,11 +734,6 @@ static void test_close_waits(void) {
   // passed: the async QH and qTD are free, the periodic ones reclaimed by the next allocation.
   async_fixture();
   regs.status_bm.async_status = 1;
-  tusb_desc_endpoint_t const intr_desc = {
-    .bLength = sizeof(intr_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
-    .wMaxPacketSize = 64, .bInterval = 4
-  };
   assert(hcd_edpt_open(0, 1, &bulk_desc) && hcd_edpt_xfer(0, 1, 0x02, buffer, 512));
   assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_xfer(0, 1, 0x81, buffer + 512, 64));
   ehci_qhd_t* bulk_qhd = edpt_find(1, 0x02).qhd;
