@@ -873,6 +873,24 @@ def test_host_cdc_msc_hid_freertos(board):
     return test_host_cdc_msc_hid(board)
 
 
+def parse_dd_report(text):
+    """(line, speed, sectors) of the msc_file_explorer `dd` report: its first KB/s line, the read speed for the
+    report cell and the sector count the firmware parsed from the typed command, each None when absent."""
+    n = re.search(r'dd: reading (\d+) sectors', text)
+    sectors = int(n.group(1)) if n else None
+    for line in text.splitlines():
+        if 'KB/s' in line:
+            m = re.search(r'([\d.]+)\s*([KMG]B/s)', line)
+            return line.strip(), f'{m.group(1)} {m.group(2)}' if m else None, sectors
+    return None, None, sectors
+
+
+def check_dd_report(speed, sectors):
+    assert speed is not None, 'MSC read produced no speed report (dd stalled or failed)'
+    # fewer sectors means the console lost a typed digit of "dd 1024"
+    assert sectors == 1024, f'MSC dd read {sectors} sectors, expected 1024'
+
+
 def test_host_msc_file_explorer(board):
     msc_devs = [d for d in board.get('dev_attached', []) if d.get('is_msc')]
     if not msc_devs:
@@ -939,20 +957,14 @@ def test_host_msc_file_explorer(board):
             time.sleep(0.05)
             t -= 0.05
 
-        resp_text = resp.decode('utf-8', errors='ignore')
-        speed = None
-        for line in resp_text.splitlines():
-            if 'KB/s' in line:
-                print(f'{line.strip()} ', end='')
-                m = re.search(r'([\d.]+)\s*([KMG]B/s)', line)  # MSC read speed for the report cell
-                if m:
-                    speed = f'{m.group(1)} {m.group(2)}'
-                break
+        line, speed, dd_sectors = parse_dd_report(resp.decode('utf-8', errors='ignore'))
+        if line:
+            print(f'{line} ', end='')
 
     finally:
         ser.close()
 
-    assert speed is not None, 'MSC read produced no speed report (dd stalled or failed)'
+    check_dd_report(speed, dd_sectors)
     return speed
 
 
