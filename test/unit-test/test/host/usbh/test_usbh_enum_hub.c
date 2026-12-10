@@ -226,14 +226,11 @@ static void second_hub_child_attached(void) {
 }
 
 // another driver's control transfers, each submitted from the previous one's callback: the control slot never idles
-static bool    chain_traffic;
 static uint8_t chain_buf[4];
 
 static void chained_xfer_cb(tuh_xfer_t *xfer) {
   (void) xfer;
-  if (chain_traffic) {
-    TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, chained_xfer_cb, 0));
-  }
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, chained_xfer_cb, 0));
 }
 
 // a request to the failed child still in flight when its enumeration ends: its cancel callback, run by the teardown,
@@ -297,7 +294,6 @@ void setUp(void) {
   tu_memclr(&last_setup, sizeof(last_setup));
   setup_send_fails = false;
   breakpoint_count = 0;
-  chain_traffic    = false;
   queue_wait_ms    = 0;
   now_ms           = 0;
 }
@@ -460,7 +456,6 @@ void test_hub_port_disable_never_sent_polls_hub(void) {
 void test_hub_port_disable_refused_given_up_under_sustained_traffic(void) {
   fail_child_at_dev0_unsent();
   setup_send_fails = false;
-  chain_traffic    = true;
   chained_xfer_cb(NULL);
 
   for (now_ms = 1; now_ms < CFG_TUH_CONTROL_TIMEOUT_MS; now_ms += 100) {
