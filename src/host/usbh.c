@@ -222,8 +222,9 @@ typedef struct {
   uint8_t                daddr;
 } usbh_pending_ctrl_t;
 
-// FIFO for pending async control transfers since we only execute 1 control transfer at a time
-TU_FIFO_DEF(_usbh_pending_ctrl_q, CFG_TUH_CONTROL_PENDING_QUEUE_SZ * sizeof(usbh_pending_ctrl_t), false);
+// FIFO for pending async control transfers since we only execute 1 control transfer at a time. One entry more than
+// CFG_TUH_CONTROL_PENDING_QUEUE_SZ: while the slot is idle the queue's head holds its place, see tuh_control_xfer()
+TU_FIFO_DEF(_usbh_pending_ctrl_q, (CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1) * sizeof(usbh_pending_ctrl_t), false);
 
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
@@ -1120,6 +1121,10 @@ static void control_xfer_sync_complete(tuh_xfer_t* xfer) {
   s->result     = xfer->result;
 }
 
+TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
+  return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
+}
+
 // TODO timeout_ms is not supported yet
 bool tuh_control_xfer (tuh_xfer_t* xfer) {
   const uint8_t daddr = xfer->daddr;
@@ -1164,12 +1169,13 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     if (connected) {
       slot_idle = ctrl_info->stage == CONTROL_STAGE_IDLE;
       // an idle slot goes to the queued requests first, usbh_task_run() dispatches them: one chained from a completion
-      // callback queues behind them rather than starving them. Claimed anyway when the queue is full, from a cancel
-      // callback, whose queue holds the removed device's requests about to fail, or from the callback of a request
-      // refused at dispatch: its retry takes the slot that request was refused, and is answered at once
-      const bool queue_first = !tu_fifo_empty(&_usbh_pending_ctrl_q) && !_usbh_data.ctrl_cancelling &&
-                               !_usbh_data.ctrl_dispatch_refused;
-      if (is_nonblocking && (!slot_idle || queue_first)) {
+      // callback queues behind them, in the place their head leaves for the slot, rather than starving them. Claimed
+      // anyway from a cancel callback, whose queue holds the removed device's requests about to fail, or from the
+      // callback of a request refused at dispatch: its retry takes the slot that request was refused, answered at once
+      const bool queue_first = is_nonblocking && !tu_fifo_empty(&_usbh_pending_ctrl_q) &&
+                               !_usbh_data.ctrl_cancelling && !_usbh_data.ctrl_dispatch_refused;
+      const uint16_t queue_depth = CFG_TUH_CONTROL_PENDING_QUEUE_SZ + (slot_idle ? 1 : 0);
+      if (is_nonblocking && (!slot_idle || queue_first) && control_xfer_pending_count() < queue_depth) {
         const usbh_pending_ctrl_t entry = {
           .setup       = *xfer->setup,
           .buffer      = xfer->buffer,
@@ -1179,7 +1185,7 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
         };
         is_queued = tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)) == sizeof(entry);
       }
-      if (slot_idle && !is_queued) {
+      if (slot_idle && !queue_first) {
         ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
         ctrl_info->expired_events = 0;
         ctrl_info->stage        = CONTROL_STAGE_SETUP;
@@ -1325,10 +1331,6 @@ static void control_xfer_dispatch_pending(void) {
     control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
     _usbh_data.ctrl_dispatch_refused = was_refused;
   }
-}
-
-TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
-  return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
 }
 
 // Remove the oldest queued request of daddr; the others keep their order

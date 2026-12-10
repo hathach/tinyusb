@@ -237,6 +237,16 @@ static void chained_xfer_cb(tuh_xfer_t *xfer) {
   TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, chained_xfer_cb, 0));
 }
 
+// the same chain, ending once a transfer is refused
+static uint8_t chain_refused;
+
+static void chained_until_refused_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  if (!hub_port_get_status(HUB_ADDR, 0, chain_buf, chained_until_refused_cb, 0)) {
+    chain_refused++;
+  }
+}
+
 // a driver resubmitting a failed transfer until it is refused. Capped: a usbh task that never returns ends the test
 enum { RETRY_CB_MAX = 32 };
 static uint8_t retry_cb_count;
@@ -323,6 +333,7 @@ void setUp(void) {
   breakpoint_count = 0;
   queue_wait_ms    = 0;
   now_ms           = 0;
+  chain_refused    = 0;
   retry_cb_count   = 0;
   func_call_count  = 0;
 }
@@ -553,6 +564,61 @@ void test_hub_port_disable_queued_sent_under_chained_traffic(void) {
   control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
   TEST_ASSERT_TRUE(hub_status_polled());
   run_deferred_attach();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// the pending queue is full when a chained transfer completes: the chain's next transfer still queues, as the queue's
+// head takes the idle slot, and does not claim the slot ahead of the queued port disable
+void test_hub_port_disable_queued_sent_with_full_queue_under_chained_traffic(void) {
+  get_device(HUB_ADDR)->bus_info.speed = TUSB_SPEED_FULL;
+  stage_port_status_speed(true, false, true);
+  chained_until_refused_cb(NULL);
+  complete_port_status(ENUM_HUB_CLEAR_RESET_COMPLETE, sizeof(hub_port_status_response_t));
+  while (hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0)) {}
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+
+  uint8_t completions = 0;
+  while (!port_disable_last_sent() && completions < 8) {
+    control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+    (void) tuh_task_ext(0, false);
+    completions++;
+  }
+  TEST_ASSERT_EQUAL(1, completions);
+  TEST_ASSERT_EQUAL(0, chain_refused);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+  assert_next_child_held();
+
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// a completion callback submitting two requests while the pending queue is full: the first takes the place the queue's
+// head leaves for the idle slot, the second is refused, as with the slot busy, rather than claim the slot ahead of them
+static bool submit_twice_results[2];
+
+static void submit_twice_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  submit_twice_results[0] = hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0);
+  submit_twice_results[1] = hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0);
+}
+
+void test_control_xfer_full_queue_idle_slot_refused(void) {
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, submit_twice_cb, 0));
+  while (hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0)) {}
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+
+  setup_count = 0;
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(submit_twice_results[0]);
+  TEST_ASSERT_FALSE(submit_twice_results[1]);
+  TEST_ASSERT_EQUAL(0, setup_count);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
+
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
