@@ -764,9 +764,11 @@ static bool enum_deferred_attach_free(void) {
   return enum_dev0_free(_usbh_data.failed_dev0_bus.rhport, 0);
 }
 
-// a port disable refused at submit is resent once the control slot is free, see enum_dev0_disable()
+// a port disable refused at submit is resent once the control slot is free, see enum_dev0_disable(). Given up on at
+// its deadline even while sustained traffic keeps the slot busy
 static bool enum_dev0_disable_due(void) {
-  return _usbh_data.failed_dev0_unsent && _usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE;
+  return _usbh_data.failed_dev0_unsent && (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE ||
+                                           deadline_passed(_usbh_data.failed_dev0_refused_until_ms));
 }
 #endif
 

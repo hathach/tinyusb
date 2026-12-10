@@ -225,6 +225,17 @@ static void second_hub_child_attached(void) {
   TEST_ASSERT_TRUE(usbh_process_event(&attach, false));
 }
 
+// another driver's control transfers, each submitted from the previous one's callback: the control slot never idles
+static bool    chain_traffic;
+static uint8_t chain_buf[4];
+
+static void chained_xfer_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  if (chain_traffic) {
+    TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, chained_xfer_cb, 0));
+  }
+}
+
 // a request to the failed child still in flight when its enumeration ends: its completion, run by the teardown,
 // drives the usbh task, which starts the next child's enumeration
 static void in_flight_cb_attaches_next_child(tuh_xfer_t *xfer) {
@@ -285,6 +296,7 @@ void setUp(void) {
   tu_memclr(&last_setup, sizeof(last_setup));
   setup_send_fails = false;
   breakpoint_count = 0;
+  chain_traffic    = false;
   queue_wait_ms    = 0;
   now_ms           = 0;
 }
@@ -438,6 +450,32 @@ void test_hub_port_disable_never_sent_polls_hub(void) {
   TEST_ASSERT_EQUAL(2, setup_count);
   TEST_ASSERT_EQUAL(0, _usbh_data.failed_dev0_bus.hub_addr);
   TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_FALSE(tuh_task_event_ready());
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// sustained control traffic keeps the control slot busy: the refused port disable is still given up on once refused for
+// a control transfer timeout, and the hub polled again
+void test_hub_port_disable_refused_given_up_under_sustained_traffic(void) {
+  fail_child_at_dev0_unsent();
+  setup_send_fails = false;
+  chain_traffic    = true;
+  chained_xfer_cb(NULL);
+
+  for (now_ms = 1; now_ms < CFG_TUH_CONTROL_TIMEOUT_MS; now_ms += 100) {
+    control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+    (void) tuh_task_ext(0, false);
+    TEST_ASSERT_EQUAL(HUB_ADDR, _usbh_data.failed_dev0_bus.hub_addr);
+    TEST_ASSERT_FALSE(hub_status_polled());
+  }
+
+  now_ms = CFG_TUH_CONTROL_TIMEOUT_MS;
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(tuh_task_event_ready());
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(0, _usbh_data.failed_dev0_bus.hub_addr);
+  TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_EQUAL(HUB_REQUEST_GET_STATUS, last_setup.bRequest); // no port disable resent
   TEST_ASSERT_FALSE(tuh_task_event_ready());
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
