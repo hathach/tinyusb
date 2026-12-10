@@ -236,8 +236,9 @@ static void chained_xfer_cb(tuh_xfer_t *xfer) {
   }
 }
 
-// a request to the failed child still in flight when its enumeration ends: its completion, run by the teardown,
-// drives the usbh task, which starts the next child's enumeration
+// a request to the failed child still in flight when its enumeration ends: its cancel callback, run by the teardown,
+// starts the next child's enumeration. Production cannot, usbh_task_run() skips while ctrl_cancelling: this only covers
+// enum_full_complete()'s defensive dev0_bus snapshot
 static void in_flight_cb_attaches_next_child(tuh_xfer_t *xfer) {
   (void) xfer;
   child_attached(HUB_PORT + 1);
@@ -692,8 +693,8 @@ void test_hub_child_port_disabled_next_attach_enumerates(void) {
   assert_next_child_enumerates();
 }
 
-// the failed child's teardown starts the next child's enumeration on another port: the port disabled and the address
-// held are still the failed child's
+// should the failed child's teardown start the next child's enumeration on another port (defensive, see
+// in_flight_cb_attaches_next_child()): the port disabled and the address held are still the failed child's
 void test_hub_addressed_child_teardown_attach_keeps_its_port(void) {
   usbh_ctrl_xfer_info_t *ctrl_info = &_usbh_data.ctrl_xfer_info;
   ctrl_info->daddr       = CHILD_ADDR;

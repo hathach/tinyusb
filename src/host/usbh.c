@@ -2902,7 +2902,8 @@ static void enum_dev0_disable(void) {
 
 static void enum_full_complete(bool success) {
   TU_LOG_USBH("Enumeration complete: success = %u\r\n", success);
-  // a callback run by the teardown may start the next enumeration, which rewrites dev0_bus
+  // defensive: the next enumeration would rewrite dev0_bus, but the teardown's cancel callbacks cannot start one, as
+  // usbh_task_run() skips while ctrl_cancelling
   const tuh_bus_info_t dev0_bus = _usbh_data.dev0_bus;
   #if CFG_TUH_HUB
   const uint8_t daddr = _usbh_data.enumerating_daddr;
