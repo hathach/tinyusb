@@ -60,6 +60,10 @@ void enum_hub_breakpoint_hook(void) {
 //--------------------------------------------------------------------+
 // HCD stubs
 //--------------------------------------------------------------------+
+static bool port_disable_last_sent(void) {
+  return last_setup.bRequest == HUB_REQUEST_CLEAR_FEATURE && tu_le16toh(last_setup.wValue) == HUB_FEATURE_PORT_ENABLE;
+}
+
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]) {
   (void) rhport;
   last_setup_daddr = daddr;
@@ -73,7 +77,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
       return false;
     }
     hub_stall_count++;
-    if (last_setup.bRequest == HUB_REQUEST_CLEAR_FEATURE && tu_le16toh(last_setup.wValue) == HUB_FEATURE_PORT_ENABLE) {
+    if (port_disable_last_sent()) {
       port_disable_stalled++;
     }
     hcd_event_xfer_complete(daddr, 0x00, 0, XFER_RESULT_STALLED, false);
@@ -294,10 +298,6 @@ static uint8_t func_call_count;
 static void count_func_call(void *param) {
   (void) param;
   func_call_count++;
-}
-
-static bool port_disable_last_sent(void) {
-  return last_setup.bRequest == HUB_REQUEST_CLEAR_FEATURE && tu_le16toh(last_setup.wValue) == HUB_FEATURE_PORT_ENABLE;
 }
 
 // a request to the failed child still in flight when its enumeration ends: its cancel callback, run by the teardown,
