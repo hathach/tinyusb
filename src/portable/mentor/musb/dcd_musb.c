@@ -95,6 +95,10 @@ typedef struct {
 
 static dcd_data_t _dcd;
 
+// Bumped by every bus reset; each SETUP carries it so dcd_edpt0_setup_begin() drops one received before a
+// later reset. uint8_t wrap (256 resets while one SETUP is queued) is accepted.
+static volatile uint8_t bus_reset_tagid;
+
 // Read the 8-byte SETUP packet (2 words) from the EP0 FIFO into setup[]. Does not ack RxPktRdy.
 static bool pipe0_read_setup(musb_regs_t* musb_regs, musb_ep_csr_t* ep_csr, uint32_t setup[2]) {
   TU_ASSERT(sizeof(tusb_control_request_t) == ep_csr->count0);
@@ -130,7 +134,7 @@ static void pipe0_start_setup(uint8_t rhport, musb_ep_csr_t* ep_csr,
     }
   }
 
-  dcd_event_setup_received(rhport, (const uint8_t *) setup, is_isr);
+  dcd_event_setup_received_tagid(rhport, (const uint8_t *) setup, bus_reset_tagid, is_isr);
 }
 
 // Replay a previously deferred SETUP, if any.
@@ -658,6 +662,7 @@ static void process_bus_reset_isr(uint8_t rhport) {
   pipe0->deferred_setup_valid = false;
   pipe0->rxrdy_consumed = false;
   pipe0->pending_addr = 0; // reset aborts a SET_ADDRESS whose status stage has not completed
+  bus_reset_tagid++;
 
   musb->intr_txen = 1; /* Enable only EP0 */
   musb->intr_rxen = 0;
@@ -798,6 +803,11 @@ void dcd_sof_enable(uint8_t rhport, bool en)
 //--------------------------------------------------------------------+
 // Endpoint API
 //--------------------------------------------------------------------+
+
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  (void) rhport;
+  return setup_tagid == bus_reset_tagid;
+}
 
 // Configure endpoint's registers according to descriptor
 bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * ep_desc) {
