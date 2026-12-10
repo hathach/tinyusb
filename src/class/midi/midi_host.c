@@ -567,7 +567,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
         if (status == MIDI_STATUS_SYSEX_START) {
           cable_sysex_in_progress |= cable_mask;
         }
-        // only add the packet if a sysex message is in progress, otherwise it is discarded
+        // only add the packet if a sysex message is in progress
         if (cable_sysex_in_progress & cable_mask) {
           ++bytes_to_add_to_stream;
           for (uint8_t i = 2; i < 4; i++) {
@@ -579,6 +579,9 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
               i = 4;// force the loop to exit; I hate break statements in loops
             }
           }
+        }
+        else {
+          // bad packet: discarded by adding no byte; must fall through so the room and cable checks below still run
         }
       } else if (status < MIDI_STATUS_SYSEX_START) {
         // then it is a channel message either three bytes or two
@@ -622,7 +625,9 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
         bytes_to_add_to_stream = 1;
       }
     }
-    // else: a packet of a cable out of range is discarded
+    else {
+      // cable out of range: discarded the same way
+    }
 
     for (uint8_t i = 1; i <= bytes_to_add_to_stream; i++) {
       *p_buffer++ = p_midi->stream_read.buffer[i];
