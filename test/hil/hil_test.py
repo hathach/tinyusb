@@ -891,6 +891,19 @@ def check_dd_report(speed, sectors):
     assert sectors == 1024, f'MSC dd read {sectors} sectors, expected 1024'
 
 
+def msc_explorer_boot(data: bytes, rebooted: bool) -> bytes:
+    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the test
+    reset the board, else all of it, the flash's boot being the only one and its banner maybe missed.
+
+    A boot before the console opened (the flash's) can still deliver its mount lines: typing on them lands in the
+    current boot's blocking f_mount(), and a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
+    """
+    if not rebooted:
+        return data
+    i = data.rfind(b'MassStorage Explorer')
+    return data[i:] if i >= 0 else b''
+
+
 def test_host_msc_file_explorer(board):
     msc_devs = [d for d in board.get('dev_attached', []) if d.get('is_msc')]
     if not msc_devs:
@@ -900,7 +913,9 @@ def test_host_msc_file_explorer(board):
     ser = open_console_reset(board)
     try:
 
+        rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
         data = b''
+        boot = b''
         timeout = enum_timeout()
         while timeout > 0:
             # infra death is not a board failure: without this a dead JLinkExe/probe
@@ -910,12 +925,13 @@ def test_host_msc_file_explorer(board):
             new_data = ser.read(ser.in_waiting or 1)
             if new_data:
                 data += new_data
-                if b'Disk Size' in data:
+                boot = msc_explorer_boot(data, rebooted)
+                if b'Disk Size' in boot:
                     break
             time.sleep(0.1)
             timeout -= 0.1
-        assert b'Disk Size' in data, 'MSC device not mounted'
-        lines = data.decode('utf-8', errors='ignore').splitlines()
+        assert b'Disk Size' in boot, 'MSC device not mounted'
+        lines = boot.decode('utf-8', errors='ignore').splitlines()
         check_msc_info(lines, msc_devs)
 
         # Send "cat README.TXT" and check response (optional — file may not exist on all drives)
