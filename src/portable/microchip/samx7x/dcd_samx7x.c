@@ -139,6 +139,10 @@ void dcd_connect(uint8_t rhport) {
 
 // Disconnect by disabling internal pull-up resistor on D+/D-
 void dcd_disconnect(uint8_t rhport) {
+  // Nothing to do if the USB controller is already disabled, its clock never becomes usable in that state
+  if (!(USB_REG->CTRL & CTRL_USBE)) {
+    return;
+  }
   const uint32_t ie = NVIC_GetEnableIRQ((IRQn_Type)ID_USBHS);
   dcd_int_disable(rhport);
   // Disable all endpoints
