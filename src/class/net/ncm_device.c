@@ -626,10 +626,6 @@ static bool recv_validate_datagram(const recv_ntb_t *ntb, uint32_t len) {
     TU_LOG_DRV("(EE) ill len: %lu > %d\n", len, CFG_TUD_NCM_OUT_NTB_MAX_SIZE);
     return false;
   }
-  if (len < sizeof(nth16_t) + sizeof(ndp16_t) + 2 * sizeof(ndp16_datagram_t)) {
-    TU_LOG_DRV("(EE) ill min len: %lu\n", len);
-    return false;
-  }
   if (nth16->wBlockLength > len) {
     TU_LOG_DRV("(EE) ill block length: %d > %lu\n", nth16->wBlockLength, len);
     return false;
@@ -638,8 +634,14 @@ static bool recv_validate_datagram(const recv_ntb_t *ntb, uint32_t len) {
     TU_LOG_DRV("(EE) ill block length2: %d > %d\n", nth16->wBlockLength, CFG_TUD_NCM_OUT_NTB_MAX_SIZE);
     return false;
   }
-  if (nth16->wNdpIndex < sizeof(nth16_t) || nth16->wNdpIndex > len - (sizeof(ndp16_t) + 2 * sizeof(ndp16_datagram_t))) {
-    TU_LOG_DRV("(EE) ill position of first ndp: %d (%lu)\n", nth16->wNdpIndex, len);
+  // NCM 1.0 Table 3-1: the NTB is wBlockLength bytes, or the whole short-packet terminated transfer when 0
+  const uint32_t ntb_len = nth16->wBlockLength ? nth16->wBlockLength : len;
+  if (ntb_len < sizeof(nth16_t) + sizeof(ndp16_t) + 2 * sizeof(ndp16_datagram_t)) {
+    TU_LOG_DRV("(EE) ill min len: %lu\n", ntb_len);
+    return false;
+  }
+  if (nth16->wNdpIndex < sizeof(nth16_t) || nth16->wNdpIndex > ntb_len - (sizeof(ndp16_t) + 2 * sizeof(ndp16_datagram_t))) {
+    TU_LOG_DRV("(EE) ill position of first ndp: %d (%lu)\n", nth16->wNdpIndex, ntb_len);
     return false;
   }
 
@@ -653,8 +655,8 @@ static bool recv_validate_datagram(const recv_ntb_t *ntb, uint32_t len) {
   // the NDP block (wLength bytes from wNdpIndex) must fit within the received NTB, otherwise the
   // datagram pointer array walked below (max_ndx is derived from wLength) runs past ntb->data
   const uint32_t ndp_end = (uint32_t) nth16->wNdpIndex + ndp16->wLength;
-  if (ndp_end > len) {
-    TU_LOG_DRV("(EE) ill ndp16 length: %d (%lu)\n", ndp16->wLength, len);
+  if (ndp_end > ntb_len) {
+    TU_LOG_DRV("(EE) ill ndp16 length: %d (%lu)\n", ndp16->wLength, ntb_len);
     return false;
   }
   if (ndp16->dwSignature != NDP16_SIGNATURE_NCM0 && ndp16->dwSignature != NDP16_SIGNATURE_NCM1) {
@@ -680,12 +682,17 @@ static bool recv_validate_datagram(const recv_ntb_t *ntb, uint32_t len) {
   }
   while (ndp16_datagram[ndx].wDatagramIndex != 0 && ndp16_datagram[ndx].wDatagramLength != 0) {
     TU_LOG_DRV("  << %d %d\n", ndp16_datagram[ndx].wDatagramIndex, ndp16_datagram[ndx].wDatagramLength);
-    if (ndp16_datagram[ndx].wDatagramIndex > len) {
-      TU_LOG_DRV("(EE) ill start of datagram[%d]: %d (%lu)\n", ndx, ndp16_datagram[ndx].wDatagramIndex, len);
+    if (ndp16_datagram[ndx].wDatagramIndex > ntb_len) {
+      TU_LOG_DRV("(EE) ill start of datagram[%d]: %d (%lu)\n", ndx, ndp16_datagram[ndx].wDatagramIndex, ntb_len);
       return false;
     }
-    if (ndp16_datagram[ndx].wDatagramIndex + ndp16_datagram[ndx].wDatagramLength > len) {
-      TU_LOG_DRV("(EE) ill end of datagram[%d]: %d (%lu)\n", ndx, ndp16_datagram[ndx].wDatagramIndex + ndp16_datagram[ndx].wDatagramLength, len);
+    if (ndp16_datagram[ndx].wDatagramIndex + ndp16_datagram[ndx].wDatagramLength > ntb_len) {
+      TU_LOG_DRV("(EE) ill end of datagram[%d]: %d (%lu)\n", ndx, ndp16_datagram[ndx].wDatagramIndex + ndp16_datagram[ndx].wDatagramLength, ntb_len);
+      return false;
+    }
+    // NCM 1.0 Table 3-3: an Ethernet frame is at least its 14-byte header
+    if (ndp16_datagram[ndx].wDatagramLength < 14) {
+      TU_LOG_DRV("(EE) runt datagram[%d]: %d\n", ndx, ndp16_datagram[ndx].wDatagramLength);
       return false;
     }
     // past the NTH16 (NCM 1.0 Table 3-3) and clear of the NDP16, whose entries are read after a datagram the glue
