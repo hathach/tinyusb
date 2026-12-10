@@ -134,17 +134,23 @@ static void set_datagram(uint16_t index, uint16_t length) {
   put_u16(NDP16_INDEX + sizeof(ndp16_t) + 2, length);
 }
 
+// point the NTH16 at an NDP16 of ndp_len bytes at ndp_index whose only datagram is dg_index/dg_len
+static void put_ndp16(uint16_t ndp_index, uint16_t ndp_len, uint16_t dg_index, uint16_t dg_len) {
+  put_u16(10, ndp_index);
+  memset(out_buf + ndp_index, 0, ndp_len);
+  put_u32(ndp_index, NDP16_SIGNATURE_NCM0);
+  put_u16(ndp_index + 4, ndp_len);
+  put_u16(ndp_index + sizeof(ndp16_t), dg_index);
+  put_u16(ndp_index + sizeof(ndp16_t) + 2, dg_len);
+}
+
 // a valid NTB of NTB_LEN bytes: NTH16, NDP16 at NDP16_INDEX, one datagram at DG_INDEX
 static void build_ntb(void) {
   memset(out_buf, 0, NTB_LEN);
   put_u32(0, NTH16_SIGNATURE);
   put_u16(4, NTH16_LEN);
   put_u16(8, NTB_LEN); // wBlockLength
-  put_u16(10, NDP16_INDEX);
-
-  put_u32(NDP16_INDEX, NDP16_SIGNATURE_NCM0);
-  put_u16(NDP16_INDEX + 4, NDP16_LEN);
-  set_datagram(DG_INDEX, DG_LEN);
+  put_ndp16(NDP16_INDEX, NDP16_LEN, DG_INDEX, DG_LEN);
 }
 
 static void set_block_length(uint16_t value) {
@@ -197,7 +203,8 @@ void test_valid_ntb_accepted(void) {
 }
 
 void test_datagram_inside_nth16_rejected(void) {
-  set_datagram(4, DG_LEN);
+  // the NDP16 moves to DG_INDEX so that the datagram at [4,18) overlaps only the NTH16
+  put_ndp16(DG_INDEX, NDP16_LEN, 4, 14);
   receive(NTB_LEN);
   TEST_ASSERT_EQUAL(0, recv_count);
 }
@@ -216,10 +223,10 @@ void test_datagram_past_block_length_rejected(void) {
 }
 
 void test_ndp16_past_block_length_rejected(void) {
-  // a 24-byte NDP16 (two trailing null entries) ends at 36, past a 32-byte NTB; the datagram after it fits both
-  put_u16(NDP16_INDEX + 4, 24);
-  set_datagram(40, 14);
-  set_block_length(32);
+  // a 24-byte NDP16 (two trailing null entries) at 28 ends at 52, past a 44-byte NTB but within the transfer; the
+  // datagram at [12,26) fits the NTB
+  put_ndp16(28, 24, NTH16_LEN, 14);
+  set_block_length(44);
   receive(NTB_LEN);
   TEST_ASSERT_EQUAL(0, recv_count);
 }
