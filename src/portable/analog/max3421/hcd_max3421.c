@@ -305,10 +305,21 @@ static void max3421_driver_unlock(uint8_t rhport) {
   handler_unlock(false);
 }
 
+// The application may call the register API before hcd_init(), or after a failed init or hcd_deinit() freed the mutex
+static bool spi_mutex_ready(bool in_isr) {
+#if OSAL_MUTEX_REQUIRED
+  return in_isr || _hcd_data.spi_mutex != NULL;
+#else
+  (void) in_isr;
+  return true;
+#endif
+}
+
 uint8_t tuh_max3421_reg_read(uint8_t rhport, uint8_t reg, bool in_isr) {
   uint8_t tx_buf[2] = {reg, 0};
   uint8_t rx_buf[2] = {0, 0};
 
+  TU_VERIFY(spi_mutex_ready(in_isr), 0);
   max3421_spi_lock(rhport, in_isr);
   bool ret = tuh_max3421_spi_xfer_api(rhport, tx_buf, rx_buf, 2);
   max3421_spi_unlock(rhport, in_isr);
@@ -321,6 +332,7 @@ bool tuh_max3421_reg_write(uint8_t rhport, uint8_t reg, uint8_t data, bool in_is
   uint8_t tx_buf[2] = {reg | CMDBYTE_WRITE, data};
   uint8_t rx_buf[2] = {0, 0};
 
+  TU_VERIFY(spi_mutex_ready(in_isr), false);
   max3421_spi_lock(rhport, in_isr);
   bool ret = tuh_max3421_spi_xfer_api(rhport, tx_buf, rx_buf, 2);
   max3421_spi_unlock(rhport, in_isr);
