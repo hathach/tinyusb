@@ -112,7 +112,7 @@ bool hub_port_clear_feature(uint8_t hub_addr, uint8_t hub_port, uint8_t feature,
   };
 
   TU_LOG_DRV("HUB Clear Feature: %s, addr = %u port = %u\r\n", _hub_feature_str[feature], hub_addr, hub_port);
-  TU_ASSERT(tuh_control_xfer(&xfer));
+  TU_VERIFY(tuh_control_xfer(&xfer)); // refused e.g. while the pending control queue is full: callers retry or re-poll
   return true;
 }
 

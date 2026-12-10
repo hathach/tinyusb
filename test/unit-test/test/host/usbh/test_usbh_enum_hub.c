@@ -170,6 +170,7 @@ static void fail_child_at_dev0_unsent(void) {
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
   assert_port_disable_sent(1);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the child on HUB_PORT failed at address 0 and the hub answered the port disable with result
@@ -421,6 +422,7 @@ void test_hub_port_disable_refused_keeps_hold_until_disabled(void) {
   control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
   TEST_ASSERT_TRUE(hub_status_polled());
   run_deferred_attach();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the port disable is refused at every submit: once refused for a control transfer timeout the hub is polled again
@@ -437,6 +439,7 @@ void test_hub_port_disable_never_sent_polls_hub(void) {
   TEST_ASSERT_EQUAL(0, _usbh_data.failed_dev0_bus.hub_addr);
   TEST_ASSERT_TRUE(hub_status_polled());
   TEST_ASSERT_FALSE(tuh_task_event_ready());
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // a refused resend has no event to wake an RTOS task blocked in tuh_task(): it waits only until the next resend is due
@@ -448,6 +451,7 @@ void test_hub_port_disable_refused_resend_bounds_task_wait(void) {
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
   TEST_ASSERT_NULL(_usbh_data.call_after.func);
   TEST_ASSERT_EQUAL(USBH_ENUM_PORT_DISABLE_RESEND_MS, queue_wait_ms);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the hub was unplugged (and closed) while its child debounced: the child fails with no request to the gone hub and no
@@ -516,6 +520,7 @@ void test_hub_addressed_child_port_disable_not_sent_keeps_address(void) {
   TEST_ASSERT_EQUAL(HUB_FEATURE_PORT_ENABLE, tu_le16toh(last_setup.wValue));
   TEST_ASSERT_TRUE(hub_status_polled());
   TEST_ASSERT_FALSE(child_addr_free());
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the hub was removed: its failed child is gone with it, so nothing is sent and the address is free

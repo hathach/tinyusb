@@ -2920,7 +2920,7 @@ static void enum_full_complete(bool success) {
     // C_PORT_ENABLE follows, 11.24.2.7.2.2) before polling the hub again, holding its address until that succeeds.
     // At address 0 it holds new attaches on its rhport until the hub disabled it, see enum_dev0_disable(): holding
     // them until the child is unplugged would need the hub polled meanwhile, reporting more attaches than _usbh_daq
-    // holds. A removed hub refuses the request, which hub_port_clear_feature() asserts on, and took the child with it
+    // holds. A removed hub refuses the request, and took the child with it
     if (daddr == 0) {
       enum_dev0_disable();
     } else {
