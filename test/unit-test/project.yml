@@ -230,9 +230,6 @@
     :test_midi2_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MIDI2=1
-    :test_midi2_device_nego:
-      - CFG_TUD_MSC=0
-      - CFG_TUD_MIDI2=1
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
