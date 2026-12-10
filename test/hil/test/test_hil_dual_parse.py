@@ -8,6 +8,7 @@
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -276,11 +277,8 @@ class MscCapacity(unittest.TestCase):
         self.check(self.disk(123), [{'vid_pid': '21c4:0cc7', 'is_msc': True, 'block_size': 512}])
         self.check(self.disk(123, 4096), [{'vid_pid': '21c4:0cc7', 'is_msc': True}])
 
-    def test_the_explorer_waits_for_the_record_to_end(self):
-        # a read that stops inside the count must not end the wait with a truncated record
-        head = 'MassStorage device is mounted\r\nDisk Size: 606'
-        text = head + '20800 512-byte blocks: 29600 MB\r\n'
-        chunks = [head.encode(), text[len(head):].encode()]
+    def explore(self, chunks, reset):
+        """The text test_host_msc_file_explorer hands check_msc_info, its console reading `chunks`."""
         seen = []
 
         class Console(FakeSerial):
@@ -289,13 +287,29 @@ class MscCapacity(unittest.TestCase):
 
         usbtest_harness.patch(self, hil_test, 'open_console_reset', lambda b: Console(chunks))
         usbtest_harness.patch(self, hil_test, 'enum_timeout', lambda: 1)
-        usbtest_harness.patch(self, hil_test.hil_flash, 'reset_primitive', lambda name: None)   # this boot is all of it
+        usbtest_harness.patch(self, hil_test.hil_flash, 'reset_primitive', lambda name: reset)
         fake_clock(self)
         usbtest_harness.patch(self, hil_test, 'check_msc_info', lambda text, devs: seen.append(text))
         usbtest_harness.patch(self, sys, 'stdout', usbtest_harness.Out())
         with self.assertRaises(StopIteration):
             hil_test.test_host_msc_file_explorer({'flasher': {'name': 'jlink'}, 'dev_attached': [self.LEXAR]})
-        self.assertEqual(seen, [text])
+        return seen
+
+    def test_the_explorer_waits_for_the_record_to_end(self):
+        # a read that stops inside the count must not end the wait with a truncated record
+        head = 'MassStorage device is mounted\r\nDisk Size: 606'
+        text = head + '20800 512-byte blocks: 29600 MB\r\n'
+        chunks = [head.encode(), text[len(head):].encode()]
+        self.assertEqual(self.explore(chunks, None), [text])   # no reset: this boot is all of it
+
+    def test_after_a_reset_the_explorer_waits_for_this_boots_record(self):
+        # the flash boot's complete record must neither end the wait nor reach the check
+        earlier = 'MassStorage device is mounted\r\n' + self.disk(1)
+        head = 'MassStorage Explorer Example\r\nMassStorage device is mounted\r\nDisk Size: 606'
+        text = head + '20800 512-byte blocks: 29600 MB\r\n'
+        chunks = [earlier.encode(), b'TinyUSB Host ' + head.encode(), text[len(head):].encode()]
+        reset = lambda board: SimpleNamespace(returncode=0)   # noqa: E731 - the probe reset ran
+        self.assertEqual(self.explore(chunks, reset), [text])   # from the banner on
 
 
 if __name__ == '__main__':
