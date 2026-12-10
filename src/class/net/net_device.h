@@ -69,7 +69,7 @@ void tud_network_recv_renew(void);
 // Zero-copy reception: called from tud_network_recv_cb(), keeps the packet's buffer valid after the callback returns
 // until tud_network_recv_release(). Returns NULL when the packet must be copied instead (holding it could leave no
 // receive buffer, always so with CFG_TUD_NCM_OUT_NTB_N == 1). Call it before anything in the callback can run
-// tud_task(): it holds the buffer current at call time, which a nested bus reset or reception may have replaced.
+// tud_task(): it holds the buffer current at call time, which a reception after a nested bus reset may have replaced.
 void *tud_network_recv_hold(void);
 
 // release a buffer kept by tud_network_recv_hold(). Call it only where tud_task() runs: it may start the next USB
