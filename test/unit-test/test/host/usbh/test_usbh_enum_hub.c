@@ -68,6 +68,10 @@ static void noop_cb(tuh_xfer_t *xfer) {
   (void) xfer;
 }
 
+static void noop_defer(uintptr_t param) {
+  (void) param;
+}
+
 static bool hub_status_polled(void) {
   return usbh_edpt_busy(HUB_ADDR, HUB_EP_IN);
 }
@@ -268,6 +272,7 @@ void setUp(void) {
 
   _usbh_q   = osal_queue_create(&_usbh_qdef);
   _usbh_daq = osal_queue_create(&_usbh_daqdef);
+  tu_fifo_clear(&_usbh_pending_ctrl_q);
   _usbh_controller_id = RHPORT; // tuh_inited(), for tuh_task_event_ready()
 
   usbh_device_t *hub   = get_device(HUB_ADDR);
@@ -485,6 +490,45 @@ void test_hub_port_disable_refused_resend_bounds_task_wait(void) {
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
   TEST_ASSERT_NULL(_usbh_data.call_after.func);
   TEST_ASSERT_EQUAL(USBH_ENUM_PORT_DISABLE_RESEND_MS, queue_wait_ms);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// a busy control slot delays the refused port disable's resend, not its give-up: an RTOS task blocked in tuh_task()
+// wakes at the refusal deadline, not at the later watchdog of a transfer that never completes
+void test_hub_port_disable_refused_busy_slot_bounds_task_wait(void) {
+  fail_child_at_dev0_unsent();
+  setup_send_fails = false;
+  now_ms           = CFG_TUH_CONTROL_TIMEOUT_MS / 2;
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0));
+
+  // osal_none's tuh_task() runs only with work ready: a due deferred call, which queues no event, stands in for a wake
+  TEST_ASSERT_TRUE(usbh_defer_func_ms_async(0, noop_defer, 0));
+  now_ms++;
+  (void) tuh_task_ext(UINT32_MAX, false);
+  TEST_ASSERT_NULL(_usbh_data.call_after.func);
+  TEST_ASSERT_EQUAL(1, _usbh_data.failed_dev0_unsent);
+  TEST_ASSERT_EQUAL(_usbh_data.failed_dev0_refused_until_ms - now_ms, queue_wait_ms);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// a port disable queued behind a busy control slot is sent next, even while another driver's transfers chain from each
+// other's completion callbacks: the hold on the next attach ends
+void test_hub_port_disable_queued_sent_under_chained_traffic(void) {
+  get_device(HUB_ADDR)->bus_info.speed = TUSB_SPEED_FULL;
+  stage_port_status_speed(true, false, true);
+  chained_xfer_cb(NULL);
+  complete_port_status(ENUM_HUB_CLEAR_RESET_COMPLETE, sizeof(hub_port_status_response_t));
+  TEST_ASSERT_EQUAL(1, setup_count); // the chained GET_STATUS only, the port disable waits in the queue
+  TEST_ASSERT_EQUAL(HUB_REQUEST_GET_STATUS, last_setup.bRequest);
+
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  (void) tuh_task_ext(0, false);
+  assert_port_disable_sent(2);
+  assert_next_child_held();
+
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(hub_status_polled());
+  run_deferred_attach();
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
