@@ -287,7 +287,7 @@ function(family_configure_host_example TARGET RTOS)
     m
   )
   target_link_options(${TARGET} PRIVATE
-    "LINKER:--script=${LD_FILE_GNU}"
+    "-T${LD_FILE_GNU}"
     "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/${TARGET}.map"
     # Examples call setbuf(stdout, NULL). With full newlib, printf on an
     # unbuffered stream goes through __sbprintf(), which hands an
