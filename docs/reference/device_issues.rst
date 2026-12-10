@@ -27,7 +27,7 @@ NXP i.MX RT1015/RT1020/RT1024/RT1050/RT1060/RT1064
 Reference: ERR050101 "USB: Endpoint conflict issue in device mode", listed in the errata sheet of
 every part above - `IMXRT1015CE`_, `IMXRT1020CE`_, `IMXRT1024CE`_, `IMXRT1050CE`_, `IMXRT1060CE`_
 and `IMXRT1064CE`_. On RT1060 and RT1064 it applies to rev A silicon only and is fixed in rev B; on
-RT1015, RT1020, RT1024 and RT1050 it is marked *no fix scheduled*, so all silicon is affected.
+RT1015, RT1020 and RT1024 it is fixed in rev A1; RT1050 has no fix, NXP proposes migrating to RT1060 rev B.
 RT1010, RT116x, RT117x and RT118x do not list it.
 
 .. _IMXRT1015CE: https://www.nxp.com/docs/en/errata/IMXRT1015CE.pdf
