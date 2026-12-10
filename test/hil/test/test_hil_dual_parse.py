@@ -289,11 +289,12 @@ class MscCapacity(unittest.TestCase):
 
         usbtest_harness.patch(self, hil_test, 'open_console_reset', lambda b: Console(chunks))
         usbtest_harness.patch(self, hil_test, 'enum_timeout', lambda: 1)
+        usbtest_harness.patch(self, hil_test.hil_flash, 'reset_primitive', lambda name: None)   # this boot is all of it
         fake_clock(self)
         usbtest_harness.patch(self, hil_test, 'check_msc_info', lambda text, devs: seen.append(text))
         usbtest_harness.patch(self, sys, 'stdout', usbtest_harness.Out())
         with self.assertRaises(StopIteration):
-            hil_test.test_host_msc_file_explorer({'dev_attached': [self.LEXAR]})
+            hil_test.test_host_msc_file_explorer({'flasher': {'name': 'jlink'}, 'dev_attached': [self.LEXAR]})
         self.assertEqual(seen, [text])
 
 
