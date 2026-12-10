@@ -283,6 +283,10 @@
       - CFG_TUD_VENDOR_RX_EPSIZE=64
       - CFG_TUD_VENDOR_RX_BUFSIZE=1024
       - CFG_TUD_VENDOR_TX_BUFSIZE=1024
+    :test_ncm_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUSB_DEBUG=0
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1
