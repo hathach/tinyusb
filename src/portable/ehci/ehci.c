@@ -1094,9 +1094,10 @@ static bool iso_td_idle(iso_ep_t const* ep) {
 }
 
 // Advance to the endpoint's first slot that can still be published, keeping
-// its phase: ISO intervals are powers of two. An idle endpoint's slot is less
-// than an interval ahead but may be any age behind, too old for a signed
-// difference to order, so the slot is taken from earliest.
+// its phase: ISO intervals are powers of two. An idle endpoint's slot is at
+// most an interval ahead (a full-speed slot rounded up to its frame may be
+// exactly one) but may be any age behind, too old for a signed difference to
+// order, so the slot is taken from earliest.
 static void iso_schedule(iso_ep_t* ep, uint32_t now) {
   uint32_t earliest = iso_earliest(now);
   if (ep->speed == TUSB_SPEED_FULL) {
