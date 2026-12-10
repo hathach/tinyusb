@@ -1482,7 +1482,7 @@ def _session_alive(pidfile: str) -> str:
     leader = session_child.proc_state_start(f'{root}/stat')
     if leader is None or leader[1] != start:
         return ''   # gone, or a recycled pid
-    # an exited leader reads Z while a thread blocked in D state (a stranded bounded_read) keeps the device
+    # defensive: an exited leader reads Z, yet a live non-leader thread still counts as the session alive
     tasks = (session_child.proc_state_start(p) for p in glob.glob(f'{root}/task/*/stat'))
     return f'pid {pid}' if any(t and t[0] not in ('Z', 'X') for t in tasks) else ''
 
