@@ -892,8 +892,8 @@ def check_dd_report(speed, sectors):
 
 
 def msc_explorer_boot(data: bytes, rebooted: bool) -> bytes:
-    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the board was
-    reset after the console opened, else all of it, the flash's boot being the only one and its banner maybe missed.
+    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the test
+    reset the board, else all of it, the flash's boot being the only one and its banner maybe missed.
 
     A boot before the console opened (the flash's) can still deliver its mount lines: typing on them lands in the
     current boot's blocking f_mount(), and a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
