@@ -58,3 +58,12 @@ void test_audio_out_without_feedback_ep_closes_data_ep_only(void) {
   TEST_ASSERT_EQUAL(1, closed_count);
   TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed_ep[0]);
 }
+
+// With no streaming endpoint open, its interface number is 0, which a SET_INTERFACE to the AC interface 0 must not
+// match: closing the cleared endpoint address would close EP0
+void test_audio_set_interface_ac_closes_no_ep(void) {
+  set_interface(1, 0);
+  closed_count = 0;
+  set_interface(0, 0);
+  TEST_ASSERT_EQUAL(0, closed_count);
+}
