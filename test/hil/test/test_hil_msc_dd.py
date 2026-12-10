@@ -40,6 +40,21 @@ class ParseDdReport(unittest.TestCase):
         self.assertEqual(hil_test.parse_dd_report('d 1024\r\nunknown command\r\n'), (None, None, None))
 
 
+class MscExplorerBoot(unittest.TestCase):
+    MOUNT = b'A MassStorage device (addr = 2) is mounted\r\nDisk Size: 60620800 512-byte blocks: 29600 MB\r\n'
+    BANNER = b'TinyUSB Host MassStorage Explorer Example\r\n'
+
+    def test_previous_boot_mount_is_not_this_boot(self):
+        # mimxrt1064_evk on ci.lan: the flash boot's mount lines arrive after the console opened, then the reset banner
+        self.assertNotIn(b'Disk Size', hil_test.msc_explorer_boot(self.MOUNT + self.BANNER))
+
+    def test_mount_after_the_banner(self):
+        self.assertIn(b'Disk Size', hil_test.msc_explorer_boot(self.MOUNT + self.BANNER + self.MOUNT))
+
+    def test_no_banner_yet(self):
+        self.assertEqual(hil_test.msc_explorer_boot(self.MOUNT), b'')
+
+
 class CheckDdReport(unittest.TestCase):
     def test_full_read_passes(self):
         _, speed, sectors = hil_test.parse_dd_report(transcript(1024))
