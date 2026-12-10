@@ -249,6 +249,7 @@ typedef struct {
 #endif
   bool task_stop;               // set in the usbh task by the call tuh_task_stop() queues, consumed by tuh_task_ext()
   bool ctrl_cancelling;         // a removing device's control transfers are being failed: cancel or stale dispatch
+  bool ctrl_dispatch_refused;   // control_xfer_dispatch_pending() fails a request the HCD refused at submit
   bool deinit_teardown;         // tuh_deinit() is tearing down its port: tuh_task() and tuh_deinit() return at once
 } usbh_data_t;
 
@@ -1163,9 +1164,11 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     if (connected) {
       slot_idle = ctrl_info->stage == CONTROL_STAGE_IDLE;
       // an idle slot goes to the queued requests first, usbh_task_run() dispatches them: one chained from a completion
-      // callback queues behind them rather than starving them. Claimed anyway when the queue is full, or from a cancel
-      // callback, whose queue holds the removed device's requests about to fail
-      const bool queue_first = !tu_fifo_empty(&_usbh_pending_ctrl_q) && !_usbh_data.ctrl_cancelling;
+      // callback queues behind them rather than starving them. Claimed anyway when the queue is full, from a cancel
+      // callback, whose queue holds the removed device's requests about to fail, or from the callback of a request
+      // refused at dispatch: its retry takes the slot that request was refused, and is answered at once
+      const bool queue_first = !tu_fifo_empty(&_usbh_pending_ctrl_q) && !_usbh_data.ctrl_cancelling &&
+                               !_usbh_data.ctrl_dispatch_refused;
       if (is_nonblocking && (!slot_idle || queue_first)) {
         const usbh_pending_ctrl_t entry = {
           .setup       = *xfer->setup,
@@ -1317,7 +1320,10 @@ static void control_xfer_dispatch_pending(void) {
     }
 
     // complete callback as FAILED and continue with next pending xfer
+    const bool was_refused = _usbh_data.ctrl_dispatch_refused;
+    _usbh_data.ctrl_dispatch_refused = true;
     control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
+    _usbh_data.ctrl_dispatch_refused = was_refused;
   }
 }
 
@@ -2873,7 +2879,9 @@ static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
   if (child_addr == 0) {
     const tuh_bus_info_t *failed_bus = &_usbh_data.failed_dev0_bus;
     if (!disabled && failed_bus->hub_addr == xfer->daddr && failed_bus->hub_port == hub_port) {
-      _usbh_data.failed_dev0_attempt++;
+      if (!_usbh_data.ctrl_dispatch_refused) {
+        _usbh_data.failed_dev0_attempt++; // one refused at dispatch never reached the hub, see enum_dev0_disable()
+      }
       enum_dev0_disable();
       return;
     }
