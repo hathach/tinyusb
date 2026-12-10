@@ -200,7 +200,7 @@
             <path>$TUSB_DIR$/src/portable/nxp/lpc_ip3511/dcd_lpc_ip3511.c</path>
         </group>
         <group name="src/portable/nxp/lpc_ip3516">
-            <path>$TUSB_DIR$/src/portable/nxp/lpc_ip3516/hcd_lpc_ip3516.c</path>
+            <!-- hcd_lpc_ip3516.c omitted: RHPORT_HOST=1 alternative to ohci.c on LPC54/LPC55, swap it in by hand -->
             <path>$TUSB_DIR$/src/portable/nxp/lpc_ip3516/hcd_lpc_ip3516.h</path>
         </group>
         <group name="src/portable/ohci">
