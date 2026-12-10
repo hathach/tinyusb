@@ -237,8 +237,8 @@ static inline bool ep_shares_ep0_dma(uint8_t ep) {
 // the host times out the data or status stage (seen on CH32V203 with bulk IN streaming alongside
 // CDC SET_LINE_CODING / SET_CONTROL_LINE_STATE). Hold the non-iso IN endpoints at NAK from such a
 // SETUP until its status stage completes. OUT traffic and device-to-host transfers are unaffected.
-// The release re-arms only the endpoints the hold itself parked: a transfer can stay marked valid
-// after a stall + clear-stall cancelled it, and re-arming that would resend a stale packet.
+// The release re-arms only the endpoints the hold itself parked: a bus reset or reopen leaves a
+// transfer marked valid, and re-arming that would resend a stale packet.
 static inline bool ep_in_held(void) {
   return data.in_hold;
 }
