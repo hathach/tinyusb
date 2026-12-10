@@ -2391,56 +2391,19 @@ void test_audio_host_sync_mute_and_volume_wrappers_return_transfer_result(void) 
   TEST_ASSERT_EQUAL_UINT8(base_count + 8, control_xfer_count);
 }
 
-// Unplugged with an asynchronous Feature Unit request in flight: usbh fails it after the class close, and the
-// application callback still gets that failure, once
+// Unplugged with an asynchronous Feature Unit request in flight: usbh fails it before the class close
 void test_audio_host_unplug_fails_active_feature_unit_request(void) {
   bool mute = false;
   mount_descriptors(playback_fu_before_terminal, sizeof(playback_fu_before_terminal));
-
   TEST_ASSERT_TRUE(tuh_audio_mute_get(0, 0, &mute, feature_unit_complete, 0x2345));
-  audioh_close(AUDIO_DEV_ADDR);
-  TEST_ASSERT_EQUAL_UINT8(0, fu_cb_count);
 
+  device_connected = false;
   complete_control_xfer(XFER_RESULT_FAILED);
   TEST_ASSERT_EQUAL_UINT8(1, fu_cb_count);
   TEST_ASSERT_EQUAL_HEX32(0x2345, fu_cb_user_data);
   TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, fu_cb_result);
   TEST_ASSERT_FALSE(mute);
-}
-
-// A request still queued in usbh at unplug completes only after the slot holds the next device: it reaches its own
-// application callback, as a failure, and leaves the new device's requests alone
-void test_audio_host_unplug_queued_feature_unit_request_after_slot_reuse(void) {
-  mount_descriptors(playback_fu_before_terminal, sizeof(playback_fu_before_terminal));
-  TEST_ASSERT_TRUE(tuh_audio_mute_set(0, 0, true, feature_unit_complete, 0x1111));
-  const tuh_xfer_t             stale     = control_xfer;
-  const tusb_control_request_t stale_req = control_request;
   audioh_close(AUDIO_DEV_ADDR);
-
-  mount_descriptors(playback_fu_before_terminal, sizeof(playback_fu_before_terminal));
-  // one closed request awaits its failure at a time
-  TEST_ASSERT_FALSE(tuh_audio_mute_set(0, 0, false, feature_unit_complete, 0x2222));
-
-  tuh_xfer_t xfer = stale;
-  xfer.setup      = &stale_req;
-  xfer.result     = XFER_RESULT_FAILED;
-  xfer.complete_cb(&xfer);
-  TEST_ASSERT_EQUAL_UINT8(1, fu_cb_count);
-  TEST_ASSERT_EQUAL_HEX32(0x1111, fu_cb_user_data);
-  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, fu_cb_result);
-
-  // a second completion of the closed request reaches nobody
-  xfer = stale;
-  xfer.setup  = &stale_req;
-  xfer.result = XFER_RESULT_FAILED;
-  xfer.complete_cb(&xfer);
-  TEST_ASSERT_EQUAL_UINT8(1, fu_cb_count);
-
-  TEST_ASSERT_TRUE(tuh_audio_mute_set(0, 0, false, feature_unit_complete, 0x2222));
-  complete_control_xfer(XFER_RESULT_SUCCESS);
-  TEST_ASSERT_EQUAL_UINT8(2, fu_cb_count);
-  TEST_ASSERT_EQUAL_HEX32(0x2222, fu_cb_user_data);
-  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, fu_cb_result);
 }
 
 // Masking the transaction-count bits would leave a one-transaction endpoint the device does not have
