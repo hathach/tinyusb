@@ -226,7 +226,8 @@ void tearDown(void) {
   TEST_ASSERT_TRUE(cdch_deinit());
 }
 
-// usbh does not close an interface it did not bind: a failed open releases the slot it reserved
+// usbh closes neither an interface it did not bind nor its endpoints: a failed open releases the slot it reserved
+// and closes the endpoints it already opened
 void test_failed_open_releases_slot(void) {
   device_desc.idVendor = 0x0403;
   device_desc.idProduct = 0x6001;
@@ -239,28 +240,14 @@ void test_failed_open_releases_slot(void) {
   edpt_open_fail_addr = EP_IN;
   TEST_ASSERT_EQUAL(0, cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+  TEST_ASSERT_EQUAL(1, opened_count);
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed_eps[0]);
 
   // the freed slot takes the next adapter
   edpt_open_fail_addr = 0;
   TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(0, tuh_cdc_itf_get_index(DEV_ADDR, 0));
-}
-
-// usbh closes no endpoint of an interface it did not bind: a failed open closes the endpoints it already opened
-void test_failed_open_closes_opened_endpoints(void) {
-  device_desc.idVendor = 0x0403;
-  device_desc.idProduct = 0x6001;
-  device_desc.bcdDevice = 0x0600;
-  const uint8_t desc[] = {
-    9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0xff, 0xff, 0,
-    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
-    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
-  };
-  edpt_open_fail_addr = EP_IN;
-  TEST_ASSERT_EQUAL(0, cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
-  TEST_ASSERT_EQUAL(1, opened_count);
-  TEST_ASSERT_EQUAL(1, closed_count);
-  TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed_eps[0]);
 }
 
 // Same for ACM, whose notification endpoint opens before the data pair
