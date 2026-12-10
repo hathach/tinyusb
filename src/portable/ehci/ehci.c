@@ -359,15 +359,17 @@ static void ehci_enable_schedule(ehci_registers_t* regs, bool is_period) {
   }
 }
 
+static bool period_unlink_settled(ehci_registers_t const* regs) {
+  return regs->status_bm.hc_halted || ((regs->frame_index - ehci_data.period_unlink_frindex) & 0x3fffu) > 8u;
+}
+
 // The periodic schedule has no removal handshake, and the controller may keep
 // periodic state cached for up to a frame (EHCI 4.7.2.1). Removed periodic QHs
 // and their in-flight TDs stay reserved until FRINDEX has moved past a whole
 // frame since the last removal, or the controller is halted. Called before
 // allocating, so nothing waits.
 static void period_reclaim(void) {
-  ehci_registers_t const* regs = ehci_data.regs;
-  if (!ehci_data.period_unlink_pending ||
-      (!regs->status_bm.hc_halted && ((regs->frame_index - ehci_data.period_unlink_frindex) & 0x3fffu) <= 8u)) {
+  if (!ehci_data.period_unlink_pending || !period_unlink_settled(ehci_data.regs)) {
     return;
   }
   ehci_data.period_unlink_pending = false;
@@ -488,7 +490,17 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   return (tusb_speed_t) ehci_data.regs->portsc_bm.nxp_port_speed; // NXP specific port speed
 }
 
-// Close all opened endpoint belong to this device
+// Wait until the controller answered the doorbell by clearing it (EHCI Table 2-9). Bounded like ehci_schedule_wait().
+static void async_doorbell_wait(ehci_registers_t const* regs) {
+  uint32_t const start = regs->frame_index;
+  for (uint32_t guard = 0; guard < 0x100000u && regs->command_bm.async_adv_doorbell && !regs->status_bm.hc_halted &&
+                           ((regs->frame_index - start) & 0x3fffu) <= 16u;
+       guard++) {}
+}
+
+// Close all opened endpoint belong to this device. Waits for the controller to release its QHs, the async doorbell
+// handshake (EHCI 4.8.2) and a whole frame for periodic ones (EHCI 4.7.2.1), so the buffers of their transfers can be
+// reused, also for a device still attached. Bounded waits, best effort.
 void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   // skip dev0
   if (daddr == 0) {
@@ -503,6 +515,10 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   }
 #endif
 
+  ehci_registers_t* regs = ehci_data.regs;
+  // the controller notes what it can reach when it sees the doorbell: an earlier one's answer may not cover this unlink
+  async_doorbell_wait(regs);
+
   // Remove from async list all endpoints of this device
   list_remove_qhd_by_addr((ehci_link_t *) list_get_async_head(rhport), daddr, TUSB_INDEX_INVALID_8);
 
@@ -512,7 +528,11 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   }
 
   // Async doorbell (EHCI 4.8.2 for operational details)
-  ehci_data.regs->command_bm.async_adv_doorbell = 1;
+  regs->command_bm.async_adv_doorbell = 1;
+  async_doorbell_wait(regs);
+  // wait only while a periodic QH removal is pending and not yet settled
+  for (uint32_t guard = 0; ehci_data.period_unlink_pending && !period_unlink_settled(regs) && guard < 0x100000u;
+       guard++) {}
 }
 
 static void init_periodic_list(uint8_t rhport) {
