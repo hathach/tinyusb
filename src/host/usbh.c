@@ -1346,10 +1346,9 @@ static void control_xfer_dispatch_pending(void) {
     }
 
     // complete callback as FAILED and continue with next pending xfer
-    const bool was_refused = _usbh_data.ctrl_dispatch_refused;
     _usbh_data.ctrl_dispatch_refused = true;
     control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
-    _usbh_data.ctrl_dispatch_refused = was_refused;
+    _usbh_data.ctrl_dispatch_refused = false;
   }
 }
 
