@@ -5,10 +5,13 @@
 
 #include "unity.h"
 
+// count TU_ASSERT() hits in usbh.c and tusb.c, both built into this unit
+#define CFG_TUSB_DEBUG_BREAKPOINT config_complete_breakpoint_hook
+
 // Include the production implementation to set enumeration state directly.
 #include "host/usbh.c"
+#include "tusb.c"
 
-TEST_SOURCE_FILE("tusb.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
 TEST_SOURCE_FILE("usbh_config_complete_callbacks.c")
 TEST_SOURCE_FILE("usbh_test_hcd_stubs.c")
@@ -22,6 +25,12 @@ enum {
 
 uint8_t mount_cb_count;
 uint8_t umount_cb_count;
+
+static uint8_t breakpoint_count;
+
+void config_complete_breakpoint_hook(void) {
+  breakpoint_count++;
+}
 
 static uint8_t set_config_count;
 static uint8_t close_count;
@@ -178,6 +187,7 @@ void setUp(void) {
   tu_memclr(open_ep_size, sizeof(open_ep_size));
   second_close_count = 0;
   second_itf_open    = false;
+  breakpoint_count   = 0;
 
   // DADDR is being enumerated and has reached the SET_CONFIGURATION stage
   usbh_device_t *dev    = get_device(DADDR);
@@ -439,6 +449,23 @@ void test_enum_refused_binding_closes_driver_and_ends_enumeration(void) {
   TEST_ASSERT_EQUAL(1, close_count);
   TEST_ASSERT_EQUAL(0, set_config_count);
   TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// an interface numbered beyond itf2drv: its binding is refused the same way
+void test_enum_refused_interface_binding_closes_driver_and_ends_enumeration(void) {
+  static const uint8_t desc_cfg[] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 9), 1, 1, 0, 0x80, 50,
+    9, TUSB_DESC_INTERFACE, CFG_TUH_INTERFACE_MAX, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+  };
+
+  run_enumeration(DADDR, ENUM_CONFIG_DRIVER, desc_cfg, sizeof(desc_cfg));
+
+  assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(1, close_count);
+  TEST_ASSERT_EQUAL(0, set_config_count);
+  TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // a close callback that drives the usbh task (a sync transfer on OS_NONE) handles the unplug and the next attach: the
@@ -453,6 +480,7 @@ void test_enum_refused_binding_keeps_enumeration_started_by_close_callback(void)
   TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
   TEST_ASSERT_EQUAL_PTR(enum_delay_async, _usbh_data.call_after.func);
   TEST_ASSERT_EQUAL(2, _usbh_data.root_retry_count);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the close callback only handles the unplug: the attempt has ended already, with no root port retry
@@ -467,6 +495,7 @@ void test_enum_refused_binding_ended_by_close_callback_unplug(void) {
   TEST_ASSERT_EQUAL(enum_gen, _usbh_data.enum_gen);
   TEST_ASSERT_EQUAL(0, _usbh_data.root_retry_count);
   assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the new attempt already holds the failed device's address: only enum_gen tells it apart
@@ -479,6 +508,7 @@ void test_enum_refused_binding_keeps_new_attempt_at_same_address(void) {
   TEST_ASSERT_TRUE(get_device(DADDR)->connected);
   TEST_ASSERT_EQUAL(DADDR, _usbh_data.enumerating_daddr);
   TEST_ASSERT_EQUAL_PTR(enum_delay_async, _usbh_data.call_after.func);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the new attempt at the same address has opened a later driver before the first close callback returned
@@ -493,4 +523,5 @@ void test_enum_refused_binding_keeps_later_driver_of_new_attempt(void) {
   TEST_ASSERT_TRUE(second_itf_open);
   TEST_ASSERT_TRUE(get_device(DADDR)->connected);
   TEST_ASSERT_EQUAL(DADDR, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
