@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-// The IN endpoint's ZLP after a transfer of whole packets, on a packet size that is not a power of 2:
-// a 48-byte Interrupt IN endpoint (Bulk sizes are all powers of 2).
+// Interrupt endpoints, whose size need not be a power of 2 (Bulk sizes all are): one that is not is refused at open,
+// since the rx stream and the TX ZLP check mask with mps - 1; on one that is, a transfer of whole packets ends with a ZLP.
 
 #include <string.h>
 
@@ -20,11 +20,11 @@ TEST_SOURCE_FILE("tusb_fifo.c")
 #include "midi2_device_test.h"
 
 enum {
-  IN_MPS  = 48,
-  OUT_MPS = 64, // the rx stream counts whole packets by masking, so its size stays a power of 2
+  IN_MPS  = 32,
+  OUT_MPS = 64,
 };
 
-// midi2_test_configuration with every endpoint Interrupt and the IN endpoint IN_MPS bytes
+// midi2_test_configuration with every endpoint Interrupt, sized by configure()
 static uint8_t zlp_configuration[sizeof(midi2_test_configuration)];
 
 static uint8_t  in_xfer_count;
@@ -66,19 +66,24 @@ static bool stub_edpt_xfer_fifo(uint8_t port, uint8_t ep_addr, tu_fifo_t* ff, ui
   return true;
 }
 
-void setUp(void) {
+static void configure(uint16_t in_mps, uint16_t out_mps) {
   memcpy(zlp_configuration, midi2_test_configuration, sizeof(zlp_configuration));
   for (uint16_t i = 0; i < sizeof(zlp_configuration); i += zlp_configuration[i]) {
     if (zlp_configuration[i + 1] == TUSB_DESC_ENDPOINT) {
       tusb_desc_endpoint_t* ep = (tusb_desc_endpoint_t*) &zlp_configuration[i];
       ep->bmAttributes.xfer = TUSB_XFER_INTERRUPT;
-      ep->wMaxPacketSize = tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN ? IN_MPS : OUT_MPS;
+      ep->wMaxPacketSize = tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN ? in_mps : out_mps;
       ep->bInterval = 1;
     }
   }
 
   midi2_test_init();
   midi2_test_configure();
+}
+
+static void configure_and_stub_in(void) {
+  configure(IN_MPS, OUT_MPS);
+  TEST_ASSERT_TRUE(tud_midi2_mounted());
   midi2_test_set_alt(1);
 
   in_xfer_count = 0;
@@ -86,6 +91,8 @@ void setUp(void) {
   dcd_edpt_xfer_Stub(stub_edpt_xfer);
   dcd_edpt_xfer_fifo_Stub(stub_edpt_xfer_fifo);
 }
+
+void setUp(void) {}
 
 void tearDown(void) {}
 
@@ -104,16 +111,28 @@ static void send_and_complete(uint8_t words) {
   tud_task();
 }
 
-// A transfer that ends on a full packet needs a ZLP to end it: 48 is one, while 48 & (48 - 1) is not 0
-void test_full_packet_on_non_pow2_mps_sends_zlp(void) {
+void test_non_pow2_in_endpoint_is_refused(void) {
+  configure(48, OUT_MPS);
+  TEST_ASSERT_FALSE(tud_midi2_mounted());
+}
+
+void test_non_pow2_out_endpoint_is_refused(void) {
+  configure(IN_MPS, 48);
+  TEST_ASSERT_FALSE(tud_midi2_mounted());
+}
+
+// A transfer that ends on a full packet needs a ZLP to end it
+void test_full_packet_sends_zlp(void) {
+  configure_and_stub_in();
   send_and_complete(IN_MPS / 4);
 
   TEST_ASSERT_EQUAL(1, in_xfer_count);
   TEST_ASSERT_EQUAL(0, in_xfer_len);
 }
 
-// A short packet already ends the transfer: 16 is not a multiple of 48, while 16 & (48 - 1) is 0
-void test_short_packet_on_non_pow2_mps_sends_no_zlp(void) {
+// A short packet already ends the transfer
+void test_short_packet_sends_no_zlp(void) {
+  configure_and_stub_in();
   send_and_complete(4);
 
   TEST_ASSERT_EQUAL(0, in_xfer_count);
