@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Interrupt endpoints: a size that is not a power of 2 is refused at open; whole packets end with a ZLP
+// Interrupt endpoints: a size that is not a power of 2, or an IN one larger than its RAM endpoint buffer, is refused at
+// open; whole packets end with a ZLP
 
 #include <string.h>
 
@@ -17,6 +18,8 @@ TEST_SOURCE_FILE("tusb_fifo.c")
 
 #include "mock_dcd.h"
 #include "midi2_device_test.h"
+
+TU_VERIFY_STATIC(!CFG_TUD_EDPT_DEDICATED_HWFIFO, "IN data goes through the RAM endpoint buffer");
 
 enum { MPS = 32 };
 
@@ -38,27 +41,13 @@ uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
   return NULL;
 }
 
-static void log_in_xfer(uint8_t ep_addr, uint16_t total_bytes) {
+static bool stub_edpt_xfer(uint8_t port, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr,
+                           int cmock_num_calls) {
+  (void) port; (void) buffer; (void) is_isr; (void) cmock_num_calls;
   if (ep_addr == EDPT_MIDI2_IN) {
     in_xfer_count++;
     in_xfer_len = total_bytes;
   }
-}
-
-static bool stub_edpt_xfer(uint8_t port, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr,
-                           int cmock_num_calls) {
-  (void) port; (void) buffer; (void) is_isr; (void) cmock_num_calls;
-  log_in_xfer(ep_addr, total_bytes);
-  return true;
-}
-
-static bool stub_edpt_xfer_fifo(uint8_t port, uint8_t ep_addr, tu_fifo_t* ff, uint16_t total_bytes, bool is_isr,
-                                int cmock_num_calls) {
-  (void) port; (void) is_isr; (void) cmock_num_calls;
-  if (ep_addr == EDPT_MIDI2_IN) {
-    tu_fifo_advance_read_pointer(ff, total_bytes); // the DCD drained the FIFO into the packet
-  }
-  log_in_xfer(ep_addr, total_bytes);
   return true;
 }
 
@@ -85,7 +74,6 @@ static void configure_and_stub_in(void) {
   in_xfer_count = 0;
   in_xfer_len = 0xFFFF;
   dcd_edpt_xfer_Stub(stub_edpt_xfer);
-  dcd_edpt_xfer_fifo_Stub(stub_edpt_xfer_fifo);
 }
 
 void setUp(void) {}
@@ -115,6 +103,15 @@ void test_non_pow2_in_endpoint_is_refused(void) {
 void test_non_pow2_out_endpoint_is_refused(void) {
   configure(MPS, 48);
   TEST_ASSERT_FALSE(tud_midi2_mounted());
+}
+
+// The IN packet is staged in a CFG_TUD_MIDI2_TX_EPSIZE buffer, a larger endpoint would overrun it
+void test_in_endpoint_larger_than_tx_epsize_is_refused(void) {
+  configure(CFG_TUD_MIDI2_TX_EPSIZE * 2, MPS);
+  TEST_ASSERT_FALSE(tud_midi2_mounted());
+
+  configure(CFG_TUD_MIDI2_TX_EPSIZE, MPS);
+  TEST_ASSERT_TRUE(tud_midi2_mounted());
 }
 
 // A transfer that ends on a full packet needs a ZLP to end it

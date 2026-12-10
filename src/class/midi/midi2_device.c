@@ -894,6 +894,10 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
       const uint8_t ep_addr = desc_ep->bEndpointAddress;
 
       if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
+#if CFG_TUD_EDPT_DEDICATED_HWFIFO == 0
+        // _tx_start_xfer copies up to mps bytes into ep_buf, CFG_TUD_MIDI2_TX_EPSIZE
+        TU_ASSERT(TUD_VALIDATE_BASIC(mps <= CFG_TUD_MIDI2_TX_EPSIZE), 0);
+#endif
         p_midi->ep_stream.tx.ep_addr = ep_addr;
         p_midi->ep_stream.tx.mps = mps;
         tu_fifo_clear(&p_midi->ep_stream.tx.ff);

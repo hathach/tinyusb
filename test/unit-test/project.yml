@@ -230,6 +230,9 @@
     :test_midi2_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MIDI2=1
+    # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
+    :test_midi2_device_zlp:
+      - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
