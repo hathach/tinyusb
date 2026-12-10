@@ -24,7 +24,7 @@ def completed(argv, out, kw, rc=0):
 
 
 class PrivateSponsorTest(unittest.TestCase):
-    """A private sponsor gets no label, and the rules never promise one: no live gh call."""
+    """A private sponsor gets no sponsor-tier label, and the rules never promise one: no live gh call."""
 
     def test_a_private_sponsor_is_never_labelled(self):
         sponsors = [{'login': 'pub', 'tier': 'DWORD', 'private': False, 'is_org': False},
@@ -35,7 +35,7 @@ class PrivateSponsorTest(unittest.TestCase):
             ent = update_sponsor.entitlements(sponsors, config)
         self.assertEqual(ent, {'pub': sorted(update_sponsor.TIER_LABELS['DWORD'])})
 
-    def test_the_rules_say_private_sponsors_get_no_label(self):
+    def test_the_rules_say_private_sponsors_get_no_tier_label(self):
         import contextlib
         import io
         out = io.StringIO()
@@ -43,8 +43,8 @@ class PrivateSponsorTest(unittest.TestCase):
             update_sponsor.print_rules()
         intro = out.getvalue().split('\n\n')[0]
         self.assertIn('tickets older than it.', intro)
-        self.assertIn('get no label', intro)
-        self.assertIn('gets NO label at all', out.getvalue())
+        self.assertIn('get no sponsor-tier label', intro)
+        self.assertIn('gets NO sponsor-tier label', out.getvalue())
 
 
 class GhTest(unittest.TestCase):
