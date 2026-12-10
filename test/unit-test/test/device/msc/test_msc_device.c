@@ -1265,7 +1265,29 @@ static void check_write10_error_sense(uint8_t sense_key, uint8_t asc, uint8_t as
   dcd_edpt_xfer_IgnoreArg_buffer();
   tud_task();
 
-  // the callback fails the data: Bulk-Out stalls and the failed CSW goes out at once
+  // the callback fails the last data: all of it has been received (case 12, Ho = Do), so the failed CSW goes out
+  // at once and Bulk-Out is not stalled
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  expect_failed_io_csw();
+  tud_task();
+
+  // the next CBW is received without a clear-halt
+  dcd_event_xfer_complete(rhport, EDPT_MSC_IN, sizeof(msc_csw_t), 0, true);
+  expect_cbw_xfer(&cbw_sense);
+  host_request_sense(sense_key, asc, ascq);
+  tud_task();
+}
+
+// The callback fails the first chunk of a 2-block WRITE10: the host still has data to send (case 11, Ho > Do), so
+// Bulk-Out stalls, the failed CSW goes out, and the next CBW waits for the clear-halt
+void test_msc_write10_error_before_last_chunk_stalls(void)
+{
+  io_mode = IO_ERROR_WITH_SENSE;
+  configure_and_send_io_cbw(SCSI_CMD_WRITE_10, 0, 2);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
   dcd_edpt_stall_Expect(rhport, EDPT_MSC_OUT);
   expect_failed_io_csw();
@@ -1278,7 +1300,7 @@ static void check_write10_error_sense(uint8_t sense_key, uint8_t asc, uint8_t as
   clear_halt(EDPT_MSC_OUT);
   expect_cbw_xfer(&cbw_sense);
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
-  host_request_sense(sense_key, asc, ascq);
+  host_request_sense(SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x5A);
   tud_task();
 }
 

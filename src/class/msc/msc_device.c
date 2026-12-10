@@ -131,7 +131,9 @@ TU_ATTR_ALWAYS_INLINE static inline void set_sense_medium_not_present(uint8_t lu
   }
 }
 
-static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
+// Fails the command. `bus_bytes` is how much of the Data Stage has crossed the bus, which can be more than the
+// xferred_len that the residue reports: data received from the host but not processed
+static void fail_scsi_op_after(mscd_interface_t* p_msc, uint8_t status, uint32_t bus_bytes) {
   msc_cbw_t const * p_cbw = &p_msc->cbw;
   msc_csw_t       * p_csw = &p_msc->csw;
   uint8_t rhport = p_msc->rhport;
@@ -145,14 +147,20 @@ static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
     (void) tud_msc_set_sense(p_cbw->lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
   }
 
-  // If there is data stage and not yet complete, stall it
-  if (p_cbw->total_bytes && p_csw->data_residue) {
+  // If there is data stage and not yet complete on the bus, stall it. Once the host has sent or received all of it,
+  // the failed CSW alone reports the error (BOT 6.7.2 and 6.7.3, case Hi = Di / Ho = Do): a stall now would hit the
+  // host's next CBW, which BOT 6.6.1 reserves for an invalid CBW
+  if (p_cbw->total_bytes && bus_bytes < p_cbw->total_bytes) {
     if (is_data_in(p_cbw->dir)) {
       usbd_edpt_stall(rhport, p_msc->ep_in);
     } else {
       usbd_edpt_stall(rhport, p_msc->ep_out);
     }
   }
+}
+
+static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
+  fail_scsi_op_after(p_msc, status, p_msc->xferred_len);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline uint32_t rdwr10_get_lba(uint8_t const command[]) {
@@ -1090,10 +1098,10 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
     // nbytes is status
     switch (nbytes) {
       case TUD_MSC_RET_ERROR:
-        // IO error -> failed this scsi op
+        // IO error -> failed this scsi op. The bytes in the buffer have been received from the host already.
         TU_LOG_DRV("  IO write() failed\r\n");
         set_sense_medium_not_present(p_msc->cbw.lun);
-        fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+        fail_scsi_op_after(p_msc, MSC_CSW_STATUS_FAILED, p_msc->xferred_len + xferred_bytes);
         break;
 
       default: break; // nothing to do
