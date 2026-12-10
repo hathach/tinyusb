@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Interrupt endpoints, whose size need not be a power of 2 (Bulk sizes all are): one that is not is refused at open,
-// since the rx stream and the TX ZLP check mask with mps - 1; on one that is, a transfer of whole packets ends with a ZLP.
+// Interrupt endpoints: a size that is not a power of 2 is refused at open; whole packets end with a ZLP
 
 #include <string.h>
 
@@ -19,10 +18,7 @@ TEST_SOURCE_FILE("tusb_fifo.c")
 #include "mock_dcd.h"
 #include "midi2_device_test.h"
 
-enum {
-  IN_MPS  = 32,
-  OUT_MPS = 64,
-};
+enum { MPS = 32 };
 
 // midi2_test_configuration with every endpoint Interrupt, sized by configure()
 static uint8_t zlp_configuration[sizeof(midi2_test_configuration)];
@@ -82,7 +78,7 @@ static void configure(uint16_t in_mps, uint16_t out_mps) {
 }
 
 static void configure_and_stub_in(void) {
-  configure(IN_MPS, OUT_MPS);
+  configure(MPS, MPS);
   TEST_ASSERT_TRUE(tud_midi2_mounted());
   midi2_test_set_alt(1);
 
@@ -98,7 +94,7 @@ void tearDown(void) {}
 
 // Queue `words` one-word UMPs as one IN transfer, then complete it with the TX FIFO left empty
 static void send_and_complete(uint8_t words) {
-  uint32_t ump[IN_MPS / 4];
+  uint32_t ump[MPS / 4];
   for (uint8_t i = 0; i < words; i++) {
     ump[i] = 0x20903C7Fu; // MIDI 1.0 channel voice message, one word
   }
@@ -112,19 +108,19 @@ static void send_and_complete(uint8_t words) {
 }
 
 void test_non_pow2_in_endpoint_is_refused(void) {
-  configure(48, OUT_MPS);
+  configure(48, MPS);
   TEST_ASSERT_FALSE(tud_midi2_mounted());
 }
 
 void test_non_pow2_out_endpoint_is_refused(void) {
-  configure(IN_MPS, 48);
+  configure(MPS, 48);
   TEST_ASSERT_FALSE(tud_midi2_mounted());
 }
 
 // A transfer that ends on a full packet needs a ZLP to end it
 void test_full_packet_sends_zlp(void) {
   configure_and_stub_in();
-  send_and_complete(IN_MPS / 4);
+  send_and_complete(MPS / 4);
 
   TEST_ASSERT_EQUAL(1, in_xfer_count);
   TEST_ASSERT_EQUAL(0, in_xfer_len);

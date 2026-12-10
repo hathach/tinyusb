@@ -887,14 +887,15 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
     if (TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
       TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
       const tusb_desc_endpoint_t* desc_ep = (const tusb_desc_endpoint_t*) p_desc;
+      const uint16_t mps = tu_edpt_packet_size(desc_ep);
       // the rx stream and the TX ZLP check mask with mps - 1, but an Interrupt endpoint size need not be a power of 2
-      TU_ASSERT(TUD_VALIDATE_BASIC(tu_is_power_of_two(tu_edpt_packet_size(desc_ep))), 0);
+      TU_ASSERT(TUD_VALIDATE_BASIC(tu_is_power_of_two(mps)), 0);
       TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
       const uint8_t ep_addr = desc_ep->bEndpointAddress;
 
       if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
         p_midi->ep_stream.tx.ep_addr = ep_addr;
-        p_midi->ep_stream.tx.mps = tu_edpt_packet_size(desc_ep);
+        p_midi->ep_stream.tx.mps = mps;
         tu_fifo_clear(&p_midi->ep_stream.tx.ff);
       } else {
         // The rx stream arms one packet into its buffer, CFG_TUD_MIDI2_RX_EPSIZE, which must hold it (512 bytes for
@@ -903,7 +904,7 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
         TU_ASSERT(TUD_VALIDATE_BASIC(p_midi->ep_stream.rx.ep_buf == NULL ||
                                      tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_MIDI2_RX_EPSIZE, false)),
                   0);
-        tu_edpt_stream_open(&p_midi->ep_stream.rx, rhport, desc_ep, tu_edpt_packet_size(desc_ep));
+        tu_edpt_stream_open(&p_midi->ep_stream.rx, rhport, desc_ep, mps);
         tu_edpt_stream_clear(&p_midi->ep_stream.rx);
         TU_ASSERT(tu_edpt_stream_read_xfer(&p_midi->ep_stream.rx) > 0, 0);
       }
