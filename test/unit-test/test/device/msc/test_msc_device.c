@@ -1049,6 +1049,64 @@ void test_msc_write10_partial_accept_retries_left_over(void)
   TEST_ASSERT_EQUAL_UINT8_ARRAY(payload + accepted, write10_last_buf, DISK_BLOCK_SIZE - accepted);
 }
 
+// WRITE10 of two blocks, LBA 0: two CFG_TUD_MSC_EP_BUFSIZE chunks
+static msc_cbw_t const cbw_write10_2blocks =
+{
+  .signature   = MSC_CBW_SIGNATURE,
+  .tag         = 0xCAFECAFE,
+  .total_bytes = 2 * DISK_BLOCK_SIZE,
+  .lun         = 0,
+  .dir         = 0,
+  .cmd_len     = sizeof(scsi_write10_t),
+  .command     = { SCSI_CMD_WRITE_10, 0, 0, 0, 0, 0, 0, 0, 2 }
+};
+
+// A partial accept of a chunk that is not the last: the retry is sized by the bytes left over in the buffer, not
+// clamped by the rest of the Data Stage, and the next chunk follows it
+void test_msc_write10_partial_accept_multi_chunk_retries_left_over(void)
+{
+  TEST_ASSERT_EQUAL_UINT32(DISK_BLOCK_SIZE, CFG_TUD_MSC_EP_BUFSIZE);
+  uint32_t const accepted = 100;
+  write10_accept = accepted;
+
+  uint8_t payload[2 * DISK_BLOCK_SIZE];
+  for (size_t i = 0; i < sizeof(payload); i++) {
+    payload[i] = (uint8_t) (i * 3);
+  }
+
+  configure_msc(&cbw_write10_2blocks);
+
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, DISK_BLOCK_SIZE, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_edpt_xfer_ReturnMemThruPtr_buffer(payload, DISK_BLOCK_SIZE);
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, sizeof(msc_cbw_t), 0, true);
+  tud_task();
+
+  // the retry consumes the left over of the first chunk, then the second chunk is armed
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, DISK_BLOCK_SIZE, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_edpt_xfer_ReturnMemThruPtr_buffer(payload + DISK_BLOCK_SIZE, DISK_BLOCK_SIZE);
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, DISK_BLOCK_SIZE, 0, true);
+  tud_task();
+
+  TEST_ASSERT_EQUAL_UINT32(2, write10_calls);
+  TEST_ASSERT_EQUAL_UINT32(0, write10_last_lba);
+  TEST_ASSERT_EQUAL_UINT32(accepted, write10_last_offset);
+  TEST_ASSERT_EQUAL_UINT32(DISK_BLOCK_SIZE - accepted, write10_last_bufsize);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(payload + accepted, write10_last_buf, DISK_BLOCK_SIZE - accepted);
+
+  msc_csw_t const csw = csw_with_residue(0);
+  dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &csw, sizeof(msc_csw_t), sizeof(msc_csw_t), false, true);
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, DISK_BLOCK_SIZE, 0, true);
+  tud_task();
+
+  TEST_ASSERT_EQUAL_UINT32(3, write10_calls);
+  TEST_ASSERT_EQUAL_UINT32(1, write10_last_lba);
+  TEST_ASSERT_EQUAL_UINT32(0, write10_last_offset);
+  TEST_ASSERT_EQUAL_UINT32(DISK_BLOCK_SIZE, write10_last_bufsize);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(payload + DISK_BLOCK_SIZE, write10_last_buf, DISK_BLOCK_SIZE);
+}
+
 // SET_CONFIGURATION, the CBW of a 1-block WRITE10 and its host data (payload, if not NULL): tud_msc_write10_cb()
 // answers TUD_MSC_RET_ASYNC, the write stays pending in the application
 static void write10_1block_async_pending(uint8_t* payload) {
