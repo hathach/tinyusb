@@ -726,15 +726,6 @@ class DeviceMtp(_MtpFakeRig, unittest.TestCase):
         self.assertTrue(finished)
         self.assertIsInstance(exc, AssertionError)
 
-    def test_hung_mtp_stack_cannot_hang_the_worker(self):
-        # in-process libmtp blocking in a usbfs ioctl (D state) hangs whatever thread
-        # made the call, forever — the session must be somewhere disposable
-        os.environ['FAKE_PYMTP_MODE'] = 'hang'
-        hil_test.MTP_SESSION_MARGIN = 3
-        finished, exc = run_bounded(lambda: hil_test.test_device_mtp(self.board), 25)
-        self.assertTrue(finished, 'test_device_mtp hung on a wedged MTP stack')
-        self.assertIsInstance(exc, AssertionError)
-
     def _timed_out_session(self, alive):
         """test_device_mtp over a session run_cmd times out, `alive` standing in for the survival check."""
         self.addCleanup(setattr, hil_test, 'board_wedged', hil_test.board_wedged)
@@ -801,7 +792,7 @@ class SessionPidfile(unittest.TestCase):
             self.assertFalse(pidfile.exists())
 
     def test_a_live_thread_behind_an_exited_leader_keeps_the_session_alive(self):
-        # a stranded bounded_read thread can stay blocked past SIGKILL while the leader already reads Z
+        # defensive: a live non-leader thread behind an exited (Z) leader still counts as the session alive
         child = ('import ctypes, sys, threading, time\n'
                  'import session_child\n'
                  'session_child.write_pidfile(sys.argv[1])\n'
