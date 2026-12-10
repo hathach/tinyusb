@@ -18,10 +18,11 @@ def proc_state_start(path):
     # after the last ')': comm may hold one. starttime is field 22: a recycled pid has another
     try:
         with open(path, errors='replace') as f:
-            fields = f.read().rpartition(')')[2].split()
+            _, sep, tail = f.read().rpartition(')')
     except (OSError, ValueError):
         return None
-    return (fields[0], fields[19]) if len(fields) >= 20 else None
+    fields = tail.split()
+    return (fields[0], fields[19]) if sep and len(fields) >= 20 else None
 
 
 def write_pidfile(path):

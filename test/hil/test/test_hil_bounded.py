@@ -788,6 +788,8 @@ class SessionPidfile(unittest.TestCase):
             self.assertEqual(session_child.proc_state_start(str(stat)), ('S', '777'))
             stat.write_text('42 (a) S 1 2\n')
             self.assertIsNone(session_child.proc_state_start(str(stat)), 'a short record')
+            stat.write_text('42 a S ' + ' '.join(map(str, range(4, 24))) + '\n')
+            self.assertIsNone(session_child.proc_state_start(str(stat)), 'a record without the comm parenthesis')
             self.assertIsNone(session_child.proc_state_start(str(Path(d) / 'gone')))
 
     def test_an_unreadable_identity_writes_no_record(self):
