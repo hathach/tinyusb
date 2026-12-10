@@ -46,6 +46,13 @@ static tusb_control_request_t last_setup;
 static bool                   setup_send_fails;
 static uint8_t                breakpoint_count;
 
+// the hub STALLs every request sent, its completion posted as the HCD would. Capped: past it every submit is refused,
+// so a usbh task resending without end still returns
+enum { HUB_STALL_MAX = 60 };
+static bool    hub_stalls;
+static uint8_t hub_stall_count;
+static uint8_t port_disable_stalled;
+
 void enum_hub_breakpoint_hook(void) {
   breakpoint_count++;
 }
@@ -58,7 +65,20 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   last_setup_daddr = daddr;
   memcpy(&last_setup, setup_packet, sizeof(last_setup));
   setup_count++;
-  return !setup_send_fails;
+  if (setup_send_fails) {
+    return false;
+  }
+  if (hub_stalls) {
+    if (hub_stall_count >= HUB_STALL_MAX) {
+      return false;
+    }
+    hub_stall_count++;
+    if (last_setup.bRequest == HUB_REQUEST_CLEAR_FEATURE && tu_le16toh(last_setup.wValue) == HUB_FEATURE_PORT_ENABLE) {
+      port_disable_stalled++;
+    }
+    hcd_event_xfer_complete(daddr, 0x00, 0, XFER_RESULT_STALLED, false);
+  }
+  return true;
 }
 
 //--------------------------------------------------------------------+
@@ -258,6 +278,17 @@ static void retry_on_failure_cb(tuh_xfer_t *xfer) {
   }
 }
 
+// a driver answering a failure with two blocking requests, as a bare-metal (OS_NONE) driver may
+static void two_sync_xfers_on_failure_cb(tuh_xfer_t *xfer) {
+  retry_cb_count++;
+  if (xfer->result != XFER_RESULT_SUCCESS) {
+    setup_send_fails = false;
+    hub_stalls       = true;
+    (void) hub_port_get_status(HUB_ADDR, 0, chain_buf, NULL, 0);
+    (void) hub_port_get_status(HUB_ADDR, 0, chain_buf, NULL, 0);
+  }
+}
+
 static uint8_t func_call_count;
 
 static void count_func_call(void *param) {
@@ -336,6 +367,9 @@ void setUp(void) {
   chain_refused    = 0;
   retry_cb_count   = 0;
   func_call_count  = 0;
+  hub_stalls           = false;
+  hub_stall_count      = 0;
+  port_disable_stalled = 0;
 }
 
 void tearDown(void) {
@@ -675,6 +709,31 @@ void test_hub_port_disable_refused_at_dispatch_spends_no_attempt(void) {
   control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
   TEST_ASSERT_TRUE(hub_status_polled());
   run_deferred_attach();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// the callback of a request refused at dispatch waits on blocking requests, running the usbh task: the queued port
+// disable it sends there reaches the hub, so each refusal spends an attempt and the port is given up on
+void test_hub_port_disable_in_refused_callback_sync_wait_spends_attempts(void) {
+  get_device(HUB_ADDR)->bus_info.speed = TUSB_SPEED_FULL;
+  stage_port_status_speed(true, false, true);
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0));
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, two_sync_xfers_on_failure_cb, 0));
+  complete_port_status(ENUM_HUB_CLEAR_RESET_COMPLETE, sizeof(hub_port_status_response_t));
+  TEST_ASSERT_EQUAL(2, control_xfer_pending_count()); // the refused request, then the port disable
+
+  setup_send_fails = true;
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(1, retry_cb_count);
+  TEST_ASSERT_EQUAL(USBH_ENUM_PORT_DISABLE_ATTEMPT_MAX, port_disable_stalled);
+  TEST_ASSERT_EQUAL(USBH_ENUM_PORT_DISABLE_ATTEMPT_MAX + 2, hub_stall_count); // both blocking requests sent
+  TEST_ASSERT_EQUAL(0, _usbh_data.failed_dev0_bus.hub_addr); // given up
+  TEST_ASSERT_EQUAL(0, _usbh_data.failed_dev0_unsent);
+  TEST_ASSERT_FALSE(_usbh_data.ctrl_dispatch_refused);
+  TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 

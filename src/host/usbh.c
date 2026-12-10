@@ -938,7 +938,7 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
  */
 // stoppable is false for the stack's own polling (sync control transfers without a scheduler), which must not
 // consume a stop meant for the application's tuh_task() loop
-static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
+static bool usbh_task_run_events(uint32_t timeout_ms, bool in_isr, bool stoppable) {
   // Skip if stack is not initialized, or from tuh_umount_cb() in tuh_deinit(): a queued event for the port would tear
   // down again, or enumerate on, a controller being stopped
   if (!tuh_inited() || _usbh_data.deinit_teardown) {
@@ -1076,6 +1076,16 @@ static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
   }
 
   return false;
+}
+
+// A run nested in a refused request's callback (its sync control transfer, or tuh_task()) completes requests that were
+// sent: none of them is the refused one
+static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
+  const bool was_refused = _usbh_data.ctrl_dispatch_refused;
+  _usbh_data.ctrl_dispatch_refused = false;
+  const bool stopped = usbh_task_run_events(timeout_ms, in_isr, stoppable);
+  _usbh_data.ctrl_dispatch_refused = was_refused;
+  return stopped;
 }
 
 bool tuh_task_ext(uint32_t timeout_ms, bool in_isr) {
