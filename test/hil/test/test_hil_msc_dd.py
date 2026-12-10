@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# host/msc_file_explorer's `dd` report parsing and verdict: the sector count catches a lost typed digit of "dd 1024"
-# (mimxrt1064_evk FreeRTOS read "dd 102"). The console is a fake: no port opens.
+# host/msc_file_explorer's console checks: only the current boot's mount counts, and the `dd` report's sector count
+# catches a lost typed digit of "dd 1024" (mimxrt1064_evk FreeRTOS read "dd 102"). The console is a fake: no port opens.
 # Run directly:
 #   python3 test/hil/test/test_hil_msc_dd.py
 import os
@@ -46,13 +46,17 @@ class MscExplorerBoot(unittest.TestCase):
 
     def test_previous_boot_mount_is_not_this_boot(self):
         # mimxrt1064_evk on ci.lan: the flash boot's mount lines arrive after the console opened, then the reset banner
-        self.assertNotIn(b'Disk Size', hil_test.msc_explorer_boot(self.MOUNT + self.BANNER))
+        self.assertNotIn(b'Disk Size', hil_test.msc_explorer_boot(self.MOUNT + self.BANNER, True))
 
     def test_mount_after_the_banner(self):
-        self.assertIn(b'Disk Size', hil_test.msc_explorer_boot(self.MOUNT + self.BANNER + self.MOUNT))
+        self.assertIn(b'Disk Size', hil_test.msc_explorer_boot(self.MOUNT + self.BANNER + self.MOUNT, True))
 
     def test_no_banner_yet(self):
-        self.assertEqual(hil_test.msc_explorer_boot(self.MOUNT), b'')
+        self.assertEqual(hil_test.msc_explorer_boot(self.MOUNT, True), b'')
+
+    def test_without_a_reset_the_flash_boot_is_the_current_one(self):
+        # esptool has no reset-only mode: its flash boot's banner can come before the console opens
+        self.assertEqual(hil_test.msc_explorer_boot(self.MOUNT, False), self.MOUNT)
 
 
 class CheckDdReport(unittest.TestCase):

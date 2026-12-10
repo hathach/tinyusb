@@ -891,12 +891,15 @@ def check_dd_report(speed, sectors):
     assert sectors == 1024, f'MSC dd read {sectors} sectors, expected 1024'
 
 
-def msc_explorer_boot(data: bytes) -> bytes:
-    """Console output since the last msc_file_explorer banner, b'' before one.
+def msc_explorer_boot(data: bytes, rebooted: bool) -> bytes:
+    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the board was
+    reset after the console opened, else all of it, the flash's boot being the only one and its banner maybe missed.
 
     A boot before the console opened (the flash's) can still deliver its mount lines: typing on them lands in the
     current boot's blocking f_mount(), and a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
     """
+    if not rebooted:
+        return data
     i = data.rfind(b'MassStorage Explorer')
     return data[i:] if i >= 0 else b''
 
@@ -910,6 +913,7 @@ def test_host_msc_file_explorer(board):
     ser = open_console_reset(board)
     try:
 
+        rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
         data = b''
         boot = b''
         timeout = enum_timeout()
@@ -921,7 +925,7 @@ def test_host_msc_file_explorer(board):
             new_data = ser.read(ser.in_waiting or 1)
             if new_data:
                 data += new_data
-                boot = msc_explorer_boot(data)
+                boot = msc_explorer_boot(data, rebooted)
                 if b'Disk Size' in boot:
                     break
             time.sleep(0.1)
