@@ -1135,6 +1135,16 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
   return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
 }
 
+// In the callback of a request refused at dispatch, run by the usbh task: another task's request made meanwhile keeps
+// its place behind the queue
+TU_ATTR_ALWAYS_INLINE static inline bool ctrl_in_refused_callback(void) {
+#if CFG_TUSB_OS_HAS_SCHEDULER
+  return _usbh_data.ctrl_dispatch_refused && osal_task_get_current_handle() == _usbh_data.task_hdl;
+#else
+  return _usbh_data.ctrl_dispatch_refused;
+#endif
+}
+
 // TODO timeout_ms is not supported yet
 bool tuh_control_xfer (tuh_xfer_t* xfer) {
   const uint8_t daddr = xfer->daddr;
@@ -1183,7 +1193,7 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
       // anyway from a cancel callback, whose queue holds the removed device's requests about to fail, or from the
       // callback of a request refused at dispatch: its retry takes the slot that request was refused, answered at once
       const bool queue_first = is_nonblocking && !tu_fifo_empty(&_usbh_pending_ctrl_q) &&
-                               !_usbh_data.ctrl_cancelling && !_usbh_data.ctrl_dispatch_refused;
+                               !_usbh_data.ctrl_cancelling && !ctrl_in_refused_callback();
       const uint16_t queue_depth = CFG_TUH_CONTROL_PENDING_QUEUE_SZ + (slot_idle ? 1 : 0);
       if (is_nonblocking && (!slot_idle || queue_first) && control_xfer_pending_count() < queue_depth) {
         const usbh_pending_ctrl_t entry = {
