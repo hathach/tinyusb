@@ -11,13 +11,10 @@
 
 #include "unity.h"
 
-#include "device/usbd_pvt.h"
-#include "class/net/ncm.h"
-#include "class/net/net_device.h"
+#define NCM_DEVICE_TEST_FIXTURE
+#include "ncm_device_test.h"
 
 TEST_SOURCE_FILE("ncm_device.c")
-
-enum { ITF_NUM = 0, EP_NOTIF = 0x81, EP_OUT = 0x02, EP_IN = 0x82 };
 
 enum {
   NTH16_LEN = sizeof(nth16_t),
@@ -40,8 +37,7 @@ typedef enum {
   CB_RESET,        // a bus reset in a nested tud_task(), then a reception into the NTB it re-armed
 } cb_action_t;
 
-static uint8_t *out_buf; // buffer of the armed OUT transfer
-static uint8_t *ntb_a;   // armed first: ncm_epbuf.recv[0]
+static uint8_t *ntb_a; // armed first: ncm_epbuf.recv[0]
 static uint8_t *ntb_b;
 
 static cb_action_t cb_action[CB_MAX];
@@ -49,83 +45,6 @@ static uint16_t recv_count;
 static const uint8_t *recv_src[CB_MAX];
 static void *recv_held[CB_MAX];
 static uint8_t *recv_armed[CB_MAX]; // armed OUT buffer when the callback ran
-
-uint8_t tud_network_mac_address[6];
-
-//--------------------------------------------------------------------+
-// usbd and application stubs
-//--------------------------------------------------------------------+
-bool usbd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
-  (void) rhport;
-  (void) desc_ep;
-  return true;
-}
-
-bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, uint8_t ep_count, uint8_t xfer_type, uint8_t *ep_out,
-                         uint8_t *ep_in) {
-  (void) rhport;
-  (void) p_desc;
-  (void) ep_count;
-  (void) xfer_type;
-  *ep_out = EP_OUT;
-  *ep_in  = EP_IN;
-  return true;
-}
-
-bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
-  (void) rhport;
-  (void) total_bytes;
-  (void) is_isr;
-  if (ep_addr == EP_OUT) {
-    out_buf = buffer;
-  }
-  return true;
-}
-
-bool usbd_edpt_busy(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
-  (void) ep_addr;
-  return false;
-}
-
-bool usbd_defer_func(osal_task_func_t func, void *param, bool in_isr) {
-  (void) func;
-  (void) param;
-  (void) in_isr;
-  return true;
-}
-
-void usbd_spin_lock(bool in_isr) {
-  (void) in_isr;
-}
-
-void usbd_spin_unlock(bool in_isr) {
-  (void) in_isr;
-}
-
-tusb_speed_t tud_speed_get(void) {
-  return TUSB_SPEED_HIGH;
-}
-
-bool tud_control_status(uint8_t rhport, const tusb_control_request_t *request) {
-  (void) rhport;
-  (void) request;
-  return true;
-}
-
-bool tud_control_xfer(uint8_t rhport, const tusb_control_request_t *request, void *buffer, uint16_t len) {
-  (void) rhport;
-  (void) request;
-  (void) buffer;
-  (void) len;
-  return true;
-}
-
-uint16_t tud_network_xmit_cb(uint8_t *dst, void *ref, uint16_t arg) {
-  (void) dst;
-  (void) ref;
-  return arg;
-}
 
 //--------------------------------------------------------------------+
 // helpers
@@ -163,23 +82,6 @@ static void build_ntb(uint8_t *buf, uint16_t ndp_index, uint16_t dg0, uint16_t d
 
 static void receive(void) {
   TEST_ASSERT_TRUE(netd_xfer_cb(0, EP_OUT, XFER_RESULT_SUCCESS, NTB_LEN));
-}
-
-// open the function and select the data alternate setting, which arms the first free receive NTB
-static void activate(void) {
-  const uint8_t desc[] = {TUD_CDC_NCM_DESCRIPTOR(ITF_NUM, 0, 0, EP_NOTIF, 64, EP_OUT, EP_IN, 512, CFG_TUD_NET_MTU, 1, 0)};
-  // skip the IAD: usbd hands the driver the control interface
-  const uint8_t *itf = desc + 8;
-  TEST_ASSERT_NOT_EQUAL(0, netd_open(0, (const tusb_desc_interface_t *) itf, (uint16_t) (sizeof(desc) - 8)));
-
-  const tusb_control_request_t set_itf = {
-    .bmRequestType_bit = {.recipient = TUSB_REQ_RCPT_INTERFACE, .type = TUSB_REQ_TYPE_STANDARD, .direction = TUSB_DIR_OUT},
-    .bRequest          = TUSB_REQ_SET_INTERFACE,
-    .wValue            = 1,
-    .wIndex            = ITF_NUM + 1,
-    .wLength           = 0,
-  };
-  TEST_ASSERT_TRUE(netd_control_xfer_cb(0, CONTROL_STAGE_SETUP, &set_itf));
 }
 
 static void bus_reset(void) {
