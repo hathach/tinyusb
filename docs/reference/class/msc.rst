@@ -76,6 +76,18 @@ returning success from ``tud_msc_write10_cb()`` or calling
 the host has received the command status, so a cache flush there is
 best-effort and cannot make an acknowledged write durable.
 
+``CFG_TUD_MSC_PAD_SHORT_REPLY`` pads a Data-In reply shorter than the host's
+length with zeros instead of stalling Bulk-In after it (BOT case 5): a reply to
+a command other than READ10 when the host's length is at most
+``CFG_TUD_MSC_EP_BUFSIZE``, and a partial READ10 chunk from
+``tud_msc_read10_cb()`` that is not a multiple of the packet size.  The CSW
+residue still counts only the real data.  It defaults to 1 in a build without
+high-speed support (``TUD_OPT_HIGH_SPEED`` is 0), on every MCU, and to 0
+otherwise; set it to 1 in a high-speed capable build that may run at full speed
+behind a hub.  A full-speed STALL behind a high-speed hub makes the host clear
+the hub's TT buffer, which can lock up an RP2040 on another port of that hub:
+see the Raspberry Pi RP2040 entry in :doc:`../device_issues`.
+
 See :doc:`../../examples/device/cdc_msc` for a RAM disk and
 :doc:`../../examples/device/msc_dual_lun` for multiple LUNs.
 
@@ -111,10 +123,11 @@ controller until the ``tuh_msc_complete_cb_t`` callback runs.  Check
 separate USB transfer result: a failed CBW or CSW transfer is reported through
 the CSW status, as below.
 
-If a command's data or status stage cannot be queued on the host controller
-after its CBW was sent, or the CBW transfer fails, or the CSW transfer fails
-or is short, the driver completes the command at once with a locally built
-CSW whose status is ``MSC_CSW_STATUS_PHASE_ERROR``.  The device is then in an
+If a command's data or status stage cannot be queued on the host controller after its CBW was sent, or the CBW
+transfer fails, or the CSW transfer fails or is short, or the CSW is not valid or not meaningful (BOT section 6.3: a
+wrong ``dCSWSignature`` or ``dCSWTag``, a ``bCSWStatus`` above Phase Error, or a Passed or Failed CSW whose
+``dCSWDataResidue`` exceeds the CBW's ``dCBWDataTransferLength``), the driver completes the command at once with a
+locally built CSW whose status is ``MSC_CSW_STATUS_PHASE_ERROR``.  The device is then in an
 unknown state, so the driver refuses further commands: ``tuh_msc_ready()``
 stays ``false`` and every command API returns ``false`` until
 ``tuh_msc_reset()`` succeeds or the device is re-enumerated.  The failed
@@ -141,8 +154,8 @@ commands until it is re-enumerated.
    * - ``tuh_msc_read10()`` / ``tuh_msc_write10()``
      - Queues an integral number of logical blocks and completes through the
        supplied callback.  Returns ``false`` without queuing if the device is
-       not mounted or is refusing commands after a failed stage submit or a
-       failed CBW/CSW transfer, the
+       not mounted or is refusing commands after a failed stage submit, a failed CBW/CSW transfer or an invalid or
+       not meaningful CSW, the
        LUN is not below ``tuh_msc_get_maxlun()``, or ``block_count`` x block
        size exceeds the 32-bit CBW data length.
    * - ``tuh_msc_inquiry()`` / ``tuh_msc_request_sense()``
