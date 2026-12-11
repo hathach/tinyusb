@@ -144,13 +144,18 @@ static void queue_in_packet(uint8_t ep_num, xfer_ctl_t *xfer) {
   uint16_t remaining = xfer->total_len - xfer->queued_len;
   uint16_t tx_len = TU_MIN(remaining, xfer->max_size);
 
+  // a ZLP may come with a NULL buffer (set_address status): neither index nor memcpy it
   if (ep_num == 0) {
-    memcpy(ep0_buffer, &xfer->buffer[xfer->queued_len], tx_len);
+    if (tx_len) {
+      memcpy(ep0_buffer, &xfer->buffer[xfer->queued_len], tx_len);
+    }
   } else if (xfer->bounce) {
-    memcpy(bounce_buffer[ep_num - 1][TUSB_DIR_IN], &xfer->buffer[xfer->queued_len], tx_len);
+    if (tx_len) {
+      memcpy(bounce_buffer[ep_num - 1][TUSB_DIR_IN], &xfer->buffer[xfer->queued_len], tx_len);
+    }
     EP_TX_DMA_ADDR(ep_num) = (uint32_t)(uintptr_t)bounce_buffer[ep_num - 1][TUSB_DIR_IN];
   } else {
-    EP_TX_DMA_ADDR(ep_num) = (uint32_t)(uintptr_t)&xfer->buffer[xfer->queued_len];
+    EP_TX_DMA_ADDR(ep_num) = (uint32_t)((uintptr_t)xfer->buffer + xfer->queued_len);
   }
 
   EP_TX_LEN(ep_num) = tx_len;
@@ -176,7 +181,7 @@ static void queue_out_packet(uint8_t ep_num, xfer_ctl_t *xfer) {
     if (xfer->bounce) {
       EP_RX_DMA_ADDR(ep_num) = (uint32_t)(uintptr_t)bounce_buffer[ep_num - 1][TUSB_DIR_OUT];
     } else {
-      EP_RX_DMA_ADDR(ep_num) = (uint32_t)(uintptr_t)&xfer->buffer[xfer->queued_len];
+      EP_RX_DMA_ADDR(ep_num) = (uint32_t)((uintptr_t)xfer->buffer + xfer->queued_len); // NULL for a ZLP
     }
     EP_MAX_LEN(ep_num) = rx_len;
   }
@@ -225,7 +230,9 @@ static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
   uint16_t remaining = xfer->total_len - xfer->queued_len;
   uint16_t len = TU_MIN(rx_len, TU_MIN(remaining, xfer->max_size));
 
-  if (ep_num == 0) {
+  if (len == 0) {
+    // a ZLP (status stage) may have a NULL buffer: nothing to copy
+  } else if (ep_num == 0) {
     memcpy(&xfer->buffer[xfer->queued_len], ep0_buffer, len);
   } else if (xfer->bounce) {
     memcpy(&xfer->buffer[xfer->queued_len], bounce_buffer[ep_num - 1][TUSB_DIR_OUT], len);
