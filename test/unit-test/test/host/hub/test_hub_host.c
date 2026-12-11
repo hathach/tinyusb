@@ -345,6 +345,17 @@ void test_open_failed_does_not_leave_mtt(void) {
   TEST_ASSERT_EQUAL(HUB_REQUEST_GET_DESCRIPTOR, ctrl_reqs[0].setup.bRequest);
 }
 
+// GetHubDescriptor carries the descriptor type in the high byte of wValue (USB 2.0 11.24.2.5): wValue bytes 0x00, 0x29.
+// Some hubs (VIA VL817, 2109:2817) STALL the request with type 0.
+void test_hub_descriptor_request_sends_descriptor_type(void) {
+  open_hub(HUB_A);
+  TEST_ASSERT_TRUE(hub_set_config(HUB_A, 0));
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  TEST_ASSERT_EQUAL(HUB_REQUEST_GET_DESCRIPTOR, ctrl_reqs[0].setup.bRequest);
+  TEST_ASSERT_EQUAL_HEX16(0x2900, ctrl_reqs[0].setup.wValue);
+  TEST_ASSERT_EQUAL(0, ctrl_reqs[0].setup.wIndex);
+}
+
 // interface and status endpoint each longer than defined, followed by another interface
 static const uint8_t desc_hub_long[] = {
   12, TUSB_DESC_INTERFACE, 0, 0, 1, TUSB_CLASS_HUB, 0, 0, 0, 0xAA, 0xAA, 0xAA,
@@ -690,6 +701,7 @@ static void configure_mtt_hub(xfer_result_t result) {
 
   TEST_ASSERT_EQUAL(2, ctrl_count);
   TEST_ASSERT_EQUAL(HUB_REQUEST_GET_DESCRIPTOR, ctrl_reqs[1].setup.bRequest);
+  TEST_ASSERT_EQUAL_HEX16(HUB_DESC_TYPE_HUB << 8, ctrl_reqs[1].setup.wValue);
   const hub_desc_cs_t desc_hub = {.bLength = sizeof(hub_desc_cs_t), .bNbrPorts = 2};
   complete_ctrl_data(1, &desc_hub, sizeof(desc_hub));
   complete_ctrl(2, XFER_RESULT_SUCCESS);

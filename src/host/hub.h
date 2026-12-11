@@ -80,6 +80,9 @@ typedef enum {
   HUB_PROTOCOL_HIGH_SPEED_MTT = 2, // Hi-speed hub with multiple TTs
 } hub_protocol_t;
 
+// Hub descriptor type (USB 2.0 Table 11-13), for the high byte of wValue in GetHubDescriptor
+#define HUB_DESC_TYPE_HUB 0x29
+
 typedef struct TU_ATTR_PACKED{
   uint8_t  bLength           ; ///< Size of descriptor
   uint8_t  bDescriptorType   ; ///< Other_speed_Configuration Type
