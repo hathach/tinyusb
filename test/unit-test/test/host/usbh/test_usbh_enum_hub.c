@@ -157,14 +157,19 @@ enum {
   CHILD_ADDR = 1, // the only device address (CFG_TUH_DEVICE_MAX = 1)
 };
 
-// the child on HUB_PORT took CHILD_ADDR, then failed a request with every retry spent
-static void fail_addressed_child(void) {
+// the child on HUB_PORT took CHILD_ADDR and enumerates there
+static void address_child(void) {
   usbh_device_t *child = get_device(CHILD_ADDR);
   child->bus_info      = _usbh_data.dev0_bus;
   child->connected     = 1;
   child->addressed     = 1;
 
   _usbh_data.enumerating_daddr = CHILD_ADDR;
+}
+
+// the child on HUB_PORT took CHILD_ADDR, then failed a request with every retry spent
+static void fail_addressed_child(void) {
+  address_child();
   _usbh_data.enum_attempt      = CFG_TUH_ENUM_ATTEMPT_MAX - 1;
   _usbh_data.enum_xfer_retry   = ENUM_XFER_ATTEMPT_MAX - 1;
 
@@ -935,6 +940,24 @@ void test_hub_addressed_child_failure_disables_port(void) {
   control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
   TEST_ASSERT_TRUE(child_addr_free());
   TEST_ASSERT_TRUE(hub_status_polled());
+}
+
+// SET_CONFIGURATION aborted while loaded behind another request, never sent: the child is neither configured nor
+// mounted, and fails as on any other failed request, its port disabled
+void test_hub_addressed_child_set_config_aborted_unsent_fails(void) {
+  address_child();
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0));
+  TEST_ASSERT_TRUE(tuh_configuration_set(CHILD_ADDR, 1, process_enumeration, ENUM_CONFIG_DRIVER));
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.ctrl_xfer_info.daddr);
+  setup_count = 0;
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(CHILD_ADDR, 0));
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->configured);
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->mounted);
+  assert_port_disabled(); // the only request sent, no SET_CONFIGURATION
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 // the hub did not disable the failed child's port: the next child on another port is not given its address, which is
