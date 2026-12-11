@@ -243,26 +243,26 @@ bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex) {
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   const uint16_t max_packet_size = tu_edpt_packet_size(desc_ep);
   const bool     is_superspeed   = (speed == TUSB_SPEED_SUPER);
-  const bool     is_highspeed    = (speed == TUSB_SPEED_HIGH) || is_superspeed;
+  const bool     above_fullspeed = (speed == TUSB_SPEED_HIGH) || is_superspeed;
   uint16_t       spec_max;
   bool           compliant = true;
   TU_LOG2("  Open EP %02X with Size = %u\r\n", desc_ep->bEndpointAddress, max_packet_size);
 
   switch (desc_ep->bmAttributes.xfer) {
     case TUSB_XFER_ISOCHRONOUS:
-      spec_max = is_highspeed ? 1024 : 1023;
+      spec_max = above_fullspeed ? 1024 : 1023;
       break;
 
     case TUSB_XFER_BULK:
-      spec_max = is_superspeed ? 1024 : is_highspeed ? 512 : 64;
+      spec_max = is_superspeed ? 1024 : above_fullspeed ? 512 : 64;
       // Bulk superspeed must be exactly 1024, highspeed 512, fullspeed 8, 16, 32 or 64
-      compliant = is_highspeed ? (max_packet_size == spec_max)
-                               : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
-                                  max_packet_size == 64);
+      compliant = above_fullspeed ? (max_packet_size == spec_max)
+                                  : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
+                                     max_packet_size == 64);
       break;
 
     case TUSB_XFER_INTERRUPT:
-      spec_max = is_highspeed ? 1024 : 64;
+      spec_max = above_fullspeed ? 1024 : 64;
       // Interrupt lowspeed is at most 8, above that only non-compliant: buffers are sized to the fullspeed bound
       compliant = (speed != TUSB_SPEED_LOW) || (max_packet_size <= 8);
       break;

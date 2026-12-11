@@ -749,7 +749,7 @@
 #elif TU_CHECK_MCU(OPT_MCU_CH32H417)
   // CH32H416/CH32H417: USB3.0 SuperSpeed device (USBSS @0x40034000, officially documented in the
   // reference manual; same LINK-layer IP as the CH569 but a reworked chain-DMA endpoint engine)
-  // plus a USB2.0 high-speed device (USBHS @0x40030000, WCH HS2 IP: usbhs_v2/dcd_wch_usbhs_v2.c) and a
+  // plus a USB2.0 high-speed device (USBHS @0x40030000, WCH USBHS v2 IP: usbhs_v2/dcd_wch_usbhs_v2.c) and a
   // full-speed USBFS/OTG (not supported). One controller is selected at compile time
   // (SPEED=super|high), both on rhport 0. With CFG_TUD_WCH_USB30_FALLBACK the USB30 dcd owns both
   // controllers and falls back to USB2 at runtime when the SuperSpeed link does not train.
@@ -770,9 +770,10 @@
   #endif
   #if CFG_TUD_WCH_USBIP_USBHS || (CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK)
     #define TUP_USBIP_WCH_USBHS_V2
+    #define TUP_DCD_MEM_ALIGN 4 // USBHS endpoint DMA address, CH32H417RM 25.2.1.23-24
   #endif
   #if CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK
-    #define TUP_USBIP_WCH_USBHS_V2_FALLBACK // the USB30 dcd owns dcd_* and drives HS2 through wch_hs2_*
+    #define TUP_USBIP_WCH_USBHS_V2_FALLBACK // the USB30 dcd owns dcd_* and drives USBHS v2 through wch_usbhs_v2_*
   #endif
   // Bulk burst size (packets per burst); must be 1: wch_ss2 arms OUT one packet per chain
   #ifndef CFG_TUD_WCH_USB30_MAX_BURST

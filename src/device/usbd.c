@@ -1703,8 +1703,7 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
         #if TUD_OPT_SUPER_SPEED
         // One driver->open() claim is exactly one function: map every interface it covers back to
         // the first one, where the host puts that function's FUNCTION REMOTE WAKEUP bit.
-        for (const uint8_t *p = p_desc; tu_desc_in_bounds(p, p_desc + drv_len) && tu_desc_len(p);
-             p = tu_desc_next(p)) {
+        for (const uint8_t *p = p_desc; tu_desc_in_bounds(p, p_desc + drv_len); p = tu_desc_next(p)) {
           if (TUSB_DESC_INTERFACE == tu_desc_type(p)) {
             const uint8_t itf_num = ((const tusb_desc_interface_t *)p)->bInterfaceNumber;
             if (itf_num < CFG_TUD_INTERFACE_MAX) {

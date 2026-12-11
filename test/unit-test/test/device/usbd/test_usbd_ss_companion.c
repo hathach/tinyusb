@@ -15,7 +15,7 @@
 #include "device/usbd_pvt.h"
 
 #if !TUD_OPT_SUPER_SPEED
-#error "test_usbd_ss_companion needs a SuperSpeed build (no TUD_TEST_NO_SUPER_SPEED)"
+#error "test_usbd_ss_companion needs a SuperSpeed build (no CFG_TUD_MAX_SPEED in project.yml)"
 #endif
 
 #define EP_DESC(addr, attr)  7, TUSB_DESC_ENDPOINT, addr, attr, 0x00, 0x04, 0

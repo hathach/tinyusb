@@ -22,7 +22,7 @@
 //
 // With CFG_TUD_WCH_USB30_FALLBACK this dcd owns both controllers: it counts failed SuperSpeed
 // training attempts (LINK DISABLE/INACTIVE) with a TIM12 backstop and hands rhport 0 to the USB2
-// driver (wch_hs2_* in usbhs_v2/dcd_wch_usbhs_v2.c) when the host has no SuperSpeed port.
+// driver (wch_usbhs_v2_* in usbhs_v2/dcd_wch_usbhs_v2.c) when the host has no SuperSpeed port.
 //
 // Hardware-verified on nanoch32h417 at 5 Gbps: 12/12 HIL examples and usbtest 29/30
 // (case 13 quirk-skipped, bcdDevice 0x20 - a halted endpoint answers exactly one STALL).
@@ -145,8 +145,8 @@ static void fallback_to_usb2(uint8_t rhport) {
   RCC_UTMIcmd(ENABLE); // usbss_device_init(false) turned the UTMI clock off; the BSP set up the rest
   fb_state = FB_USB2_ACTIVE;
   const tusb_rhport_init_t usb2_init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_HIGH};
-  TU_ASSERT(wch_hs2_init(rhport, &usb2_init), );
-  wch_hs2_int_enable(rhport);
+  TU_ASSERT(wch_usbhs_v2_init(rhport, &usb2_init), );
+  wch_usbhs_v2_int_enable(rhport);
 }
 #endif
 
@@ -801,7 +801,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   ep0_data_in = false;
   backoff_armed = false;
 #if CFG_TUD_WCH_USB30_FALLBACK
-  TU_ASSERT(wch_hs2_deinit(rhport)); // quiesce a USB2 controller a prior fallback may have left up
+  TU_ASSERT(wch_usbhs_v2_deinit(rhport)); // quiesce a USB2 controller a prior fallback may have left up
 #endif
   usbss_start();
   return true;
@@ -812,7 +812,7 @@ bool dcd_deinit(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
     // the USB2 controller took the port during fallback: tear that down instead
-    return wch_hs2_deinit(rhport);
+    return wch_usbhs_v2_deinit(rhport);
   }
 #endif
   usbss_stop(rhport);
@@ -822,7 +822,7 @@ bool dcd_deinit(uint8_t rhport) {
 void dcd_int_handler(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
-    wch_hs2_int_handler(rhport);
+    wch_usbhs_v2_int_handler(rhport);
     return;
   }
 #endif
@@ -847,7 +847,7 @@ void dcd_int_handler(uint8_t rhport) {
 
 void dcd_int_enable(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_int_enable(rhport); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_int_enable(rhport); return; }
 #endif
   (void)rhport;
   if (usbss_clocks_off) {
@@ -860,7 +860,7 @@ void dcd_int_enable(uint8_t rhport) {
 
 void dcd_int_disable(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_int_disable(rhport); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_int_disable(rhport); return; }
 #endif
   (void)rhport;
   NVIC_DisableIRQ(USBSS_IRQn);
@@ -872,7 +872,7 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
   (void)dev_addr;
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
-    wch_hs2_set_address(rhport, dev_addr);
+    wch_usbhs_v2_set_address(rhport, dev_addr);
     return;
   }
 #endif
@@ -889,7 +889,7 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
 void dcd_remote_wakeup(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
-    wch_hs2_remote_wakeup(rhport); // USB2 owns the port (USBSS clocks are gated): resume from there
+    wch_usbhs_v2_remote_wakeup(rhport); // USB2 owns the port (USBSS clocks are gated): resume from there
     return;
   }
 #endif
@@ -900,7 +900,7 @@ void dcd_remote_wakeup(uint8_t rhport) {
 void dcd_disconnect(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
-    wch_hs2_disconnect(rhport);
+    wch_usbhs_v2_disconnect(rhport);
     return;
   }
 #endif
@@ -910,7 +910,7 @@ void dcd_disconnect(uint8_t rhport) {
 void dcd_connect(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
-    wch_hs2_connect(rhport);
+    wch_usbhs_v2_connect(rhport);
     return;
   }
 #endif
@@ -924,7 +924,7 @@ void dcd_connect(uint8_t rhport) {
 void dcd_sof_enable(uint8_t rhport, bool en) {
 #if CFG_TUD_WCH_USB30_FALLBACK
   if (fb_state == FB_USB2_ACTIVE) {
-    wch_hs2_sof_enable(rhport, en);
+    wch_usbhs_v2_sof_enable(rhport, en);
     return;
   }
 #endif
@@ -934,7 +934,7 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
 
 bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { return wch_hs2_edpt0_setup_begin(rhport, setup_tagid); }
+  if (fb_state == FB_USB2_ACTIVE) { return wch_usbhs_v2_edpt0_setup_begin(rhport, setup_tagid); }
 #endif
   (void)rhport;
   setup_served_tagid = setup_tagid;
@@ -943,7 +943,7 @@ bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
 
 void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_edpt0_status_complete(rhport, request); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_edpt0_status_complete(rhport, request); return; }
 #endif
   (void)rhport;
   // Track the host's U1/U2 enable in the link layer: the LTSSM answers LGO_U1/LGO_U2 with LXU
@@ -974,7 +974,7 @@ void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *req
 
 bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { return wch_hs2_edpt_open(rhport, desc_edpt); }
+  if (fb_state == FB_USB2_ACTIVE) { return wch_usbhs_v2_edpt_open(rhport, desc_edpt); }
 #endif
   (void)rhport;
   const uint8_t ep_num = tu_edpt_number(desc_edpt->bEndpointAddress);
@@ -1021,7 +1021,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
 
 void dcd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_edpt_close(rhport, ep_addr); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_edpt_close(rhport, ep_addr); return; }
 #endif
   (void)rhport;
   const uint8_t ep_num = tu_edpt_number(ep_addr);
@@ -1041,7 +1041,7 @@ void dcd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
 
 void dcd_edpt_close_all(uint8_t rhport) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_edpt_close_all(rhport); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_edpt_close_all(rhport); return; }
 #endif
   (void)rhport;
   for (uint8_t ep = 1; ep < EP_MAX; ep++) {
@@ -1056,7 +1056,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
 
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { return wch_hs2_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr); }
+  if (fb_state == FB_USB2_ACTIVE) { return wch_usbhs_v2_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr); }
 #endif
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir = tu_edpt_dir(ep_addr);
@@ -1124,7 +1124,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
 
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_edpt_stall(rhport, ep_addr); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_edpt_stall(rhport, ep_addr); return; }
 #endif
   (void)rhport;
   const uint8_t ep_num = tu_edpt_number(ep_addr);
@@ -1173,7 +1173,7 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
 #if CFG_TUD_WCH_USB30_FALLBACK
-  if (fb_state == FB_USB2_ACTIVE) { wch_hs2_edpt_clear_stall(rhport, ep_addr); return; }
+  if (fb_state == FB_USB2_ACTIVE) { wch_usbhs_v2_edpt_clear_stall(rhport, ep_addr); return; }
 #endif
   (void)rhport;
   const uint8_t ep_num = tu_edpt_number(ep_addr);

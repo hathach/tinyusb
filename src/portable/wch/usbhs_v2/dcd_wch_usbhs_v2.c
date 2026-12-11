@@ -18,24 +18,24 @@
 
 // a USB3 dcd owns dcd_*: build the entry points under the names dcd_wch_usbhs_v2.h declares
 #ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
-  #define dcd_init                  wch_hs2_init
-  #define dcd_deinit                wch_hs2_deinit
-  #define dcd_int_handler           wch_hs2_int_handler
-  #define dcd_int_enable            wch_hs2_int_enable
-  #define dcd_int_disable           wch_hs2_int_disable
-  #define dcd_set_address           wch_hs2_set_address
-  #define dcd_remote_wakeup         wch_hs2_remote_wakeup
-  #define dcd_connect               wch_hs2_connect
-  #define dcd_disconnect            wch_hs2_disconnect
-  #define dcd_sof_enable            wch_hs2_sof_enable
-  #define dcd_edpt0_setup_begin     wch_hs2_edpt0_setup_begin
-  #define dcd_edpt0_status_complete wch_hs2_edpt0_status_complete
-  #define dcd_edpt_open             wch_hs2_edpt_open
-  #define dcd_edpt_close            wch_hs2_edpt_close
-  #define dcd_edpt_close_all        wch_hs2_edpt_close_all
-  #define dcd_edpt_xfer             wch_hs2_edpt_xfer
-  #define dcd_edpt_stall            wch_hs2_edpt_stall
-  #define dcd_edpt_clear_stall      wch_hs2_edpt_clear_stall
+  #define dcd_init                  wch_usbhs_v2_init
+  #define dcd_deinit                wch_usbhs_v2_deinit
+  #define dcd_int_handler           wch_usbhs_v2_int_handler
+  #define dcd_int_enable            wch_usbhs_v2_int_enable
+  #define dcd_int_disable           wch_usbhs_v2_int_disable
+  #define dcd_set_address           wch_usbhs_v2_set_address
+  #define dcd_remote_wakeup         wch_usbhs_v2_remote_wakeup
+  #define dcd_connect               wch_usbhs_v2_connect
+  #define dcd_disconnect            wch_usbhs_v2_disconnect
+  #define dcd_sof_enable            wch_usbhs_v2_sof_enable
+  #define dcd_edpt0_setup_begin     wch_usbhs_v2_edpt0_setup_begin
+  #define dcd_edpt0_status_complete wch_usbhs_v2_edpt0_status_complete
+  #define dcd_edpt_open             wch_usbhs_v2_edpt_open
+  #define dcd_edpt_close            wch_usbhs_v2_edpt_close
+  #define dcd_edpt_close_all        wch_usbhs_v2_edpt_close_all
+  #define dcd_edpt_xfer             wch_usbhs_v2_edpt_xfer
+  #define dcd_edpt_stall            wch_usbhs_v2_edpt_stall
+  #define dcd_edpt_clear_stall      wch_usbhs_v2_edpt_clear_stall
 #endif
 
 #include "device/dcd.h"
@@ -44,27 +44,23 @@
 
 #if TU_CHECK_MCU(OPT_MCU_CH32V4X7)
   #include "ch32v4x7.h"
-static const struct {
-  wch_usbhs_v2_dev_t *regs;
-  IRQn_Type irqn;
-} usbhs_controllers[] = {
-  {(wch_usbhs_v2_dev_t *)USBHS1D_BASE, USBHS1_IRQn},
-  {(wch_usbhs_v2_dev_t *)USBHS2D_BASE, USBHS2_IRQn},
-};
+  #define USBHS_V2_CONTROLLERS                         \
+    {(wch_usbhs_v2_dev_t *)USBHS1D_BASE, USBHS1_IRQn}, \
+    {(wch_usbhs_v2_dev_t *)USBHS2D_BASE, USBHS2_IRQn}
 #elif TU_CHECK_MCU(OPT_MCU_CH32H417)
   #pragma GCC diagnostic push
   #pragma GCC diagnostic ignored "-Wstrict-prototypes"
   #include "ch32h417.h"
   #pragma GCC diagnostic pop
-static const struct {
-  wch_usbhs_v2_dev_t *regs;
-  IRQn_Type irqn;
-} usbhs_controllers[] = {
-  {(wch_usbhs_v2_dev_t *)USBHSD_BASE, USBHS_IRQn},
-};
+  #define USBHS_V2_CONTROLLERS {(wch_usbhs_v2_dev_t *)USBHSD_BASE, USBHS_IRQn}
 #else
   #error "WCH USBHS v2: MCU not supported"
 #endif
+
+static const struct {
+  wch_usbhs_v2_dev_t *regs;
+  IRQn_Type irqn;
+} usbhs_controllers[] = {USBHS_V2_CONTROLLERS};
 
 #define WCH_USBHS_V2_CONTROLLER_COUNT TU_ARRAY_SIZE(usbhs_controllers)
 

@@ -158,14 +158,8 @@ uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_
     desc_ep_acl = (tusb_desc_endpoint_t const *) usbd_skip_ss_ep_companion(tu_desc_next(desc_ep_acl), desc_end);
   }
 
-  // Advance past the bulk pair (and their SuperSpeed companions) to the next interface
-  {
-    const uint8_t *p_next = (const uint8_t *) desc_ep;
-    for (size_t p = 0; p < 2; p++) {
-      p_next = usbd_skip_ss_ep_companion(tu_desc_next(p_next), desc_end);
-    }
-    itf_desc = (tusb_desc_interface_t const *) p_next;
-  }
+  // the loop above stepped past the bulk pair and its SuperSpeed companions
+  itf_desc = (tusb_desc_interface_t const *) desc_ep_acl;
 
   // Prepare for incoming data from host
   TU_ASSERT(usbd_edpt_xfer(rhport, _btd_itf.ep_acl_out, _btd_epbuf.epout_buf, CFG_TUD_BTH_DATA_EPSIZE, false), 0);

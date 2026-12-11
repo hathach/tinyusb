@@ -250,7 +250,7 @@ SuperSpeed
 To the stack, SuperSpeed is one more speed. The DCD hides the link layer (LTSSM, LMP, warm and hot reset) and
 reports ordinary events; usbd only needs the operating speed to size EP0 transactions and to pick descriptors. The
 reference drivers are ``src/portable/wch/wch_ss1`` (CH569, with its own USB2 driver ``dcd_ch56x_usbhs.c``) and
-``src/portable/wch/wch_ss2`` (CH32H417, whose USB3 driver owns ``dcd_*`` and drives ``wch_hs2`` for the USB2
+``src/portable/wch/wch_ss2`` (CH32H417, whose USB3 driver owns ``dcd_*`` and drives ``usbhs_v2`` for the USB2
 fallback).
 
 What the port provides:

@@ -237,11 +237,11 @@
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
-      - TUD_TEST_NO_SUPER_SPEED
+      - CFG_TUD_MAX_SPEED=OPT_MODE_HIGH_SPEED
     :test_mtp_fs_example:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
-      - TUD_TEST_NO_SUPER_SPEED
+      - CFG_TUD_MAX_SPEED=OPT_MODE_HIGH_SPEED
     # SuperSpeed MTP, with a 2048-byte buffer; not named test_mtp_device_*, which the matcher above would also match
     :test_mtp_ss_device:
       - CFG_TUD_MSC=0
@@ -288,10 +288,10 @@
       # real osal_none mutex, so the tests run with the class lock live
       - TUP_MCU_MULTIPLE_CORE=1
     # every level, so each test also checks that every SystemView CALL is closed by its RET
-    # MSC suites model FS/HS bulk: under SuperSpeed their 512-byte buffer is not a whole packet
     :test_msc_device:
       - CFG_TUSB_SYSVIEW=4
-      - TUD_TEST_NO_SUPER_SPEED
+      # the suite models FS/HS bulk: under SuperSpeed its 512-byte buffer is not a whole packet
+      - CFG_TUD_MAX_SPEED=OPT_MODE_HIGH_SPEED
       - CFG_TUD_MSC_PAD_SHORT_REPLY=1
     # full speed: the 64-byte Bulk-In lets a partial READ10 chunk end on a packet boundary
     :test_msc_nopad_device:
@@ -312,7 +312,7 @@
     # test_usbd_fshs is test_usbd built a second time in the default full/high-speed shape
     # (EP0 = 64), so the non-SuperSpeed branches of usbd.c keep compile + test coverage.
     :test_usbd_fshs:
-      - TUD_TEST_NO_SUPER_SPEED
+      - CFG_TUD_MAX_SPEED=OPT_MODE_HIGH_SPEED
   :release: []
 
   # Enable to inject name of a test as a unique compilation symbol into its respective executable build.

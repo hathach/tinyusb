@@ -1339,42 +1339,6 @@ static void switch_to_superspeed(void) {
   tud_task();
 }
 
-void test_usbd_edpt_validate_superspeed(void)
-{
-  tusb_desc_endpoint_t desc_ep = {
-    .bLength          = sizeof(tusb_desc_endpoint_t),
-    .bDescriptorType  = TUSB_DESC_ENDPOINT,
-    .bEndpointAddress = 0x81,
-    .bmAttributes     = { .xfer = TUSB_XFER_BULK },
-    .wMaxPacketSize   = 1024,
-    .bInterval        = 0
-  };
-
-  // SuperSpeed bulk is at most 1024: compliant only at exactly 1024, a smaller size is accepted with a warning
-  TEST_ASSERT_TRUE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-  TEST_ASSERT_FALSE(tu_edpt_validate(&desc_ep, TUSB_SPEED_HIGH));
-  desc_ep.wMaxPacketSize = 1025;
-  TEST_ASSERT_FALSE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-
-  desc_ep.wMaxPacketSize = 512;
-  TEST_ASSERT_TRUE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-  TEST_ASSERT_TRUE(tu_edpt_validate(&desc_ep, TUSB_SPEED_HIGH));
-
-  // SuperSpeed interrupt and isochronous can be up to 1024, and no more: assert the rejecting
-  // side too, otherwise dropping the size check entirely still passes this test
-  desc_ep.bmAttributes.xfer = TUSB_XFER_INTERRUPT;
-  desc_ep.wMaxPacketSize = 1024;
-  TEST_ASSERT_TRUE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-  desc_ep.wMaxPacketSize = 1025;
-  TEST_ASSERT_FALSE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-
-  desc_ep.bmAttributes.xfer = TUSB_XFER_ISOCHRONOUS;
-  desc_ep.wMaxPacketSize = 1024;
-  TEST_ASSERT_TRUE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-  desc_ep.wMaxPacketSize = 1025;
-  TEST_ASSERT_FALSE(tu_edpt_validate(&desc_ep, TUSB_SPEED_SUPER));
-}
-
 // SuperSpeed configuration interleaves an endpoint companion descriptor after each
 // endpoint descriptor; usbd_open_edpt_pair must skip them
 void test_usbd_open_edpt_pair_ss_companion(void)
