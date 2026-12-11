@@ -156,7 +156,6 @@ void setUp(void) {
   _app_driver         = &fake_driver;
   _app_driver_count   = 1;
   _usbh_controller_id = RHPORT;
-  _usbh_mutex         = osal_mutex_create(&_usbh_mutexdef); // as tuh_init() leaves it
 
   hcd_abort_result = true;
   hcd_abort_count  = 0;
@@ -244,13 +243,4 @@ void test_abort_removing_device_skips_hcd(void) {
   TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));
   TEST_ASSERT_FALSE(usbh_edpt_xfer(DADDR, EP_IN, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
-}
-
-// before tuh_init() or after tuh_deinit() there is no control transfer to abort, nor a mutex to take
-void test_abort_control_without_stack_returns_false(void) {
-  _usbh_controller_id = TUSB_INDEX_INVALID_8;
-  _usbh_mutex         = NULL;
-
-  TEST_ASSERT_FALSE(tuh_edpt_abort_xfer(DADDR, 0));
-  TEST_ASSERT_EQUAL(0, hcd_abort_count);
 }

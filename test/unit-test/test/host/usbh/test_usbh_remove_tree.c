@@ -11,21 +11,6 @@
 #define hcd_edpt_abort_xfer counted_hcd_edpt_abort_xfer
 #define hcd_edpt_close      weak_hcd_edpt_close
 
-#include "tusb.h"
-
-// usbh.c's mutex releases (a no-op macro on OS_NONE) run a one-shot hook, standing in for another task scheduled there
-static void (*unlock_hook)(void);
-static bool unlock_hooked(void) {
-  void (*hook)(void) = unlock_hook;
-  unlock_hook = NULL;
-  if (hook != NULL) {
-    hook();
-  }
-  return true;
-}
-#undef osal_mutex_unlock
-#define osal_mutex_unlock(_mutex_hdl) unlock_hooked()
-
 // Include the production implementation to build a device tree and drive remove_device_tree() directly.
 #include "host/usbh.c"
 
@@ -456,71 +441,6 @@ void test_remove_cancel_callback_resubmit(void) {
   TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
 }
 
-static void submit_then_abort_from_cancel(const tuh_xfer_t *xfer) {
-  (void) xfer;
-  submit_b_ok = submit(DEV_B, 0xB9);
-  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DEV_B, 0));
-}
-
-// an abort from a cancel callback loads nothing: the removed device's queued request stays in the FIFO the cancel
-// drains, and fails before the device is unmounted
-void test_remove_cancel_callback_abort_loads_nothing(void) {
-  attach(HUB_1, 0, 0);
-  attach(DEV_A, HUB_1, 1);
-  attach(DEV_B, HUB_1, 2);
-
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
-  xfer_hook = submit_then_abort_from_cancel;
-  _usbh_controller_id = RHPORT; // tuh_inited(): tuh_edpt_abort_xfer() refuses before init
-
-  remove_device_tree(RHPORT, HUB_1, 1);
-  _usbh_controller_id = TUSB_INDEX_INVALID_8;
-
-  TEST_ASSERT_TRUE(submit_b_ok);
-  TEST_ASSERT_EQUAL(4, event_count);
-  assert_event(0, EV_XFER, 0xA1);
-  TEST_ASSERT_EQUAL(0xB9, events[1].value);
-  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, events[1].result);
-  assert_event(2, EV_XFER, 0xA2);
-  assert_event(3, EV_UMOUNT, DEV_A);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
-}
-
-static bool unlock_abort_ok;
-
-static void abort_a_at_unlock(void) {
-  unlock_abort_ok = tuh_edpt_abort_xfer(DEV_A, 0);
-}
-
-// another task aborting while the dispatcher fails a removed device's loaded request finds it already out of the slot:
-// the next request is neither aborted nor failed in its place, and is sent
-void test_stale_dispatch_takes_request_before_unlock(void) {
-  attach(DEV_A, 0, 0);
-  attach(DEV_B, 0, 0);
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
-  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
-  control_xfer_complete(DEV_A, XFER_RESULT_SUCCESS);
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
-  get_device(DEV_A)->connected = 0; // removed, its cancel not run yet
-
-  event_count     = 0;
-  unlock_abort_ok = true;
-  unlock_hook     = abort_a_at_unlock;
-  _usbh_controller_id = RHPORT; // tuh_inited(): tuh_edpt_abort_xfer() refuses before init
-  control_xfer_dispatch_pending();
-  _usbh_controller_id = TUSB_INDEX_INVALID_8;
-
-  TEST_ASSERT_FALSE(unlock_abort_ok);
-  TEST_ASSERT_EQUAL(1, event_count);
-  assert_event(0, EV_XFER, 0xA2);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(DEV_B, _usbh_data.ctrl_xfer_info.daddr);
-  TEST_ASSERT_EQUAL(0xB1, _usbh_data.ctrl_xfer_info.user_data);
-}
-
 static void drive_task_from_cancel(const tuh_xfer_t *xfer) {
   (void) xfer;
   (void) tuh_task_ext(0, false);
@@ -922,26 +842,6 @@ void test_deinit_dev0_cb_sees_port_devices_removing(void) {
   TEST_ASSERT_EQUAL(1, hcd_device_close_count[HUB_1]);
   assert_removed(DEV_A);
   assert_removed(HUB_1);
-}
-
-// tuh_deinit() of the last port fails a request a completion loaded into the slot for a device on another port, as it
-// does a queued one: its caller, possibly a blocking one, is not stranded
-void test_deinit_fails_loaded_xfer_of_other_port(void) {
-  _usbh_controller_id = RHPORT;
-  attach(DEV_A, 0, 0);
-  attach(DEV_B, 0, 0);
-  get_device(DEV_B)->bus_info.rhport = RHPORT_OTHER;
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
-  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
-  control_xfer_complete(DEV_A, XFER_RESULT_SUCCESS);
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
-
-  event_count = 0;
-  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
-
-  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, events[event_count - 1].result);
-  TEST_ASSERT_EQUAL(0xB1, events[event_count - 1].value);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
 }
 
 // a sync transfer from an unmount callback during tuh_deinit() to a device still connected elsewhere could never

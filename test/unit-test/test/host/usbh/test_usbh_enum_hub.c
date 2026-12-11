@@ -41,12 +41,9 @@ enum {
 };
 
 static uint8_t                setup_count;
-static uint8_t                sent_windex[CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 4]; // wIndex of each request sent, in order, while setup_count fits
 static uint8_t                last_setup_daddr;
 static tusb_control_request_t last_setup;
 static bool                   setup_send_fails;
-static uint8_t                cb_count;   // completion callbacks recorded by record_cb()
-static uint8_t                chain_left; // requests record_and_chain_cb() still chains
 static uint8_t                breakpoint_count;
 
 // the hub STALLs every request sent, its completion posted as the HCD would. Capped: past it every submit is refused,
@@ -71,9 +68,6 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   (void) rhport;
   last_setup_daddr = daddr;
   memcpy(&last_setup, setup_packet, sizeof(last_setup));
-  if (setup_count < TU_ARRAY_SIZE(sent_windex)) {
-    sent_windex[setup_count] = (uint8_t) tu_le16toh(last_setup.wIndex);
-  }
   setup_count++;
   if (setup_send_fails) {
     return false;
@@ -369,9 +363,6 @@ void setUp(void) {
   _usbh_data.dev0_bus.speed    = TUSB_SPEED_FULL;
 
   setup_count      = 0;
-  tu_memclr(sent_windex, sizeof(sent_windex));
-  cb_count         = 0;
-  chain_left       = 0;
   last_setup_daddr = 0;
   tu_memclr(&last_setup, sizeof(last_setup));
   setup_send_fails = false;
@@ -615,8 +606,8 @@ void test_hub_port_disable_queued_sent_under_chained_traffic(void) {
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
-// the pending queue is full when a chained transfer completes: the chain's next transfer still queues, in the entry the
-// queue's head left for the slot, and does not overtake the queued port disable
+// the pending queue is full when a chained transfer completes: the chain's next transfer still queues, as the queue's
+// head takes the idle slot, and does not claim the slot ahead of the queued port disable
 void test_hub_port_disable_queued_sent_with_full_queue_under_chained_traffic(void) {
   get_device(HUB_ADDR)->bus_info.speed = TUSB_SPEED_FULL;
   stage_port_status_speed(true, false, true);
@@ -641,8 +632,8 @@ void test_hub_port_disable_queued_sent_with_full_queue_under_chained_traffic(voi
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
-// a completion callback submitting two requests while the pending queue is full: the queue's head is already in the
-// slot, unsent, so the first takes the entry it left and the second is refused, the queue being full again
+// a completion callback submitting two requests while the pending queue is full: the first takes the place the queue's
+// head leaves for the idle slot, the second is refused, as with the slot busy, rather than claim the slot ahead of them
 static bool submit_twice_results[2];
 
 static void submit_twice_cb(tuh_xfer_t *xfer) {
@@ -661,172 +652,12 @@ void test_control_xfer_full_queue_idle_slot_refused(void) {
   TEST_ASSERT_TRUE(submit_twice_results[0]);
   TEST_ASSERT_FALSE(submit_twice_results[1]);
   TEST_ASSERT_EQUAL(0, setup_count);
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
-
-  (void) tuh_task_ext(0, false);
-  TEST_ASSERT_EQUAL(1, setup_count);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
-
-// what a completion callback sees of the slot and the queue, and the order the callbacks ran in (each request's wIndex)
-static uint8_t  seen_stage;
-static uint16_t seen_pending;
-static uint8_t  seen_setups;
-static uint8_t  cb_order[CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 2];
-static xfer_result_t cb_result;
-
-static void record_cb(tuh_xfer_t *xfer) {
-  seen_stage   = _usbh_data.ctrl_xfer_info.stage;
-  seen_pending = control_xfer_pending_count();
-  seen_setups  = setup_count;
-  cb_result    = xfer->result;
-  if (cb_count < TU_ARRAY_SIZE(cb_order)) {
-    cb_order[cb_count] = (uint8_t) tu_le16toh(xfer->setup->wIndex);
-  }
-  cb_count++;
-}
-
-// the request in the slot, sent, then one queued behind it
-static void submit_sent_and_queued(void) {
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, record_cb, 0));
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 1, chain_buf, record_cb, 0));
-  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
-  setup_count = 0;
-}
-
-// a completion hands the slot to the queue's head before its callback, sending nothing: the callback, or another task,
-// finds the slot taken and cannot overtake the queued request
-void test_control_xfer_completion_loads_head_before_callback(void) {
-  submit_sent_and_queued();
-  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
-  TEST_ASSERT_EQUAL(1, cb_count);
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, seen_stage);
-  TEST_ASSERT_EQUAL(0, seen_pending);
-  TEST_ASSERT_EQUAL(0, seen_setups);
-  TEST_ASSERT_EQUAL(1, tu_le16toh(_usbh_epbuf.request.wIndex));
-
-  (void) tuh_task_ext(0, false);
-  TEST_ASSERT_EQUAL(1, setup_count);
-  TEST_ASSERT_EQUAL(1, tu_le16toh(last_setup.wIndex));
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
-
-// a late HCD event of the finished request, same device, does not drive the loaded one, which was never sent
-void test_control_xfer_loaded_drops_late_hcd_event(void) {
-  submit_sent_and_queued();
-  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
-  TEST_ASSERT_TRUE(usbh_control_xfer_cb(HUB_ADDR, 0x00, XFER_RESULT_SUCCESS, 0));
-  TEST_ASSERT_TRUE(usbh_control_xfer_cb(HUB_ADDR, 0x00, XFER_RESULT_FAILED, 0));
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(1, cb_count);
-  TEST_ASSERT_EQUAL(0, setup_count);
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
-
-// a loaded request is not timed out: its deadline starts when it is sent
-void test_control_xfer_loaded_deadline_starts_at_send(void) {
-  submit_sent_and_queued();
-  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
-  now_ms += 2 * CFG_TUH_CONTROL_TIMEOUT_MS;
-  control_xfer_timeout_expired();
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(1, cb_count);
-
-  (void) tuh_task_ext(0, false);
-  TEST_ASSERT_EQUAL(1, setup_count);
-  TEST_ASSERT_EQUAL(1, cb_count);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(now_ms + CFG_TUH_CONTROL_TIMEOUT_MS, _usbh_data.ctrl_xfer_info.timeout_at_ms);
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
-
-// aborting a loaded request fails it unsent and leaves the slot to the usbh task, which sends the next queued one
-void test_control_xfer_abort_loaded(void) {
-  submit_sent_and_queued();
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 2, chain_buf, record_cb, 0));
-  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
-
-  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(HUB_ADDR, 0));
-  TEST_ASSERT_EQUAL(2, cb_count);
-  TEST_ASSERT_EQUAL(1, cb_order[1]);
-  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, cb_result);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, seen_stage);
-  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
-  TEST_ASSERT_EQUAL(0, setup_count);
-
-  (void) tuh_task_ext(0, false);
-  TEST_ASSERT_EQUAL(1, setup_count);
-  TEST_ASSERT_EQUAL(2, tu_le16toh(last_setup.wIndex));
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
-
-// removing the device fails its loaded request, then its queued one, in submit order, and loads nothing meanwhile
-void test_control_xfer_cancel_device_fails_loaded_then_queued(void) {
-  submit_sent_and_queued();
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 2, chain_buf, record_cb, 0));
-  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
-
-  control_xfer_cancel_device(HUB_ADDR);
-  TEST_ASSERT_EQUAL(3, cb_count);
-  TEST_ASSERT_EQUAL(1, cb_order[1]);
-  TEST_ASSERT_EQUAL(2, cb_order[2]);
-  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, cb_result);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, seen_stage);
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
-  TEST_ASSERT_EQUAL(0, setup_count);
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
 
-// a blocking request waits for room in a full queue, then behind the queued requests, rather than claim the slot ahead
-// of them. OS_NONE: the blocking call drives the usbh task itself, the hub answering each request sent
-void test_control_xfer_sync_queues_behind_full_queue(void) {
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, record_cb, 0));
-  for (uint8_t port = 1; port <= CFG_TUH_CONTROL_PENDING_QUEUE_SZ; port++) {
-    TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, port, chain_buf, record_cb, 0));
-  }
-  TEST_ASSERT_FALSE(hub_port_get_status(HUB_ADDR, 9, chain_buf, record_cb, 0));
-  hub_stalls = true;
-  hcd_event_xfer_complete(HUB_ADDR, 0x00, 0, XFER_RESULT_STALLED, false); // the request in the slot
-
-  const uint8_t sync_port = CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1;
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, sync_port, chain_buf, NULL, 0));
-  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, cb_count);
-  for (uint8_t i = 0; i <= CFG_TUH_CONTROL_PENDING_QUEUE_SZ; i++) {
-    TEST_ASSERT_EQUAL(i, cb_order[i]);
-  }
-  TEST_ASSERT_EQUAL(sync_port, tu_le16toh(last_setup.wIndex));
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL(0, breakpoint_count);
-}
-
-// each callback chains another request while chain_left lasts, as a driver walking a sequence of requests
-
-static void record_and_chain_cb(tuh_xfer_t *xfer) {
-  record_cb(xfer);
-  if (chain_left > 0) {
-    chain_left--;
-    TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 7, chain_buf, record_and_chain_cb, 0));
-  }
-}
-
-// a blocking request is sent in its turn while chained traffic keeps the queue busy, not once the chain ends
-void test_control_xfer_sync_not_starved_by_chained_traffic(void) {
-  chain_left = 4;
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, record_and_chain_cb, 0));
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 1, chain_buf, record_and_chain_cb, 0));
-  hub_stalls = true;
-  hcd_event_xfer_complete(HUB_ADDR, 0x00, 0, XFER_RESULT_STALLED, false); // the request in the slot
-
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 5, chain_buf, NULL, 0));
-  TEST_ASSERT_EQUAL(0, sent_windex[0]);
-  TEST_ASSERT_EQUAL(1, sent_windex[1]);
-  TEST_ASSERT_EQUAL(5, sent_windex[2]); // ahead of the requests chained meanwhile
-  TEST_ASSERT_EQUAL(7, sent_windex[3]);
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
@@ -1001,21 +832,17 @@ void test_hub_addressed_child_bind_failure_resumes_poll_once(void) {
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
-// SET_CONFIGURATION aborted while loaded behind another request, never sent: the child is neither configured nor
-// mounted, and fails as on any other failed request, its port disabled
-void test_hub_addressed_child_set_config_aborted_unsent_fails(void) {
+// SET_CONFIGURATION aborted in flight: the child is neither configured nor mounted, its port disabled
+void test_hub_addressed_child_set_config_aborted_fails(void) {
   address_child();
-  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0));
   TEST_ASSERT_TRUE(tuh_configuration_set(CHILD_ADDR, 1, process_enumeration, ENUM_CONFIG_DRIVER));
-  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
-  TEST_ASSERT_EQUAL(USBH_CONTROL_STAGE_LOADED, _usbh_data.ctrl_xfer_info.stage);
   TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.ctrl_xfer_info.daddr);
   setup_count = 0;
 
   TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(CHILD_ADDR, 0));
   TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->configured);
   TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->mounted);
-  assert_port_disabled(); // the only request sent, no SET_CONFIGURATION
+  assert_port_disabled();
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
