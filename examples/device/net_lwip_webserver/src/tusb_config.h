@@ -123,6 +123,8 @@ extern "C" {
 #if TU_CHECK_MCU(OPT_MCU_CH569)
   #define CFG_TUD_WCH_USB30_RAMX_POOL_SIZE (3 * 1024)
   #define CFG_TUD_WCH_USBHS_EP_MAX 4
+  #define CFG_TUD_NCM_OUT_NTB_N 1 // the 32K RAMX has no room for a second NTB each way
+  #define CFG_TUD_NCM_IN_NTB_N 1
 #endif
 
 //--------------------------------------------------------------------
