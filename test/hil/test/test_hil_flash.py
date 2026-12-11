@@ -269,6 +269,10 @@ class WchFlashers(unittest.TestCase):
     def setUp(self):
         self.cmds = []
         self.provider = Provider(self)
+        # wch-riscv.cfg takes `adapter usb location`: the provider would scan the host's USB for the probe
+        busport = mock.patch.object(self.provider.real, '_probe_busport', return_value='1-1')
+        busport.start()
+        self.addCleanup(busport.stop)
 
     def record(self, cmd, **kw):
         self.cmds.append(cmd)
