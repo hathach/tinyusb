@@ -26,8 +26,22 @@ The Altera SoC FPGA FreeRTOS SDK is fetched by CMake. To use a local SDK checkou
 ```
 python3 tools/get_deps.py socfpga
 cd examples/host/msc_file_explorer_freertos
-cmake -S . -B build -DFAMILY=socfpga -DBOARD=agilex5
-make -C build
+mkdir build && cd build
+cmake ../ -DFAMILY=socfpga -DBOARD=agilex5
+make
+```
+
+This generic build (`SOCFPGA_HCD` defaults to `both`) is the one to use for the USB 3.1 port.
+
+### USB 2.0 OTG port
+
+To test the USB 2.0 OTG port (rhport 0), build with the DWC2 controller only:
+
+```
+cd examples/host/msc_file_explorer_freertos
+mkdir build && cd build
+cmake ../ -DFAMILY=socfpga -DBOARD=agilex5 -DSOCFPGA_HCD=dwc2
+make
 ```
 
 ## FPGA bitstream for USB 3.1
