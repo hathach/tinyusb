@@ -161,6 +161,13 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_hcd_wch_usbfs:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V20X
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - CFG_TUH_DEVICE_MAX=1 # the default endpoint table: one device, no hub
+      - CFG_TUH_HUB=0
     :test_osal_none_queue_mc:
       - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
