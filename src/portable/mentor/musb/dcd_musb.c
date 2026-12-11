@@ -95,6 +95,12 @@ typedef struct {
 
 static dcd_data_t _dcd;
 
+// Bumped by every bus reset; each SETUP carries it so dcd_edpt0_setup_begin() drops one received before a
+// later reset. setup_served_tagid is the tag of the SETUP usbd is serving: while they differ, a reset landed
+// mid-request and that request's EP0 arms and SET_ADDRESS are dropped. uint8_t wrap (256 resets) is accepted.
+static volatile uint8_t bus_reset_tagid;
+static uint8_t setup_served_tagid;
+
 // Read the 8-byte SETUP packet (2 words) from the EP0 FIFO into setup[]. Does not ack RxPktRdy.
 static bool pipe0_read_setup(musb_regs_t* musb_regs, musb_ep_csr_t* ep_csr, uint32_t setup[2]) {
   TU_ASSERT(sizeof(tusb_control_request_t) == ep_csr->count0);
@@ -130,7 +136,7 @@ static void pipe0_start_setup(uint8_t rhport, musb_ep_csr_t* ep_csr,
     }
   }
 
-  dcd_event_setup_received(rhport, (const uint8_t *) setup, is_isr);
+  dcd_event_setup_received_tagid(rhport, (const uint8_t *) setup, bus_reset_tagid, is_isr);
 }
 
 // Replay a previously deferred SETUP, if any.
@@ -657,6 +663,8 @@ static void process_bus_reset_isr(uint8_t rhport) {
   pipe0->remain_wlength = 0;
   pipe0->deferred_setup_valid = false;
   pipe0->rxrdy_consumed = false;
+  pipe0->pending_addr = 0; // reset aborts a SET_ADDRESS whose status stage has not completed
+  bus_reset_tagid++;
 
   musb->intr_txen = 1; /* Enable only EP0 */
   musb->intr_rxen = 0;
@@ -735,15 +743,22 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr)
 {
   musb_regs_t* musb_regs = MUSB_REGS(rhport);
   musb_ep_csr_t* ep_csr = get_ep_csr(musb_regs, 0);
+  unsigned const ie = musb_dcd_get_int_enable(rhport);
+  musb_dcd_int_disable(rhport);
 
-  pipe0_state_t* pipe0 = &_dcd.pipe0;
-  pipe0->pending_addr = dev_addr;
-  pipe0->buf = NULL;
-  pipe0->xact_len = 0;
-  pipe0->state = PIPE0_STATE_STATUS_IN;
-  /* Send STATUS IN ZLP with DATAEND; host ACK fires the confirmation IRQ. */
-  ep_csr->csr0l = MUSB_CSRL0_RXRDYC | MUSB_CSRL0_DATAEND;
-  pipe0->rxrdy_consumed = false;
+  // a bus reset since this request returned the device to address 0: keep it there
+  if (setup_served_tagid == bus_reset_tagid) {
+    pipe0_state_t* pipe0 = &_dcd.pipe0;
+    pipe0->pending_addr = dev_addr;
+    pipe0->buf = NULL;
+    pipe0->xact_len = 0;
+    pipe0->state = PIPE0_STATE_STATUS_IN;
+    /* Send STATUS IN ZLP with DATAEND; host ACK fires the confirmation IRQ. */
+    ep_csr->csr0l = MUSB_CSRL0_RXRDYC | MUSB_CSRL0_DATAEND;
+    pipe0->rxrdy_consumed = false;
+  }
+
+  if (ie) musb_dcd_int_enable(rhport);
 }
 
 // Wake up host
@@ -797,6 +812,12 @@ void dcd_sof_enable(uint8_t rhport, bool en)
 //--------------------------------------------------------------------+
 // Endpoint API
 //--------------------------------------------------------------------+
+
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  (void) rhport;
+  setup_served_tagid = setup_tagid;
+  return setup_tagid == bus_reset_tagid;
+}
 
 // Configure endpoint's registers according to descriptor
 bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * ep_desc) {
@@ -926,9 +947,10 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t t
 
   if (epnum) {
     ret = edpt_n_xfer(rhport, ep_addr, buffer, total_bytes, false, is_isr);
-  } else {
-    (void) is_isr;
+  } else if (setup_served_tagid == bus_reset_tagid) {
     ret = edpt0_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
+  } else {
+    ret = true; // superseded by a bus reset: dropped, not refused; the reset event restarts EP0 in usbd
   }
 
   if (ie) {
