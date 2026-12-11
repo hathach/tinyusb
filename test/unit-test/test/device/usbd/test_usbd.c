@@ -1847,6 +1847,56 @@ void test_usbd_function_wakeup_kept_per_function(void)
   TEST_ASSERT_TRUE(tud_remote_wakeup());
 }
 
+// An IAD defines the function (USB 3.2 §9.6.4) even when its driver opens each interface on its
+// own (e.g. two vendor interfaces): both must share the wake bit of the IAD's first interface.
+uint8_t const data_desc_config_iad_two_itf[] =
+{
+  TUD_CONFIG_DESCRIPTOR(1, 2, 0, TUD_CONFIG_DESC_LEN + 8 + 18, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+  8, TUSB_DESC_INTERFACE_ASSOCIATION, 0, 2, TUSB_CLASS_MSC, MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0,
+  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_MSC, MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0,
+  9, TUSB_DESC_INTERFACE, 1, 0, 0, TUSB_CLASS_MSC, MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0
+};
+
+void test_usbd_function_wakeup_shared_across_iad_with_separate_claims(void)
+{
+  switch_to_superspeed();
+  desc_configuration = data_desc_config_iad_two_itf;
+  tusb_control_request_t const req_set_config = {
+    .bmRequestType = 0x00,
+    .bRequest = TUSB_REQ_SET_CONFIGURATION,
+    .wValue = 1,
+    .wIndex = 0,
+    .wLength = 0
+  };
+  dcd_event_setup_received(rhport, (uint8_t*) &req_set_config, false);
+  mscd_open_IgnoreAndReturn(9); // one claim per interface
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
+  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_config, 1);
+  tud_task();
+
+  enable_function_remote_wake(0);
+  expect_itf_status(0, 1);
+  expect_itf_status(1, 1);
+
+  tusb_control_request_t const req_set_itf = {
+    .bmRequestType = 0x01,
+    .bRequest = TUSB_REQ_SET_INTERFACE,
+    .wValue = 0,
+    .wIndex = 1, // second interface of the IAD resets the whole function (Table 9-10)
+    .wLength = 0
+  };
+  dcd_event_setup_received(rhport, (uint8_t*) &req_set_itf, false);
+  mscd_control_xfer_cb_IgnoreAndReturn(false);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
+  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_itf, 1);
+  tud_task();
+
+  expect_itf_status(0, 0);
+  expect_itf_status(1, 0);
+}
+
 //--------------------------------------------------------------------+
 // GET_CONFIGURATION direction
 //--------------------------------------------------------------------+

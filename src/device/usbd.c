@@ -1674,9 +1674,22 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
   const uint8_t *p_desc   = ((const uint8_t *)desc_cfg) + sizeof(tusb_desc_configuration_t);
   const uint8_t *desc_end = ((const uint8_t *)desc_cfg) + tu_le16toh(desc_cfg->wTotalLength);
 
+  #if TUD_OPT_SUPER_SPEED
+  // span [iad_first, iad_first + iad_count) of the last IAD seen
+  uint8_t iad_first = 0;
+  uint8_t iad_count = 0;
+  #endif
+
   while (tu_desc_in_bounds(p_desc, desc_end)) {
     // Class will always start with Interface Association (if any) and then Interface descriptor
     if (TUSB_DESC_INTERFACE_ASSOCIATION == tu_desc_type(p_desc)) {
+      #if TUD_OPT_SUPER_SPEED
+      if (tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_assoc_t)) {
+        const tusb_desc_interface_assoc_t *desc_iad = (const tusb_desc_interface_assoc_t *)p_desc;
+        iad_first = desc_iad->bFirstInterface;
+        iad_count = desc_iad->bInterfaceCount;
+      }
+      #endif
       p_desc = tu_desc_next(p_desc); // next to Interface
       continue;
     }
@@ -1701,13 +1714,15 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
                                            CFG_TUD_ENDPPOINT_MAX, p_desc, drv_len));
 
         #if TUD_OPT_SUPER_SPEED
-        // One driver->open() claim is exactly one function: map every interface it covers back to
-        // the first one, where the host puts that function's FUNCTION REMOTE WAKEUP bit.
+        // Map every interface to its function's first one, where the host puts the FUNCTION REMOTE
+        // WAKEUP bit: an IAD defines the function (§9.6.4) even when its driver opens each interface
+        // separately; outside an IAD one driver->open() claim is one function.
         for (const uint8_t *p = p_desc; tu_desc_in_bounds(p, p_desc + drv_len); p = tu_desc_next(p)) {
           if (TUSB_DESC_INTERFACE == tu_desc_type(p)) {
             const uint8_t itf_num = ((const tusb_desc_interface_t *)p)->bInterfaceNumber;
             if (itf_num < CFG_TUD_INTERFACE_MAX) {
-              _usbd_dev.itf2func[itf_num] = desc_itf->bInterfaceNumber;
+              const bool in_iad = (itf_num >= iad_first) && ((uint16_t) (itf_num - iad_first) < iad_count);
+              _usbd_dev.itf2func[itf_num] = in_iad ? iad_first : desc_itf->bInterfaceNumber;
             }
           }
         }
