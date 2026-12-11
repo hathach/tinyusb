@@ -17,14 +17,12 @@
 
 #include "common/tusb_compiler.h"
 
-// USBSSD_TypeDef (@0x40034000), LINK_*/USBSS_* bit macros come from the SDK. The LINK-layer bit
-// names/semantics are documented in CH32H417RM-EN chapter 27 (the same LINK IP is used, less its
-// register documentation, by the CH569).
+// USBSSD_TypeDef (@0x40034000) and the LINK_*/USBSS_* bits come from the SDK, documented in CH32H417RM chapter 27
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-prototypes"
 #include "ch32h417.h"
 #include "ch32h417_usb.h"
-#include "ch32h417_tim.h" // TIM12 fallback backstop timer (TIM_IT_Update, TIM_CEN)
+#include "ch32h417_tim.h"
 #pragma GCC diagnostic pop
 
 // PHY configuration back-door (undocumented; values transcribed from the WCH EVT USBSS demo)
@@ -48,14 +46,12 @@
 #define LMP_NUM_HP_BUF     (4u << 0)
 #define LMP_UP_STREAM      (2u << 16)
 
-// Offset sanity checks against the SDK struct
 TU_VERIFY_STATIC(offsetof(USBSSD_TypeDef, USB_CONTROL) == 0x70, "USB_CONTROL");
 TU_VERIFY_STATIC(offsetof(USBSSD_TypeDef, USB_STATUS) == 0x74, "USB_STATUS");
 TU_VERIFY_STATIC(offsetof(USBSSD_TypeDef, UEP0_TX_CTRL) == 0x84, "UEP0_TX_CTRL");
 TU_VERIFY_STATIC(offsetof(USBSSD_TypeDef, EP1_TX) == 0xC0, "EP1_TX bank");
 
-// The per-endpoint TX and RX register banks alternate in the struct (EP1_TX, EP1_RX, EP2_TX,
-// EP2_RX, ...), each 16 bytes, so EPn's bank is 2 * (n-1) entries past EP1's.
+// TX and RX banks alternate (EP1_TX, EP1_RX, EP2_TX, ...), 16 bytes each: EPn's is 2 * (n-1) entries past EP1's
 TU_ATTR_ALWAYS_INLINE static inline volatile USBSS_EP_TX_TypeDef* usbss_ep_tx(uint8_t ep_num) {
   return (volatile USBSS_EP_TX_TypeDef*)&USBSSD->EP1_TX + 2u * (ep_num - 1u);
 }

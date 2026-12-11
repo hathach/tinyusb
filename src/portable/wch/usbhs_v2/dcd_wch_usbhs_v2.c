@@ -78,9 +78,8 @@ static wch_usbhs_v2_dev_t *usbhs;
 // Max number of bi-directional endpoints including EP0 (EP0..EP7)
 #define EP_MAX TUP_DCD_ENDPOINT_MAX
 
-// UEP0_MAX_LEN and UEP0_RX_LEN are 7-bit (RM 22.2.1.25, 22.2.1.27). A SuperSpeed build's
-// CFG_TUD_ENDPOINT0_SIZE is 512; its USB2 fallback link uses 64 (usbd's EP0 limit off SuperSpeed).
-#define EP0_MAX_SIZE TU_MIN(CFG_TUD_ENDPOINT0_SIZE, 64)
+// UEP0_MAX_LEN and UEP0_RX_LEN are 7-bit (RM 22.2.1.25, 22.2.1.27)
+#define EP0_MAX_SIZE TUD_OPT_EP0_SIZE_USB2
 TU_VERIFY_STATIC(EP0_MAX_SIZE == 8 || EP0_MAX_SIZE == 16 || EP0_MAX_SIZE == 32 || EP0_MAX_SIZE == 64,
                  "USB2 EP0 max packet size must be 8, 16, 32 or 64");
 

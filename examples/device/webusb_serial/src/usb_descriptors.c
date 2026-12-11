@@ -169,11 +169,6 @@ uint8_t const desc_configuration[] =
 };
 
 #if TUD_OPT_SUPER_SPEED
-// bMaxBurst of the bulk endpoint companions (bursts - 1)
-#ifndef CFG_EXAMPLE_SS_BULK_MAXBURST
-  #define CFG_EXAMPLE_SS_BULK_MAXBURST (TUD_OPT_SS_BULK_BURST_PACKETS - 1)
-#endif
-
 // Per USB specs: SuperSpeed devices must report a BOS descriptor and every endpoint
 // descriptor must be followed by an endpoint companion descriptor
 
@@ -186,10 +181,10 @@ static uint8_t const desc_ss_configuration[] =
   TUD_CONFIG_SS_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_SS_TOTAL_LEN, 0x00, 96),
 
   // Interface number, string index, EP notification address and size, EP data address (out, in), bulk max burst
-  TUD_CDC_SS_DESCRIPTOR(ITF_NUM_CDC, 4, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, 0x80 | EPNUM_CDC_IN, CFG_EXAMPLE_SS_BULK_MAXBURST),
+  TUD_CDC_SS_DESCRIPTOR(ITF_NUM_CDC, 4, EPNUM_CDC_NOTIF, 8, EPNUM_CDC_OUT, 0x80 | EPNUM_CDC_IN, TUD_OPT_SS_BULK_MAXBURST),
 
   // Interface number, string index, EP Out & IN address, bulk max burst
-  TUD_VENDOR_SS_DESCRIPTOR(ITF_NUM_VENDOR, 5, EPNUM_VENDOR_OUT, 0x80 | EPNUM_VENDOR_IN, CFG_EXAMPLE_SS_BULK_MAXBURST)
+  TUD_VENDOR_SS_DESCRIPTOR(ITF_NUM_VENDOR, 5, EPNUM_VENDOR_OUT, 0x80 | EPNUM_VENDOR_IN, TUD_OPT_SS_BULK_MAXBURST)
 };
 #endif // superspeed
 
@@ -227,7 +222,7 @@ https://developers.google.com/web/fundamentals/native-hardware/build-for-webusb/
 
 #if TUD_OPT_SUPER_SPEED
 // SuperSpeed devices must carry USB 2.0 extension + SuperSpeed device capabilities
-#define BOS_TOTAL_LEN      (TUD_BOS_DESC_LEN + TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN + TUD_BOS_WEBUSB_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
+#define BOS_TOTAL_LEN      (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN + TUD_BOS_WEBUSB_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
 #define BOS_CAP_COUNT      4
 #else
 #define BOS_TOTAL_LEN      (TUD_BOS_DESC_LEN + TUD_BOS_WEBUSB_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
@@ -243,10 +238,7 @@ uint8_t const desc_bos[] =
   TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, BOS_CAP_COUNT),
 
 #if TUD_OPT_SUPER_SPEED
-  // LPM capable
-  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002),
-  // no LTM, TUD_BOS_SUPERSPEED_SPEEDS supported, fully functional from HS, U1/U2 exit latency
-  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUD_BOS_SUPERSPEED_SPEEDS, 2, 0x0A, 0x07FF),
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
 #endif
 
   // Vendor Code, iLandingPage

@@ -328,7 +328,7 @@ class WchFlashers(unittest.TestCase):
             tty = os.path.join(tmp, 'usb-WCH_WCH-Link_E8E68F066EEE-if01')
             Path(tty).touch()
             board = {'name': 'b', 'flasher': dict(BOARDS['wch_uart_loader'])}
-            with mock.patch.object(hil_flash.glob, 'glob', return_value=[tty]), \
+            with mock.patch.object(hil_flash.hil_util.glob, 'glob', return_value=[tty]), \
                  mock.patch.object(hil_flash.time, 'sleep') as slept:
                 rc = hil_flash.reset_wch_uart_loader(board, timeout=timeout, run=run).returncode
             return rc, tty, Path(tty).read_bytes(), slept

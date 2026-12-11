@@ -112,9 +112,9 @@ family_list = {
 
 # family: extra build.py legs on the family's toolchains, emitted after it in every unpinned
 # matrix (full or scoped) the family is in.
-# The WCH SuperSpeed families default to SPEED=super, which compiles their USB2 dcd out
-# entirely (dcd_ch32h417_usbhs.c) or all but its dcd_* entry points (dcd_ch56x_usbhs.c).
-# One SPEED=high build per family type-checks that half; --build-name keeps its metrics.json
+# The WCH SuperSpeed families default to SPEED=super, where the USB2 dcd builds only for the
+# fallback (CH569 default on, CH32H417 off) and its standalone dcd_* entry points not at all.
+# One SPEED=high build per family type-checks them; --build-name keeps its metrics.json
 # out of the default build's artifact path.
 family_variants = {
     "ch32h417": ["-bnanoch32h417 -DSPEED=high --build-name nanoch32h417-hs"],

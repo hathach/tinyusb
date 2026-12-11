@@ -241,11 +241,6 @@ static uint8_t const ncm_hs_configuration[] = {
 #endif // highspeed
 
 #if TUD_OPT_SUPER_SPEED
-// bMaxBurst of the bulk endpoint companions (bursts - 1)
-#ifndef CFG_EXAMPLE_SS_BULK_MAXBURST
-  #define CFG_EXAMPLE_SS_BULK_MAXBURST (TUD_OPT_SS_BULK_BURST_PACKETS - 1)
-#endif
-
 #define NCM_SS_CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_NCM_SS_DESC_LEN)
 
 // superspeed configuration: bulk endpoints are 1024 with companion descriptors
@@ -256,7 +251,7 @@ static uint8_t const ncm_ss_configuration[] = {
   // Interface number, description string index, MAC address string index, EP notification address and size, EP data address (out, in), max segment size, EP notification bInterval, NCM capabilities, bulk max burst.
   TUD_CDC_NCM_SS_DESCRIPTOR(ITF_NUM_CDC, STRID_INTERFACE, STRID_MAC, EPNUM_NET_NOTIF, 64, EPNUM_NET_OUT, EPNUM_NET_IN,
     CFG_TUD_NET_MTU, 9, (uint8_t)((uint8_t)NCM_NETWORK_CAPS_ETH_FILTER | (uint8_t)NCM_NETWORK_CAPS_NTB_INPUT_SIZE),
-    CFG_EXAMPLE_SS_BULK_MAXBURST),
+    TUD_OPT_SS_BULK_MAXBURST),
 };
 #endif // superspeed
 
@@ -408,7 +403,7 @@ https://developers.google.com/web/fundamentals/native-hardware/build-for-webusb/
 
 #if TUD_OPT_SUPER_SPEED
 // SuperSpeed devices must carry USB 2.0 extension + SuperSpeed device capabilities
-#define BOS_TOTAL_LEN     (TUD_BOS_DESC_LEN + TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
+#define BOS_TOTAL_LEN     (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
 #define BOS_CAP_COUNT     3
 #else
 #define BOS_TOTAL_LEN     (TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
@@ -423,10 +418,7 @@ const uint8_t desc_bos[] = {
   TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, BOS_CAP_COUNT),
 
 #if TUD_OPT_SUPER_SPEED
-  // LPM capable
-  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002),
-  // no LTM, TUD_BOS_SUPERSPEED_SPEEDS supported, fully functional from HS, U1/U2 exit latency
-  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUD_BOS_SUPERSPEED_SPEEDS, 2, 0x0A, 0x07FF),
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
 #endif
 
   // Microsoft OS 2.0 descriptor

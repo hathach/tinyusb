@@ -1051,7 +1051,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool status_stage_xact(uint8_t rhport, uint8
 // link where EP0 max packet size is 64
 TU_ATTR_ALWAYS_INLINE static inline uint16_t ep0_xact_limit(void) {
 #if TUD_OPT_SUPER_SPEED
-  return link_is_superspeed() ? CFG_TUD_ENDPOINT0_BUFSIZE : 64;
+  return link_is_superspeed() ? CFG_TUD_ENDPOINT0_BUFSIZE : TUD_OPT_EP0_SIZE_USB2;
 #else
   return CFG_TUD_ENDPOINT0_BUFSIZE;
 #endif

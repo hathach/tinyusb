@@ -709,85 +709,31 @@
   #define TUP_DCD_ENDPOINT_MAX 8
 
 #elif TU_CHECK_MCU(OPT_MCU_CH569)
-  // CH565/CH569: USB3.0 SuperSpeed device (USBSS @0x40008000, registers reverse-engineered
-  // by the hydrausb3 project; same LINK-layer IP as the documented CH32H417 USBSS) plus a
-  // USB2.0 high-speed device (USBHS @0x40009000, CH56x register layout - NOT compatible with
-  // the CH32V307 USBHS driver). One controller is selected at compile time (SPEED=super|high),
-  // both on rhport 0. With CFG_TUD_WCH_USB30_FALLBACK the USB30 dcd owns both controllers and
-  // falls back to USB2 at runtime when the SuperSpeed link does not train.
+  // USB3.0 device (USBSS, registers reverse-engineered by the hydrausb3 project) plus a USB2.0 high-speed device
+  // (USBHS, CH56x register layout); the shared WCH SuperSpeed block below selects between them
   #define TUP_USBIP_WCH_SS1
-  #define TUP_USBIP_WCH_USBHS_CH56X
-  #define TUP_USBD_XFER_ISR 0
 
-  #ifndef CFG_TUD_WCH_USBIP_USBHS
-    #define CFG_TUD_WCH_USBIP_USBHS 0
-  #endif
-  #ifndef CFG_TUD_WCH_USBIP_USB30
-    #define CFG_TUD_WCH_USBIP_USB30 (CFG_TUD_WCH_USBIP_USBHS ? 0 : 1) // default SuperSpeed
-  #endif
-  #if CFG_TUD_WCH_USBIP_USBHS && CFG_TUD_WCH_USBIP_USB30
-    #error "CH569: CFG_TUD_WCH_USBIP_USBHS and CFG_TUD_WCH_USBIP_USB30 cannot both be 1"
-  #endif
-  #ifndef CFG_TUD_WCH_USB30_FALLBACK
-    #define CFG_TUD_WCH_USB30_FALLBACK 0
-  #endif
-  // Bulk burst size (packets per burst, 1..4). 4 matches the link layer's header-packet
-  // buffer count (NUM_HP_BUF) and is hardware-validated; 8 fails to configure.
+  // Bulk burst size (packets per burst, 1..4): 4 matches the link layer's header-packet buffer count and is
+  // hardware-validated; 8 fails to configure
   #ifndef CFG_TUD_WCH_USB30_MAX_BURST
     #define CFG_TUD_WCH_USB30_MAX_BURST 4
   #endif
-  #if CFG_TUD_WCH_USBIP_USB30 && (CFG_TUD_WCH_USB30_MAX_BURST < 1 || CFG_TUD_WCH_USB30_MAX_BURST > 4)
+  #if CFG_TUD_WCH_USB30_MAX_BURST < 1 || CFG_TUD_WCH_USB30_MAX_BURST > 4
     #error "CH569: CFG_TUD_WCH_USB30_MAX_BURST must be 1..4 (hardware-validated range, 8 fails to configure)"
   #endif
-  #define TUP_DCD_SS_BULK_BURST_PACKETS CFG_TUD_WCH_USB30_MAX_BURST
-
-  #define TUP_RHPORT_HIGHSPEED  1
-  #define CFG_TUSB_SUPER_SPEED_DEFAULT CFG_TUD_WCH_USBIP_USB30
-  #define TUP_DCD_ENDPOINT_MAX  8 // EP0..EP7 IN + OUT on both controllers
-  #define TUP_DCD_EDPT_CLOSE_API
 
 #elif TU_CHECK_MCU(OPT_MCU_CH32H417)
-  // CH32H416/CH32H417: USB3.0 SuperSpeed device (USBSS @0x40034000, officially documented in the
-  // reference manual; same LINK-layer IP as the CH569 but a reworked chain-DMA endpoint engine)
-  // plus a USB2.0 high-speed device (USBHS @0x40030000, WCH USBHS v2 IP: usbhs_v2/dcd_wch_usbhs_v2.c) and a
-  // full-speed USBFS/OTG (not supported). One controller is selected at compile time
-  // (SPEED=super|high), both on rhport 0. With CFG_TUD_WCH_USB30_FALLBACK the USB30 dcd owns both
-  // controllers and falls back to USB2 at runtime when the SuperSpeed link does not train.
+  // USB3.0 device (USBSS, documented in the reference manual; the CH569's link layer with a chain-DMA endpoint
+  // engine) plus a USB2.0 high-speed device (WCH USBHS v2); the USBFS/OTG controller is not supported
   #define TUP_USBIP_WCH_SS2
-  #define TUP_USBD_XFER_ISR 0
 
-  #ifndef CFG_TUD_WCH_USBIP_USBHS
-    #define CFG_TUD_WCH_USBIP_USBHS 0
-  #endif
-  #ifndef CFG_TUD_WCH_USBIP_USB30
-    #define CFG_TUD_WCH_USBIP_USB30 (CFG_TUD_WCH_USBIP_USBHS ? 0 : 1) // default SuperSpeed
-  #endif
-  #if CFG_TUD_WCH_USBIP_USBHS && CFG_TUD_WCH_USBIP_USB30
-    #error "CH32H417: CFG_TUD_WCH_USBIP_USBHS and CFG_TUD_WCH_USBIP_USB30 cannot both be 1"
-  #endif
-  #ifndef CFG_TUD_WCH_USB30_FALLBACK
-    #define CFG_TUD_WCH_USB30_FALLBACK 0
-  #endif
-  #if CFG_TUD_WCH_USBIP_USBHS || (CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK)
-    #define TUP_USBIP_WCH_USBHS_V2
-    #define TUP_DCD_MEM_ALIGN 4 // USBHS endpoint DMA address, CH32H417RM 25.2.1.23-24
-  #endif
-  #if CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK
-    #define TUP_USBIP_WCH_USBHS_V2_FALLBACK // the USB30 dcd owns dcd_* and drives USBHS v2 through wch_usbhs_v2_*
-  #endif
-  // Bulk burst size (packets per burst); must be 1: wch_ss2 arms OUT one packet per chain
+  // Bulk burst size; must be 1: wch_ss2 arms OUT one packet per chain
   #ifndef CFG_TUD_WCH_USB30_MAX_BURST
     #define CFG_TUD_WCH_USB30_MAX_BURST 1
   #endif
   #if CFG_TUD_WCH_USB30_MAX_BURST != 1
     #error "CH32H417: CFG_TUD_WCH_USB30_MAX_BURST must be 1 (dcd arms OUT one packet per chain)"
   #endif
-  #define TUP_DCD_SS_BULK_BURST_PACKETS CFG_TUD_WCH_USB30_MAX_BURST
-
-  #define TUP_RHPORT_HIGHSPEED  1
-  #define CFG_TUSB_SUPER_SPEED_DEFAULT CFG_TUD_WCH_USBIP_USB30
-  #define TUP_DCD_ENDPOINT_MAX  8 // EP0..EP7 IN + OUT on both controllers
-  #define TUP_DCD_EDPT_CLOSE_API
 
 #elif TU_CHECK_MCU(OPT_MCU_CH32V4X7)
   // Two WCH USBHS v2 controllers with built-in HS PHY: rhport 0 = USBHS1, rhport 1 = USBHS2 (instances, not IP versions)
@@ -886,6 +832,54 @@
 #endif
 
 
+// WCH SuperSpeed (CH569, CH32H417): SPEED=super|high selects the USB3 or the USB2 controller at compile time, both
+// on rhport 0. With CFG_TUD_WCH_USB30_FALLBACK the USB3 dcd owns both and falls back to USB2 at runtime when the
+// SuperSpeed link does not train.
+#if defined(TUP_USBIP_WCH_SS1) || defined(TUP_USBIP_WCH_SS2)
+  #define TUP_USBD_XFER_ISR 0
+
+  #ifndef CFG_TUD_WCH_USBIP_USBHS
+    #define CFG_TUD_WCH_USBIP_USBHS 0
+  #endif
+  #ifndef CFG_TUD_WCH_USBIP_USB30
+    #define CFG_TUD_WCH_USBIP_USB30 (CFG_TUD_WCH_USBIP_USBHS ? 0 : 1) // default SuperSpeed
+  #endif
+  #if CFG_TUD_WCH_USBIP_USBHS && CFG_TUD_WCH_USBIP_USB30
+    #error "WCH SuperSpeed: CFG_TUD_WCH_USBIP_USBHS and CFG_TUD_WCH_USBIP_USB30 cannot both be 1"
+  #endif
+  #ifndef CFG_TUD_WCH_USB30_FALLBACK
+    #define CFG_TUD_WCH_USB30_FALLBACK 0
+  #endif
+  #define TUP_WCH_USB30_FALLBACK (CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK)
+
+  #if CFG_TUD_WCH_USBIP_USBHS || TUP_WCH_USB30_FALLBACK
+    #if defined(TUP_USBIP_WCH_SS1)
+      #define TUP_USBIP_WCH_USBHS_CH56X
+    #else
+      #define TUP_USBIP_WCH_USBHS_V2
+      #define TUP_DCD_MEM_ALIGN 4 // USBHS endpoint DMA address, CH32H417RM 25.2.1.23-24
+    #endif
+  #endif
+
+  // The USB3 dcd owns dcd_* and drives the USB2 one through its renamed entry points. The fallback adds FS + HS to
+  // the BOS speeds; the CH569 USB2 driver does not support full speed yet and always reports HS
+  #if TUP_WCH_USB30_FALLBACK && defined(TUP_USBIP_WCH_SS1)
+    #define TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+    #define TUP_DCD_SS_SPEEDS     0x000C
+    #define TUP_DCD_SS_FUNC_SPEED 2
+  #elif TUP_WCH_USB30_FALLBACK
+    #define TUP_USBIP_WCH_USBHS_V2_FALLBACK
+    #define TUP_DCD_SS_SPEEDS     0x000E
+    #define TUP_DCD_SS_FUNC_SPEED 1
+  #endif
+
+  #define TUP_DCD_SS_BULK_BURST_PACKETS CFG_TUD_WCH_USB30_MAX_BURST
+  #define TUP_RHPORT_HIGHSPEED  1
+  #define TUP_RHPORT_SUPERSPEED CFG_TUD_WCH_USBIP_USB30
+  #define TUP_DCD_ENDPOINT_MAX  8 // EP0..EP7 IN + OUT on both controllers
+  #define TUP_DCD_EDPT_CLOSE_API
+#endif
+
 //--------------------------------------------------------------------+
 // Default Values
 //--------------------------------------------------------------------+
@@ -947,6 +941,25 @@
 // Default to fullspeed if not defined
 #ifndef TUP_RHPORT_HIGHSPEED
   #define TUP_RHPORT_HIGHSPEED 0
+#endif
+
+// SuperSpeed support compiled in while CFG_TUD_MAX_SPEED is left at default
+#ifndef TUP_RHPORT_SUPERSPEED
+  #define TUP_RHPORT_SUPERSPEED 0
+#endif
+
+// Packets per SuperSpeed bulk burst (1..16) the port accepts
+#ifndef TUP_DCD_SS_BULK_BURST_PACKETS
+  #define TUP_DCD_SS_BULK_BURST_PACKETS 1
+#endif
+
+// BOS SuperSpeed capability: wSpeedsSupported and the lowest speed with all functionality (USB 3.2 Table 9-16).
+// SuperSpeed only unless the port has a USB2 fallback
+#ifndef TUP_DCD_SS_SPEEDS
+  #define TUP_DCD_SS_SPEEDS 0x0008
+#endif
+#ifndef TUP_DCD_SS_FUNC_SPEED
+  #define TUP_DCD_SS_FUNC_SPEED 3
 #endif
 
 // Host and device may select different controllers on the same MCU.

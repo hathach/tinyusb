@@ -198,11 +198,6 @@ uint8_t const *tud_descriptor_other_speed_configuration_cb(uint8_t index) {
 #endif // highspeed
 
 #if TUD_OPT_SUPER_SPEED
-// bMaxBurst of the bulk endpoint companions (bursts - 1)
-#ifndef CFG_EXAMPLE_SS_BULK_MAXBURST
-  #define CFG_EXAMPLE_SS_BULK_MAXBURST (TUD_OPT_SS_BULK_BURST_PACKETS - 1)
-#endif
-
 // Per USB specs: SuperSpeed devices must report a BOS descriptor and every endpoint
 // descriptor must be followed by an endpoint companion descriptor
 
@@ -213,18 +208,15 @@ static uint8_t const desc_ss_configuration[] = {
   // Config number, interface count, string index, total length, attribute, power in mA
   TUD_CONFIG_SS_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_SS_TOTAL_LEN, 0x00, 96),
   // Interface number, string index, EP event, EP event size, EP event polling, EP Out & EP In address, bulk max burst
-  TUD_MTP_SS_DESCRIPTOR(ITF_NUM_MTP, 4, EPNUM_MTP_EVT, 64, 1, EPNUM_MTP_OUT, EPNUM_MTP_IN, CFG_EXAMPLE_SS_BULK_MAXBURST),
+  TUD_MTP_SS_DESCRIPTOR(ITF_NUM_MTP, 4, EPNUM_MTP_EVT, 64, 1, EPNUM_MTP_OUT, EPNUM_MTP_IN, TUD_OPT_SS_BULK_MAXBURST),
 };
 
 // BOS descriptor: USB 2.0 extension (LPM) + SuperSpeed device capability
-#define BOS_TOTAL_LEN  (TUD_BOS_DESC_LEN + TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN)
+#define BOS_TOTAL_LEN  (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN)
 
 static uint8_t const desc_bos[] = {
   TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 2),
-  // LPM capable
-  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002),
-  // no LTM, TUD_BOS_SUPERSPEED_SPEEDS supported, fully functional from HS, U1/U2 exit latency
-  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUD_BOS_SUPERSPEED_SPEEDS, 2, 0x0A, 0x07FF),
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
 };
 
 // Invoked when received GET BOS DESCRIPTOR request

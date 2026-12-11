@@ -152,11 +152,6 @@ static uint8_t const desc_hs_configuration[] = {
 #endif
 
 #if TUD_OPT_SUPER_SPEED
-// bMaxBurst of the bulk endpoint companions (bursts - 1)
-#ifndef CFG_EXAMPLE_SS_BULK_MAXBURST
-  #define CFG_EXAMPLE_SS_BULK_MAXBURST (TUD_OPT_SS_BULK_BURST_PACKETS - 1)
-#endif
-
 // Per USB specs: SuperSpeed devices must report a BOS descriptor and every endpoint
 // descriptor must be followed by an endpoint companion descriptor
 
@@ -173,25 +168,22 @@ static uint8_t const desc_ss_configuration[] = {
   // Alt Setting 0 (MIDI 1.0): the MS header length must count the endpoint companions too
   TUD_MIDI_DESC_HEAD_EPLEN(ITF_NUM_MIDI2, 0, 1, TUD_MIDI_DESC_EP_SS_LEN(1)),
   TUD_MIDI_DESC_JACK_DESC(1, 0),
-  TUD_MIDI_DESC_EP_SS(EPNUM_MIDI2_OUT, TUSB_EPSIZE_BULK_SS, 1, CFG_EXAMPLE_SS_BULK_MAXBURST),
+  TUD_MIDI_DESC_EP_SS(EPNUM_MIDI2_OUT, TUSB_EPSIZE_BULK_SS, 1, TUD_OPT_SS_BULK_MAXBURST),
   TUD_MIDI_JACKID_IN_EMB(1),
-  TUD_MIDI_DESC_EP_SS(EPNUM_MIDI2_IN, TUSB_EPSIZE_BULK_SS, 1, CFG_EXAMPLE_SS_BULK_MAXBURST),
+  TUD_MIDI_DESC_EP_SS(EPNUM_MIDI2_IN, TUSB_EPSIZE_BULK_SS, 1, TUD_OPT_SS_BULK_MAXBURST),
   TUD_MIDI_JACKID_OUT_EMB(1),
   // Alt Setting 1 (UMP)
   TUD_MIDI2_DESC_ALT1_HEAD(ITF_NUM_MIDI2, 0),
-  TUD_MIDI2_DESC_ALT1_EP_SS(EPNUM_MIDI2_OUT, CFG_EXAMPLE_SS_BULK_MAXBURST, 1, 2),
-  TUD_MIDI2_DESC_ALT1_EP_SS(EPNUM_MIDI2_IN, CFG_EXAMPLE_SS_BULK_MAXBURST, 1, 1)
+  TUD_MIDI2_DESC_ALT1_EP_SS(EPNUM_MIDI2_OUT, TUD_OPT_SS_BULK_MAXBURST, 1, 2),
+  TUD_MIDI2_DESC_ALT1_EP_SS(EPNUM_MIDI2_IN, TUD_OPT_SS_BULK_MAXBURST, 1, 1)
 };
 
 // BOS descriptor: USB 2.0 extension (LPM) + SuperSpeed device capability
-#define BOS_TOTAL_LEN (TUD_BOS_DESC_LEN + TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN)
+#define BOS_TOTAL_LEN (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN)
 
 static uint8_t const desc_bos[] = {
   TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 2),
-  // LPM capable
-  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002),
-  // no LTM, TUD_BOS_SUPERSPEED_SPEEDS supported, fully functional from HS, U1/U2 exit latency
-  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUD_BOS_SUPERSPEED_SPEEDS, 2, 0x0A, 0x07FF),
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
 };
 
 // Invoked when received GET BOS DESCRIPTOR request

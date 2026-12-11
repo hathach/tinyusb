@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import functools
-import glob
 import json
 import shlex
 import shutil
@@ -148,18 +147,20 @@ def _wch_uart_park(flasher, deadline, run=None):
     if not uid:
         return False
     # if01 is the WCH-LinkE VCP; if00 is the debug interface -- write only to the VCP
-    for tty in glob.glob('/dev/serial/by-id/*'):
-        if uid in tty and tty.endswith('if01'):
-            def bounded(cmd, cap=None):
-                left = deadline - time.monotonic()
-                return left > 0 and _runner(run)(cmd, timeout=min(cap or left, left)).returncode == 0
-            try:
-                # a failing stty (VCP gone/busy) means the write below cannot be trusted either
-                return (bounded(['stty', '-F', tty, '115200', 'raw', '-echo'], cap=5)
-                        and bounded([sys.executable, '-I', '-c', _WCH_PARK_WRITE, tty]))
-            except (OSError, subprocess.SubprocessError):
-                return False
-    return False
+    try:
+        tty = hil_util.get_serial_dev(uid, None, None, 1)
+    except RuntimeError:
+        return False
+
+    def bounded(cmd, cap=None):
+        left = deadline - time.monotonic()
+        return left > 0 and _runner(run)(cmd, timeout=min(cap or left, left)).returncode == 0
+    try:
+        # a failing stty (VCP gone/busy) means the write below cannot be trusted either
+        return (bounded(['stty', '-F', tty, '115200', 'raw', '-echo'], cap=5)
+                and bounded([sys.executable, '-I', '-c', _WCH_PARK_WRITE, tty]))
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def flash_wch_uart_loader(board, firmware, timeout=None, *, run=None):

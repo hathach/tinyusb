@@ -12,12 +12,13 @@ Stdlib only (termios); no pyserial dependency.
 
 import argparse
 import binascii
-import glob
 import os
 import struct
 import sys
 import termios
 import time
+
+from helper import hil_util
 
 MAGIC = b"\x55\xaaFL"
 MAGIC_RESEND = 0.5  # s
@@ -121,11 +122,11 @@ def main() -> int:
 
     port = args.port
     if args.uid:
-        hits = [t for t in glob.glob("/dev/serial/by-id/*") if args.uid in t and t.endswith("if01")]
-        if not hits:
-            print(f"no VCP found for uid {args.uid}", file=sys.stderr)
+        try:
+            port = hil_util.get_serial_dev(args.uid, None, None, 1)
+        except RuntimeError as e:
+            print(e, file=sys.stderr)
             return 1
-        port = hits[0]
 
     with open(args.firmware, "rb") as f:
         image = f.read()

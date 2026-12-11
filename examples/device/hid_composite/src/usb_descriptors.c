@@ -209,15 +209,12 @@ static uint8_t const desc_ss_configuration[] =
 };
 
 // BOS descriptor: USB 2.0 extension (LPM) + SuperSpeed device capability
-#define BOS_TOTAL_LEN  (TUD_BOS_DESC_LEN + TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN)
+#define BOS_TOTAL_LEN  (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN)
 
 static uint8_t const desc_bos[] =
 {
   TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 2),
-  // LPM capable
-  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002),
-  // no LTM, TUD_BOS_SUPERSPEED_SPEEDS supported, fully functional from HS, U1/U2 exit latency
-  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUD_BOS_SUPERSPEED_SPEEDS, 2, 0x0A, 0x07FF),
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
 };
 
 // Invoked when received GET BOS DESCRIPTOR request

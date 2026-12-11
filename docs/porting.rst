@@ -255,10 +255,12 @@ fallback).
 
 What the port provides:
 
-* ``CFG_TUSB_SUPER_SPEED_DEFAULT 1`` in its ``tusb_mcu.h`` block. ``TUD_OPT_SUPER_SPEED`` follows it while
-  ``CFG_TUD_MAX_SPEED`` is left at default; ``tusb_config.h`` may override it with ``CFG_TUSB_SUPER_SPEED``.
+* ``TUP_RHPORT_SUPERSPEED 1`` in its ``tusb_mcu.h`` block. ``TUD_OPT_SUPER_SPEED`` follows it while
+  ``CFG_TUD_MAX_SPEED`` is left at default.
 * ``TUP_DCD_SS_BULK_BURST_PACKETS``, the bulk burst (1..16 packets) the endpoint engine handles. Examples encode
-  ``bMaxBurst`` as ``TUD_OPT_SS_BULK_BURST_PACKETS - 1``.
+  ``bMaxBurst`` as ``TUD_OPT_SS_BULK_MAXBURST``.
+* ``TUP_DCD_SS_SPEEDS`` and ``TUP_DCD_SS_FUNC_SPEED`` when a USB2 fallback adds speeds to the BOS SuperSpeed
+  capability; without them it reports SuperSpeed only.
 * The actual link speed in every ``dcd_event_bus_reset()``: ``TUSB_SPEED_SUPER`` once the link is up, the USB2 speed
   after a fallback. Where in the link bring-up to report it is the controller's choice.
 
@@ -271,8 +273,8 @@ What the stack already does:
 
 * EP0 max packet size is fixed at 512 (USB 3.2 §9.6.1): ``CFG_TUD_ENDPOINT0_SIZE`` defaults to it, and a SuperSpeed
   build rejects any other value.
-* With ``CFG_TUSB_DEBUG``, ``tu_edpt_validate()`` requires a bulk max packet size of exactly 1024 (512 at high
-  speed); without it the check only rejects a zero size, so a release build accepts a wrong one.
+* ``tu_edpt_validate()`` rejects a SuperSpeed max packet size of zero or above 1024, and warns on a bulk size other
+  than 1024.
 * The class drivers that support SuperSpeed skip the endpoint companion that follows every endpoint descriptor
   (``usbd_skip_ss_ep_companion()``) and include its bytes in the length ``open()`` returns; a class driver gaining
   SuperSpeed support must do both.
@@ -281,7 +283,7 @@ What the stack already does:
 Examples switch descriptors on ``tud_speed_get()``; ``examples/device/cdc_msc`` is the pattern: ``desc_device_ss``
 (bcdUSB 0x0320, ``bMaxPacketSize0`` 9, an exponent), a USB2 device descriptor reporting bcdUSB 0x0210 in SuperSpeed
 builds (USB 3.2 §9.6.1), a configuration built from the ``TUD_*_SS_DESCRIPTOR`` templates, and a BOS with the USB 2.0
-extension and SuperSpeed capabilities (``TUD_BOS_SUPERSPEED_SPEEDS``).
+extension and SuperSpeed capabilities (``TUD_BOS_SS_CAPS_DESCRIPTOR``).
 
 To verify: build the examples for both the SuperSpeed and high-speed configuration; check that ``wTotalLength`` matches
 the SuperSpeed configuration array (a wrong length builds and then enumerates wrong); confirm a 0-byte code-size delta on

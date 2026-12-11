@@ -5,21 +5,41 @@
  * This file is part of the TinyUSB stack.
  */
 
-// CH565/CH569 USB2.0 high-speed device controller (USBHS @0x40009000). The endpoint control
-// bit encoding matches the CH32V307 USBHS (dcd_ch32_usbhs.c, which this driver is ported from),
-// but the register block layout is CH56x-specific: R8_UEPn_MOD enable registers instead of
-// ENDP_CONFIG/ENDP_TYPE, different DMA/MAX_LEN/control offsets, shared EP0 RX/TX DMA and 8
-// endpoints instead of 16. USB DMA buffers must live in RAMX (see dcd_ch56x.h); transfers from
-// buffers outside RAMX are bounced through per-endpoint slots.
+// CH565/CH569 USB2.0 high-speed device controller (USBHS @0x40009000). Endpoint control bits match the
+// CH32V307 USBHS (usbhs_v1/dcd_wch_usbhs_v1.c, which this driver is ported from); the register layout is
+// CH56x-specific: R8_UEPn_MOD enables, own DMA/MAX_LEN/control offsets, shared EP0 RX/TX DMA, 8 endpoints.
+// Buffers outside RAMX (dcd_ch56x.h) are bounced through per-endpoint slots.
 
 #include "tusb_option.h"
 
-#if CFG_TUD_ENABLED && defined(TUP_USBIP_WCH_USBHS_CH56X) && \
-    ((CFG_TUD_WCH_USBIP_USBHS == 1) || ((CFG_TUD_WCH_USBIP_USB30 == 1) && CFG_TUD_WCH_USB30_FALLBACK))
+#if CFG_TUD_ENABLED && defined(TUP_USBIP_WCH_USBHS_CH56X)
 
-#include "device/dcd.h"
-#include "device/usbd_pvt.h" // usbd_spin_lock()
+// before the renames below: its ch56x_usb2_* prototypes declare the renamed entry points
 #include "dcd_ch56x.h"
+
+// the USB3 dcd owns dcd_*: build the entry points under the names dcd_ch56x.h declares
+#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  #define dcd_init                  ch56x_usb2_init
+  #define dcd_deinit                ch56x_usb2_deinit
+  #define dcd_int_handler           ch56x_usb2_int_handler
+  #define dcd_int_enable            ch56x_usb2_int_enable
+  #define dcd_int_disable           ch56x_usb2_int_disable
+  #define dcd_set_address           ch56x_usb2_set_address
+  #define dcd_remote_wakeup         ch56x_usb2_remote_wakeup
+  #define dcd_connect               ch56x_usb2_connect
+  #define dcd_disconnect            ch56x_usb2_disconnect
+  #define dcd_sof_enable            ch56x_usb2_sof_enable
+  #define dcd_edpt0_setup_begin     ch56x_usb2_edpt0_setup_begin
+  #define dcd_edpt0_status_complete ch56x_usb2_edpt0_status_complete
+  #define dcd_edpt_open             ch56x_usb2_edpt_open
+  #define dcd_edpt_close            ch56x_usb2_edpt_close
+  #define dcd_edpt_close_all        ch56x_usb2_edpt_close_all
+  #define dcd_edpt_xfer             ch56x_usb2_edpt_xfer
+  #define dcd_edpt_stall            ch56x_usb2_edpt_stall
+  #define dcd_edpt_clear_stall      ch56x_usb2_edpt_clear_stall
+#endif
+
+#include "device/usbd_pvt.h" // usbd_spin_lock()
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-prototypes"
@@ -27,13 +47,14 @@
 #include <core_riscv.h>
 #pragma GCC diagnostic pop
 
+#if !TUD_OPT_HIGH_SPEED
+  #error OPT_MODE_FULL_SPEED not currently supported on CH56x USBHS
+#endif
+
 // Max number of bi-directional endpoints including EP0
 #define EP_MAX          8
-#define EP0_MAX_SIZE    TU_MIN(CFG_TUD_ENDPOINT0_SIZE, 64)
 
-// Per-endpoint bounce slot size for transfer buffers that are not RAMX/16-byte aligned.
-// Must hold one max packet: bulk/interrupt <= 512; larger (HS isochronous) endpoints
-// require DMA-capable buffers (CFG_TUSB_MEM_SECTION in RAMX).
+// One max packet (bulk/interrupt <= 512); larger HS isochronous endpoints need DMA-capable buffers
 #define BOUNCE_BUF_SIZE 512
 
 typedef struct {
@@ -56,8 +77,7 @@ static xfer_ctl_t xfer_status[EP_MAX][2];
 #define EP_RX_DMA_ADDR(ep) (*((volatile uint32_t*)(USB_BASE_ADDR + 0x18 + 4 * ((ep) - 1))))
 #define EP_TX_DMA_ADDR(ep) (*((volatile uint32_t*)(USB_BASE_ADDR + 0x34 + 4 * ((ep) - 1))))
 
-// R8_UEPn_MOD enable bits for EP1..EP7: mode register offset from USB_BASE_ADDR and whether the
-// endpoint uses the high nibble (TX 0x40 / RX 0x80) or the low nibble (TX 0x04 / RX 0x08)
+// R8_UEPn_MOD enable bits: register offset from USB_BASE_ADDR, high nibble (TX 0x40 / RX 0x80) or low (0x04 / 0x08)
 static const struct {
   uint8_t reg_ofs;
   uint8_t hi_nibble;
@@ -83,23 +103,18 @@ static void ep_mode_set(uint8_t ep_num, tusb_dir_t dir, bool en) {
   }
 }
 
-/* Usable endpoint numbers (0..CFG_TUD_WCH_USBHS_EP_MAX-1): the RAMX bounce buffers scale
- * with this (1 KB per data endpoint); applications using few endpoints can reduce it to
- * reclaim RAMX */
+// Usable endpoint numbers 0..CFG_TUD_WCH_USBHS_EP_MAX-1: lower it to reclaim RAMX (1 KB of bounce per data endpoint)
 #ifndef CFG_TUD_WCH_USBHS_EP_MAX
   #define CFG_TUD_WCH_USBHS_EP_MAX EP_MAX
 #endif
 TU_VERIFY_STATIC(CFG_TUD_WCH_USBHS_EP_MAX >= 2 && CFG_TUD_WCH_USBHS_EP_MAX <= EP_MAX, "invalid CFG_TUD_WCH_USBHS_EP_MAX");
 
-/* Endpoint buffers: must be in RAMX and 16-byte aligned (USB DMA constraint) */
-CFG_TUD_WCH_DMA_SECTION TU_ATTR_ALIGNED(16) static uint8_t ep0_buffer[EP0_MAX_SIZE];
+CFG_TUD_WCH_DMA_SECTION TU_ATTR_ALIGNED(16) static uint8_t ep0_buffer[TUD_OPT_EP0_SIZE_USB2];
 CFG_TUD_WCH_DMA_SECTION TU_ATTR_ALIGNED(16) static uint8_t bounce_buffer[CFG_TUD_WCH_USBHS_EP_MAX - 1][2][BOUNCE_BUF_SIZE];
 // Written by both the ISR (SETUP, bus reset) and task context (arming a transfer)
 static volatile bool ep0_tog;
-// EP0 OUT expected toggle, tracked the same way as ep0_tog above and for the same reason: deriving
-// it from a EP_RX_CTRL(0) read-modify-write let a SETUP landing mid-RMW (task context arming a
-// stage, interrupted by the ISR's own write for a new SETUP) restore stale bits over the ISR's
-// fresh state. A plain write sourced from this flag is race-free.
+// EP0 OUT expected toggle: an EP_RX_CTRL(0) read-modify-write in task context could restore stale bits over the
+// write of a SETUP ISR landing mid-RMW; a plain write sourced from this flag is race-free
 static volatile bool ep0_rx_tog;
 static volatile bool ep_data_tog[EP_MAX][2];
 
@@ -167,8 +182,6 @@ static void queue_out_packet(uint8_t ep_num, xfer_ctl_t *xfer) {
   }
 
   if (ep_num == 0) {
-    // Full write, not a masked read-modify-write: ep0_rx_tog is the only source for the toggle
-    // bit (see its declaration), so this never needs to read EP_RX_CTRL(0) back.
     EP_RX_CTRL(0) = UEP_R_RES_ACK | (ep0_rx_tog ? RB_UEP_R_TOG_1 : 0);
   } else if (xfer->is_iso) {
     EP_RX_CTRL(ep_num) = (EP_RX_CTRL(ep_num) & ~(RB_UEP_RRES_MASK)) | RB_UEP_RRES_NO | UEP_R_RES_ACK;
@@ -244,11 +257,12 @@ static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
 }
 
 //--------------------------------------------------------------------+
-// Controller internals, shared with the USB3.0 dcd for runtime fallback
+// Device API
 //--------------------------------------------------------------------+
 
-bool ch56x_usb2_init(uint8_t rhport) {
+bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   (void)rhport;
+  (void)rh_init;
 
   memset(&xfer_status, 0, sizeof(xfer_status));
   memset((void *)ep_data_tog, 0, sizeof(ep_data_tog));
@@ -264,7 +278,7 @@ bool ch56x_usb2_init(uint8_t rhport) {
   R8_UEP5_6_MOD = RB_UEP5_RX_EN | RB_UEP5_TX_EN | RB_UEP6_RX_EN | RB_UEP6_TX_EN;
   R8_UEP7_MOD   = RB_UEP7_RX_EN | RB_UEP7_TX_EN;
 
-  R16_UEP0_MAX_LEN = EP0_MAX_SIZE;
+  R16_UEP0_MAX_LEN = TUD_OPT_EP0_SIZE_USB2;
   R32_UEP0_RT_DMA = (uint32_t)(uintptr_t)ep0_buffer;
   R16_UEP0_T_LEN = 0;
   R8_UEP0_TX_CTRL = 0;
@@ -277,45 +291,51 @@ bool ch56x_usb2_init(uint8_t rhport) {
     EP_MAX_LEN(ep) = 0;
   }
 
-  xfer_status[0][TUSB_DIR_OUT].max_size = EP0_MAX_SIZE;
-  xfer_status[0][TUSB_DIR_IN].max_size  = EP0_MAX_SIZE;
+  xfer_status[0][TUSB_DIR_OUT].max_size = TUD_OPT_EP0_SIZE_USB2;
+  xfer_status[0][TUSB_DIR_IN].max_size  = TUD_OPT_EP0_SIZE_USB2;
 
   R8_USB_DEV_AD = 0;
 
   return true;
 }
 
-void ch56x_usb2_deinit(void) {
+bool dcd_deinit(uint8_t rhport) {
+  (void)rhport;
+  PFIC_DisableIRQ(USBHS_IRQn);
   R8_USB_INT_EN = 0;
   R8_USB_CTRL = RB_USB_CLR_ALL | RB_USB_RESET_SIE; // reset SIE, disconnect pull-up
+  return true;
 }
 
-void ch56x_usb2_connect(void) {
-  R8_USB_CTRL |= RB_DEV_PU_EN; // attach: enable the device pull-up
+void dcd_connect(uint8_t rhport) {
+  (void)rhport;
+  R8_USB_CTRL |= RB_DEV_PU_EN;
 }
 
-void ch56x_usb2_disconnect(void) {
-  R8_USB_CTRL &= (uint8_t)~RB_DEV_PU_EN; // detach: disable the device pull-up
+void dcd_disconnect(uint8_t rhport) {
+  (void)rhport;
+  R8_USB_CTRL &= (uint8_t)~RB_DEV_PU_EN;
 }
 
-void ch56x_usb2_remote_wakeup(void) {
-  // Datasheet (R8_USB_SUSPEND): "pull the RB_DEV_WAKEUP bit up and then down" - the K state lasts as
-  // long as the bit is set and USB 2.0 requires 1..15 ms of resume signalling (no vendor demo drives
-  // this register; the busy wait mirrors dcd_ci_fs.c)
+void dcd_remote_wakeup(uint8_t rhport) {
+  (void)rhport;
+  // R8_USB_SUSPEND: "pull RB_DEV_WAKEUP up and then down"; K lasts while it is set, USB 2.0 needs 1..15 ms
   R8_USB_SUSPEND |= RB_DEV_WAKEUP;
   tusb_time_delay_ms_api(2);
   R8_USB_SUSPEND &= (uint8_t)~RB_DEV_WAKEUP;
 }
 
-void ch56x_usb2_int_enable(void) {
+void dcd_int_enable(uint8_t rhport) {
+  (void)rhport;
   PFIC_EnableIRQ(USBHS_IRQn);
 }
 
-void ch56x_usb2_int_disable(void) {
+void dcd_int_disable(uint8_t rhport) {
+  (void)rhport;
   PFIC_DisableIRQ(USBHS_IRQn);
 }
 
-void ch56x_usb2_edpt_close_all(uint8_t rhport) {
+void dcd_edpt_close_all(uint8_t rhport) {
   (void)rhport;
 
   memset((void *)ep_data_tog, 0, sizeof(ep_data_tog));
@@ -325,8 +345,7 @@ void ch56x_usb2_edpt_close_all(uint8_t rhport) {
     EP_TX_CTRL(ep) = UEP_T_RES_NAK | RB_UEP_T_TOG_0;
     EP_RX_CTRL(ep) = UEP_R_RES_NAK | RB_UEP_R_TOG_0;
     EP_MAX_LEN(ep) = 0;
-    // Drop any in-flight transfer so a later clear-halt cannot DMA into this stale buffer
-    // (same reason as the single-endpoint close below)
+    // a later clear-halt must not DMA into the dropped transfer's buffer
     xfer_status[ep][TUSB_DIR_OUT].valid = false;
     xfer_status[ep][TUSB_DIR_IN].valid  = false;
   }
@@ -337,7 +356,7 @@ void ch56x_usb2_edpt_close_all(uint8_t rhport) {
   R8_UEP7_MOD   = 0;
 }
 
-void ch56x_usb2_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
+void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
   (void)rhport;
   if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
       request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && request->bRequest == TUSB_REQ_SET_ADDRESS) {
@@ -350,13 +369,13 @@ void ch56x_usb2_edpt0_status_complete(uint8_t rhport, const tusb_control_request
   }
 }
 
-bool ch56x_usb2_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
   (void)rhport;
   setup_served_tagid = setup_tagid;
   return !ep0_superseded();
 }
 
-bool ch56x_usb2_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
+bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
   (void)rhport;
 
   const uint8_t    ep_num = tu_edpt_number(desc_edpt->bEndpointAddress);
@@ -385,15 +404,13 @@ bool ch56x_usb2_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt)
   return true;
 }
 
-void ch56x_usb2_edpt_close(uint8_t rhport, uint8_t ep_addr) {
+void dcd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
   (void)rhport;
 
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
 
-  // tu_edpt_number() returns 0..15: an out-of-range id would index past ep_mod[]/the endpoint
-  // register window, and ep_mod[0] resolves to R8_USB_CTRL - closing EP0 would clear
-  // RB_USB_INT_BUSY/RB_USB_RESET_SIE in the main control register (mirror edpt_open)
+  // an id past the register window would overrun ep_mod[]; ep_mod[0] resolves to R8_USB_CTRL
   TU_ASSERT(ep_num < CFG_TUD_WCH_USBHS_EP_MAX, );
 
   if (ep_num == 0) {
@@ -410,17 +427,16 @@ void ch56x_usb2_edpt_close(uint8_t rhport, uint8_t ep_addr) {
     EP_TX_LEN(ep_num)  = 0;
     ep_data_tog[ep_num][TUSB_DIR_IN] = false;
   }
-  // Drop any in-flight transfer so a later clear-halt cannot DMA into this stale buffer
+  // a later clear-halt must not DMA into the dropped transfer's buffer
   xfer_status[ep_num][dir].valid = false;
 }
 
-void ch56x_usb2_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
+void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   (void)rhport;
 
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
-  // EP_MAX, not open/close's CFG_TUD_WCH_USBHS_EP_MAX: this only guards the register window and
-  // xfer_status (both EP_MAX); usbd rejects a larger id first, so it is defence in depth
+  // guards only the register window and xfer_status (EP_MAX); usbd rejects a larger id first
   TU_ASSERT(ep_num < EP_MAX, );
 
   // a stall for an abandoned control transfer must not stall the newer one
@@ -438,13 +454,12 @@ void ch56x_usb2_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   usbd_spin_unlock(false);
 }
 
-void ch56x_usb2_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
+void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   (void)rhport;
 
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
-  // EP_MAX, not open/close's CFG_TUD_WCH_USBHS_EP_MAX: this only guards the register window and
-  // xfer_status (both EP_MAX); usbd rejects a larger id first, so it is defence in depth
+  // guards only the register window and xfer_status (EP_MAX); usbd rejects a larger id first
   TU_ASSERT(ep_num < EP_MAX, );
 
   // a completion ISR between the valid check and the re-arm would re-arm a finished transfer with ACK
@@ -453,9 +468,7 @@ void ch56x_usb2_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     ep_data_tog[ep_num][TUSB_DIR_OUT] = false; // clear-halt resets the toggle to DATA0
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
     if (xfer->valid) {
-      // A receive is still armed (the class driver considers it submitted and won't re-arm it);
-      // re-queue it instead of leaving it NAKing, or the endpoint NAKs forever after clear-halt
-      // (usbtest toggle test 29 clears the halt on an armed bulk-OUT pipe)
+      // the class will not resubmit an armed receive: re-queue it or the endpoint NAKs forever (usbtest 29)
       queue_out_packet(ep_num, xfer);
     } else {
       EP_RX_CTRL(ep_num) = UEP_R_RES_NAK | RB_UEP_R_TOG_0;
@@ -464,11 +477,8 @@ void ch56x_usb2_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     ep_data_tog[ep_num][TUSB_DIR_IN] = false; // clear-halt resets the toggle to DATA0
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_IN);
     if (xfer->valid) {
-      // A transmit is still armed (the class driver considers it submitted and won't re-arm it);
-      // re-queue it instead of leaving it NAKing (usbtest halt test 13 clears the halt on an armed
-      // bulk-IN pipe). queued_len tracks ARMED bytes and edpt_stall (EP_TX_LEN=0) discarded exactly
-      // the one armed packet: rewind only that packet, so a mid-transfer halt-clear does not
-      // retransmit packets the host already ACKed.
+      // the class will not resubmit an armed transmit: re-queue it (usbtest 13). queued_len counts ARMED bytes
+      // and the stall discarded exactly the one armed packet: rewind only it, not packets the host ACKed
       uint16_t rearm = (uint16_t)(xfer->queued_len % xfer->max_size);
       if (rearm == 0 && xfer->queued_len != 0) {
         rearm = xfer->max_size;
@@ -487,9 +497,8 @@ static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint
   xfer->buffer     = buffer;
   xfer->total_len  = total_bytes;
   xfer->queued_len = 0;
-  // DMA directly from/to the transfer buffer only if it is RAMX + 16-byte aligned AND every
-  // re-arm stays aligned: re-arms advance by max_size multiples, so a multi-packet transfer
-  // needs max_size to be a 16-byte multiple. Else bounce packet-by-packet.
+  // zero-copy only if every re-arm stays DMA-capable: re-arms advance by max_size, so a multi-packet transfer
+  // also needs max_size to be a 16-byte multiple
   xfer->bounce     = (total_bytes != 0) &&
                      (!ch56x_is_dma_capable(buffer) ||
                       ((total_bytes > xfer->max_size) && (xfer->max_size & 15u) != 0u));
@@ -499,10 +508,7 @@ static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint
   xfer->valid = true;
 
   if (ep_num == 0 && dir == TUSB_DIR_OUT) {
-    // Status-OUT (total_bytes == 0) and the first packet of a data-OUT stage both start DATA1;
-    // a later chunk of a multi-packet data-OUT stage flips relative to the previous chunk's arm.
-    // Only the shadow is touched here - queue_out_packet() below does the one register write that
-    // applies it, so EP_RX_CTRL(0) is never read back (see ep0_rx_tog's declaration).
+    // Status-OUT and the first data-OUT packet start DATA1; each further chunk flips. queue_out_packet() applies it
     ep0_rx_tog = (total_bytes == 0) || !ep0_rx_tog;
   }
 
@@ -515,7 +521,8 @@ static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint
   return true;
 }
 
-bool ch56x_usb2_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes) {
+bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
+  (void)is_isr;
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
 
@@ -534,7 +541,13 @@ bool ch56x_usb2_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint
   return ret;
 }
 
-void ch56x_usb2_sof_enable(uint8_t rhport, bool en) {
+void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
+  (void)dev_addr;
+  // Response with zlp status; address is applied in dcd_edpt0_status_complete()
+  dcd_edpt_xfer(rhport, 0x80, NULL, 0, false);
+}
+
+void dcd_sof_enable(uint8_t rhport, bool en) {
   (void)rhport;
   if (en) {
     R8_USB_INT_EN |= RB_USB_IE_SOF;
@@ -543,7 +556,7 @@ void ch56x_usb2_sof_enable(uint8_t rhport, bool en) {
   }
 }
 
-void ch56x_usb2_int_handler(uint8_t rhport) {
+void dcd_int_handler(uint8_t rhport) {
   uint8_t int_flag   = R8_USB_INT_FG;
   uint8_t int_status = R8_USB_INT_ST;
 
@@ -553,37 +566,29 @@ void ch56x_usb2_int_handler(uint8_t rhport) {
     const uint16_t len   = R16_USB_RX_LEN;
 
     if (token == UIS_TOKEN_SOF) {
-      // FRAME_NO: frame number in bits 10:0, high-speed microframe in bits 15:13 (CH569DS1 R16_USB_FRAME_NO).
-      // usbd counts microframes at high speed, the only speed this driver reports
+      // CH569DS1 R16_USB_FRAME_NO: frame [10:0], microframe [15:13]; usbd counts microframes at high speed
       const uint16_t frame_no    = R16_USB_FRAME_NO;
       const uint32_t frame_count = ((uint32_t) (frame_no & 0x7FF) << 3) | (frame_no >> 13);
       dcd_event_sof(rhport, frame_count, true);
     } else if (ep_num >= EP_MAX) {
-      // RB_DEV_ENDP_MASK is 4-bit but this block implements 8 endpoints: a spurious/reserved
-      // endpoint id would index past xfer_status and the endpoint register window - discard
+      // RB_DEV_ENDP_MASK is 4-bit but only 8 endpoints exist: discard a reserved id
     } else if (token == UIS_TOKEN_OUT) {
-      // A packet whose PID does not match the endpoint's expected toggle is a host retransmission
-      // after a lost ACK: the SIE stores it and raises this interrupt anyway, and the datasheet
-      // requires software to discard unsynchronized data. Dropping it here leaves the endpoint armed
-      // (DMA address and RES untouched) for the next attempt. Only data endpoints are gated: their
-      // expected toggle is programmed on every arm, while EP0 derives it from the control stages and
-      // iso endpoints run without handshake or toggle.
+      // A toggle mismatch is a retransmission after a lost ACK, stored and flagged anyway; the datasheet requires
+      // software to discard it, leaving the endpoint armed. Only data endpoints are gated: EP0 derives its toggle from
+      // the control stages and iso runs without toggle.
       if ((ep_num == 0) || xfer_status[ep_num][TUSB_DIR_OUT].is_iso || (int_status & RB_USB_ST_TOGOK)) {
         update_out(rhport, ep_num, len);
       }
     } else if (token == UIS_TOKEN_IN) {
       update_in(rhport, ep_num, false);
     }
-    R8_USB_INT_FG = RB_USB_IF_TRANSFER; /* Clear flag */
+    R8_USB_INT_FG = RB_USB_IF_TRANSFER;
   } else if (int_flag & RB_USB_IF_SETUOACT) {
     const tusb_control_request_t *setup = (const tusb_control_request_t *)(uintptr_t)ep0_buffer;
     setup_rcv_tagid++;
     ep0_tog = true;
     ep0_rx_tog = false; // matches the implicit TOG_0 the write below leaves in EP_RX_CTRL(0)
-    // A SETUP resets the control pipe: drop any stage still armed from a transfer the host just
-    // abandoned (a new SETUP may legally abort one, USB 2.0 8.5.3). Otherwise a completion landing
-    // between this SETUP and usbd's next submission would be reported against the stale transfer,
-    // advancing the new control request's state machine with the old one's result.
+    // a new SETUP aborts the previous transfer (USB 2.0 8.5.3): its stale completion must not reach the new request
     xfer_status[0][TUSB_DIR_OUT].valid = false;
     xfer_status[0][TUSB_DIR_IN].valid = false;
     EP_RX_CTRL(0) = (setup->wLength == 0) ? UEP_R_RES_ACK : UEP_R_RES_NAK;
@@ -591,17 +596,15 @@ void ch56x_usb2_int_handler(uint8_t rhport) {
 
     dcd_event_setup_received_tagid(rhport, ep0_buffer, setup_rcv_tagid, true);
 
-    R8_USB_INT_FG = RB_USB_IF_SETUOACT; /* Clear flag */
+    R8_USB_INT_FG = RB_USB_IF_SETUOACT;
   } else if (int_flag & RB_USB_IF_BUSRST) {
-    // Same as CH32 USBHS: actual speed is not known yet at bus reset start; the controller is
-    // configured for high speed (UCST_HS), report high speed
+    // speed is not known yet at bus reset; the controller runs UCST_HS
     dcd_event_bus_reset(rhport, TUSB_SPEED_HIGH, true);
 
     setup_rcv_tagid++; // a reset supersedes any control transfer usbd is still on
     R8_USB_DEV_AD = 0;
     memset((void *)ep_data_tog, 0, sizeof(ep_data_tog));
-    // usbd closes endpoints only on a configuration change: drop every transfer the reset aborted,
-    // or a later clear-halt would re-arm a pre-reset buffer
+    // usbd closes endpoints only on a configuration change: a later clear-halt must not re-arm a pre-reset buffer
     for (uint8_t ep = 0; ep < EP_MAX; ep++) {
       xfer_status[ep][TUSB_DIR_OUT].valid = false;
       xfer_status[ep][TUSB_DIR_IN].valid = false;
@@ -611,112 +614,15 @@ void ch56x_usb2_int_handler(uint8_t rhport) {
     EP_RX_CTRL(0) = UEP_R_RES_ACK | RB_UEP_R_TOG_0;
     EP_TX_CTRL(0) = UEP_T_RES_NAK | RB_UEP_T_TOG_0;
 
-    R8_USB_INT_FG = RB_USB_IF_BUSRST; /* Clear flag */
+    R8_USB_INT_FG = RB_USB_IF_BUSRST;
   } else if (int_flag & RB_USB_IF_SUSPEND) {
-    // This single interrupt fires on both suspend and resume; the live suspend status bit
-    // distinguishes them (mirror dcd_ch32_usbfs.c).
+    // one interrupt for suspend and resume: the live status bit tells them apart (as usbfs/dcd_wch_usbfs.c)
     dcd_event_bus_signal(rhport, (R8_USB_MIS_ST & RB_USBBUS_SUSPEND) ? DCD_EVENT_SUSPEND : DCD_EVENT_RESUME, true);
 
-    R8_USB_INT_FG = RB_USB_IF_SUSPEND; /* Clear flag */
+    R8_USB_INT_FG = RB_USB_IF_SUSPEND;
   } else {
-    // Unhandled interrupt
-    R8_USB_INT_FG = int_flag; /* Clear all flags */
+    R8_USB_INT_FG = int_flag; // unhandled: clear all
   }
 }
-
-//--------------------------------------------------------------------+
-// Device API: standalone USB2 high-speed build (SPEED=high)
-//--------------------------------------------------------------------+
-#if CFG_TUD_WCH_USBIP_USBHS
-
-#if !TUD_OPT_HIGH_SPEED
-  #error OPT_MODE_FULL_SPEED not currently supported on CH56x USBHS
-#endif
-
-bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
-  (void)rh_init;
-  return ch56x_usb2_init(rhport);
-}
-
-bool dcd_deinit(uint8_t rhport) {
-  (void)rhport;
-  ch56x_usb2_int_disable();
-  ch56x_usb2_deinit();
-  return true;
-}
-
-void dcd_int_enable(uint8_t rhport) {
-  (void)rhport;
-  ch56x_usb2_int_enable();
-}
-
-void dcd_int_disable(uint8_t rhport) {
-  (void)rhport;
-  ch56x_usb2_int_disable();
-}
-
-void dcd_int_handler(uint8_t rhport) {
-  ch56x_usb2_int_handler(rhport);
-}
-
-void dcd_edpt_close_all(uint8_t rhport) {
-  ch56x_usb2_edpt_close_all(rhport);
-}
-
-void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
-  (void)dev_addr;
-  // Response with zlp status; address is applied in dcd_edpt0_status_complete()
-  dcd_edpt_xfer(rhport, 0x80, NULL, 0, false);
-}
-
-void dcd_remote_wakeup(uint8_t rhport) {
-  (void)rhport;
-  ch56x_usb2_remote_wakeup();
-}
-
-void dcd_connect(uint8_t rhport) {
-  (void)rhport;
-  ch56x_usb2_connect();
-}
-
-void dcd_disconnect(uint8_t rhport) {
-  (void)rhport;
-  ch56x_usb2_disconnect();
-}
-
-void dcd_sof_enable(uint8_t rhport, bool en) {
-  ch56x_usb2_sof_enable(rhport, en);
-}
-
-void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
-  ch56x_usb2_edpt0_status_complete(rhport, request);
-}
-
-bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
-  return ch56x_usb2_edpt0_setup_begin(rhport, setup_tagid);
-}
-
-bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
-  return ch56x_usb2_edpt_open(rhport, desc_edpt);
-}
-
-void dcd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
-  ch56x_usb2_edpt_close(rhport, ep_addr);
-}
-
-void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
-  ch56x_usb2_edpt_stall(rhport, ep_addr);
-}
-
-void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
-  ch56x_usb2_edpt_clear_stall(rhport, ep_addr);
-}
-
-bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
-  (void)is_isr;
-  return ch56x_usb2_edpt_xfer(rhport, ep_addr, buffer, total_bytes);
-}
-
-#endif // CFG_TUD_WCH_USBIP_USBHS
 
 #endif

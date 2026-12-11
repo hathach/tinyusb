@@ -261,14 +261,13 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
   10, TUSB_DESC_DEVICE_CAPABILITY, DEVICE_CAPABILITY_SUPERSPEED_USB, _bmattr, \
   U16_TO_U8S_LE(_speeds_bm), _func_speed, _u1_exit_lat, U16_TO_U8S_LE(_u2_exit_lat)
 
-#if TUD_OPT_SUPER_SPEED
-// wSpeedsSupported: HS + Gen1, plus FS (USB 3.2 9.6.2.2 bit 1) for the CH32H417 USB2 fallback; CH569's USB2 is HS-only
-  #if TU_CHECK_MCU(OPT_MCU_CH32H417) && CFG_TUD_WCH_USB30_FALLBACK
-    #define TUD_BOS_SUPERSPEED_SPEEDS  0x000E
-  #else
-    #define TUD_BOS_SUPERSPEED_SPEEDS  0x000C
-  #endif
-#endif
+// USB 2.0 extension (LPM) and SuperSpeed capability (no LTM, U1/U2 exit latency 10 us / 2047 us) a SuperSpeed
+// device reports in its BOS, with the port's speeds. An application with a function that needs a faster link than
+// TUP_DCD_SS_FUNC_SPEED builds its own TUD_BOS_SUPERSPEED_DESCRIPTOR
+#define TUD_BOS_SS_CAPS_DESC_LEN  (TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN)
+#define TUD_BOS_SS_CAPS_DESCRIPTOR \
+  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002), \
+  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUP_DCD_SS_SPEEDS, TUP_DCD_SS_FUNC_SPEED, 0x0A, 0x07FF)
 
 //--------------------------------------------------------------------+
 // Configuration Descriptor Templates

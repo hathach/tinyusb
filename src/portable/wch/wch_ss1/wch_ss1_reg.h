@@ -5,12 +5,10 @@
  * This file is part of the TinyUSB stack.
  */
 
-// CH565/CH569 USB3.0 SuperSpeed device controller (USBSS @0x40008000) bit definitions.
-// WCH does not document these registers; the values below were established by the hydrausb3
-// project (wch-ch56x-bsp / wch-ch56x-lib, Apache-2.0, reverse engineered from WCH's binary
-// USB3 library) and cross-checked against the register-compatible LINK layer of the newer
-// CH32H417 (officially documented in CH32H417RM Chapter 27, whose R32_LINK_* block matches
-// the CH569 byte for byte). The endpoint engine is CH569-specific.
+// CH565/CH569 USB3.0 SuperSpeed device controller (USBSS @0x40008000) bit definitions. WCH does not document
+// them: values from the hydrausb3 project (wch-ch56x-bsp / wch-ch56x-lib, Apache-2.0, reverse engineered from
+// WCH's binary USB3 library); the LINK layer matches CH32H417RM chapter 27 (R32_LINK_*) byte for byte. The
+// endpoint engine is CH569-specific.
 
 #ifndef TUSB_WCH_SS1_REG_H_
 #define TUSB_WCH_SS1_REG_H_
@@ -31,8 +29,7 @@
 #include <core_riscv.h>
 #pragma GCC diagnostic pop
 
-// Guard against dep header drift: offsets verified against hydrausb3 CH56xSFR.h and the
-// CH32H417RM LINK-layer register map
+// Guard against dep header drift: offsets per hydrausb3 CH56xSFR.h and the CH32H417RM LINK register map
 TU_VERIFY_STATIC(offsetof(USBSS_TypeDef, LINK_INT_FLAG) == 0x0C, "usbss layout");
 TU_VERIFY_STATIC(offsetof(USBSS_TypeDef, USB_CONTROL) == 0x20, "usbss layout");
 TU_VERIFY_STATIC(offsetof(USBSS_TypeDef, USB_FC_CTRL) == 0x44, "usbss layout");
@@ -136,12 +133,9 @@ TU_VERIFY_STATIC(offsetof(USBSS_TypeDef, UEP7_TX_CTRL) == 0xEC, "usbss layout");
 #define USBSS_UEP0_TX_ARM           0x14010000u // LPF | ACK | NUMP=1 (+ length)
 #define USBSS_UEP0_RX_ARM           0x04010000u // ACK | NUMP=1
 #define USBSS_UEP0_STALL            0x08010000u // STALL | NUMP=1
-// Idle hold for EP0 RX: answer NRDY (RES=00) with NUMP=1. An idle endpoint at NUMP=0 gives NO
-// response, but SuperSpeed hosts may transmit the OUT data stage speculatively right after the
-// SETUP - microseconds before any ISR can arm it - and silence burns the host's retry budget
-// (intermittent EPROTO). NRDY makes the window flow-controlled: the host re-sends after the
-// ERDY that accompanies the real arm. Never use this for the status stage arm - the STATUS TP
-// exchange needs ACK (a status stage held at NRDY retries forever and SET_ADDRESS times out).
+// Idle hold for EP0 RX: NRDY (RES=00) with NUMP=1. At NUMP=0 the endpoint gives no response, and a host sending
+// the OUT data stage right after the SETUP burns its retry budget (EPROTO); NRDY makes it wait for the ERDY of
+// the real arm. Never for the status stage: the STATUS TP needs ACK (held at NRDY, SET_ADDRESS times out).
 #define USBSS_UEP0_RX_NRDY          0x00010000u
 
 // EP0..7 control word accessors (0x10 byte stride)
@@ -156,19 +150,13 @@ TU_ATTR_ALWAYS_INLINE static inline volatile uint32_t *usbss_rx_dma(uint8_t ep) 
   return (ep == 2) ? &USBSS->UEP2_RX_DMA : (&USBSS->UEP1_RX_DMA + (ep - 1) * 4);
 }
 
-// USB_FC_CTRL: send ERDY for an endpoint so the host (re)issues the transaction.
-// The register is a single one-shot TP mailbox shared by every endpoint: a second write that
-// lands before the link layer has transmitted the first TP silently replaces it. Bidirectional
-// traffic (NCM under iperf: IN and OUT arms back-to-back) lost OUT ERDYs this way and the
-// flow-stopped host waited forever (bulk URBs stuck, zero errors). Hold a short drain window
-// after the write - a TP is a handful of symbol times at 5 Gbps, so a few hundred core cycles
-// cover link-layer queueing.
-// The drain only serializes writers in the same context: an endpoint-completion ISR landing
-// inside a task-context window could still replace that TP. Do NOT close this with an mstatus
-// save/__disable_irq()/restore around the write+drain: on this core the mstatus RMW inside the
-// (hardware-stack, naked-handler) interrupt scheme corrupts interrupt return state and the
-// device stops answering SET_ADDRESS (hw-measured 2026-08-12, CDC builds dead 0/12). The
-// residual task-vs-ISR window is accepted and has not been observed to lose a TP in practice.
+// USB_FC_CTRL: send ERDY so the host (re)issues the transaction. It is a single one-shot TP mailbox shared by
+// every endpoint: a write before the link layer sent the previous TP replaces it (back-to-back IN/OUT arms lost
+// OUT ERDYs and stalled the host), so hold a short drain window after the write.
+// The drain serializes only writers in one context; an ISR inside a task-context window can still replace the
+// TP. Do NOT close that with an mstatus save/disable/restore: on this core the mstatus RMW corrupts the
+// hardware-stack interrupt return state and the device stops answering SET_ADDRESS. The residual window is
+// accepted.
 TU_ATTR_ALWAYS_INLINE static inline void usbss_send_erdy(uint8_t ep, bool dir_in, uint8_t nump) {
   USBSS->USB_FC_CTRL = ((uint32_t)(ep & 0xFu) << 2) | ((uint32_t)nump << 6) | (dir_in ? 3u : 1u);
   for (volatile uint32_t i = 0; i < 60; i++) {} // ~0.5 us at 120 MHz: let the TP leave the mailbox

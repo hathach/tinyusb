@@ -177,7 +177,7 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
 
 #if TUD_OPT_SUPER_SPEED
 // SuperSpeed devices must carry USB 2.0 extension + SuperSpeed device capabilities
-#define BOS_TOTAL_LEN (TUD_BOS_DESC_LEN + TUD_BOS_USB20_EXT_DESC_LEN + TUD_BOS_SUPERSPEED_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
+#define BOS_TOTAL_LEN (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
 #define BOS_CAP_COUNT 3
 #else
 #define BOS_TOTAL_LEN (TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
@@ -193,10 +193,7 @@ const uint8_t desc_bos[] = {
   TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, BOS_CAP_COUNT),
 
 #if TUD_OPT_SUPER_SPEED
-  // LPM capable
-  TUD_BOS_USB20_EXT_DESCRIPTOR(0x00000002),
-  // no LTM, TUD_BOS_SUPERSPEED_SPEEDS supported, fully functional from HS, U1/U2 exit latency
-  TUD_BOS_SUPERSPEED_DESCRIPTOR(0x00, TUD_BOS_SUPERSPEED_SPEEDS, 2, 0x0A, 0x07FF),
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
 #endif
 
   // Microsoft OS 2.0 descriptor
