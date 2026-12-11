@@ -581,9 +581,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
           }
         }
         else {
-          // bad packet discard
-          nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
-          continue;
+          // bad packet: discarded by adding no byte; must fall through so the room and cable checks below still run
         }
       } else if (status < MIDI_STATUS_SYSEX_START) {
         // then it is a channel message either three bytes or two
@@ -628,9 +626,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
       }
     }
     else {
-      // bad packet discard
-      nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
-      continue;
+      // cable out of range: discarded the same way
     }
 
     for (uint8_t i = 1; i <= bytes_to_add_to_stream; i++) {
@@ -640,7 +636,8 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
     nread = 0;
     if (bufsize - bytes_buffered >= 3 && tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) {
       uint8_t new_cable = (one_byte >> 4) & 0xf;
-      if (new_cable == *p_cable_num) {
+      // nothing buffered yet (only discarded packets): the next packet picks the cable
+      if (new_cable == *p_cable_num || bytes_buffered == 0) {
         // still on the same cable. Continue reading the stream
         nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
       }
