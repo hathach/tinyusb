@@ -101,7 +101,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool tu_edpt_rx_buf_fits(const tusb_desc_end
 
 // Open an endpoint stream. Its packet size must be a power of 2, since whole packets are counted by masking: a Bulk
 // one is when compliant (tu_edpt_validate accepts a non-compliant one, with no guaranteed result), and a class opening a
-// stream on an Interrupt endpoint checks it first (midi_host, midi2_host)
+// stream on an Interrupt endpoint checks it first (e.g. midi_host, midi2_host, midi2_device)
 TU_ATTR_ALWAYS_INLINE static inline void tu_edpt_stream_open(tu_edpt_stream_t *s, uint8_t hwid,
                                                              const tusb_desc_endpoint_t *desc_ep, uint16_t xfer_len) {
   s->hwid    = hwid;

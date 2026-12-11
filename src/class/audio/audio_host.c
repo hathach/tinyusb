@@ -394,6 +394,10 @@ static tuh_audio_stream_t *audioh_get_stream(audioh_interface_t *p_audio, tusb_d
 }
 
 static tuh_audio_stream_t *audioh_get_stream_by_idx(audioh_interface_t *p_audio, uint8_t stream_idx) {
+  // A stream without any usable configuration keeps TUSB_INDEX_INVALID_8
+  if (stream_idx >= p_audio->stream_count) {
+    return NULL;
+  }
   for (uint8_t i = 0; i < 2; i++) {
     tuh_audio_stream_t *s = (i == 0) ? &p_audio->out_stream : &p_audio->in_stream;
     if (s->as_count > 0 && s->stream_idx == stream_idx) {
@@ -1385,6 +1389,7 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   audioh_ep_info_t fb_info         = {0};
   bool             has_data_ep     = false;
   bool             has_feedback_ep = false;
+  bool             high_bandwidth  = false;
 
   while (p_desc < desc_end) {
     TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 2), NULL);
@@ -1467,6 +1472,8 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
 
           ep_info.ep_addr     = desc_endpoint->bEndpointAddress;
           ep_info.ep_size     = tu_edpt_packet_size(desc_endpoint);
+          // wMaxPacketSize bits 12..11: additional transactions per microframe (USB 2.0 9.6.6), not supported
+          high_bandwidth = (tu_le16toh(desc_endpoint->wMaxPacketSize) & 0x1800u) != 0;
           ep_info.ep_interval = desc_endpoint->bInterval;
           // Isochronous bInterval is an exponent in the inclusive range 1..16.
           if (ep_info.ep_interval == 0 || ep_info.ep_interval > 16) {
@@ -1485,6 +1492,10 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   }
 
   if (!has_data_ep) {
+    return p_desc;
+  }
+  if (high_bandwidth) {
+    TU_LOG_DRV("  AUDIO AS itf %u alt %u: high-bandwidth ep %02x not supported\r\n", itf_num, alt, ep_info.ep_addr);
     return p_desc;
   }
 
