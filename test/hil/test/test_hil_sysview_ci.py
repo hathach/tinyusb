@@ -32,7 +32,7 @@ def board_json(board="stm32f407disco", err=None, workload_ok=None, **mk):
 def write_set(d, *objs):
     os.makedirs(d, exist_ok=True)
     for o in objs:
-        with open(os.path.join(d, f"sysview-{o['board']}.json"), 'w') as f:
+        with open(os.path.join(d, f"sysview-{o['board']}.json"), 'w', encoding="utf-8") as f:
             json.dump(o, f)
 
 F = lambda name, n, p50: {"name": name, "n": n, "p50_us": p50, "p99_us": p50*2, "max_us": p50*99}
@@ -52,36 +52,52 @@ class Report(unittest.TestCase):
         self.assertEqual(self.go([board_json(board="a")], [board_json(board="b")]), "")
         self.assertEqual(sysview_ci.report(self.base, os.path.join(self.tmp,'nope')), "")
 
-    def test_delta_and_occupancy_order(self):
-        b = board_json(funcs=[F("dcd_edpt_xfer",200,5.9), F("tud_task",22000,7.4)],
+    def row(self, md, label):
+        return next(l for l in md.splitlines() if l.startswith(f"| {label} |"))
+
+    def test_delta_and_slowest_first_order(self):
+        b = board_json(funcs=[F("dcd_edpt_xfer",50000,5.9), F("tud_task",22000,7.4)],
                        isr=[I("ISR 83",24000,6.7)])
-        p = board_json(funcs=[F("dcd_edpt_xfer",200,6.1), F("tud_task",22000,7.4)],
+        p = board_json(funcs=[F("dcd_edpt_xfer",50000,6.1), F("tud_task",22000,7.4)],
                        isr=[I("ISR 83",24000,6.8)])
         md = self.go([b],[p])
         self.assertIn("## ⚡ SystemView performance — HIL", md)
-        self.assertIn("+3.4%", md)                                   # dcd 5.9 -> 6.1
-        self.assertLess(md.index("tud_task"), md.index("dcd_edpt_xfer"))  # occupancy order
-        self.assertIn("```mermaid", md)
-        self.assertEqual(md.count("Legend"), 1)
-        self.assertNotIn("max", md.split("Legend")[0])               # max never rendered
+        self.assertIn(sysview_ci.PERCENTILES, md.split("###")[0])        # P50/P99 explained before any board
+        self.assertEqual(self.row(md, "`dcd_edpt_xfer`"),
+                         "| `dcd_edpt_xfer` | 5.9 → 6.1 µs | +3.4% | 11.8 → 12.2 µs | +3.4% |")
+        self.assertEqual(self.row(md, "ISR 83"),
+                         "| ISR 83 | 6.7 → 6.8 µs | +1.5% | 9.7 → 9.8 µs | +1.0% |")
+        self.assertLess(md.index("| `tud_task`"), md.index("| `dcd_edpt_xfer`"))  # slowest PR p50 first, not calls × p50
+        self.assertNotIn("mermaid", md)
+        self.assertNotIn("✅", md)
+
+    def test_max_and_calls_are_in_the_collapsed_details(self):
+        p = board_json(funcs=[F("tud_task",22000,7.4)], isr=[I("ISR 83",24000,6.7)])
+        md = self.go([], [p])
+        details = md.split("<details><summary>")[1].split("</details>")[0]
+        self.assertIn("| `tud_task` | 22000 | 732.6 µs |", details)
+        self.assertIn("| ISR 83 | 24000 | 60.3 µs |", details)
+        self.assertIn("*device/cdc\\_msc · stm32f407disco-sysview", details)
+        self.assertNotIn("732.6", md.split("<details>")[0])
 
     def test_overflow_gates_all_durations(self):
         p = board_json(overflow=3, funcs=[F("tud_task",22000,7.4)])
         md = self.go([board_json(funcs=[F("tud_task",22000,7.4)])],[p])
-        self.assertIn("⚠︎ overflow 3", md)
-        self.assertNotIn("+", md.split("tud_task")[1].split("\n")[0])  # no delta on gated row
+        self.assertEqual(self.row(md, "`tud_task`"),
+                         "| `tud_task` | 7.4 µs → – (overflow 3) | — | 14.8 µs → – (overflow 3) | — |")
+        self.assertNotIn("⚠︎", md)
 
     def test_low_n_gates_metric(self):
         p = board_json(funcs=[F("mscd_xfer_cb",9,13.0)])
         md = self.go([board_json(funcs=[F("mscd_xfer_cb",9,13.0)])],[p])
-        self.assertIn("⚠︎ n=9", md)
+        self.assertEqual(self.row(md, "`mscd_xfer_cb`"), "| `mscd_xfer_cb` | – (n<50) | — | – (n<50) | — |")
 
     def test_workload_died_gates_all_metrics(self):
         p = board_json(workload_ok=False, funcs=[F("tud_task",22000,7.4)],
                         isr=[I("ISR 83",24000,6.7)])
         md = self.go([board_json(funcs=[F("tud_task",22000,7.4)], isr=[I("ISR 83",24000,6.7)])],[p])
-        self.assertIn("⚠︎ workload", md)
-        self.assertNotIn("+", md.split("tud_task")[1].split("\n")[0])  # no delta on gated row
+        self.assertIn("– (workload)", self.row(md, "`tud_task`"))
+        self.assertNotIn("+", self.row(md, "`tud_task`"))
 
     def test_capture_failed_board(self):
         md = self.go([board_json()],[board_json(err="flash failed: rc=1")])
@@ -89,7 +105,7 @@ class Report(unittest.TestCase):
 
     def test_capture_error_cannot_add_markdown_structure(self):
         err = "build failed: x.c:1: error\n# not a heading\n```\n<details><b>x</b>\n"
-        section = self.go([board_json()], [board_json(err=err)]).split("<sub>")[0]
+        section = self.go([board_json()], [board_json(err=err)])
         line = next(l for l in section.splitlines() if l.startswith("capture failed:"))
         self.assertEqual(line, "capture failed: build failed: x.c:1: error \\# not a heading "
                                "\\`\\`\\` &lt;details&gt;&lt;b&gt;x&lt;/b&gt;")
@@ -107,88 +123,61 @@ class Report(unittest.TestCase):
         md = self.go([board_json()], [p])
         self.assertIn("capture failed", md)
 
-    def test_missing_base_metrics_key_does_not_crash_chart(self):
-        # Round-2 residual: gate()'s own `side["metrics"]` bracket access raised KeyError for a
-        # malformed BASE-side JSON with no "metrics" key and no "error" -- every OTHER gate()
-        # call site happens to short-circuit around it when the matching baseline entry is
-        # simply absent (bm/b is None), but the chart's `gate(base_j, None)` in base_ok calls
-        # straight into gate() with no such guard, so THIS was the one path that still crashed.
+    def test_missing_base_metrics_key_does_not_crash(self):
+        # a base JSON with no "metrics" key and no "error" (nor any capture config, so it is dropped)
         b = {"board": "stm32f407disco", "commit": "abc1234", "example": "device/cdc_msc",
              "workload": "cdc_burst", "duration_s": 15, "capture": {}, "error": None}
-        p = board_json(funcs=[F("tud_task", 22000, 7.4)])
-        md = self.go([b], [p])  # must not raise
-        self.assertIn("```mermaid", md)          # PR-only chart still renders
-        self.assertEqual(md.count("bar ["), 1)   # single series: base is gated "failed"
+        md = self.go([b], [board_json(funcs=[F("tud_task", 22000, 7.4)])])
+        self.assertEqual(self.row(md, "`tud_task`"), "| `tud_task` | — → 7.4 µs | new | — → 14.8 µs | new |")
+        b["capture"]["config"] = CONFIG
+        md = self.go([b], [board_json(funcs=[F("tud_task", 22000, 7.4)])])
+        self.assertEqual(self.row(md, "`tud_task`"),
+                         "| `tud_task` | – (failed) → 7.4 µs | — | – (failed) → 14.8 µs | — |")
 
     def test_no_time_base_gates_all_metrics(self):
         p = board_json(live_window_s=None, funcs=[F("tud_task",22000,7.4)],
                         isr=[I("ISR 83",24000,6.7)])
         md = self.go([board_json(funcs=[F("tud_task",22000,7.4)], isr=[I("ISR 83",24000,6.7)])],[p])
-        self.assertIn("⚠︎ no time base", md)
-        self.assertNotIn("+", md.split("tud_task")[1].split("\n")[0])  # no delta on gated row
+        self.assertIn("– (no time base)", self.row(md, "`tud_task`"))
+        self.assertNotIn("+", self.row(md, "`tud_task`"))
 
-    def test_p99_withheld_at_low_n_p50_shown(self):
-        # pct()'s p99 index lands on (or next to) the max sample at n<=100, so it must be
-        # withheld even though p50 (GATE_MIN_N=50) is well-supported and stays visible.
-        p = board_json(isr=[I("ISR 83", 60, 6.7)])
-        md = self.go([board_json(isr=[I("ISR 83", 60, 6.7)])], [p])
-        self.assertIn("6.7 / – ⚠︎ n=60", md)
+    def test_p99_withheld_below_its_n_p50_shown(self):
+        # p99 from fewer than P99_MIN_N calls rests on a handful of outliers, so it is withheld even though p50
+        # (GATE_MIN_N=50) is well-supported and stays visible
+        p = board_json(isr=[I("ISR 83", 600, 6.7)])
+        md = self.go([board_json(isr=[I("ISR 83", 600, 6.7)])], [p])
+        self.assertEqual(self.row(md, "ISR 83"),
+                         "| ISR 83 | 6.7 → 6.7 µs | — | – (n<1000) | — |")
 
     def test_p99_shown_at_high_n(self):
-        p = board_json(isr=[I("ISR 83", 500, 6.7)])
-        md = self.go([board_json(isr=[I("ISR 83", 500, 6.7)])], [p])
-        self.assertIn("6.7 / 9.7", md)  # I() sets p99_us = p50_us + 3
+        p = board_json(isr=[I("ISR 83", 1000, 6.7)])
+        md = self.go([board_json(isr=[I("ISR 83", 1000, 6.7)])], [p])
+        self.assertIn("| 9.7 → 9.7 µs |", md)  # I() sets p99_us = p50_us + 3
 
-    def test_cpu_and_stack_rows_gated_on_overflow(self):
-        # CPU-load and stack rows are gated like every other metric
+    def test_cpu_and_stack_lines_gated_on_overflow(self):
+        # CPU-load and stack lines are gated like every other metric
         p = board_json(overflow=3, contexts=[{"name": "usbd", "cpu_pct": 7.0}],
                         stack=[{"name": "cdc", "bytes_used": 300}])
         b = board_json(contexts=[{"name": "usbd", "cpu_pct": 6.5}],
                         stack=[{"name": "cdc", "bytes_used": 290}])
         md = self.go([b], [p])
-        cpu_line = next(l for l in md.splitlines() if l.startswith("| CPU load"))
-        stack_line = next(l for l in md.splitlines() if "stack high-water" in l)
-        self.assertIn("⚠︎ overflow 3", cpu_line)
-        self.assertIn("⚠︎ overflow 3", stack_line)
-        self.assertIn("6.5 %", cpu_line)   # base side (ungated) still shows its real value
-        self.assertIn("290", stack_line)
+        self.assertIn("- CPU load in `usbd`, whole recording: 6.5 % → – (overflow 3)\n", md)
+        self.assertIn("- Stack high-water `cdc`: 290 B → – (overflow 3)\n", md)
 
     def test_missing_baseline_absolute(self):
-        md = sysview_ci.report(os.path.join(self.tmp,'nobase'), self.pr) or \
-             self.go([], [board_json(funcs=[F("tud_task",22000,7.4)])])
-        self.assertIn("new", md)                                     # Δ column shows new
-        self.assertIn("7.4", md)
-
-    def test_chart_capped_at_8(self):
-        funcs=[F(f"fn{i}", 1000-i, 5.0+i) for i in range(10)]
-        md = self.go([board_json(funcs=funcs)],[board_json(funcs=funcs)])
-        chart = md.split("```mermaid")[1].split("```")[0]
-        self.assertLessEqual(len(chart.split("x-axis")[1].split("]")[0].split(",")), 8)
-
-    def test_chart_excludes_low_n_pr_function(self):
-        funcs = [F("tud_task",22000,7.4), F("mscd_xfer_cb",9,13.0)]
-        md = self.go([board_json(funcs=funcs)],[board_json(funcs=funcs)])
-        chart = md.split("```mermaid")[1].split("```")[0]
-        xaxis = chart.split("x-axis")[1].split("]")[0]
-        self.assertIn("task", xaxis)
-        self.assertNotIn("xfer_cb", xaxis)                           # n<50 -> excluded from chart
-        self.assertIn("⚠︎ n=9", md)                                   # table still shows the gated row
-
-    def test_chart_single_series_on_base_overflow(self):
-        b = board_json(overflow=2, funcs=[F("tud_task",22000,7.4)])
-        p = board_json(funcs=[F("tud_task",22000,7.4)])
-        md = self.go([b],[p])
-        chart = md.split("```mermaid")[1].split("```")[0]
-        self.assertEqual(chart.count("bar ["), 1)                    # single PR-only series
-        table = md.split("```mermaid")[0]
-        self.assertIn("⚠︎ overflow 2", table)                        # table still shows base gate cell
+        md = self.go([], [board_json(funcs=[F("tud_task",22000,7.4)])])
+        self.assertEqual(self.row(md, "`tud_task`"), "| `tud_task` | — → 7.4 µs | new | — → 14.8 µs | new |")
 
     def test_cpu_load_new_when_context_missing_from_present_baseline(self):
         b = board_json(funcs=[F("tud_task",22000,7.4)])               # baseline exists, no contexts
         p = board_json(funcs=[F("tud_task",22000,7.4)],
                         contexts=[{"name": "usbd", "cpu_pct": 7.0}])
         md = self.go([b],[p])
-        self.assertIn("| CPU load, whole recording (usbd) | — | 7.0 % | new |", md)
+        self.assertIn("- CPU load in `usbd`, whole recording: — → 7.0 % (new)\n", md)
+
+    def test_isr_context_keeps_its_decoder_name(self):
+        md = self.go([], [board_json(contexts=[{"name": "ISR 21", "cpu_pct": 1.6}])])
+        self.assertIn("- CPU load in ISR 21, whole recording: — → 1.6 % (new)\n", md)
 
     def test_unmeasured_pr_rows_are_not_gone(self):
         base = board_json(funcs=[F("tud_task", 500, 5.0)], isr=[I("ISR 83", 500, 6.0)],
@@ -197,8 +186,9 @@ class Report(unittest.TestCase):
         for k in ("functions", "isr", "stack"):
             pr["metrics"][k] = None
         md = self.go([base], [pr])
-        self.assertNotIn("**gone**", md.split("<sub>")[0])
-        self.assertIn("| `tud_task` p50 | 5.0 µs | – ⚠︎ no time base | — |", md)
+        self.assertNotIn("gone", md)
+        self.assertEqual(self.row(md, "`tud_task`"),
+                         "| `tud_task` | 5.0 µs → – (no time base) | — | – (n<1000) → – (no time base) | — |")
 
     def test_unmeasured_base_rows_are_not_new(self):
         base = board_json()
@@ -207,33 +197,35 @@ class Report(unittest.TestCase):
         pr = board_json(funcs=[F("tud_task", 22000, 7.4)], isr=[I("ISR 83", 24000, 6.7)],
                         contexts=[{"name": "usbd", "cpu_pct": 7.0}],
                         stack=[{"name": "cdc", "bytes_used": 300}])
-        table = self.go([base], [pr]).split("```mermaid")[0]
-        self.assertNotIn("new", table)
-        self.assertIn("| `tud_task` p50 | – ⚠︎ not measured | 7.4 µs | — |", table)
-        self.assertIn("| ISR 83 p50 / p99 | – ⚠︎ not measured / – ⚠︎ not measured / "
-                      "– ⚠︎ not measured µs | 6.7 / 9.7 / 60.3 µs | — / — |", table)
-        self.assertIn("| CPU load, whole recording (usbd) | – ⚠︎ not measured | 7.0 % | — |", table)
-        self.assertIn("| `cdc` stack high-water | – ⚠︎ not measured | 300 B | — |", table)
+        md = self.go([base], [pr])
+        self.assertNotIn("new", md)
+        self.assertEqual(self.row(md, "`tud_task`"),
+                         "| `tud_task` | – (not measured) → 7.4 µs | — | – (not measured) → 14.8 µs | — |")
+        self.assertEqual(self.row(md, "ISR 83"),
+                         "| ISR 83 | – (not measured) → 6.7 µs | — | – (not measured) → 9.7 µs | — |")
+        self.assertIn("- CPU load in `usbd`, whole recording: – (not measured) → 7.0 %\n", md)
+        self.assertIn("- Stack high-water `cdc`: – (not measured) → 300 B\n", md)
 
     def test_row_missing_from_measured_base_table_is_new(self):
         pr = board_json(funcs=[F("tud_task", 22000, 7.4)], isr=[I("ISR 83", 24000, 6.7)],
                         stack=[{"name": "cdc", "bytes_used": 300}])
         md = self.go([board_json()], [pr])
-        self.assertIn("| `tud_task` p50 | — | 7.4 µs | new |", md)
-        self.assertIn("| ISR 83 p50 / p99 | — / — / — µs | 6.7 / 9.7 / 60.3 µs | new / new |", md)
-        self.assertIn("| `cdc` stack high-water | — | 300 B | new |", md)
+        self.assertEqual(self.row(md, "`tud_task`"), "| `tud_task` | — → 7.4 µs | new | — → 14.8 µs | new |")
+        self.assertEqual(self.row(md, "ISR 83"),
+                         "| ISR 83 | — → 6.7 µs | new | — → 9.7 µs | new |")
+        self.assertIn("- Stack high-water `cdc`: — → 300 B (new)\n", md)
 
     def test_report_warnings_are_shown(self):
         j = board_json()
         j["metrics"]["warnings"] = ["SystemView showed 3 error dialog(s)"]
         md = self.go([], [j])
-        self.assertIn("> ⚠︎ SystemView showed 3 error dialog(s)\n\n| metric |", md)
+        self.assertIn("— live 14.2 s\n\n> ⚠︎ SystemView showed 3 error dialog(s)\n\n", md)
 
     def test_park_error_is_shown_as_a_warning(self):
         j = board_json()
         j["capture"]["park_error"] = "park reflash failed rc=1"
         md = self.go([], [j])
-        self.assertIn("> ⚠︎ park reflash failed rc=1\n\n| metric |", md)
+        self.assertIn("— live 14.2 s\n\n> ⚠︎ park reflash failed rc=1\n\n", md)
 
     def test_park_error_is_shown_beside_a_capture_error(self):
         # a captured board whose park failed and whose decode then failed or never ran
@@ -267,27 +259,28 @@ class Report(unittest.TestCase):
         b = board_json(funcs=[F("tud_task",22000,7.4), F("old_fn",22000,3.0)])
         p = board_json(funcs=[F("tud_task",22000,7.4)])                # old_fn dropped
         md = self.go([b],[p])
-        self.assertIn("| `old_fn` p50 | 3.0 µs | — | **gone** |", md)
+        self.assertEqual(self.row(md, "`old_fn`"), "| `old_fn` | 3.0 µs → — | **gone** | 6.0 µs → — | **gone** |")
+        self.assertLess(md.index("| `tud_task`"), md.index("| `old_fn`"))   # after every PR row
+        self.assertNotIn("old_fn", md.split("<details>")[1])                # no PR calls or max to show
 
     def test_base_only_isr_row_flagged_gone(self):
         b = board_json(isr=[I("ISR 83", 24000, 6.7)])
         p = board_json()                                               # ISR 83 dropped
         md = self.go([b],[p])
-        line = next(l for l in md.splitlines() if l.startswith("| ISR 83"))
-        self.assertIn("6.7 / 9.7 / 60.3 µs", line)                     # base half still shown (p50/p99/max)
-        self.assertIn("**gone** / **gone**", line)                      # delta flags disappearance
+        self.assertEqual(self.row(md, "ISR 83"),
+                         "| ISR 83 | 6.7 µs → — | **gone** | 9.7 µs → — | **gone** |")
 
-    def test_base_only_context_row_flagged_gone(self):
+    def test_base_only_context_line_flagged_gone(self):
         b = board_json(contexts=[{"name": "usbd", "cpu_pct": 6.5}])
         p = board_json()                                                # usbd context dropped
         md = self.go([b],[p])
-        self.assertIn("| CPU load, whole recording (usbd) | 6.5 % | — | **gone** |", md)
+        self.assertIn("- CPU load in `usbd`, whole recording: 6.5 % → — (**gone**)\n", md)
 
-    def test_base_only_stack_row_flagged_gone(self):
+    def test_base_only_stack_line_flagged_gone(self):
         b = board_json(stack=[{"name": "cdc", "bytes_used": 300}])
         p = board_json()                                                # cdc stack row dropped
         md = self.go([b],[p])
-        self.assertIn("| `cdc` stack high-water | 300 B | — | **gone** |", md)
+        self.assertIn("- Stack high-water `cdc`: 300 B → — (**gone**)\n", md)
 
     def test_gone_row_not_flagged_when_base_itself_gated(self):
         # can't confidently call a row "gone" if the base side that would prove it existed is
@@ -295,9 +288,7 @@ class Report(unittest.TestCase):
         b = board_json(overflow=3, funcs=[F("old_fn",22000,3.0)])
         p = board_json()
         md = self.go([b],[p])
-        line = next(l for l in md.splitlines() if "old_fn" in l)
-        self.assertNotIn("gone", line)
-        self.assertIn("⚠︎ overflow 3", line)
+        self.assertEqual(self.row(md, "`old_fn`"), "| `old_fn` | – (overflow 3) → — | — | – (overflow 3) → — | — |")
 
     # ---- a zero (or rounds-to-zero) base must not hide a real jump behind "—" ----
 
@@ -305,34 +296,29 @@ class Report(unittest.TestCase):
         b = board_json(funcs=[F("tud_task",22000,0.0)])
         p = board_json(funcs=[F("tud_task",22000,5.0)])
         md = self.go([b],[p])
-        line = next(l for l in md.splitlines() if "tud_task" in l)
-        self.assertIn("**+∞%**", line)
+        self.assertIn("| **+∞%** |", self.row(md, "`tud_task`"))
 
     def test_zero_base_zero_pr_stays_dash(self):
         b = board_json(funcs=[F("tud_task",22000,0.0)])
         p = board_json(funcs=[F("tud_task",22000,0.0)])
         md = self.go([b],[p])
-        line = next(l for l in md.splitlines() if "tud_task" in l)
-        self.assertTrue(line.rstrip().endswith("| — |"), line)
+        self.assertEqual(self.row(md, "`tud_task`"), "| `tud_task` | 0.0 → 0.0 µs | — | 0.0 → 0.0 µs | — |")
 
-    # ---- an all-zero charted series must not emit a broken "0 --> 0" mermaid axis ----
-
-    def test_chart_skipped_when_every_charted_value_is_zero(self):
-        funcs = [F("tud_task", 1000, 0.0)]
-        md = self.go([board_json(funcs=funcs)],[board_json(funcs=funcs)])
-        self.assertNotIn("```mermaid", md)
-        self.assertIn("tud_task", md)                                   # table row still present
+    def test_a_board_without_rows_has_no_empty_tables(self):
+        md = self.go([], [board_json()])
+        self.assertNotIn("|", md)
+        self.assertIn("<details><summary>Calls, max, capture setup</summary>\n\n*device", md)
 
 class P99Threshold(unittest.TestCase):
-    """p99 is withheld at n == P99_MIN_N and shown just above it."""
-    def test_withheld_at_boundary_n(self):
+    """p99 is withheld below P99_MIN_N and shown from it."""
+    def test_withheld_just_below_boundary(self):
         side = {"metrics": {"live_window_s": 14.2, "overflow": 0}, "capture": {}}
-        self.assertEqual(sysview_ci.gate_p99(side, {"n": sysview_ci.P99_MIN_N}),
-                          f"n={sysview_ci.P99_MIN_N}")
+        self.assertEqual(sysview_ci.gate_p99(side, {"n": sysview_ci.P99_MIN_N - 1}),
+                          f"n<{sysview_ci.P99_MIN_N}")
 
-    def test_shown_just_above_boundary(self):
+    def test_shown_at_boundary(self):
         side = {"metrics": {"live_window_s": 14.2, "overflow": 0}, "capture": {}}
-        self.assertIsNone(sysview_ci.gate_p99(side, {"n": sysview_ci.P99_MIN_N + 1}))
+        self.assertIsNone(sysview_ci.gate_p99(side, {"n": sysview_ci.P99_MIN_N}))
 
 class CaptureConfig(unittest.TestCase):
     CFG = {"boards": [
@@ -379,12 +365,12 @@ class WorkloadCpuRow(unittest.TestCase):
         write_set(self.base, self._wl(25.0, 500.0))
         write_set(self.pr, self._wl(35.0, 700.0))
         md = sysview_ci.report(self.base, self.pr)
-        self.assertIn("| CPU load, workload win (usbd) | 25.0 % | 35.0 % | +10.0 pt |", md)
+        self.assertIn("- CPU load in `usbd`: 25.0 % → 35.0 % (+10.0 pt)\n", md)
 
     def test_unmeasured_base_workload_is_not_new(self):
-        for name, base_wl, cells in (("absent", ..., "– ⚠︎ not measured | 35.0 % | —"),
-                                     ("null", None, "– ⚠︎ not measured | 35.0 % | —"),
-                                     ("empty", [], "— | 35.0 % | new")):
+        for name, base_wl, cells in (("absent", ..., "– (not measured) → 35.0 %"),
+                                     ("null", None, "– (not measured) → 35.0 %"),
+                                     ("empty", [], "— → 35.0 % (new)")):
             with self.subTest(name):
                 base = board_json()
                 if base_wl is not ...:
@@ -392,7 +378,7 @@ class WorkloadCpuRow(unittest.TestCase):
                 write_set(self.base, base)
                 write_set(self.pr, self._wl(35.0, 700.0))
                 md = sysview_ci.report(self.base, self.pr)
-                self.assertIn(f"| CPU load, workload win (usbd) | {cells} |", md)
+                self.assertIn(f"- CPU load in `usbd`: {cells}\n", md)
 
 
 class SystemExitDoesNotAbortRun(unittest.TestCase):
@@ -408,7 +394,7 @@ class SystemExitDoesNotAbortRun(unittest.TestCase):
         self.rtt = agentrc.load_file("skills/rtt/scripts/rtt.py")
         # a serial "node" that already exists, so the enumeration wait does not sleep
         node = os.path.join(self.tmp, "node")
-        open(node, "w").close()
+        open(node, "w", encoding="utf-8").close()
         for obj, attr, value in (
                 (hil_util, "get_serial_dev", lambda *a, **k: node),
                 (hil_flash, "flash_openocd", lambda board, fw: subprocess.CompletedProcess([], 0)),
@@ -446,6 +432,7 @@ class SystemExitDoesNotAbortRun(unittest.TestCase):
             cfg="-f interface/x.cfg -f target/y.cfg", addr=0x20000000, channel=sysview_ci.SYSVIEW_CHANNEL,
             serial_no="P", vid_pid=None, reset_before_attach=True)
 
+    @unittest.skipIf(sys.platform == "win32", "the flash output goes through agentrc's hil_process (fcntl): POSIX only")
     def test_failed_flash_runs_the_dap_rescue(self):
         import hil_flash
         rescued = []
@@ -511,7 +498,7 @@ class EventMap(unittest.TestCase):
 
     def test_matches_the_header_enum(self):
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        with open(os.path.join(root, "src", "common", "tusb_debug.h")) as f:
+        with open(os.path.join(root, "src", "common", "tusb_debug.h"), encoding="utf-8") as f:
             header = f.read()
         base = int(re.search(r"#define TU_SV_EVENT_BASE (\d+)", header).group(1))
         expected = {
@@ -528,12 +515,12 @@ class EventMap(unittest.TestCase):
         enum = re.sub(r"//[^\n]*|/\*.*?\*/", "", enum, flags=re.S)
         members = [member.strip() for member in enum.split(",") if member.strip()]
         self.assertEqual(members, ["TU_SV_ID_TUD_TASK = 0", *list(expected)[1:], "TU_SV_ID_COUNT"])
-        with open(sysview_ci.EVENT_MAP) as f:
+        with open(sysview_ci.EVENT_MAP, encoding="utf-8") as f:
             names = json.load(f)
         self.assertEqual(names, {str(base + i): label for i, label in enumerate(expected.values())})
 
     def test_workload_anchor_is_tud_cdc_read(self):
-        with open(sysview_ci.EVENT_MAP) as f:
+        with open(sysview_ci.EVENT_MAP, encoding="utf-8") as f:
             names = json.load(f)
         self.assertEqual(names[str(sysview_ci.workload_event())], "tud_cdc_read")
 
@@ -671,7 +658,7 @@ class CaptureConfigComparison(unittest.TestCase):
                 write_set(os.path.join(tmp, name, "b"), board_json())
                 write_set(os.path.join(tmp, name, "p"), pr)
                 md = sysview_ci.report(os.path.join(tmp, name, "b"), os.path.join(tmp, name, "p"))
-                self.assertIn("unknown", md.split("\n", 6)[4])   # the dropped-base heading
+                self.assertIn("unknown", next(l for l in md.splitlines() if l.startswith("### ")))
 
     def test_an_unrecorded_configuration_says_so(self):
         j = board_json()
@@ -734,12 +721,12 @@ class DecodeCommand(unittest.TestCase):
                                                                               "workload_ok": True}))
         failed = sysview_ci.capture_result({**b, "name": "f"}, "c", error="skipped: --skip-flash")
         sysview_ci.write_result(self.dir, failed)
-        open(os.path.join(self.dir, "f-capture.SVDat"), "w").close()   # a leftover raw file is not a capture
+        open(os.path.join(self.dir, "f-capture.SVDat"), "w", encoding="utf-8").close()   # a leftover raw file is not a capture
         decoded, out = self.main()
         self.assertEqual(decoded, [("b-capture.SVDat", self.dir, None)])
-        with open(os.path.join(self.dir, "sysview-b.json")) as f:
+        with open(os.path.join(self.dir, "sysview-b.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["metrics"], {"overflow": 0})
-        with open(os.path.join(self.dir, "sysview-f.json")) as f:
+        with open(os.path.join(self.dir, "sysview-f.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), failed)
         self.assertEqual(out, "b: ok\nf: skipped: --skip-flash\n")
 
@@ -759,21 +746,21 @@ class DecodeCommand(unittest.TestCase):
         old = os.path.join(self.dir, "sysview-old")
         os.makedirs(old)
         older = board_json(board="o")   # decoded on the rig before records carried a status
-        with open(os.path.join(old, "sysview-o.json"), "w") as f:
+        with open(os.path.join(old, "sysview-o.json"), "w", encoding="utf-8") as f:
             json.dump(older, f)
         decoded_before = {**board_json(board="d"), "capture": {**board_json()["capture"], "status": "captured",
                                                                 "raw": "d-capture.SVDat"}}
-        with open(os.path.join(old, "sysview-d.json"), "w") as f:   # no raw beside it: never decoded again
+        with open(os.path.join(old, "sysview-d.json"), "w", encoding="utf-8") as f:   # no raw beside it: never decoded again
             json.dump(decoded_before, f)
-        with open(os.path.join(old, "sysview-bad.json"), "w") as f:
+        with open(os.path.join(old, "sysview-bad.json"), "w", encoding="utf-8") as f:
             f.write("{")
         decoded, out = self.main()
         self.assertEqual(decoded, [("b-capture.SVDat", nested, None)])
-        with open(os.path.join(nested, "sysview-b.json")) as f:
+        with open(os.path.join(nested, "sysview-b.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["metrics"], {"overflow": 0})
-        with open(os.path.join(old, "sysview-o.json")) as f:
+        with open(os.path.join(old, "sysview-o.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), older)
-        with open(os.path.join(old, "sysview-d.json")) as f:
+        with open(os.path.join(old, "sysview-d.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), decoded_before)
         self.assertIn(f"{os.path.join(old, 'sysview-bad.json')}: not decoded: JSONDecodeError", out)
         self.assertIn("b: ok", out)
@@ -802,7 +789,7 @@ class DecodeDeadline(unittest.TestCase):
     def decode(self, deadline, *steps):
         popen = unittest.mock.Mock(side_effect=list(steps))
         with unittest.mock.patch("subprocess.Popen", popen), \
-                unittest.mock.patch("os.killpg") as killpg, \
+                unittest.mock.patch("os.killpg", create=True) as killpg, \
                 unittest.mock.patch("helper.agentrc.path_of", lambda p: p):
             err = sysview_ci.decode_one(self.RESULT, self.tmp, deadline)["error"]
         return err, popen, killpg
@@ -846,6 +833,7 @@ class DecodeDeadline(unittest.TestCase):
         self.assertIn("decode skipped", err)
         popen.assert_not_called()
 
+    @unittest.skipIf(sys.platform == "win32", "no SIGKILL or process groups: the group kill is POSIX only")
     def test_a_cut_decoder_gets_sigterm_then_its_group_sigkill(self):
         # SIGKILL alone would skip sysview_record.py's handler, which records the failure
         cut = subprocess.TimeoutExpired("sysview_record.py", 30)
@@ -880,6 +868,7 @@ class DecodeDeadline(unittest.TestCase):
         killpg.assert_not_called()
 
 
+@unittest.skipIf(sys.platform == "win32", "a SIGTERM handler and a process-group SIGKILL are POSIX only")
 class DecodeStopsARealChild(unittest.TestCase):
     """A real decoder stand-in cut by the deadline: SIGTERM lets it clean up, SIGKILL takes its group."""
     RESULT = DecodeDeadline.RESULT
@@ -890,7 +879,7 @@ class DecodeStopsARealChild(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         script, ready = os.path.join(tmp, "decoder.py"), os.path.join(tmp, "ready")
-        with open(script, "w") as f:
+        with open(script, "w", encoding="utf-8") as f:
             f.write("import os, signal, subprocess, sys, time\n"
                     f"TMP = {tmp!r}\n" + setup +
                     f"open({ready!r}, 'w').close()\n"
@@ -928,11 +917,11 @@ class DecodeStopsARealChild(unittest.TestCase):
                 "open(os.path.join(TMP, 'child'), 'w').write(str(c.pid))\n")
         self.assertIn("decode timed out", err)
         self.assertLess(took, 10)
-        with open(os.path.join(tmp, "child")) as f:
+        with open(os.path.join(tmp, "child"), encoding="utf-8") as f:
             child = int(f.read())
         for _ in range(100):
             try:
-                with open(f"/proc/{child}/stat") as f:
+                with open(f"/proc/{child}/stat", encoding="utf-8") as f:
                     if f.read().rsplit(")", 1)[1].split()[0] == "Z":
                         break
             except (FileNotFoundError, ProcessLookupError):
@@ -970,7 +959,7 @@ class FindCaptureFirmware(unittest.TestCase):
                      "commit": self.HEAD, "dirty": False, "elfSha256": hashlib.sha256(rel.encode()).hexdigest(),
                      "eventMask": "none", "bufferSize": "65536",
                      **manifest}
-                with open(stem + ".sysview.json", "w") as f:
+                with open(stem + ".sysview.json", "w", encoding="utf-8") as f:
                     json.dump(m, f)
         with unittest.mock.patch.object(hil_util, "TINYUSB_ROOT", type(hil_util.TINYUSB_ROOT)(root)), \
                 unittest.mock.patch.object(hil_flash, "build_dir", "cmake-build"):
@@ -986,7 +975,7 @@ class FindCaptureFirmware(unittest.TestCase):
         fw, manifest, err = self._find(self._board(), {f"{self.LEG}.elf": True, f"{self.LEG}.bin": False,
                                                        "cmake-build-stm32f407disco/device/cdc_msc/cdc_msc.elf": True})
         self.assertIsNone(err)
-        self.assertTrue(fw.endswith(f"{self.LEG}.elf"), fw)
+        self.assertTrue(fw.replace(os.sep, "/").endswith(f"{self.LEG}.elf"), fw)
         self.assertEqual(manifest["bufferSize"], "65536")
 
     def test_the_buffer_is_the_rosters_or_the_family_default(self):
@@ -1051,7 +1040,7 @@ class FindCaptureFirmware(unittest.TestCase):
     def test_the_keys_build_py_sets_itself_are_the_ones_ignored(self):
         # a -D tools/build.py adds on its own would otherwise read as a traced build configured differently
         from helper import hil_util
-        src = (hil_util.TINYUSB_ROOT / "tools" / "build.py").read_text()
+        src = (hil_util.TINYUSB_ROOT / "tools" / "build.py").read_text(encoding="utf-8")
         keys = set(re.findall(r"""['"]-D([A-Z_]+)=""", src))
         self.assertEqual(keys - sysview_ci._BUILD_PY_KEYS, {"CMAKE_BUILD_TYPE"})
         self.assertIn("-DCMAKE_BUILD_TYPE=MinSizeRel", src)
@@ -1082,12 +1071,13 @@ class ManifestProducer(unittest.TestCase):
     def _configure(self, *defines, before_manifest=""):
         src = os.path.join(self.dir, "src")
         os.makedirs(src, exist_ok=True)
-        with open(os.path.join(src, "main.c"), "w") as f:
+        with open(os.path.join(src, "main.c"), "w", encoding="utf-8") as f:
             f.write("int main(void) { return 0; }\n")
-        with open(os.path.join(src, "CMakeLists.txt"), "w") as f:
-            # declared after the record, as RTOS and CMAKE_C_FLAGS are in family_support.cmake and project()
+        with open(os.path.join(src, "CMakeLists.txt"), "w", encoding="utf-8") as f:
+            # declared after the record, as RTOS and CMAKE_C_FLAGS are in family_support.cmake and project();
+            # include() takes a CMake string, where a Windows backslash is an escape
             f.write(f"""cmake_minimum_required(VERSION 3.20)
-include({self.SCRIPT})
+include({self.SCRIPT.replace(os.sep, '/')})
 sysview_record_command_line()
 project(t C)
 option(OPT_DECLARED "x" OFF)
@@ -1097,7 +1087,7 @@ add_executable(app main.c)
 sysview_manifest(app board1 device/ex)
 """)
         self._run("cmake", "-S", "src", "-B", "b", *defines)
-        with open(os.path.join(self.dir, "b", "app.sysview.in.json")) as f:
+        with open(os.path.join(self.dir, "b", "app.sysview.in.json"), encoding="utf-8") as f:
             return json.load(f)
 
     def test_every_define_any_configure_was_given_at_its_current_value(self):
@@ -1127,12 +1117,12 @@ sysview_manifest(app board1 device/ex)
     def _complete(self, top):
         import hashlib
         cfg, elf, out = (os.path.join(self.dir, n) for n in ("in.json", "app.elf", "out.json"))
-        with open(cfg, "w") as f:
+        with open(cfg, "w", encoding="utf-8") as f:
             json.dump({"board": "board1"}, f)
         with open(elf, "wb") as f:
             f.write(b"image")
         self._run("cmake", f"-DCONFIG={cfg}", f"-DELF={elf}", f"-DOUT={out}", f"-DTOP={top}", "-P", self.SCRIPT)
-        with open(out) as f:
+        with open(out, encoding="utf-8") as f:
             m = json.load(f)
         self.assertEqual((m["board"], m["elfSha256"]), ("board1", hashlib.sha256(b"image").hexdigest()))
         return m
@@ -1140,7 +1130,7 @@ sysview_manifest(app board1 device/ex)
     def test_the_commit_and_whether_the_sources_differ_from_it(self):
         top = os.path.join(self.dir, "repo")
         os.makedirs(os.path.join(top, "src"))
-        with open(os.path.join(top, "src", "a.c"), "w") as f:
+        with open(os.path.join(top, "src", "a.c"), "w", encoding="utf-8") as f:
             f.write("a\n")
         self._run("git", "init", "-q", cwd=top)
         self._run("git", "add", ".", cwd=top)
@@ -1150,12 +1140,12 @@ sysview_manifest(app board1 device/ex)
         self.assertEqual((self._complete(top)["commit"], self._complete(top)["dirty"]), (head, False))
         # CI's own fetches sit untracked at the top, outside the build's source dirs
         os.makedirs(os.path.join(top, "pico-sdk"))
-        open(os.path.join(top, "pico-sdk", "x"), "w").close()
+        open(os.path.join(top, "pico-sdk", "x"), "w", encoding="utf-8").close()
         self.assertFalse(self._complete(top)["dirty"])
-        open(os.path.join(top, "src", "new.c"), "w").close()
+        open(os.path.join(top, "src", "new.c"), "w", encoding="utf-8").close()
         self.assertTrue(self._complete(top)["dirty"])
         os.remove(os.path.join(top, "src", "new.c"))
-        with open(os.path.join(top, "src", "a.c"), "w") as f:
+        with open(os.path.join(top, "src", "a.c"), "w", encoding="utf-8") as f:
             f.write("b\n")
         self.assertTrue(self._complete(top)["dirty"])
 
@@ -1219,7 +1209,7 @@ class Baseline(unittest.TestCase):
                 info = self.baseline()
                 self.assertEqual((info["sha"], info["note"]),
                                  (None, "the PR captures record no single base commit"))
-        with open(os.path.join(self.tmp, "a0", "sysview-bad.json"), "w") as f:
+        with open(os.path.join(self.tmp, "a0", "sysview-bad.json"), "w", encoding="utf-8") as f:
             f.write("{")
         self.assertIsNone(self.baseline()["sha"])
 
@@ -1234,14 +1224,14 @@ class Baseline(unittest.TestCase):
         self.records({"base_sha": self.BASE, "base_ref": "sysview"})
         out = os.path.join(self.tmp, "info.json")
 
-        def boom(path, paginate=False):
+        def boom(path, paginate_key=None):
             raise RuntimeError("HTTP 502")
         with unittest.mock.patch.object(self.ci, "gh", boom), \
                 unittest.mock.patch.object(sys, "argv", ["sysview_ci.py", "baseline", "--repo", "o/r", "--pr", "5",
                                                          "--current", self.tmp, "--info", out]), \
                 contextlib.redirect_stdout(io.StringIO()):
             sysview_ci.main()
-        with open(out) as f:
+        with open(out, encoding="utf-8") as f:
             info = json.load(f)
         self.assertEqual((info["sha"], info["note"]), (None, "the baseline lookup failed: RuntimeError: HTTP 502"))
 
@@ -1289,13 +1279,13 @@ class Unrecorded(unittest.TestCase):
         self.rosters, self.reports = os.path.join(self.tmp, "rosters"), os.path.join(self.tmp, "reports")
         self.base, self.pr = os.path.join(self.tmp, "b"), os.path.join(self.tmp, "p")
         os.makedirs(self.rosters)
-        with open(os.path.join(self.rosters, "rig.json"), "w") as f:
+        with open(os.path.join(self.rosters, "rig.json"), "w", encoding="utf-8") as f:
             json.dump(self.ROSTER, f)
 
     def hil_report(self, rows, rig="rig.json"):
         d = os.path.join(self.reports, f"hil-report-{rig}")
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "hil_report.json"), "w") as f:
+        with open(os.path.join(d, "hil_report.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [{"board": b, "cells": c} for b, c in rows.items()]}, f)
 
     def unrecorded(self):
@@ -1320,13 +1310,13 @@ class Unrecorded(unittest.TestCase):
         self.hil_report({"f407": {"device/cdc_msc": "✅"}}, rig="unknown.json")
         self.assertEqual(self.unrecorded(), [])
         d = os.path.join(self.reports, "hil-report-rig.json")
-        with open(os.path.join(d, "hil_report.json"), "w") as f:
+        with open(os.path.join(d, "hil_report.json"), "w", encoding="utf-8") as f:
             json.dump({"rows": [{"board": "f407", "retired": True, "cells": {"device/cdc_msc": "✅"}}, "junk"]}, f)
         self.assertEqual(self.unrecorded(), [])
 
     def test_an_unreadable_report_expects_nothing(self):
         self.hil_report({})
-        with open(os.path.join(self.reports, "hil-report-rig.json", "hil_report.json"), "w") as f:
+        with open(os.path.join(self.reports, "hil-report-rig.json", "hil_report.json"), "w", encoding="utf-8") as f:
             f.write("[1, 2")
         self.assertEqual(self.unrecorded(), [])
         self.assertEqual(sysview_ci.unrecorded_line([]), "")
@@ -1345,7 +1335,7 @@ class Unrecorded(unittest.TestCase):
         self.assertIn("record for `pico`, which", self.main("unrecorded", self.reports, self.pr))
         out = os.path.join(self.tmp, "report.md")
         self.main("report", self.base, self.pr, "--hil-reports", self.reports, "-o", out)
-        with open(out) as f:
+        with open(out, encoding="utf-8") as f:
             self.assertIn("record for `pico`, which", f.read())
         write_set(self.pr, board_json(board="pico"))
         self.assertEqual(self.main("unrecorded", self.reports, self.pr), "")
@@ -1365,27 +1355,29 @@ class HostileRecord(unittest.TestCase):
         for side, objs in (("b", base), ("p", pr)):
             os.makedirs(os.path.join(self.tmp, side))
             for i, o in enumerate(objs):   # a board name is no file name here
-                with open(os.path.join(self.tmp, side, f"sysview-{i}.json"), "w") as f:
+                with open(os.path.join(self.tmp, side, f"sysview-{i}.json"), "w", encoding="utf-8") as f:
                     json.dump(o, f)
         return sysview_ci.report(os.path.join(self.tmp, "b"), os.path.join(self.tmp, "p"), info)
 
     def assert_inert(self, out):
         """No link, image, HTML, heading, autolink or cell break of the record's own, outside its code spans (where
-        GitHub renders none, and only a | needs escaping); the mermaid labels hold no character that ends one.
-        @-mentions are pr_comment.yml's, over the whole comment."""
-        body, _, chart = out.split("<sub>**Legend**")[0].partition("```mermaid")
-        text = re.sub(r"(?<!\\)`[^`]*`", "CODE", body)   # code() leaves no backtick inside, md() none unescaped
+        GitHub renders none, and only a | needs escaping). @-mentions are pr_comment.yml's, over the whole comment."""
+        text = re.sub(r"(?<!\\)`[^`]*`", "CODE", out)   # code() leaves no backtick inside, md() none unescaped
         self.assertNotRegex(text, r"(?<!\\)\]\(")
         for bad in ("<img", "https://", "www.e"):
             self.assertNotIn(bad, text)
+        self.assertEqual(re.findall(r"<[^>]*>", text), ["<details>", "<summary>", "</summary>", "</details>"]
+                         * text.count("<details>"))
         self.assertEqual([l for l in text.splitlines() if l.startswith("#")],
                          [sysview_ci.HEADER] + [l for l in text.splitlines() if l.startswith("### ")])
-        for line in body.splitlines():   # GFM splits a cell on | inside a code span too
-            if line.startswith("|"):
-                self.assertEqual(len(re.findall(r"(?<!\\)\|", line)), 5, line)
-        for line in chart.splitlines():
-            if "x-axis" in line:
-                self.assertRegex(line, r"^    x-axis \[[A-Za-z0-9_.:, -]*\]$")
+        cells = None   # GFM splits a cell on | inside a code span too: every row has its header's cell breaks
+        for line in out.splitlines():
+            if not line.startswith("|"):
+                cells = None
+                continue
+            n = len(re.findall(r"(?<!\\)\|", line))
+            cells = cells or n
+            self.assertEqual(n, cells, line)
 
     def test_every_rendered_position(self):
         j = board_json(board=self.EVIL, funcs=[F(self.EVIL, 22000, 7.4)], isr=[I(self.EVIL, 24000, 6.7)],

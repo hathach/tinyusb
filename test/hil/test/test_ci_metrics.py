@@ -3,6 +3,7 @@
 # Unit tests for the CircleCI/GitHub Actions selection hand-off contracts.
 # Stdlib only; no builds.
 #   python3 test/hil/test/test_ci_metrics.py
+import functools
 import json
 import os
 import re
@@ -17,8 +18,47 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
 CIRCLECI = os.path.join(REPO, '.circleci')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, 'test', 'hil'))
 from test_change_impact import mf  # noqa: E402  a manifest v1 fixture
 SENTINEL = 'example-map-default'
+FETCH = '$(python3 test/hil/helper/agentrc.py fetch)'
+# by PATH: Windows' CreateProcess looks in System32 first and would run WSL's bash.exe
+BASH = shutil.which('bash') or 'bash'
+# the CI steps below pipe through jq, which Git for Windows does not ship; CI runners have it
+NO_JQ = ('jq is not installed (Git for Windows ships none)'
+         if sys.platform == 'win32' and not shutil.which('jq') else '')
+
+
+@functools.cache
+def _no_bash():
+    """Why no bash runs here, else '': on Windows `bash` may be absent, or WSL's launcher with no WSL behind it."""
+    try:
+        if subprocess.run([BASH, '-c', 'exit 0'], capture_output=True, timeout=60).returncode == 0:
+            return ''
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return f'{BASH} does not run, and the CI steps under test are bash scripts'
+
+
+def run_bash(args, **kwargs):
+    """subprocess.run of bash with `args`; skips the calling test where no bash runs."""
+    if _no_bash():
+        raise unittest.SkipTest(_no_bash())
+    return subprocess.run([BASH, *args], **kwargs)
+
+
+def _read(path):
+    # a fixed encoding: the workflows hold non-ASCII text a non-UTF-8 locale cannot decode
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+
+def step_script(name, workflow='pr_comment.yml'):
+    """The dedented `run: |` block of the step `name` (unique in `workflow`), up to its first blank line."""
+    text = _read(os.path.join(REPO, '.github', 'workflows', workflow))
+    i = text.index('run: |\n', text.index(f'- name: {name}\n')) + len('run: |\n')
+    j = re.search(r'^\s*$', text[i:], re.M).start() + i
+    return re.sub(r'^ {10}', '', text[i:j], flags=re.M)
 
 
 class TestCircleCiSentinelContract(unittest.TestCase):
@@ -28,8 +68,8 @@ class TestCircleCiSentinelContract(unittest.TestCase):
     fallback that no CI job reports, so pin the contract here."""
 
     def setUp(self):
-        self.config = open(os.path.join(CIRCLECI, 'config.yml')).read()
-        self.config2 = open(os.path.join(CIRCLECI, 'config2.yml')).read()
+        self.config = _read(os.path.join(CIRCLECI, 'config.yml'))
+        self.config2 = _read(os.path.join(CIRCLECI, 'config2.yml'))
 
     def test_sentinel_appears_once_on_a_default_line(self):
         marker = f'# {SENTINEL}: rewritten in-place by config.yml set-matrix'
@@ -75,6 +115,7 @@ class TestCircleCiSentinelContract(unittest.TestCase):
             self.assertIn(suite, self.config, f'{suite} does not gate the CircleCI selector')
 
 
+@unittest.skipIf(NO_JQ, NO_JQ)
 class TestCircleCiExampleMapBudget(unittest.TestCase):
     """Every generated job inlines the example map, so a broad selection multiplies it
     past CircleCI's compiled-config cap (#4194). Runs the set-matrix step for real with
@@ -83,7 +124,7 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
 
     def _run_set_matrix(self, matrix, example_map, fork=False):
         """Returns (config2.yml example-map default, generated job count, stdout)."""
-        with open(os.path.join(CIRCLECI, 'config.yml')) as fh:
+        with open(os.path.join(CIRCLECI, 'config.yml'), encoding='utf-8') as fh:
             config = fh.read()
         i = config.index('command: |\n', config.index('name: Set matrix')) + len('command: |\n')
         j = config.index('      - continuation/continue', i)
@@ -93,7 +134,7 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
             def write(path, text, mode=0o644):
                 path = os.path.join(d, path)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, 'w') as fh:
+                with open(path, 'w', encoding='utf-8', newline='\n') as fh:
                     fh.write(text)
                 os.chmod(path, mode)
             os.mkdir(os.path.join(d, '.circleci'))
@@ -114,10 +155,10 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
                        STUB_MATRIX=json.dumps(matrix), STUB_MAP=json.dumps(example_map))
             if fork:
                 env['CIRCLE_PR_USERNAME'] = 'contributor'
-            r = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', block], cwd=d, env=env,
+            r = run_bash(['-e', '-o', 'pipefail', '-c', block], cwd=d, env=env,
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            with open(os.path.join(d, '.circleci', 'config2.yml')) as fh:
+            with open(os.path.join(d, '.circleci', 'config2.yml'), encoding='utf-8') as fh:
                 config2 = fh.read()
         default = re.search(rf"default: '(.*)'  # {SENTINEL}$", config2, re.M).group(1)
         # jq pretty-prints each family list over several lines
@@ -167,8 +208,8 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
 
     def setUp(self):
         wf = os.path.join(os.path.dirname(CIRCLECI), '.github', 'workflows')
-        self.build = open(os.path.join(wf, 'build.yml')).read()
-        self.util = open(os.path.join(wf, 'build_util.yml')).read()
+        self.build = _read(os.path.join(wf, 'build.yml'))
+        self.util = _read(os.path.join(wf, 'build_util.yml'))
         self.jobs = {j.split(':', 1)[0]: j for j in re.split(r'\n  (?=[a-z][\w-]*:\n)', self.build)}
 
     def test_no_step_execs_with_the_selection_in_its_environment(self):
@@ -195,7 +236,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
             self.assertEqual(self.util.count(guard), 1,
                              f'{guard}: each GITHUB_ENV write screens its value exactly once')
         # CircleCI builds from the same PR-derived map and uses $EX_ARGS unquoted
-        cci = open(os.path.join(CIRCLECI, 'config2.yml')).read()
+        cci = _read(os.path.join(CIRCLECI, 'config2.yml'))
         self.assertIn('case "$EX_ARGS" in', cci,
                       'the CircleCI copy of the example filter needs the same screen')
         self.assertIn('case "$BUILD_ARGS" in', self.build)
@@ -227,19 +268,20 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         for producer in ('cmake', 'hil-build-esp'):
             self.assertIn("needs.check-paths.outputs.code_changed == 'true'", self.jobs[producer])
 
+    @unittest.skipIf(NO_JQ, NO_JQ)
     def test_membrowse_identical_uploads_every_leg_past_a_failure(self):
         import subprocess, tempfile
         i = self.build.index('run: |\n', self.build.index('- name: Membrowse identical upload')) + len('run: |\n')
         block = re.sub(r'^ {10}', '', self.build[i:self.build.index('\n\n', i)], flags=re.M)
         with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, 'python3'), 'w') as f:
+            with open(os.path.join(d, 'python3'), 'w', encoding='utf-8', newline='\n') as f:
                 f.write('#!/bin/sh\necho "$*" >> log\ncase "$*" in *bad*) exit 1 ;; esac\n')
             os.chmod(os.path.join(d, 'python3'), 0o755)
-            r = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', block], cwd=d, capture_output=True, text=True,
+            r = run_bash(['-e', '-o', 'pipefail', '-c', block], cwd=d, capture_output=True, text=True,
                                env={**os.environ, 'PATH': d + os.pathsep + os.environ['PATH'],
                                     'LEGS': json.dumps(['-b bad', '-b x --build-name x-DMA --cflag=-DY=1'])})
             self.assertNotEqual(r.returncode, 0)
-            with open(os.path.join(d, 'log')) as f:
+            with open(os.path.join(d, 'log'), encoding='utf-8') as f:
                 self.assertEqual(sorted(f.read().splitlines()), [
                     'tools/build.py -s cmake --target examples-membrowse-upload -j 1 -b bad',
                     'tools/build.py -s cmake --target examples-membrowse-upload -j 1 -b x --build-name x-DMA '
@@ -288,7 +330,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                 self.assertTrue(ok(classes['args'], hfp), f'{path}: hfp {hfp!r}')
                 # BUILD_ARGS is the hfp job's `-b <board> [-e ...]` list, not the -bt
                 # test filter above - screen the value that step actually builds
-                with open(os.path.join(d, 'sel.json'), 'w') as fh:
+                with open(os.path.join(d, 'sel.json'), 'w', encoding='utf-8', newline='\n') as fh:
                     fh.write(r.stdout)
                 hm = subprocess.run(
                     [sys.executable, os.path.join(repo, '.github/scripts/hil_ci_set_matrix.py'),
@@ -330,6 +372,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         self.assertEqual(json.loads(m.group(1).replace("'", '"')), ci_set_matrix.REQUIRED_TOOLCHAINS)
         self.assertIn('needs.set-matrix.outputs.required_json', self.jobs['cmake-required'])
 
+    @unittest.skipIf(NO_JQ, NO_JQ)
     def test_the_code_size_scope_lists_every_cmake_leg_and_esp_leg(self):
         # pr_comment.yml's compare expects a snapshot artifact per listed leg: the list
         # must be the cmake job's matrix, from the one toolchain list both read, plus every
@@ -351,11 +394,11 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
 
         def scope(changed, owner='hathach'):
             with tempfile.TemporaryDirectory() as d:
-                subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', block], cwd=d, capture_output=True, check=True,
+                run_bash(['-e', '-o', 'pipefail', '-c', block], cwd=d, capture_output=True, check=True,
                                env={**os.environ, 'TOOLCHAINS': m.group(1), 'PINNED_JSON': json.dumps(pinned),
                                     'EXAMPLE_MAP': '{"stm32f4": ["device/cdc_msc"]}', 'CODE_CHANGED': changed,
                                     'HIL_JSON': json.dumps(hil), 'OWNER': owner})
-                with open(os.path.join(d, 'code-size-scope', 'scope.json')) as fh:
+                with open(os.path.join(d, 'code-size-scope', 'scope.json'), encoding='utf-8') as fh:
                     return json.load(fh)
         cmake = [{'toolchain': 'arm-gcc', 'arg': 'stm32f4'}, {'toolchain': 'arm-gcc', 'arg': 'imxrt'},
                  {'toolchain': 'riscv-gcc', 'arg': 'fomu'}]
@@ -367,7 +410,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
 
     def test_the_esp_snapshot_runs_in_the_idf_image_with_the_leg_as_data(self):
         import subprocess, tempfile
-        with open(os.path.join(REPO, '.github', 'workflows', 'build_util.yml')) as f:
+        with open(os.path.join(REPO, '.github', 'workflows', 'build_util.yml'), encoding='utf-8') as f:
             text = f.read()
         def step_script(name):
             i = text.index('run: |\n', text.index(f'- name: {name}\n')) + len('run: |\n')
@@ -380,7 +423,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                      'git': 'echo "git $*" >> "$LOG"', 'pip': 'echo "pip $*" >> "$LOG"',
                      'python': '{ printf "python"; printf " [%s]" "$@"; echo; } >> "$LOG"'}
             for name, body in stubs.items():
-                with open(os.path.join(d, name), 'w') as f:
+                with open(os.path.join(d, name), 'w', encoding='utf-8', newline='\n') as f:
                     f.write(f'#!/bin/bash\n{body}\n')
                 os.chmod(os.path.join(d, name), 0o755)
             env = {**os.environ, 'PATH': d + os.pathsep + os.environ['PATH'], 'LOG': os.path.join(d, 'log'),
@@ -389,23 +432,25 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
 
             def run(arg, toolchain='esp-idf'):
                 open(env['LOG'], 'w').close()
-                r = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', block], cwd=d, capture_output=True,
+                r = run_bash(['-e', '-o', 'pipefail', '-c', block], cwd=d, capture_output=True,
                                    text=True, env={**env, 'ARG': arg, 'TOOLCHAIN': toolchain})
                 self.assertEqual(r.returncode, 0, r.stderr)
-                with open(env['LOG']) as f:
+                with open(env['LOG'], encoding='utf-8') as f:
                     return f.read().splitlines()
             log = run('-b espressif_s3_devkitm $(touch pwned) ;id')
+            # the mount is bash's $PWD: d itself on POSIX, its /c/... spelling under Git Bash
+            pwd = run_bash(['-c', 'pwd'], cwd=d, capture_output=True, text=True).stdout.strip()
             self.assertFalse(os.path.exists(os.path.join(d, 'pwned')))
             # the engine is agentrc's at the pin, fetched on the runner before anything sizes
             fetch = 'python [test/hil/helper/agentrc.py] [fetch]'
             self.assertEqual(log.pop(0), fetch)
             # the container selects the pin as the runner does (CI), and its git may read the pin's checkout
             self.assertTrue(log[0].startswith('docker run --rm -e ARG -e EX_ARGS -e BUILD_OUTCOME -e GITHUB_EVENT_NAME '
-                                              f'-e CI -e GITHUB_ACTIONS -v {d}:/project -w /project '
+                                              f'-e CI -e GITHUB_ACTIONS -v {pwd}:/project -w /project '
                                               'espressif/idf:tinyusb bash -c'))
             self.assertEqual(log[1:4], ['git config --global --add safe.directory /project',
                                         'git config --global --add safe.directory /project/lib/agentrc',
-                                        'pip install --only-binary :all: membrowse==1.2.12'])
+                                        'pip install --only-binary :all: membrowse==1.2.17'])
             self.assertEqual(log[4], 'python [tools/code_size.py] [snapshot] [--symbols] [--build-outcome] [success] '
                                      '[-o] [code-size] [-b] [espressif_s3_devkitm] [$(touch] [pwned)] [;id]')
             self.assertEqual(run('stm32f4', toolchain='arm-gcc'),  # every other toolchain sizes on the runner
@@ -419,38 +464,104 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
     def test_the_code_size_comment_is_written_even_without_usable_snapshots(self):
         # a run without usable snapshots, and a baseline lookup that fails, must still
         # leave a comment.md, so the post replaces an earlier push's table
-        import subprocess, tempfile
-        with open(os.path.join(REPO, '.github', 'workflows', 'pr_comment.yml')) as f:
-            text = f.read()
-
-        def step_script(name):
-            i = text.index('run: |\n', text.index(f'- name: {name}\n')) + len('run: |\n')
-            j = re.search(r'^\s*$', text[i:], re.M).start() + i  # the block ends at the first blank line
-            return re.sub(r'^ {10}', '', text[i:j], flags=re.M)
         with tempfile.TemporaryDirectory() as d:
             env = {**os.environ, 'RUNNER_TEMP': d, 'REPO': 'x/y', 'RUN_URL': 'https://example/run',
                    'GITHUB_STEP_SUMMARY': os.path.join(d, 'summary.md'), 'GITHUB_OUTPUT': os.path.join(d, 'out'),
                    'PATH': d + os.pathsep + os.environ['PATH']}
-            with open(os.path.join(d, 'gh'), 'w') as f:  # any API call fails
+            with open(os.path.join(d, 'gh'), 'w', encoding='utf-8', newline='\n') as f:  # any API call fails
                 f.write('#!/bin/sh\nexit 1\n')
             os.chmod(os.path.join(d, 'gh'), 0o755)
+            with open(os.path.join(d, 'gh.bat'), 'w', encoding='utf-8') as f:  # what Windows' which() finds
+                f.write('@exit /b 1\n')
             leg = os.path.join(d, 'code-size', 'current', 'code-size-arm-gcc-x')
             os.makedirs(leg)
-            with open(os.path.join(leg, 'leg.json'), 'w') as f:
+            with open(os.path.join(leg, 'leg.json'), 'w', encoding='utf-8', newline='\n') as f:
                 json.dump({'schema': 1, 'boards': [], 'examples': None, 'build_outcome': 'success',
                            'sha': 'a' * 40, 'base_sha': 'a' * 40, 'head_sha': 'a' * 40}, f)
             for name in ('Find the baseline', 'Compare against the baseline'):
-                r = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step_script(name)], cwd=REPO,
+                r = run_bash(['-e', '-o', 'pipefail', '-c', step_script(name)], cwd=REPO,
                                    capture_output=True, text=True, env=env)
                 self.assertEqual(r.returncode, 0, f'{name}: {r.stderr}')
-            with open(os.path.join(d, 'out')) as f:
+            with open(os.path.join(d, 'out'), encoding='utf-8') as f:
                 self.assertEqual(f.read(), 'run_id=\n')  # no baseline download
-            with open(os.path.join(d, 'code-size', 'out', 'comment.md')) as f:
+            with open(os.path.join(d, 'code-size', 'out', 'comment.md'), encoding='utf-8') as f:
                 comment = f.read()
         self.assertTrue(comment.startswith('## Code size'))
         self.assertIn('Baseline: unavailable - the baseline lookup failed', comment)
         self.assertIn('no usable scope manifest', comment)
         self.assertTrue(comment.endswith('_[Full report](https://example/run)_\n'))
+
+    def test_a_freshness_check_that_cannot_tell_never_skips_silently(self):
+        # hil-comment's early SystemView gate: 1 superseded and 2 unknown both skip the SystemView work, the unknown
+        # one with a warning; the post's own recheck is what fails on unknown
+        if _no_bash() or sys.platform == 'win32':   # which('gh') there finds a .bat, not this sh stub
+            raise unittest.SkipTest(_no_bash() or 'a POSIX gh stub')
+        for wf in ('pr_comment.yml', 'membrowse-comment.yml'):
+            calls = _read(os.path.join(REPO, '.github', 'workflows', wf)).split('gh_pr_comment.py" fresh')[1:]
+            self.assertTrue(calls, wf)
+            for call in calls:
+                self.assertIn('--workflow build.yml || rc=$?', call.split('\n')[1], wf)   # its exit code is read
+        script = step_script("Check the run is still the PR's latest")
+        self.assertIn(FETCH, script)
+        # the agentrc this checkout selects (the pin in CI, else the installed one), as fetch prints it
+        from helper import agentrc
+        script = script.replace(FETCH, shlex.quote(str(agentrc.selected()[1])))
+        for answer, said in (('exit 1', '::warning::cannot tell'),
+                             ("echo '{\"head\": {\"sha\": \"bbbbbbb\"}}'", 'stale: PR #5 head moved')):
+            with self.subTest(gh=answer), tempfile.TemporaryDirectory() as d:
+                with open(os.path.join(d, 'gh'), 'w', encoding='utf-8', newline='\n') as f:
+                    f.write(f'#!/bin/sh\n{answer}\n')
+                os.chmod(os.path.join(d, 'gh'), 0o755)
+                out = os.path.join(d, 'out')
+                open(out, 'w').close()
+                env = {**os.environ, 'REPO': 'x/y', 'PR': '5', 'RUN_ID': '7', 'ATTEMPT': '1', 'HEAD_SHA': 'a' * 40,
+                       'RUNNER_TEMP': d, 'GITHUB_OUTPUT': out, 'PATH': d + os.pathsep + os.environ['PATH']}
+                r = run_bash(['-e', '-o', 'pipefail', '-c', script], cwd=REPO, capture_output=True, text=True,
+                             env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(_read(out), '')   # no current=true: the SystemView work is skipped
+                self.assertIn(said, r.stdout)
+
+    def test_the_sticky_posts_run_agentrcs_post_and_read_its_exit(self):
+        # gh_pr_comment.py post's own rules are agentrc's tests; this pins the wiring: its arguments, and that 0
+        # (posted) and 1 (superseded) pass while 2 (unknown) fails the step
+        if _no_bash():
+            raise unittest.SkipTest(_no_bash())
+        text = _read(os.path.join(REPO, '.github', 'workflows', 'pr_comment.yml'))
+        hil, size = text.index('\n  hil-comment:\n'), text.index('\n  code-size-comment:\n')
+        stub = ('import json, os, sys\n'
+                "json.dump(sys.argv[1:], open(os.environ['ARGV'], 'w'))\n"
+                "sys.exit(int(os.environ['STUB_RC']))\n")
+        for job, step, header, body, what in (
+                (text[hil:size], 'Post HIL report as sticky PR comment', 'hil-report', 'hil_combined.md',
+                 'HIL report comment'),
+                (text[size:], 'Post code size as sticky PR comment', 'code-size', '{t}/code-size/out/comment.md',
+                 'code size comment')):
+            name = job[3:job.index(':')]
+            self.assertIn(f'concurrency:\n      group: {name}-${{{{ needs.pr_number.outputs.number }}}}\n', job)
+            self.assertNotIn('uses: marocchino', job)
+            self.assertNotIn('steps.current.', job)   # no gate of its own: post rechecks right before its write
+            script = step_script(step)
+            self.assertIn(FETCH, script)
+            for stub_rc, rc in ((0, 0), (1, 0), (2, 1)):
+                with self.subTest(header, exit=stub_rc), tempfile.TemporaryDirectory() as d:
+                    scripts = os.path.join(d, 'agentrc', 'skills', 'hil', 'scripts')
+                    os.makedirs(scripts)
+                    with open(os.path.join(scripts, 'gh_pr_comment.py'), 'w', encoding='utf-8') as f:
+                        f.write(stub)
+                    argv = os.path.join(d, 'argv.json')
+                    env = {**os.environ, 'REPO': 'x/y', 'PR': '5', 'RUN_ID': '7', 'ATTEMPT': '2',
+                           'HEAD_SHA': 'a' * 40, 'RUNNER_TEMP': d, 'ARGV': argv, 'STUB_RC': str(stub_rc)}
+                    r = run_bash(['-e', '-o', 'pipefail', '-c',
+                                  script.replace(FETCH, shlex.quote(os.path.join(d, 'agentrc')))],
+                                 cwd=d, capture_output=True, text=True, env=env)
+                    self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+                    self.assertEqual(json.loads(_read(argv)),
+                                     ['post', '--repo', 'x/y', '--pr', '5', '--header', header,
+                                      '--body-file', body.format(t=d), '--run-id', '7', '--attempt', '2',
+                                      '--head-sha', 'a' * 40, '--workflow', 'build.yml'])
+                    if rc:
+                        self.assertIn(f'::error::{what} not posted (exit 2)', r.stdout)
 
     def _run_block(self, block, sel, setup=None):
         """Run a dedented build.yml step block with `sel` as selection.json in a temp
@@ -462,15 +573,18 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
 
     def _run_block_in(self, d, block, sel, setup=None):
         import subprocess
-        with open(os.path.join(d, 'selection.json'), 'w') as fh:
+        # skip before setup(): its os.symlink needs a privilege Windows withholds by default
+        if _no_bash():
+            raise unittest.SkipTest(_no_bash())
+        with open(os.path.join(d, 'selection.json'), 'w', encoding='utf-8', newline='\n') as fh:
             json.dump(sel, fh)
         out = os.path.join(d, 'gh_output')
         open(out, 'w').close()
         env = {**os.environ, **((setup and setup(d)) or {}), 'GITHUB_OUTPUT': out}
-        r = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', block], cwd=d,
+        r = run_bash(['-e', '-o', 'pipefail', '-c', block], cwd=d,
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(out) as fh:
+        with open(out, encoding='utf-8') as fh:
             return dict(l.split('=', 1) for l in fh.read().splitlines() if '=' in l)
 
     def _run_matrix_step(self, sel, fail_pinned=False):
@@ -491,7 +605,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                 os.symlink(os.path.join(repo, name), os.path.join(d, name))
             bin_dir = os.path.join(d, 'bin')
             os.mkdir(bin_dir)
-            with open(os.path.join(bin_dir, 'python'), 'w') as fh:
+            with open(os.path.join(bin_dir, 'python'), 'w', encoding='utf-8', newline='\n') as fh:
                 fh.write('#!/bin/sh\n')
                 if fail_pinned:
                     fh.write('case " $* " in *" --pinned "*--select-file*) exit 1 ;; esac\n')
@@ -551,7 +665,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
             for name in ('test', 'tools'):
                 os.symlink(os.path.join(REPO, name), os.path.join(d, name))
             os.mkdir(os.path.join(d, 'bin'))
-            with open(os.path.join(d, 'bin', 'python3'), 'w') as fh:
+            with open(os.path.join(d, 'bin', 'python3'), 'w', encoding='utf-8', newline='\n') as fh:
                 fh.write('#!/bin/sh\n'
                          f'case "$*" in *test_change_impact.py*|*test_build_select.py*) exit {suites_rc} ;;\n'
                          '  *check_build.py*) echo "$*" > argv; exec cat selection.json ;; esac\n'
@@ -565,7 +679,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
             out = self._run_block_in(d, block, sel, setup)
             self.assertEqual(out['suites_ok'], 'true' if suites_rc == 0 and 'argv' in os.listdir(d) else 'false')
             argv = os.path.join(d, 'argv')
-            return out['code'], (open(argv).read().split() if os.path.exists(argv) else None)
+            return out['code'], (_read(argv).split() if os.path.exists(argv) else None)
 
     def test_the_gate_skips_only_what_the_selector_clears(self):
         doc = {'path': 'README.rst', 'effect': 'none'}
@@ -672,7 +786,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         self.assertIn("grep -q 'ci_set_matrix: UNSCOPED'", self.build)
         self.assertIn('BUILD_SELECT_FILE', self.build)
         scripts = os.path.join(os.path.dirname(CIRCLECI), '.github', 'scripts')
-        matrix = open(os.path.join(scripts, 'ci_set_matrix.py')).read()
+        matrix = _read(os.path.join(scripts, 'ci_set_matrix.py'))
         # count-independent: pin the INVARIANT, not the number of fall-open paths -
         # every message that emits the full matrix must carry the marker, and a purely
         # informational note (a partial family miss) must not claim to have done so.

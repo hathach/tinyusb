@@ -59,7 +59,7 @@ static dcd_data_t _dcd;
 // Note: for small mcu with USBFS mini module (e.g RA2A1, RA4E2, RA6E2, RA6T3)
 // only pipe 4-7 are available, and no support for ISO
 static unsigned find_pipe(unsigned xfer_type) {
-  #ifdef RUSB2_RA_USBFS_PIPE4567_ONLY
+  #ifdef RUSB2_USBFS_PIPE4567_ONLY
   const uint8_t pipe_idx_arr[4][2] = {
       { 0, 0 }, // Control
       { 0, 0 }, // Isochronous not supported
@@ -193,6 +193,13 @@ static inline bool pipe_wait_for_ready(rusb2_reg_t *rusb, unsigned num) {
   return true;
 }
 
+// CFIFO (DCP) counterpart of pipe_wait_for_ready(), same bound. Returns false on timeout.
+static inline bool cfifo_wait_for_ready(rusb2_reg_t *rusb) {
+  uint32_t spin = RUSB2_FIFO_READY_SPIN;
+  while ( !rusb->CFIFOCTR_b.FRDY ) { if (!spin--) return false; }
+  return true;
+}
+
 // Write `clr` (SQCLR and/or ACLRM, or 0 to only quiesce) to pipe `num` (not 0), leaving PID = NAK;
 // USB IRQ masked by the caller. Both bits need PID = NAK and PBUSY = 0, ACLRM also the pipe in no
 // FIFO port's CURPIPE; STALL 11b reaches NAK through 10b (RA4M1 UM 27.2.30, p641 and notes 2-3).
@@ -271,9 +278,12 @@ static bool pipe0_xfer_in(rusb2_reg_t *rusb) {
     // rusb->CFIFOSEL = fifo_sel;
     // while (0 == (rusb->CFIFOSEL & RUSB2_CFIFOSEL_ISEL_WRITE)) {}
 
+#if CFG_TUD_EDPT_XFER_FIFO
     if (pipe->ff) {
       tu_hwfifo_write_from_fifo(&rusb->CFIFO, (tu_fifo_t *)buf, len, &access_mode);
-    } else {
+    } else
+#endif
+    {
       tu_hwfifo_write(&rusb->CFIFO, buf, len, &access_mode);
       pipe->buf = (uint8_t *)buf + len;
     }
@@ -295,7 +305,8 @@ static bool pipe0_xfer_out(rusb2_reg_t *rusb) {
   // host has already ACKed it). Park it in the DCP buffer — an unread buffer NAKs further OUTs —
   // and let process_pipe0_xfer deliver it when usbd arms the next chunk. BCLR here would silently
   // drop the packet and shift every later chunk by one (usbtest ctrl_out corruption at ra4m1).
-  if (pipe->buf == NULL && rem == 0) {
+  // `queued`, not `buf`: an armed zero-length data-stage receive has buf == NULL too.
+  if (!pipe->queued) {
     rusb->DCPCTR = RUSB2_PIPE_CTR_PID_NAK;
     return false;
   }
@@ -309,9 +320,12 @@ static bool pipe0_xfer_out(rusb2_reg_t *rusb) {
     tu_hwfifo_access_t access_mode = {.data_stride = (rusb2_is_highspeed_reg(rusb) ? 4u : 2u),
                                       .param       = (uintptr_t)rusb};
 
+#if CFG_TUD_EDPT_XFER_FIFO
     if (pipe->ff) {
       tu_hwfifo_read_to_fifo(&rusb->CFIFO, (tu_fifo_t *)buf, len, &access_mode);
-    } else {
+    } else
+#endif
+    {
       tu_hwfifo_read(&rusb->CFIFO, buf, len, &access_mode);
       pipe->buf = (uint8_t *)buf + len;
     }
@@ -369,9 +383,12 @@ static bool pipe_xfer_in(rusb2_reg_t* rusb, unsigned num)
   if (len) {
     tu_hwfifo_access_t access_mode = {.data_stride = (rusb2_is_highspeed_reg(rusb) ? 4u : 2u),
                                       .param       = (uintptr_t)rusb};
+#if CFG_TUD_EDPT_XFER_FIFO
     if (pipe->ff) {
       tu_hwfifo_write_from_fifo(&rusb->D0FIFO, (tu_fifo_t *)buf, len, &access_mode);
-    } else {
+    } else
+#endif
+    {
       tu_hwfifo_write(&rusb->D0FIFO, buf, len, &access_mode);
       pipe->buf = (uint8_t *)buf + len;
     }
@@ -418,9 +435,12 @@ static bool pipe_xfer_out(rusb2_reg_t* rusb, unsigned num)
   if (len) {
     tu_hwfifo_access_t access_mode = {.data_stride = (rusb2_is_highspeed_reg(rusb) ? 4u : 2u),
                                       .param       = (uintptr_t)rusb};
+#if CFG_TUD_EDPT_XFER_FIFO
     if (pipe->ff) {
       tu_hwfifo_read_to_fifo(&rusb->D0FIFO, (tu_fifo_t *)buf, len, &access_mode);
-    } else {
+    } else
+#endif
+    {
       tu_hwfifo_read(&rusb->D0FIFO, buf, len, &access_mode);
       pipe->buf = (uint8_t *)buf + len;
     }
@@ -503,17 +523,20 @@ static bool process_pipe0_xfer(uint8_t rhport, rusb2_reg_t *rusb, int buffer_typ
   pipe->ff           = buffer_type;
   pipe->length       = total_bytes;
   pipe->remaining    = total_bytes;
+  // An OUT data-stage receive is armed for pipe0_xfer_out; cleared below for the status stage,
+  // which CCPL and the CTSQ IDLE interrupt complete instead
+  pipe->queued       = (ep_addr == 0);
 
   if (total_bytes) {
     pipe->buf = buffer;
     if (ep_addr) {
       /* IN */
-      TU_ASSERT(rusb->DCPCTR_b.BSTS && (rusb->USBREQ & 0x80));
+      TU_ASSERT(rusb->DCPCTR_b.BSTS && (rusb->USBREQ & TUSB_DIR_IN_MASK));
       pipe0_xfer_in(rusb);
-    } else if (rusb->CFIFOCTR_b.DTLN > 0) {
+    } else if (rusb->CFIFOCTR_b.FRDY) {
       /* OUT: a back-to-back packet parked by pipe0_xfer_out already sits in the DCP buffer (its
          BRDY has fired and been cleared) — deliver it into this chunk now; no new BRDY will come
-         for it. Runs with the USB IRQ masked (dcd_edpt_xfer). Detected via the hardware DTLN
+         for it. Runs with the USB IRQ masked (dcd_edpt_xfer). Detected via the hardware FRDY
          rather than a driver flag: the BCLR at SETUP/bus-reset then self-heals any parked state. */
       if (pipe0_xfer_out(rusb)) {
         pipe_xfer_complete(rhport, 0, is_isr);
@@ -522,9 +545,38 @@ static bool process_pipe0_xfer(uint8_t rhport, rusb2_reg_t *rusb, int buffer_typ
     }
     rusb->DCPCTR = RUSB2_PIPE_CTR_PID_BUF;
   } else {
-    /* ZLP */
+    /* ZLP: either the status stage or a data-stage ZLP. Classify it from the request, not from
+       CTSQ: usbd can submit the status before the host's status token moves CTSQ out of the data
+       stage. The status stage is IN for a no-data request and opposite the data stage otherwise
+       (same rule as usbd's status_stage_ep). */
     pipe->buf = NULL;
-    rusb->DCPCTR = RUSB2_DCPCTR_CCPL_Msk | RUSB2_PIPE_CTR_PID_BUF;
+
+    const bool    req_in    = (rusb->USBREQ & TUSB_DIR_IN_MASK) != 0;
+    const uint8_t status_ep = (rusb->USBLENG != 0 && req_in) ? tu_edpt_addr(0, TUSB_DIR_OUT)
+                                                             : tu_edpt_addr(0, TUSB_DIR_IN);
+    if (ep_addr == status_ep) {
+      /* status stage: CCPL may be set while still in the data stage, the hardware completes the
+         status transaction when the host's status token arrives */
+      pipe->queued = false;
+      rusb->DCPCTR = RUSB2_DCPCTR_CCPL_Msk | RUSB2_PIPE_CTR_PID_BUF;
+    } else {
+      /* data-stage ZLP, e.g. an IN reply ending on a full packet short of wLength. Arm the DCP
+         since PID is NAK after SETUP when the data stage is a lone ZLP */
+      if (ep_addr) {
+        /* BVAL should only be set while FRDY is 1 */
+        TU_ASSERT(cfifo_wait_for_ready(rusb));
+        rusb->CFIFOCTR = RUSB2_CFIFOCTR_BVAL_Msk;
+      } else if (rusb->CFIFOCTR_b.FRDY) {
+        /* OUT: a packet parked by pipe0_xfer_out (host data beyond a class buffer that ended on a
+           full packet) gets no new BRDY: deliver it into this zero-length receive, as the
+           non-zero OUT path above does */
+        if (pipe0_xfer_out(rusb)) {
+          pipe_xfer_complete(rhport, 0, is_isr);
+          return true; // PID stays NAK (set by pipe0_xfer_out)
+        }
+      }
+      rusb->DCPCTR = RUSB2_PIPE_CTR_PID_BUF;
+    }
   }
 
   return true;
@@ -824,7 +876,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 #ifdef RUSB2_SUPPORT_HIGHSPEED
   if ( rusb2_is_highspeed_rhport(rhport) ) {
     rusb->SYSCFG_b.HSE = TUD_OPT_HIGH_SPEED ? 1 : 0; // FS-only build: no HS chirp
-    rusb2_utmi_phy_powerup(rusb);
+    TU_ASSERT(rusb2_utmi_phy_powerup(rusb));
 
     rusb->SYSCFG_b.DRPD = 0;
     rusb->SYSCFG_b.USBE = 1;
@@ -1230,7 +1282,14 @@ void dcd_int_handler(uint8_t rhport)
   // SOF received
   if ( (is0 & RUSB2_INTSTS0_SOFR_Msk) && rusb->INTENB0_b.SOFE ) {
     // USBD will exit suspended mode when SOF event is received
-    const uint32_t frame = rusb->FRMNUM_b.FRNM;
+    // frame_count is in (micro)frames, the unit of an endpoint's bInterval. SOFR is the frame number refresh
+    // interrupt, once per 1 ms frame also at high speed, so report the microframe count of the frame boundary,
+    // frame << 3 (UFRNM would give the microframe the ISR happened to run in). Per-SOF work such as the audio
+    // feedback callback can't run more often, so a high-speed feedback endpoint needs bInterval >= 4 here.
+    uint32_t frame = rusb->FRMNUM_b.FRNM;
+    if ((rusb->DVSTCTR0 & RUSB2_DVSTCTR0_RHST_Msk) == RUSB2_DVSTCTR0_RHST_HS) {
+      frame <<= 3;
+    }
     dcd_event_sof(rhport, frame, true);
     if (!_dcd.sof_enabled) {
       rusb->INTENB0_b.SOFE = 0;
@@ -1267,18 +1326,27 @@ void dcd_int_handler(uint8_t rhport)
 
   // Control transfer stage changes
   if ( is0 & RUSB2_INTSTS0_CTRT_Msk ) {
-    if ( is0 & RUSB2_INTSTS0_CTSQ_CTRL_RDATA ) {
-      /* A setup packet has been received. */
-      process_setup_packet(rhport);
-    } else if ( 0 == (is0 & RUSB2_INTSTS0_CTSQ_Msk) ) {
-      /* A ZLP has been sent/received. */
-      process_status_completion(rhport);
+    switch (is0 & RUSB2_INTSTS0_CTSQ_Msk) {
+      // a setup packet has been received
+      case RUSB2_INTSTS0_CTSQ_CTRL_RDATA:
+      case RUSB2_INTSTS0_CTSQ_CTRL_WDATA:
+      case RUSB2_INTSTS0_CTSQ_CTRL_WSTATUS_NODATA:
+        process_setup_packet(rhport);
+        break;
+
+      // the status stage ZLP has been sent/received
+      case RUSB2_INTSTS0_CTSQ_CTRL_IDLE:
+        process_status_completion(rhport);
+        break;
+
+      default: break;
     }
   }
 
   // Buffer empty
   if ( is0 & RUSB2_INTSTS0_BEMP_Msk ) {
-    unsigned s = rusb->BEMPSTS & rusb->BEMPENB;
+    unsigned const enb = rusb->BEMPENB;
+    unsigned s = rusb->BEMPSTS & enb;
     /* clear active bits (don't write 0 to already cleared bits according to the HW manual) */
     rusb->BEMPSTS = (uint16_t)~s;
     if ( s & 1 ) {

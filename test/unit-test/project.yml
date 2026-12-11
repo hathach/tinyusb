@@ -1,4 +1,4 @@
-# =========================================================================
+﻿# =========================================================================
 #   Ceedling - Test-Centered Build System for C
 #   ThrowTheSwitch.org
 #   Copyright (c) 2010-25 Mike Karlesky, Mark VanderVoord, & Greg Williams
@@ -133,6 +133,8 @@
   :test:
     :*:
       - _UNITY_TEST_
+      # CFG_TUD_EDPT_XFER_FIFO is left to the tusb_option.h default: on with a FIFO-transferring class
+      # (test_cdc_device checks it is 1), off for HID/MSC only (test_hid_device checks it is 0)
       - CFG_TUD_EDPT_DEDICATED_HWFIFO=1
       - CFG_TUSB_FIFO_HWFIFO_DATA_STRIDE=6
       - CFG_TUSB_FIFO_HWFIFO_ADDR_STRIDE=0
@@ -143,7 +145,7 @@
       - CFG_TUSB_DEBUG=0
     :test_audio_host:
       - CFG_TUH_ENABLED=1
-      - CFG_TUH_AUDIO=1
+      - CFG_TUH_AUDIO=2
       - CFG_TUH_AUDIO_PROTOCOLS=3
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_AUDIO_EPIN_BUFSIZE=1024
@@ -159,9 +161,14 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_osal_none_queue_mc:
+      - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_HID=1
+    :test_cdc_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_CDC=1
     :test_hid_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=1
@@ -175,6 +182,10 @@
       - CFG_TUH_ENABLED=1
       - CFG_TUH_MIDI=1
       - CFG_TUSB_DEBUG=0
+    :test_midi2_host:
+      - CFG_TUH_ENABLED=1
+      - CFG_TUH_MIDI2=1
+      - CFG_TUSB_DEBUG=0
     :test_hid_host_epin:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=2
@@ -183,6 +194,9 @@
       - CFG_TUH_ENABLED=1
       - CFG_TUH_MSC=1
       - CFG_TUSB_DEBUG=0
+      - CFG_TUH_MAX_SPEED=OPT_MODE_HIGH_SPEED # the test's bulk endpoints are 512 bytes
+      - CFG_TUH_DEVICE_MAX=2 # a second MSC device
+      - TUP_HCD_EDPT_IN_WHOLE_PACKET=1 # whole-packet IN through the endpoint buffer (e.g. dwc2 DMA)
     :test_hub_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HUB=2
@@ -192,6 +206,7 @@
       - CFG_TUH_ENABLED=1
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_ENDPOINT_MAX=8 # below 16, so usbh_edpt_clear_stall's upper bound is reachable
+      - TUP_HCD_MEM_ALIGN=4 # a host controller that needs aligned buffers, for the alignment check tests
     :test_usbh_enum_hub:
       - CFG_TUD_ENABLED=0
       - CFG_TUH_ENABLED=1
@@ -203,12 +218,21 @@
       - CFG_TUH_DEVICE_MAX=3
       - CFG_TUH_HUB=2
       - CFG_TUSB_DEBUG=0
-    :test_midi2_device_gtb_default:
+    :test_usbh_abort:
+      - CFG_TUD_ENABLED=0
+      - CFG_TUH_ENABLED=1
+      - CFG_TUSB_DEBUG=0
+    :test_usbh_enum_xfer_retry:
+      - CFG_TUD_ENABLED=0
+      - CFG_TUH_ENABLED=1
+      - CFG_TUSB_DEBUG=0
+    # keys match by substring, so this also configures test_midi2_device_gtb_*
+    :test_midi2_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MIDI2=1
-    :test_midi2_device_gtb_midi1:
-      - CFG_TUD_MSC=0
-      - CFG_TUD_MIDI2=1
+    # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
+    :test_midi2_device_zlp:
+      - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
     # MTP suites model FS/HS bulk only; under SuperSpeed their 512-byte buffer is not a whole packet
     :test_mtp_device:
       - CFG_TUD_MSC=0
@@ -245,6 +269,10 @@
     # keys match by substring: test_audio_device above configures this one too, this adds the WCH CH32 path
     :test_audio_device_deferred:
       - TUP_USBD_XFER_ISR=0
+    # also configured by test_audio_device: a port that closes endpoints, with feedback EP support
+    :test_audio_device_close_api:
+      - TUP_DCD_EDPT_CLOSE_API
+      - CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP=1
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1
@@ -253,17 +281,34 @@
     :test_video_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_VIDEO=1
-      - CFG_TUD_VIDEO_STREAMING=1
+      # two, so one VideoControl can carry two VideoStreaming interfaces
+      - CFG_TUD_VIDEO_STREAMING=2
       - CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE=64
       - CFG_TUSB_DEBUG=0
       # real osal_none mutex, so the tests run with the class lock live
       - TUP_MCU_MULTIPLE_CORE=1
-    :test_cdc_device:
-      - CFG_TUD_MSC=0
-      - CFG_TUD_CDC=1
     # every level, so each test also checks that every SystemView CALL is closed by its RET
+    # MSC suites model FS/HS bulk: under SuperSpeed their 512-byte buffer is not a whole packet
     :test_msc_device:
       - CFG_TUSB_SYSVIEW=4
+      - TUD_TEST_NO_SUPER_SPEED
+      - CFG_TUD_MSC_PAD_SHORT_REPLY=1
+    # full speed: the 64-byte Bulk-In lets a partial READ10 chunk end on a packet boundary
+    :test_msc_nopad_device:
+      - CFG_TUD_MSC_PAD_SHORT_REPLY=0
+      - CFG_TUD_MAX_SPEED=OPT_MODE_FULL_SPEED
+    # FIFO transfers (usbd_edpt_xfer_fifo, the tu_fifo hwfifo copies) without a class that turns them on
+    :test_fifo:
+      - CFG_TUD_EDPT_XFER_FIFO=1
+    :test_usbd:
+      - TUP_DCD_MEM_ALIGN=4 # a device controller that needs aligned buffers, for the alignment check tests
+      - CFG_TUD_EDPT_XFER_FIFO=1
+    :test_usbh:
+      - CFG_TUH_ENABLED=1
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+    :test_usbh_task_ready:
+      - CFG_TUH_HUB=1
     # test_usbd_fshs is test_usbd built a second time in the default full/high-speed shape
     # (EP0 = 64), so the non-SuperSpeed branches of usbd.c keep compile + test coverage.
     :test_usbd_fshs:

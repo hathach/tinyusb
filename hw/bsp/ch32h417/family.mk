@@ -41,7 +41,7 @@ LDFLAGS += \
 
 SRC_C += \
 	src/portable/wch/wch_ss2/dcd_wch_ss2.c \
-	src/portable/wch/wch_hs2/dcd_wch_hs2.c \
+	src/portable/wch/usbhs_v2/dcd_wch_usbhs_v2.c \
 	$(SDK_DIR)/Core/core_riscv.c \
 	$(SDK_DIR)/Peripheral/src/ch32h417_dbgmcu.c \
 	$(SDK_DIR)/Peripheral/src/ch32h417_flash.c \

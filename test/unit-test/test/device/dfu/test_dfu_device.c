@@ -60,6 +60,11 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
 //--------------------------------------------------------------------+
 static int upload_alt; // alt passed to the last tud_dfu_upload_cb(), -1 if not invoked
 
+// every byte of a block sent by dfu_dnload()
+#define DNLOAD_BYTE 0xA5
+static bool           dnload_async; // tud_dfu_download_cb() returns while the block is still being flashed
+static const uint8_t *dnload_data;  // block passed to the last tud_dfu_download_cb(), NULL if not invoked
+
 uint32_t tud_dfu_get_timeout_cb(uint8_t alt, uint8_t state) {
   (void)alt;
   (void)state;
@@ -69,9 +74,11 @@ uint32_t tud_dfu_get_timeout_cb(uint8_t alt, uint8_t state) {
 void tud_dfu_download_cb(uint8_t alt, uint16_t block_num, const uint8_t *data, uint16_t length) {
   (void)alt;
   (void)block_num;
-  (void)data;
   (void)length;
-  tud_dfu_finish_flashing(DFU_STATUS_OK);
+  dnload_data = data;
+  if (!dnload_async) {
+    tud_dfu_finish_flashing(DFU_STATUS_OK);
+  }
 }
 
 void tud_dfu_manifest_cb(uint8_t alt) {
@@ -94,12 +101,19 @@ static bool     ep0_pending;
 static bool     ep0_stalled;
 static uint8_t  ep0_addr;
 static uint16_t ep0_len;
+static uint8_t  ep0_in_byte; // first byte of the last IN data stage
 
 static bool stub_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr, int n) {
   (void)rhport;
-  (void)buffer;
   (void)is_isr;
   (void)n;
+  if (total_bytes > 0) {
+    if (ep_addr == 0x00) {
+      memset(buffer, DNLOAD_BYTE, total_bytes); // data stage of a DNLOAD block
+    } else {
+      ep0_in_byte = buffer[0];
+    }
+  }
   ep0_pending = true;
   ep0_addr    = ep_addr;
   ep0_len     = total_bytes;
@@ -144,6 +158,31 @@ static bool dfu_upload(void) {
   return host_control(&req);
 }
 
+static bool dfu_dnload(void) {
+  const tusb_control_request_t req = {.bmRequestType = 0x21,
+                                      .bRequest      = DFU_REQUEST_DNLOAD,
+                                      .wIndex        = ITF_NUM_DFU,
+                                      .wLength       = CFG_TUD_DFU_XFER_BUFSIZE};
+  return host_control(&req);
+}
+
+static bool dfu_getstatus(void) {
+  const tusb_control_request_t req = {.bmRequestType = 0xA1,
+                                      .bRequest      = DFU_REQUEST_GETSTATUS,
+                                      .wIndex        = ITF_NUM_DFU,
+                                      .wLength       = sizeof(dfu_status_response_t)};
+  return host_control(&req);
+}
+
+static uint8_t dfu_getstate(void) {
+  const tusb_control_request_t req = {.bmRequestType = 0xA1,
+                                      .bRequest      = DFU_REQUEST_GETSTATE,
+                                      .wIndex        = ITF_NUM_DFU,
+                                      .wLength       = 1};
+  TEST_ASSERT_TRUE(host_control(&req));
+  return ep0_in_byte;
+}
+
 // Bus reset then SET_CONFIGURATION(1) with the given configuration descriptor
 static void configure(const uint8_t *desc) {
   desc_config = desc;
@@ -154,7 +193,9 @@ static void configure(const uint8_t *desc) {
                                              .bRequest      = TUSB_REQ_SET_CONFIGURATION,
                                              .wValue        = 1};
   TEST_ASSERT_TRUE(host_control(&set_config));
-  upload_alt = -1;
+  upload_alt   = -1;
+  dnload_async = false;
+  dnload_data  = NULL;
 }
 
 void setUp(void) {
@@ -224,4 +265,55 @@ void test_set_interface_max_alt_count(void) {
 
   TEST_ASSERT_TRUE(dfu_upload());
   TEST_ASSERT_EQUAL(255, upload_alt);
+}
+
+// GETSTATUS is device-to-host (DFU 1.1 Table 3.1) and its reply is a stack local: an OUT one must stall rather than
+// arm a data stage that writes host data into it after the handler returned
+void test_getstatus_out_stalls(void) {
+  tusb_control_request_t req = {.bmRequestType = 0x21,
+                                .bRequest      = DFU_REQUEST_GETSTATUS,
+                                .wIndex        = ITF_NUM_DFU,
+                                .wLength       = sizeof(dfu_status_response_t)};
+  TEST_ASSERT_FALSE(host_control(&req));
+
+  req.bmRequestType = 0xA1;
+  TEST_ASSERT_TRUE(host_control(&req));
+}
+
+// dfuDNLOAD-SYNC: the transfer buffer holds a block the application has not been given yet. An UPLOAD must stall
+// (DFU 1.1 A.2.4) rather than let tud_dfu_upload_cb() fill that buffer, or the next GETSTATUS flashes upload data
+void test_upload_in_dnload_sync_stalls(void) {
+  TEST_ASSERT_TRUE(dfu_dnload());
+  TEST_ASSERT_EQUAL(DFU_DNLOAD_SYNC, dfu_getstate());
+  const bool uploaded = dfu_upload();
+
+  TEST_ASSERT_TRUE(dfu_getstatus());
+  TEST_ASSERT_NOT_NULL(dnload_data);
+  TEST_ASSERT_EQUAL_HEX8(DNLOAD_BYTE, dnload_data[0]);
+  TEST_ASSERT_FALSE(uploaded);
+  TEST_ASSERT_EQUAL(-1, upload_alt);
+}
+
+// dfuDNBUSY: the application is still flashing from the block it was given, UPLOAD must stall (DFU 1.1 A.2.5)
+// and leave the block alone
+void test_upload_in_dnbusy_stalls(void) {
+  dnload_async = true;
+  TEST_ASSERT_TRUE(dfu_dnload());
+  TEST_ASSERT_TRUE(dfu_getstatus());
+  TEST_ASSERT_NOT_NULL(dnload_data);
+  const bool uploaded = dfu_upload();
+
+  TEST_ASSERT_EQUAL_HEX8(DNLOAD_BYTE, dnload_data[0]);
+  TEST_ASSERT_FALSE(uploaded);
+  TEST_ASSERT_EQUAL(-1, upload_alt);
+}
+
+// dfuDNLOAD-IDLE: UPLOAD is not a request this state accepts (DFU 1.1 A.2.6), it stalls
+void test_upload_in_dnload_idle_stalls(void) {
+  TEST_ASSERT_TRUE(dfu_dnload());
+  TEST_ASSERT_TRUE(dfu_getstatus()); // block flashed
+  TEST_ASSERT_TRUE(dfu_getstatus());
+  TEST_ASSERT_EQUAL(DFU_DNLOAD_IDLE, dfu_getstate());
+  TEST_ASSERT_FALSE(dfu_upload());
+  TEST_ASSERT_EQUAL(-1, upload_alt);
 }

@@ -5,6 +5,7 @@
 # providers it and helper/usb_observe.py hand out, so the pre-commit hil-test hook can run
 # this on GitHub's bare runner once agentrc is fetched at the pin. Run directly:
 #   python3 test/hil/test/test_hil_util.py
+import fnmatch
 import os
 import sys
 import tempfile
@@ -18,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from helper import hil_util
 
 
+@unittest.skipIf(sys.platform == 'win32', "the runner is agentrc's hil_process (fcntl, process groups): POSIX only")
 class Wrappers(unittest.TestCase):
     """run_cmd and run_alongside are agentrc's (hil_process; its tests hold the runner's
     contract) with this harness's CMD_TIMEOUT, REAP_GRACE and verbose read on every call:
@@ -119,7 +121,7 @@ class BottomLayer(unittest.TestCase):
                     '../../tools/get_deps', '../../tools/family_json',
                     # the selection contract CI calls: check_build.py --select-only
                     '../../.claude/skills/build/scripts/check_build', 'helper/hil_report'):
-            tree = ast.parse((hil_dir / f'{mod}.py').read_text())
+            tree = ast.parse((hil_dir / f'{mod}.py').read_text(encoding='utf-8'))
             # module level only: a deferred import inside a function cannot break
             # importability
             for node in tree.body:
@@ -133,6 +135,7 @@ class BottomLayer(unittest.TestCase):
                                   f'{mod}.py imports {root}, not stdlib/local - breaks the bare CI runner')
 
 
+@unittest.skipIf(sys.platform == 'win32', "the runner is agentrc's hil_process (fcntl, process groups): POSIX only")
 class RunAlongsideKeepsStderrOffThePayload(unittest.TestCase):
     """test_device_printer_to_cdc byte-compares run_alongside's stdout against the payload
     it wrote. Merging stderr into that stream turns any stray child stderr byte -- a
@@ -161,6 +164,21 @@ class UsbObserveIsTheLoadedModule(unittest.TestCase):
         self.assertIs(sys.modules['helper.usb_observe'], usb_observe)
 
 
+class SerialDev(unittest.TestCase):
+    LINKS = ['/dev/serial/by-id/usb-FTDI_Dual_RS232-HS_86666369-if00-port0',
+             '/dev/serial/by-id/usb-FTDI_Dual_RS232-HS_86666369-if01-port0']
+
+    def glob(self, pattern):
+        return [p for p in self.LINKS if fnmatch.fnmatch(p, pattern)]
+
+    def test_an_interface_picks_that_port_of_a_multi_port_bridge(self):
+        with mock.patch.object(hil_util.glob, 'glob', self.glob):
+            self.assertEqual(hil_util.get_serial_dev('86666369', None, None, 1), self.LINKS[1])
+            self.assertEqual(hil_util.get_serial_dev('86666369', None, None, None), self.LINKS[0])
+            with self.assertRaisesRegex(RuntimeError, 'want one serial device'):
+                hil_util.get_serial_dev('86666369', None, None, 2)
+
+
 class RampGaps(unittest.TestCase):
     def test_clean_ramp_across_the_uint16_wrap(self):
         self.assertEqual(hil_util.ramp_gaps([0xFFFE, 0xFFFF, 0, 1], 0), [])
@@ -185,7 +203,7 @@ class RosterPath(unittest.TestCase):
 
     def test_a_cwd_file_does_not_shadow_the_host_roster(self):
         with tempfile.TemporaryDirectory() as d:
-            Path(d, 'hfp.json').write_text('{}')
+            Path(d, 'hfp.json').write_text('{}', encoding='utf-8')
             cwd = os.getcwd()
             os.chdir(d)
             try:
@@ -203,7 +221,7 @@ class RosterPath(unittest.TestCase):
             hil.mkdir(parents=True)
             with self.assertRaises(LookupError):
                 hil_util.roster_path('htpc', local_fallback=True)
-            (hil / 'local.json').write_text('{}')
+            (hil / 'local.json').write_text('{}', encoding='utf-8')
             self.assertEqual(hil_util.roster_path('htpc', local_fallback=True), hil / 'local.json')
             self.assertEqual(hil_util.roster_path('ci', local_fallback=True), hil / 'tinyusb.json')
             with self.assertRaises(LookupError):   # the farm check's call: no fallback

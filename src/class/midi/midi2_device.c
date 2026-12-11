@@ -611,7 +611,9 @@ static void _nego_handle_stream_msg(midi2d_interface_t* p_midi, const uint32_t* 
       if (req_proto == MIDI_PROTOCOL_MIDI1 || req_proto == MIDI_PROTOCOL_MIDI2) {
         p_midi->protocol = req_proto;
       }
-      _nego_send_config_notify(p_midi, p_midi->protocol);
+      // the Endpoint Discovery bit for this reply: kept pending while the TX FIFO is full
+      p_midi->nego_pending_ep_filter |= 0x10;
+      _nego_send_pending(p_midi);
       p_midi->negotiated = true;
       break;
     }
@@ -852,7 +854,9 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
   }
 
   // 2nd Interface: MIDI Streaming
-  TU_VERIFY(TUSB_DESC_INTERFACE == tu_desc_type(p_desc), 0);
+  TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_INTERFACE == tu_desc_type(p_desc) &&
+              tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t),
+            0);
   const tusb_desc_interface_t* desc_midi = (const tusb_desc_interface_t*) p_desc;
 
   TU_VERIFY(TUSB_CLASS_AUDIO              == desc_midi->bInterfaceClass &&
@@ -881,16 +885,30 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
   uint8_t found_ep = 0;
   while ((found_ep < desc_midi->bNumEndpoints) && tu_desc_in_bounds(p_desc, desc_end)) {
     if (TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
+      TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
       const tusb_desc_endpoint_t* desc_ep = (const tusb_desc_endpoint_t*) p_desc;
+      const uint16_t mps = tu_edpt_packet_size(desc_ep);
+      // the rx stream and the TX ZLP check mask with mps - 1, but an Interrupt endpoint size need not be a power of 2
+      TU_ASSERT(TUD_VALIDATE_BASIC(tu_is_power_of_two(mps)), 0);
       TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
       const uint8_t ep_addr = desc_ep->bEndpointAddress;
 
       if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
+#if CFG_TUD_EDPT_DEDICATED_HWFIFO == 0
+        // _tx_start_xfer copies up to mps bytes into ep_buf, CFG_TUD_MIDI2_TX_EPSIZE
+        TU_ASSERT(TUD_VALIDATE_BASIC(mps <= CFG_TUD_MIDI2_TX_EPSIZE), 0);
+#endif
         p_midi->ep_stream.tx.ep_addr = ep_addr;
-        p_midi->ep_stream.tx.mps = tu_edpt_packet_size(desc_ep);
+        p_midi->ep_stream.tx.mps = mps;
         tu_fifo_clear(&p_midi->ep_stream.tx.ff);
       } else {
-        tu_edpt_stream_open(&p_midi->ep_stream.rx, rhport, desc_ep, tu_edpt_packet_size(desc_ep));
+        // The rx stream arms one packet into its buffer, CFG_TUD_MIDI2_RX_EPSIZE, which must hold it (512 bytes for
+        // bulk at high speed): else a full packet writes past it. Failing here fails the open, so SET_CONFIGURATION
+        // stalls. A dedicated hw FIFO has no RAM buffer
+        TU_ASSERT(TUD_VALIDATE_BASIC(p_midi->ep_stream.rx.ep_buf == NULL ||
+                                     tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_MIDI2_RX_EPSIZE, false)),
+                  0);
+        tu_edpt_stream_open(&p_midi->ep_stream.rx, rhport, desc_ep, mps);
         tu_edpt_stream_clear(&p_midi->ep_stream.rx);
         TU_ASSERT(tu_edpt_stream_read_xfer(&p_midi->ep_stream.rx) > 0, 0);
       }
@@ -945,6 +963,21 @@ bool midi2d_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control_re
       midi2d_interface_t* p_midi = &_midi2d_itf[idx];
       p_midi->alt_setting = alt;
 
+      // USB 2.0 9.1.1.5: a setting change resets the data toggle of every endpoint of the
+      // interface. Both settings share one OUT and one IN endpoint, so abort them: this retires
+      // a transfer armed in the old setting (e.g. a MIDI 1.0 event packet the host would parse
+      // as UMP). A DCD's dcd_edpt_abort_xfer() keeps the data toggle, so clear the (not
+      // stalled) endpoint to reset it. Abort before clearing the FIFOs, which a dedicated
+      // hardware FIFO transfer reads and writes while armed.
+      if (tu_edpt_stream_is_opened(&p_midi->ep_stream.rx)) {
+        usbd_edpt_abort(rhport, p_midi->ep_stream.rx.ep_addr);
+        usbd_edpt_clear_stall(rhport, p_midi->ep_stream.rx.ep_addr);
+      }
+      if (_tx_opened(p_midi)) {
+        usbd_edpt_abort(rhport, p_midi->ep_stream.tx.ep_addr);
+        usbd_edpt_clear_stall(rhport, p_midi->ep_stream.tx.ep_addr);
+      }
+
       tu_edpt_stream_clear(&p_midi->ep_stream.rx);
       tu_fifo_clear(&p_midi->ep_stream.tx.ff);
       _nego_clear_pending(p_midi);
@@ -960,6 +993,19 @@ bool midi2d_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control_re
       tud_midi2_set_itf_cb(idx, alt);
       tud_control_status(rhport, request);
       return true;
+    }
+
+    case TUSB_REQ_GET_INTERFACE: {
+      // USB 2.0 9.4.4: report the selected setting, which USB-MIDI 2.0 3.1.1 uses as the
+      // protocol selector. Left to the core, it would answer 0.
+      if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_STANDARD) return false;
+      // an OUT one would take host data into alt_setting: the core stalls it
+      if (request->bmRequestType_bit.direction != TUSB_DIR_IN) return false;
+
+      uint8_t idx = find_midi2_itf_by_num(tu_u16_low(request->wIndex));
+      if (idx >= CFG_TUD_MIDI2) return false;
+
+      return tud_control_xfer(rhport, request, &_midi2d_itf[idx].alt_setting, 1);
     }
 
     case TUSB_REQ_GET_DESCRIPTOR: {

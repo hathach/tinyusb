@@ -45,6 +45,7 @@ typedef struct TU_ATTR_ALIGNED(4) {
   uint8_t rhport;
   uint8_t event_id;
   uint8_t setup_tagid; // SETUP_RECEIVED: the DCD's tag, handed back by dcd_edpt0_setup_begin()
+  uint8_t setup_seq;   // SETUP_RECEIVED: stamped by usbd when queued, the DCD leaves it alone
 
   union {
     // BUS RESET
@@ -172,6 +173,12 @@ void dcd_edpt_stall           (uint8_t rhport, uint8_t ep_addr);
 // This API never calls with control endpoints, since it is auto cleared when receiving setup packet
 void dcd_edpt_clear_stall     (uint8_t rhport, uint8_t ep_addr);
 
+// Abort the transfer of an endpoint that isn't stalled, if any, without stalling it: the endpoint is left idle with its
+// data toggle kept, and the aborted transfer reports no completion (one already reported is not taken back).
+// Return false if not supported: usbd_edpt_abort() then stalls and clears the endpoint instead.
+// This API is optional, and never called with control endpoints.
+bool dcd_edpt_abort_xfer      (uint8_t rhport, uint8_t ep_addr);
+
 #ifdef TUP_DCD_EDPT_CLOSE_API
 // Close an endpoint.
 void dcd_edpt_close(uint8_t rhport, uint8_t ep_addr);
@@ -183,6 +190,8 @@ void dcd_edpt_close(uint8_t rhport, uint8_t ep_addr);
 bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size);
 
 // Configure and enable an ISO endpoint according to descriptor
+// Also called on an already active endpoint (alternate setting change, no close in between): retire any
+// transfer still armed and leave the endpoint idle until the next dcd_edpt_xfer()
 bool dcd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
 #endif
@@ -199,6 +208,11 @@ TU_ATTR_ALWAYS_INLINE static inline void dcd_event_bus_signal (uint8_t rhport, d
   dcd_event_t event;
   event.rhport = rhport;
   event.event_id = eid;
+  // DCDs without a frame counter signal DCD_EVENT_SOF here, and usbd reads sof.frame_count (GCC 14 LTO:
+  // -Wmaybe-uninitialized). eid is a constant at almost every call site, so only SOF sites pay the store.
+  if (eid == DCD_EVENT_SOF) {
+    event.sof.frame_count = 0;
+  }
   dcd_event_handler(&event, in_isr);
 }
 

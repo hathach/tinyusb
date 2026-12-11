@@ -47,6 +47,10 @@ TU_ATTR_WEAK uint8_t const* tud_descriptor_other_speed_configuration_cb(uint8_t 
   return NULL;
 }
 
+TU_ATTR_WEAK void tud_address_cb(uint8_t address) {
+  (void) address;
+}
+
 TU_ATTR_WEAK void tud_mount_cb(void) {
 }
 
@@ -157,11 +161,20 @@ typedef struct {
 } usbd_device_t;
 
 static usbd_device_t    _usbd_dev;
-static volatile uint8_t _usbd_queued_setup;
+// stamp of the newest SETUP queued: written only by dcd_event_handler(), the task only compares against it
+static volatile uint8_t _usbd_setup_seq;
+// set by an unplug, cleared by the next bus reset (written only by dcd_event_handler()): a SETUP reported in
+// between was received before the unplug, since a new connection always starts with a bus reset
+static volatile bool _usbd_unplugged;
 
 CFG_TUD_MEM_SECTION static struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_ENDPOINT0_BUFSIZE);
 } _ctrl_epbuf;
+
+// A data stage chunk is armed into this buffer: a controller (e.g. dwc2) accepts a full EP0 packet whatever the chunk has
+// left, so the buffer must hold whole packets
+TU_VERIFY_STATIC(CFG_TUD_ENDPOINT0_BUFSIZE % CFG_TUD_ENDPOINT0_SIZE == 0,
+                 "CFG_TUD_ENDPOINT0_BUFSIZE must be a multiple of CFG_TUD_ENDPOINT0_SIZE");
 
 //--------------------------------------------------------------------+
 // Class Driver
@@ -443,7 +456,8 @@ static bool _usbd_task_stop;
   #define _usbd_mutex   NULL
 #endif
 
-TU_ATTR_ALWAYS_INLINE static inline bool queue_event(dcd_event_t const * event, bool in_isr) {
+// reached from dcd_event_handler(), so TU_ATTR_FAST_FUNC like its caller
+TU_ATTR_FAST_FUNC static bool queue_event(dcd_event_t const * event, bool in_isr) {
   TU_ASSERT(osal_queue_send(_usbd_q, event, in_isr));
   tud_event_hook_cb(event->rhport, event->event_id, in_isr);
   return true;
@@ -531,6 +545,11 @@ TU_ATTR_WEAK usbd_class_driver_t const* usbd_app_driver_get_cb(uint8_t* driver_c
 
 TU_ATTR_WEAK bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t * ff, uint16_t total_bytes, bool is_isr) {
   (void) rhport; (void) ep_addr; (void) ff; (void) total_bytes; (void) is_isr;
+  return false;
+}
+
+TU_ATTR_WEAK bool dcd_edpt_abort_xfer(uint8_t rhport, uint8_t ep_addr) {
+  (void) rhport; (void) ep_addr;
   return false;
 }
 
@@ -641,7 +660,7 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 #endif
 
   tu_varclr(&_usbd_dev);
-  _usbd_queued_setup = 0;
+  _usbd_unplugged = false;
 
   osal_spin_init(&_usbd_spin);
 
@@ -744,8 +763,6 @@ static void configuration_reset(uint8_t rhport) {
 
 static void usbd_reset(uint8_t rhport) {
   configuration_reset(rhport);
-  // discard any pre-reset SETUP still counted: a stale count skips post-reset SETUPs
-  _usbd_queued_setup = 0;
 }
 
 bool tud_task_event_ready(void) {
@@ -767,8 +784,7 @@ static bool run_after_queue_call(void) {
 //--------------------------------------------------------------------+
 // USBD Task
 //--------------------------------------------------------------------+
-// One dequeued event; false ends this tud_task_ext() run (a failed assertion)
-static bool usbd_process_event(dcd_event_t* event) {
+static void usbd_process_event(dcd_event_t* event) {
   switch (event->event_id) {
     case DCD_EVENT_BUS_RESET_START:
       TU_LOG_USBD("\r\n");
@@ -790,13 +806,10 @@ static bool usbd_process_event(dcd_event_t* event) {
       break;
 
     case DCD_EVENT_SETUP_RECEIVED:
-      if (_usbd_queued_setup == 0) {
-        break;
-      }
-      _usbd_queued_setup--;
       TU_LOG_BUF(CFG_TUD_LOG_LEVEL, &event->setup_received, 8);
-      if (_usbd_queued_setup != 0) {
-        TU_LOG_USBD("  Skipped since there is other SETUP in queue\r\n");
+      // only the newest SETUP queued is served: a bus reset or unplug in between needs no bookkeeping
+      if (event->setup_seq != _usbd_setup_seq) {
+        TU_LOG_USBD("  Skipped since there is a newer SETUP in queue\r\n");
         break;
       }
       if (!dcd_edpt0_setup_begin(event->rhport, event->setup_tagid)) {
@@ -846,7 +859,7 @@ static bool usbd_process_event(dcd_event_t* event) {
       _usbd_dev.ep_status[epnum][ep_dir] = (uint8_t) (
         (_usbd_dev.ep_status[epnum][ep_dir] & ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED)) | rx_pending);
 
-      if (driver == NULL) {
+      if (epnum == 0) {
         // Not stalled on failure: a DCD refuses an EP0 prime when a newer setup is already
         // latched, and EP0 stalls are cleared by hardware when that setup arrives - so a stall
         // issued here lands after the auto-clear and would stall the transfer that superseded
@@ -901,7 +914,6 @@ static bool usbd_process_event(dcd_event_t* event) {
       TU_BREAKPOINT();
       break;
   }
-  return true;
 }
 
 /* USB Device Driver task
@@ -929,6 +941,14 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
     return true;
   }
 
+#if CFG_TUSB_OS == OPT_OS_NONE
+  // Avoid masking USB interrupts just to read an empty event queue. No stop can be pending: only an event processed
+  // in the loop below sets it, and the next iteration returns on it before checking the limit or the queue.
+  if (!tud_task_event_ready()) {
+    return false;
+  }
+#endif
+
   // Loop until there are no more events in the queue or CFG_TUD_TASK_EVENTS_PER_RUN is reached
   for (unsigned epr = 0;; epr++) {
     if (_usbd_task_stop) {
@@ -943,8 +963,9 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
       break;
     }
 #endif
-    dcd_event_t event;
-    if (!osal_queue_receive(_usbd_q, &event, (_usbd_after_queue.func != NULL) ? 0 : timeout_ms)) {
+    // initialized: the queue copies a run-time item length, which gcc's LTO cannot prove fills the event
+    dcd_event_t event = { 0 };
+    if (!osal_queue_receive(_usbd_q, &event,(_usbd_after_queue.func != NULL) ? 0 : timeout_ms)) {
       if (!run_after_queue_call()) {
         return false;
       }
@@ -960,11 +981,8 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
 #endif
 
     TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_USB, TU_SV_ID_TUD_TASK);
-    bool const cont = usbd_process_event(&event);
+    usbd_process_event(&event);
     TU_SYSVIEW_RET(CFG_TUSB_SYSVIEW_LEVEL_USB, TU_SV_ID_TUD_TASK);
-    if (!cont) {
-      return false;
-    }
 
     tu_sysview_stack_report(TUSB_ROLE_DEVICE);
 
@@ -1188,6 +1206,7 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
       }
       #endif
       dcd_set_address(rhport, (uint8_t) p_request->wValue);
+      tud_address_cb((uint8_t) p_request->wValue);
       _usbd_dev.addressed = 1;
       return true;
 
@@ -1368,11 +1387,24 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
 
 
 // Reply to a standard GET_STATUS (device/interface/endpoint) with its 2-byte status word.
-// GET_STATUS is Device-to-host only; reject a mis-directed (OUT) request rather than handing
-// usbd the address of a stack local to write host data into after this frame has returned.
 static bool process_get_status(uint8_t rhport, tusb_control_request_t const * request, uint16_t status) {
-  TU_VERIFY(request->bmRequestType_bit.direction == TUSB_DIR_IN);
   return tud_control_xfer(rhport, request, &status, 2);
+}
+
+// USB 2.0 Table 9-3, HID 1.11 7.1.1: device-to-host only for every recipient. An OUT data stage
+// would write host data into a descriptor, driver state or a stack local that is gone by then.
+static bool is_std_request_in_only(uint8_t bRequest) {
+  switch (bRequest) { //-V2520
+    case TUSB_REQ_GET_STATUS:
+    case TUSB_REQ_GET_DESCRIPTOR:
+    case TUSB_REQ_GET_CONFIGURATION:
+    case TUSB_REQ_GET_INTERFACE:
+    case TUSB_REQ_SYNCH_FRAME:
+      return true;
+
+    default:
+      return false;
+  }
 }
 
 // This handles the actual request and its response.
@@ -1390,6 +1422,10 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 
   p_request = &ctrl_xfer->request; // re-direct request pointer to internal copy (modifiable for hacking)
   TU_ASSERT(p_request->bmRequestType_bit.type < TUSB_REQ_TYPE_INVALID);
+  // USB 2.0 9.3.1: the direction bit is ignored when wLength is 0, there is no data stage to misroute
+  TU_VERIFY(!(TUSB_REQ_TYPE_STANDARD == p_request->bmRequestType_bit.type &&
+              TUSB_DIR_OUT == p_request->bmRequestType_bit.direction && p_request->wLength != 0U &&
+              is_std_request_in_only(p_request->bRequest)));
 
   // Vendor request
   if ( p_request->bmRequestType_bit.type == TUSB_REQ_TYPE_VENDOR ) {
@@ -1478,6 +1514,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 
         switch (p_request->bRequest) { //-V2520
           case TUSB_REQ_GET_INTERFACE: {
+            // the direction is checked before the class driver: only an IN request reaches here
             uint8_t alternate = 0;
             tud_control_xfer(rhport, p_request, &alternate, 1);
             break;
@@ -1569,7 +1606,8 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
         // Handle STD request to endpoint
         switch (p_request->bRequest) { //-V2520
           case TUSB_REQ_GET_STATUS:
-            // USB 2.0 9.4.5: endpoint GET_STATUS bit 0 = Halt
+            // USB 2.0 9.4.5: endpoint GET_STATUS bit 0 = Halt; an endpoint no interface owns is a Request Error
+            TU_VERIFY(ep_num == 0 || driver != NULL);
             TU_VERIFY(process_get_status(rhport, p_request, usbd_edpt_stalled(rhport, ep_addr) ? 0x0001u : 0x0000u));
             break;
 
@@ -1643,7 +1681,7 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
       continue;
     }
 
-    TU_ASSERT(TUSB_DESC_INTERFACE == tu_desc_type(p_desc));
+    TU_ASSERT(TUSB_DESC_INTERFACE == tu_desc_type(p_desc) && tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t));
     const tusb_desc_interface_t *desc_itf = (const tusb_desc_interface_t *)p_desc;
 
     // Find driver for this interface
@@ -1794,6 +1832,32 @@ static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const 
 //--------------------------------------------------------------------+
 // DCD Event Handler
 //--------------------------------------------------------------------+
+// Kept out of dcd_event_handler(): inlined, its driver loop makes every event (transfer completions included)
+// save and restore the callee-saved registers the loop uses, in the ISR
+TU_ATTR_FAST_FUNC TU_ATTR_NOINLINE static void sof_event_handler(dcd_event_t const* event, bool in_isr) {
+  // SOF driver handler in ISR context
+  for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
+    usbd_class_driver_t const* driver = get_driver(i);
+    if (driver && driver->sof) {
+      driver->sof(event->rhport, event->sof.frame_count);
+    }
+  }
+
+  // Some MCUs after running dcd_remote_wakeup() does not have way to detect the end of remote wakeup
+  // which last 1-15 ms. DCD can use SOF as a clear indicator that bus is back to operational
+  if (_usbd_dev.suspended) {
+    _usbd_dev.suspended = 0;
+
+    dcd_event_t const event_resume = {.rhport = event->rhport, .event_id = DCD_EVENT_RESUME};
+    queue_event(&event_resume, in_isr);
+  }
+
+  if (tu_bit_test(_usbd_dev.sof_consumer, SOF_CONSUMER_USER)) {
+    dcd_event_t const event_sof = {.rhport = event->rhport, .event_id = DCD_EVENT_SOF, .sof.frame_count = event->sof.frame_count};
+    queue_event(&event_sof, in_isr);
+  }
+}
+
 TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   bool send = false;
   switch (event->event_id) {
@@ -1802,6 +1866,16 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
       _usbd_dev.addressed = 0;
       _usbd_dev.cfg_num = 0;
       _usbd_dev.suspended = 0;
+      _usbd_unplugged = true;
+      // every SETUP already queued is from the disconnected session: make it stale, even if this event is
+      // dropped by a full queue
+      _usbd_setup_seq = (uint8_t) (_usbd_setup_seq + 1u);
+      send = true;
+      break;
+
+    case DCD_EVENT_BUS_RESET_START:
+    case DCD_EVENT_BUS_RESET_END:
+      _usbd_unplugged = false;
       send = true;
       break;
 
@@ -1825,33 +1899,24 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
       break;
 
     case DCD_EVENT_SOF:
-      // SOF driver handler in ISR context
-      for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
-        usbd_class_driver_t const* driver = get_driver(i);
-        if (driver && driver->sof) {
-          driver->sof(event->rhport, event->sof.frame_count);
-        }
-      }
-
-      // Some MCUs after running dcd_remote_wakeup() does not have way to detect the end of remote wakeup
-      // which last 1-15 ms. DCD can use SOF as a clear indicator that bus is back to operational
-      if (_usbd_dev.suspended) {
-        _usbd_dev.suspended = 0;
-
-        dcd_event_t const event_resume = {.rhport = event->rhport, .event_id = DCD_EVENT_RESUME};
-        queue_event(&event_resume, in_isr);
-      }
-
-      if (tu_bit_test(_usbd_dev.sof_consumer, SOF_CONSUMER_USER)) {
-        dcd_event_t const event_sof = {.rhport = event->rhport, .event_id = DCD_EVENT_SOF, .sof.frame_count = event->sof.frame_count};
-        queue_event(&event_sof, in_isr);
-      }
+      sof_event_handler(event, in_isr);
       break;
 
-    case DCD_EVENT_SETUP_RECEIVED:
-      _usbd_queued_setup++;
-      send = true;
-      break;
+    case DCD_EVENT_SETUP_RECEIVED: {
+      // A SETUP behind an unplug and before the next bus reset is left over from the disconnected session: a DCD
+      // can report the unplug ahead of a SETUP latched in the same interrupt (dwc2 handles OTGINT first).
+      if (_usbd_unplugged) {
+        return;
+      }
+      // Stamp a copy as the newest SETUP. The stamp has one writer, so no read-modify-write is shared with
+      // the task (on another core under SMP). A SETUP dropped by a full queue needs no undo: the older ones
+      // still queued are stale against its stamp, and the host retries the control transfer.
+      dcd_event_t setup_event = *event;
+      setup_event.setup_seq = (uint8_t) (_usbd_setup_seq + 1u);
+      _usbd_setup_seq = setup_event.setup_seq;
+      (void) queue_event(&setup_event, in_isr);
+      return;
+    }
 
     case DCD_EVENT_XFER_COMPLETE: {
       // Invoke the class callback associated with the endpoint address
@@ -1887,11 +1952,7 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
 
   if (send && !queue_event(event, in_isr)) {
     // event dropped by a full queue: undo state that would otherwise wedge permanently
-    if (event->event_id == DCD_EVENT_SETUP_RECEIVED) {
-      // undo the increment, else every later SETUP is skipped as "other SETUP in queue"
-      // and EP0 is deaf until re-init
-      _usbd_queued_setup--;
-    } else if (event->event_id == DCD_EVENT_XFER_COMPLETE) {
+    if (event->event_id == DCD_EVENT_XFER_COMPLETE) {
       // clear busy + claimed, else the endpoint can never be claimed or re-armed again
       uint8_t const epnum = tu_edpt_number(event->xfer_complete.ep_addr);
       uint8_t const ep_dir = tu_edpt_dir(event->xfer_complete.ep_addr);
@@ -1925,9 +1986,12 @@ bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *d
   for (int i = 0; i < ep_count; i++) {
     // SuperSpeed: skip endpoint companion descriptor(s) between endpoint descriptors
     p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
+    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end));
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
 
+    // bLength must cover the whole endpoint descriptor: usbd_edpt_open() reads wMaxPacketSize and bInterval, and a
+    // short bLength would also step the next iteration into the middle of this one
+    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
     TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer);
     TU_ASSERT(usbd_edpt_open(rhport, desc_ep));
 
@@ -1943,8 +2007,7 @@ bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *d
   return true;
 }
 
-// Helper to defer an isr function. Returns false when the event queue is full and the call was
-// dropped, so a caller that latches "work is owed" can keep the latch consistent with reality.
+// Helper to defer an isr function
 bool usbd_defer_func(osal_task_func_t func, void* param, bool in_isr) {
   dcd_event_t event = {
       .rhport   = 0,
@@ -2006,9 +2069,7 @@ void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
 
   TU_VERIFY((*ep_state & TU_EDPT_STATE_RX_PENDING) != 0,);
   (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-  if ((*ep_state & TU_EDPT_STATE_RX_PENDING) != 0) {
-    *ep_state &= (uint8_t) ~TU_EDPT_STATE_RX_PENDING;
-  }
+  *ep_state &= (uint8_t) ~TU_EDPT_STATE_RX_PENDING;
   (void) osal_mutex_unlock(_usbd_mutex);
 }
 
@@ -2030,6 +2091,17 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
 
   // Attempt to transfer on a busy endpoint, sound like an race condition !
   TU_ASSERT((_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) == 0);
+
+#if TUP_DCD_MEM_ALIGN > 1
+  // The buffer must meet the device controller's alignment (TUP_DCD_MEM_ALIGN): declare it with CFG_TUD_MEM_ALIGN.
+  // A zero-length packet moves no data, so its buffer is not checked. A refused buffer ends the caller's claim, as a
+  // transfer the DCD refuses does.
+  bool const aligned = (total_bytes == 0) || ((((uintptr_t) buffer) & (TUP_DCD_MEM_ALIGN - 1u)) == 0);
+  if (!aligned) {
+    _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~TU_EDPT_STATE_CLAIMED;
+  }
+  TU_ASSERT(aligned);
+#endif
 
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_USB, TU_SV_ID_USBD_XFER);
 
@@ -2060,7 +2132,7 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
 // success message. If total_bytes is too big, the FIFO will copy only what is available
 // into the USB buffer!
 bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t total_bytes, bool is_isr) {
-  #if CFG_TUD_EDPT_DEDICATED_HWFIFO
+  #if CFG_TUD_EDPT_XFER_FIFO
   rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
@@ -2083,7 +2155,6 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
     // DCD error, mark endpoint as ready to allow next transfer
     _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
     TU_LOG_USBD("failed\r\n");
-    TU_BREAKPOINT();
     return false;
   }
   #else
@@ -2141,9 +2212,20 @@ void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
 }
 
 // Not valid for EP0, where dcd_edpt_stall() means "stall the control transfer" rather than "cancel".
-// TODO replace this stall/clear-stall stand-in with a dcd_edpt_abort_xfer() returning bool, like
-// hcd_edpt_abort_xfer(): the stall is wire-visible and the clear resets the toggle.
 void usbd_edpt_abort(uint8_t rhport, uint8_t ep_addr) {
+  rhport = _usbd_rhport;
+
+  uint8_t const epnum = tu_edpt_number(ep_addr);
+  uint8_t const dir = tu_edpt_dir(ep_addr);
+
+  if (!usbd_edpt_stalled(rhport, ep_addr) && dcd_edpt_abort_xfer(rhport, ep_addr)) {
+    // no completion will release the aborted transfer's claim
+    _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+    return;
+  }
+
+  // A stalled endpoint, or a DCD without dcd_edpt_abort_xfer(): the stall drops the transfer and the clear leaves the
+  // endpoint idle. The stall is visible on the wire meanwhile, and the clear resets the data toggle.
   usbd_edpt_stall(rhport, ep_addr);
   usbd_edpt_clear_stall(rhport, ep_addr);
 }

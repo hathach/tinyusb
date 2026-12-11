@@ -37,6 +37,16 @@ static bool       interface_set_result;
 static tuh_xfer_t interface_xfer;
 static uint8_t    interface_alt;
 static uint8_t    interface_set_count;
+static bool       interface_set_complete_inline;
+static uint8_t    interface_set_edpt_done; // data endpoint completing inside tuh_interface_set()
+static xfer_result_t interface_set_edpt_result;
+
+static osal_task_func_t deferred_func;
+static void            *deferred_param;
+
+static bool    data_cb_stop;        // the next capture/playback callback calls tuh_audio_stop()
+static bool    data_cb_stop_result;
+static uint8_t data_cb_count;
 
 static bool                   control_xfer_result;
 static tuh_xfer_t             control_xfer;
@@ -44,6 +54,7 @@ static tusb_control_request_t control_request;
 static uint8_t                control_buffer[8];
 static uint8_t                control_xfer_count;
 static uint32_t               control_sync_actual_len;
+static tusb_xfer_result_t     control_sync_result;
 
 static bool                 edpt_open_result;
 static tusb_desc_endpoint_t opened_ep[4];
@@ -55,6 +66,7 @@ static uint8_t edpt_close_count;
 
 static uint32_t edpt_busy_mask;
 static bool     edpt_xfer_result;
+static bool     edpt_xfer_stop_refuse; // another task marks a stop, then the next submission is refused
 #define AUDIO_TEST_MAX_XFERS 128
 static uint8_t      edpt_xfer_ep[AUDIO_TEST_MAX_XFERS];
 static uint16_t     edpt_xfer_bytes[AUDIO_TEST_MAX_XFERS];
@@ -68,6 +80,9 @@ static uint8_t                  event_cb_idx;
 static uint8_t                  event_cb_stream_idx;
 static tuh_audio_event_t        event_cb_event;
 static tusb_xfer_result_t       event_cb_result;
+static bool                     event_cb_restart_on_stop;
+static bool                     event_cb_restart_result;
+static bool                     event_cb_restart_drain; // the restart first completes a transfer still in flight
 
 static uint8_t  descriptor_cb_count;
 static uint8_t  descriptor_cb_idx;
@@ -85,12 +100,55 @@ static void complete_edpt(uint8_t ep_addr) {
   edpt_busy_mask &= ~edpt_mask(ep_addr);
 }
 
+void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
+  (void)in_isr;
+  TEST_ASSERT_NULL(deferred_func);
+  deferred_func  = func;
+  deferred_param = param;
+}
+
+// Run the call the driver deferred to the host task
+static void run_deferred(void) {
+  osal_task_func_t func = deferred_func;
+  deferred_func         = NULL;
+  TEST_ASSERT_NOT_NULL(func);
+  func(deferred_param);
+}
+
+static void data_cb(uint8_t idx, uint8_t stream_idx) {
+  data_cb_count++;
+  if (data_cb_stop) {
+    data_cb_stop        = false;
+    data_cb_stop_result = tuh_audio_stop(idx, stream_idx);
+  }
+}
+
+void tuh_audio_capture_cb(uint8_t idx, uint8_t stream_idx, uint16_t xferred_bytes) {
+  (void)xferred_bytes;
+  data_cb(idx, stream_idx);
+}
+
+void tuh_audio_playback_cb(uint8_t idx, uint8_t stream_idx, uint16_t xferred_bytes) {
+  (void)xferred_bytes;
+  data_cb(idx, stream_idx);
+}
+
 void tuh_audio_event_cb(uint8_t idx, uint8_t stream_idx, tuh_audio_event_t event, tusb_xfer_result_t result) {
   event_cb_count++;
   event_cb_idx        = idx;
   event_cb_stream_idx = stream_idx;
   event_cb_event      = event;
   event_cb_result     = result;
+
+  if (event == TUH_AUDIO_EVENT_STOP_COMPLETE && event_cb_restart_on_stop) {
+    // Restart from the completion event once the last transfer has drained.
+    event_cb_restart_on_stop      = false;
+    interface_set_complete_inline = false;
+    if (event_cb_restart_drain) {
+      complete_edpt(0x81);
+    }
+    event_cb_restart_result = tuh_audio_start(idx, stream_idx);
+  }
 }
 
 void tuh_audio_descriptor_cb(uint8_t idx, const tuh_audio_descriptor_cb_t *desc_cb) {
@@ -127,8 +185,12 @@ bool tuh_control_xfer(tuh_xfer_t *xfer) {
   if (xfer->buffer != NULL) {
     memcpy(control_buffer, xfer->buffer, TU_MIN(sizeof(control_buffer), control_request.wLength));
   }
-  xfer->result     = XFER_RESULT_SUCCESS;
+  // A blocking request completes before returning, reporting through user_data as usbh does
+  xfer->result     = control_sync_result;
   xfer->actual_len = control_sync_actual_len;
+  if (control_xfer_result && xfer->complete_cb == NULL && xfer->user_data != 0) {
+    *((tusb_xfer_result_t *)xfer->user_data) = control_sync_result;
+  }
   return control_xfer_result;
 }
 
@@ -161,6 +223,22 @@ bool tuh_interface_set(uint8_t daddr, uint8_t itf_num, uint8_t itf_alt, tuh_xfer
   interface_xfer.complete_cb = complete_cb;
   interface_xfer.user_data   = user_data;
   interface_set_count++;
+  if (interface_set_edpt_done != 0) {
+    // Model an RTOS host task completing a data transfer while the caller is
+    // still inside tuh_interface_set().
+    const uint8_t ep_addr   = interface_set_edpt_done;
+    interface_set_edpt_done = 0;
+    complete_edpt(ep_addr);
+    TEST_ASSERT_TRUE(audioh_xfer_cb(daddr, ep_addr, interface_set_edpt_result,
+                                    interface_set_edpt_result == XFER_RESULT_SUCCESS ? 96 : 0));
+  }
+  if (interface_set_result && interface_set_complete_inline) {
+    // Model an RTOS host task that finishes the request before the caller resumes.
+    tuh_xfer_t xfer            = interface_xfer;
+    interface_xfer.complete_cb = NULL;
+    xfer.result                = XFER_RESULT_SUCCESS;
+    complete_cb(&xfer);
+  }
   return interface_set_result;
 }
 
@@ -175,6 +253,14 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
     edpt_xfer_buffer[edpt_xfer_count] = buffer;
     memcpy(edpt_xfer_data[edpt_xfer_count], buffer, TU_MIN(sizeof(edpt_xfer_data[0]), total_bytes));
     edpt_xfer_count++;
+  }
+  if (edpt_xfer_stop_refuse) {
+    // Model an RTOS task marking a stop after the re-arm check, then the HCD
+    // refusing the submission.
+    edpt_xfer_stop_refuse = false;
+    TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+    complete_edpt(ep_addr);
+    return false;
   }
   if (!edpt_xfer_result) {
     complete_edpt(ep_addr); // match usbh_edpt_xfer() cleanup after HCD rejection
@@ -203,9 +289,19 @@ bool usbh_edpt_busy(uint8_t dev_addr, uint8_t ep_addr) {
   return (edpt_busy_mask & edpt_mask(ep_addr)) != 0;
 }
 
+static bool device_connected; // false once usbh starts removing the device, ahead of its class close
+
+bool tuh_connected(uint8_t daddr) {
+  (void) daddr;
+  return device_connected;
+}
+
+static uint8_t set_config_complete_count;
+
 void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   (void)dev_addr;
   (void)itf_num;
+  set_config_complete_count++;
 }
 
 bool tu_edpt_stream_init(tu_edpt_stream_t *s, bool is_host, bool is_tx, bool overwritable, void *ff_buf,
@@ -490,6 +586,28 @@ static const uint8_t uac2_duplex_shared_clock[] = {
   TEST_UAC2_CS_DATA_EP,
 };
 
+// Capture endpoint too small for any clock rate: capture keeps its AS interface but gets no configuration
+static const uint8_t uac2_duplex_capture_without_config[] = {
+  TEST_UAC2_AC_HEADER(75),
+  TEST_UAC2_OUTPUT_TERM(CAPTURE_OUTPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, CAPTURE_INPUT_TERM, PLAYBACK_CLOCK),
+  TEST_UAC2_INPUT_TERM(PLAYBACK_INPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, PLAYBACK_CLOCK, 2),
+  TEST_UAC2_CLOCK_SOURCE(PLAYBACK_CLOCK, AUDIO20_CTRL_RW << AUDIO20_CLOCK_SOURCE_CTRL_CLK_FRQ_POS),
+  TEST_UAC2_INPUT_TERM(CAPTURE_INPUT_TERM, AUDIO_TERM_TYPE_IN_GENERIC_MIC, PLAYBACK_CLOCK, 1),
+  TEST_UAC2_OUTPUT_TERM(PLAYBACK_OUTPUT_TERM, AUDIO_TERM_TYPE_OUT_HEADPHONES, PLAYBACK_INPUT_TERM, PLAYBACK_CLOCK),
+  TEST_UAC2_AS_ALT0,
+  TEST_UAC2_AS_INTERFACE(1, 1),
+  TEST_UAC2_AS_GENERAL(PLAYBACK_INPUT_TERM, 2),
+  TEST_UAC2_FORMAT(2, 16),
+  TEST_UAC2_CS_DATA_EP,
+  TEST_UAC1_DATA_EP(0x01, TUSB_ISO_EP_ATT_ASYNCHRONOUS, 192, 1),
+  TEST_UAC2_AS_INTERFACE_NUM(AUDIO_AS_IN_ITF, 0, 0),
+  TEST_UAC2_AS_INTERFACE_NUM(AUDIO_AS_IN_ITF, 1, 1),
+  TEST_UAC2_AS_GENERAL(CAPTURE_OUTPUT_TERM, 1),
+  TEST_UAC2_FORMAT(2, 16),
+  TEST_UAC1_DATA_EP(0x81, TUSB_ISO_EP_ATT_ASYNCHRONOUS, 32, 1),
+  TEST_UAC2_CS_DATA_EP,
+};
+
 static const uint8_t uac2_capture_no_sync_data[] = {
   TEST_UAC2_AC_HEADER(46),
   TEST_UAC2_CLOCK_SOURCE(PLAYBACK_CLOCK, AUDIO20_CTRL_RW << AUDIO20_CLOCK_SOURCE_CTRL_CLK_FRQ_POS),
@@ -752,6 +870,23 @@ static const uint8_t playback_with_two_alternates[] = {
   TEST_UAC1_CS_DATA_EP,
 };
 
+// Alternate 1 is a high-speed high-bandwidth endpoint, 2 x 768 bytes per microframe (USB 2.0 Table 9-14)
+static const uint8_t playback_high_bandwidth_and_ordinary[] = {
+  TEST_UAC1_AC_HEADER,
+  TEST_UAC1_INPUT_TERM(PLAYBACK_INPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, 2),
+  TEST_UAC1_AS_ALT0,
+  TEST_UAC1_AS_INTERFACE(1, 1),
+  TEST_UAC1_AS_GENERAL(PLAYBACK_INPUT_TERM),
+  TEST_UAC1_FORMAT(2, 2, 16, 96000),
+  TEST_UAC1_DATA_EP(0x01, TUSB_ISO_EP_ATT_ADAPTIVE, (1u << 11) | 768u, 1),
+  TEST_UAC1_CS_DATA_EP,
+  TEST_UAC1_AS_INTERFACE(2, 1),
+  TEST_UAC1_AS_GENERAL(PLAYBACK_INPUT_TERM),
+  TEST_UAC1_FORMAT(2, 2, 16, 48000),
+  TEST_UAC1_DATA_EP(0x01, TUSB_ISO_EP_ATT_ADAPTIVE, 192, 1),
+  TEST_UAC1_CS_DATA_EP,
+};
+
 static const uint8_t playback_44100_max_packets_only[] = {
   TEST_UAC1_AC_HEADER,
   TEST_UAC1_INPUT_TERM(PLAYBACK_INPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, 2),
@@ -906,12 +1041,22 @@ static void complete_feedback_xfer(uint32_t feedback_q16, uint8_t length) {
 }
 
 void setUp(void) {
+  device_connected = true;
+  set_config_complete_count = 0;
   test_speed = TUSB_SPEED_FULL;
 
   interface_set_result = true;
   memset(&interface_xfer, 0, sizeof(interface_xfer));
-  interface_alt       = 0;
-  interface_set_count = 0;
+  interface_alt                 = 0;
+  interface_set_count           = 0;
+  interface_set_complete_inline = false;
+  interface_set_edpt_done       = 0;
+  interface_set_edpt_result     = XFER_RESULT_SUCCESS;
+  deferred_func                 = NULL;
+  deferred_param                = NULL;
+  data_cb_stop                  = false;
+  data_cb_stop_result           = false;
+  data_cb_count                 = 0;
 
   control_xfer_result = true;
   memset(&control_xfer, 0, sizeof(control_xfer));
@@ -919,6 +1064,7 @@ void setUp(void) {
   memset(control_buffer, 0, sizeof(control_buffer));
   control_xfer_count      = 0;
   control_sync_actual_len = 0;
+  control_sync_result     = XFER_RESULT_SUCCESS;
 
   edpt_open_result = true;
   memset(opened_ep, 0, sizeof(opened_ep));
@@ -928,19 +1074,23 @@ void setUp(void) {
   memset(closed_ep, 0, sizeof(closed_ep));
   edpt_close_count = 0;
 
-  edpt_busy_mask   = 0;
-  edpt_xfer_result = true;
+  edpt_busy_mask        = 0;
+  edpt_xfer_result      = true;
+  edpt_xfer_stop_refuse = false;
   memset(edpt_xfer_ep, 0, sizeof(edpt_xfer_ep));
   memset(edpt_xfer_bytes, 0, sizeof(edpt_xfer_bytes));
   memset(edpt_xfer_data, 0, sizeof(edpt_xfer_data));
   memset(edpt_xfer_buffer, 0, sizeof(edpt_xfer_buffer));
   edpt_xfer_count = 0;
 
-  event_cb_count      = 0;
-  event_cb_idx        = TUSB_INDEX_INVALID_8;
-  event_cb_stream_idx = TUSB_INDEX_INVALID_8;
-  event_cb_event      = TUH_AUDIO_EVENT_START_COMPLETE;
-  event_cb_result     = XFER_RESULT_INVALID;
+  event_cb_count           = 0;
+  event_cb_idx             = TUSB_INDEX_INVALID_8;
+  event_cb_stream_idx      = TUSB_INDEX_INVALID_8;
+  event_cb_event           = TUH_AUDIO_EVENT_START_COMPLETE;
+  event_cb_result          = XFER_RESULT_INVALID;
+  event_cb_restart_on_stop = false;
+  event_cb_restart_result  = false;
+  event_cb_restart_drain   = true;
 
   descriptor_cb_count           = 0;
   descriptor_cb_idx             = TUSB_INDEX_INVALID_8;
@@ -989,6 +1139,31 @@ static void mount_descriptors(const uint8_t *desc, uint16_t desc_len) {
   open_descriptors(desc, desc_len);
   TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
   complete_mount();
+}
+
+void test_audio_host_instance_pool_capacity_and_reuse(void) {
+  const tusb_desc_interface_t *desc = (const tusb_desc_interface_t *)playback_with_explicit_feedback;
+  const uint16_t len = sizeof(playback_with_explicit_feedback);
+  for (uint8_t idx = 0; idx < CFG_TUH_AUDIO; idx++) {
+    TEST_ASSERT_EQUAL_UINT16(len, audioh_open(0, idx + 1, desc, len));
+    TEST_ASSERT_EQUAL_UINT8(idx, descriptor_cb_idx);
+    TEST_ASSERT_EQUAL_UINT8(idx + 1, tuh_audio_get_dev_addr(idx));
+    TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_stream_count(idx));
+  }
+  TEST_ASSERT_EQUAL_UINT16(0, audioh_open(0, CFG_TUH_AUDIO + 1, desc, len));
+  TEST_ASSERT_EQUAL_UINT8(0, tuh_audio_get_dev_addr(CFG_TUH_AUDIO));
+  TEST_ASSERT_EQUAL_UINT8(0, tuh_audio_stream_count(CFG_TUH_AUDIO));
+
+  audioh_close(1);
+  TEST_ASSERT_EQUAL_UINT8(0, tuh_audio_get_dev_addr(0));
+  TEST_ASSERT_EQUAL_UINT8(0, tuh_audio_stream_count(0));
+  TEST_ASSERT_EQUAL_UINT16(len, audioh_open(0, CFG_TUH_AUDIO + 1, desc, len));
+  TEST_ASSERT_EQUAL_UINT8(0, descriptor_cb_idx);
+  TEST_ASSERT_EQUAL_UINT8(CFG_TUH_AUDIO + 1, tuh_audio_get_dev_addr(0));
+  for (uint8_t idx = 1; idx < CFG_TUH_AUDIO; idx++) {
+    TEST_ASSERT_EQUAL_UINT8(idx + 1, tuh_audio_get_dev_addr(idx));
+    TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_stream_count(idx));
+  }
 }
 
 void test_audio_host_rejects_midi1_collection_without_consuming_instance(void) {
@@ -1203,6 +1378,26 @@ void test_audio_host_uac2_shared_clock_is_discovered_once_for_both_streams(void)
   TEST_ASSERT_EQUAL(TUH_AUDIO_STREAM_CAPTURE, tuh_audio_stream_direction(0, 1));
   TEST_ASSERT_EQUAL_UINT8(2, tuh_audio_config_count(0, 0));
   TEST_ASSERT_EQUAL_UINT8(2, tuh_audio_config_count(0, 1));
+}
+
+void test_audio_host_uac2_rejects_index_of_stream_without_config(void) {
+  open_descriptors(uac2_duplex_capture_without_config, sizeof(uac2_duplex_capture_without_config));
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  complete_uac2_clock_range(44100, 48000);
+
+  TEST_ASSERT_TRUE(tuh_audio_mounted(0));
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_stream_count(0));
+  TEST_ASSERT_TRUE(tuh_audio_stream_exists(0, 0));
+  TEST_ASSERT_EQUAL(TUH_AUDIO_STREAM_PLAYBACK, tuh_audio_stream_direction(0, 0));
+  TEST_ASSERT_FALSE(tuh_audio_stream_exists(0, 1));
+  TEST_ASSERT_FALSE(tuh_audio_stream_exists(0, TUSB_INDEX_INVALID_8));
+  TEST_ASSERT_FALSE(tuh_audio_configure(0, TUSB_INDEX_INVALID_8, 0));
+  TEST_ASSERT_FALSE(tuh_audio_start(0, TUSB_INDEX_INVALID_8));
+
+  bool mute = false;
+  TEST_ASSERT_FALSE(tuh_audio_mute_get(0, TUSB_INDEX_INVALID_8, &mute, NULL, 0));
+  TEST_ASSERT_FALSE(tuh_audio_mute_set(0, TUSB_INDEX_INVALID_8, true, NULL, 0));
+  TEST_ASSERT_EQUAL_UINT8(1, control_xfer_count);
 }
 
 void test_audio_host_uac2_finds_clock_source_after_unrelated_clocks(void) {
@@ -1496,6 +1691,75 @@ void test_audio_host_reports_runtime_transfer_failure_without_byte_count(void) {
   TEST_ASSERT_EQUAL(XFER_RESULT_TIMEOUT, event_cb_result);
 }
 
+void test_audio_host_tolerates_dropped_isochronous_packets(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // A failed completion is a dropped packet: no data, no event, re-armed.
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_FAILED, 96));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_UINT32(0, tuh_audio_read_available(0, 0));
+
+  // A successful packet clears the consecutive failure count.
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+  for (uint8_t i = 0; i < 8; i++) {
+    complete_edpt(0x81);
+    TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_FAILED, 0));
+  }
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(11, edpt_xfer_count);
+
+  // Persistent failure stops the stream and reports it once.
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_FAILED, 0));
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_XFER_FAILED, event_cb_event);
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, event_cb_result);
+  TEST_ASSERT_EQUAL_UINT8(11, edpt_xfer_count);
+}
+
+void test_audio_host_stops_on_isochronous_stall(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_STALLED, 0));
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_XFER_FAILED, event_cb_event);
+  TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, event_cb_result);
+}
+
+void test_audio_host_keeps_feedback_after_dropped_feedback_packet(void) {
+  mount_descriptors(playback_44100_with_feedback_10_14, sizeof(playback_44100_with_feedback_10_14));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+
+  complete_feedback_xfer(45u << 16, 3);
+  // The next feedback packet is dropped; its buffer must not replace the rate.
+  uint8_t *buffer = edpt_xfer_buffer_at(0x81, 1);
+  buffer[0] = buffer[1] = buffer[2] = 0;
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_FAILED, 3));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT16(3, edpt_xfer_bytes_at(0x81, 2));
+
+  complete_playback_xfer();
+  TEST_ASSERT_EQUAL_UINT16(180, edpt_xfer_bytes_at(0x01, 1));
+}
+
 void test_audio_host_keeps_running_when_stop_cannot_be_submitted(void) {
   mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
   TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
@@ -1510,6 +1774,325 @@ void test_audio_host_keeps_running_when_stop_cannot_be_submitted(void) {
   complete_edpt(0x81);
   TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
   TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+
+  // The deferred re-arm finds the endpoint busy again and arms nothing more.
+  run_deferred();
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+}
+
+void test_audio_host_rearms_transfer_completed_during_refused_stop(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // The capture transfer completes while tuh_audio_stop() is submitting
+  // SET_INTERFACE(alt 0), which is then refused.
+  interface_set_result    = false;
+  interface_set_edpt_done = 0x81;
+  TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count); // not re-armed while the stop was marked
+
+  // The stream keeps running: the host task re-arms the idle endpoint.
+  run_deferred();
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(0x81, edpt_xfer_ep[1]);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+
+  // A retried stop still completes.
+  interface_set_result = true;
+  TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+}
+
+void test_audio_host_rearms_transfer_failed_during_refused_stop(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // The capture transfer fails while the stop is marked; the request is refused.
+  interface_set_result      = false;
+  interface_set_edpt_done   = 0x81;
+  interface_set_edpt_result = XFER_RESULT_FAILED;
+  TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // No XFER_FAILED: the stream keeps running and its endpoint is armed again.
+  run_deferred();
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+}
+
+void test_audio_host_refused_stop_leaves_busy_endpoint_to_its_completion(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // Refused with the capture transfer still in flight: nothing to re-arm yet.
+  interface_set_result = false;
+  TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+  run_deferred();
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // Its completion, with no stop pending any more, re-arms it.
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+}
+
+void test_audio_host_pending_stop_drains_so_stop_complete_can_restart(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // The capture transfer completes during SET_INTERFACE(alt 0): its data is still
+  // delivered, but it is not re-armed.
+  TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+  TEST_ASSERT_FALSE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+
+  // STOP_COMPLETE restarts the stream with no drain of its own.
+  event_cb_restart_on_stop = true;
+  event_cb_restart_drain   = false;
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+  TEST_ASSERT_TRUE(event_cb_restart_result);
+  TEST_ASSERT_EQUAL_UINT8(1, interface_alt);
+}
+
+void test_audio_host_failure_during_pending_stop_reports_only_stop_complete(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // The device switched to alt 0 on the SETUP: the capture transfer in flight fails.
+  TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_FAILED, 0));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+}
+
+void test_audio_host_refused_stop_from_capture_callback_rearms_once(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // The capture callback stops the stream; the request is refused. Its
+  // completion re-arms the endpoint once the callback returns.
+  interface_set_result = false;
+  data_cb_stop         = true;
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(1, data_cb_count);
+  TEST_ASSERT_FALSE(data_cb_stop_result);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(0x81, edpt_xfer_ep[1]);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+
+  // The deferred re-arm finds it busy and arms nothing more.
+  run_deferred();
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+
+  // A retried stop from the callback completes.
+  interface_set_result = true;
+  data_cb_stop         = true;
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_TRUE(data_cb_stop_result);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+}
+
+void test_audio_host_refused_stop_from_playback_callback_rearms_once(void) {
+  mount_descriptors(playback_44100_with_feedback_16_16, sizeof(playback_44100_with_feedback_16_16));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count); // feedback and data
+
+  // The playback callback stops the stream; the request is refused. The data
+  // endpoint is re-armed by its own completion and the feedback endpoint still
+  // in flight is left alone.
+  interface_set_result = false;
+  data_cb_stop         = true;
+  complete_playback_xfer();
+  TEST_ASSERT_EQUAL_UINT8(1, data_cb_count);
+  TEST_ASSERT_FALSE(data_cb_stop_result);
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(0x01, edpt_xfer_ep[2]);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x01));
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+
+  // The deferred re-arm finds both busy and arms nothing more.
+  run_deferred();
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+
+  complete_feedback_xfer(45u << 16, 4);
+  TEST_ASSERT_EQUAL_UINT8(4, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(0x81, edpt_xfer_ep[3]);
+}
+
+void test_audio_host_capture_rearm_refused_during_stop_marked_elsewhere_is_not_reported(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // Another task marks a stop after the re-arm check passed; the re-arm is then
+  // refused. No XFER_FAILED: the endpoint stays idle for the stop to finish.
+  edpt_xfer_stop_refuse = true;
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_FALSE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+}
+
+void test_audio_host_feedback_rearm_refused_during_stop_marked_elsewhere_is_not_reported(void) {
+  mount_descriptors(playback_44100_with_feedback_16_16, sizeof(playback_44100_with_feedback_16_16));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count); // feedback and data
+  const uint8_t events = event_cb_count;
+
+  edpt_xfer_stop_refuse = true;
+  complete_feedback_xfer(45u << 16, 4);
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(events, event_cb_count);
+  TEST_ASSERT_FALSE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+
+  // The data transfer drains during the stop without being re-armed.
+  complete_playback_xfer();
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(events + 1, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+}
+
+void test_audio_host_reports_stop_completed_before_stop_returns(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+
+  // The SET_INTERFACE(alt 0) completion runs before tuh_audio_stop() returns.
+  interface_set_complete_inline = true;
+  TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, event_cb_result);
+
+  // The stream must not be left in a stop operation.
+  interface_set_complete_inline = false;
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+}
+
+void test_audio_host_restarts_from_stop_completed_before_stop_returns(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+  TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+
+  // SET_INTERFACE(alt 0) completes before tuh_audio_stop() returns, and the
+  // STOP_COMPLETE event restarts the stream: the stop must already be finished.
+  interface_set_complete_inline = true;
+  event_cb_restart_on_stop      = true;
+  TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+  TEST_ASSERT_TRUE(event_cb_restart_result);
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+  TEST_ASSERT_EQUAL_UINT8(3, interface_set_count);
+  TEST_ASSERT_EQUAL_UINT8(1, interface_alt);
+
+  // Returning from tuh_audio_stop() must not tear down the restarted stream.
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(3, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_START_COMPLETE, event_cb_event);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, event_cb_result);
+  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+
+  complete_edpt(0x81);
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, 96));
+  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+}
+
+void test_audio_host_restarts_after_unplug_during_pending_start(void) {
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+
+  // Unplug while SET_INTERFACE is pending: usbh closes the driver first, then
+  // fails the transfer with the old address.
+  audioh_close(AUDIO_DEV_ADDR);
+  TEST_ASSERT_FALSE(tuh_audio_mounted(0));
+  complete_interface_set(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL_UINT8(0, event_cb_count);
+
+  // Replug reuses the same slot.
+  edpt_busy_mask = 0;
+  mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
 }
 
 void test_audio_host_parses_discrete_frequencies_with_interval_greater_than_one(void) {
@@ -1775,6 +2358,65 @@ void test_audio_host_typed_mute_and_volume_controls(void) {
   TEST_ASSERT_EQUAL_HEX32(0x4567, fu_cb_user_data);
 }
 
+void test_audio_host_sync_mute_and_volume_wrappers_return_transfer_result(void) {
+  bool    mute   = false;
+  int16_t volume = 0;
+  mount_descriptors(playback_fu_before_terminal, sizeof(playback_fu_before_terminal));
+  const uint8_t base_count = control_xfer_count;
+
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, tuh_audio_mute_set_sync(0, 0, true));
+  TEST_ASSERT_EQUAL_HEX8(AUDIO10_CS_REQ_SET_CUR, control_request.bRequest);
+  TEST_ASSERT_EQUAL_HEX8(1, control_buffer[0]);
+
+  control_sync_actual_len = 1;
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, tuh_audio_mute_get_sync(0, 0, &mute));
+  TEST_ASSERT_EQUAL_HEX8(AUDIO10_CS_REQ_GET_CUR, control_request.bRequest);
+
+  control_sync_actual_len = 2;
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, tuh_audio_volume_set_sync(0, 0, 0, -6 * 256));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((uint8_t[]){0x00, 0xFA}), control_buffer, 2);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, tuh_audio_volume_get_sync(0, 0, 0, &volume));
+
+  control_sync_result = XFER_RESULT_STALLED;
+  TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, tuh_audio_mute_set_sync(0, 0, false));
+  TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, tuh_audio_volume_get_sync(0, 0, 0, &volume));
+
+  // A short GET response is a failure even though the transfer itself succeeded
+  control_sync_result     = XFER_RESULT_SUCCESS;
+  control_sync_actual_len = 1;
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, tuh_audio_volume_get_sync(0, 0, 0, &volume));
+
+  control_xfer_result = false;
+  TEST_ASSERT_EQUAL(XFER_RESULT_TIMEOUT, tuh_audio_mute_get_sync(0, 0, &mute));
+  TEST_ASSERT_EQUAL_UINT8(base_count + 8, control_xfer_count);
+}
+
+// Unplugged with an asynchronous Feature Unit request in flight: usbh fails it before the class close
+void test_audio_host_unplug_fails_active_feature_unit_request(void) {
+  bool mute = false;
+  mount_descriptors(playback_fu_before_terminal, sizeof(playback_fu_before_terminal));
+  TEST_ASSERT_TRUE(tuh_audio_mute_get(0, 0, &mute, feature_unit_complete, 0x2345));
+
+  device_connected = false;
+  complete_control_xfer(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL_UINT8(1, fu_cb_count);
+  TEST_ASSERT_EQUAL_HEX32(0x2345, fu_cb_user_data);
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, fu_cb_result);
+  TEST_ASSERT_FALSE(mute);
+  audioh_close(AUDIO_DEV_ADDR);
+}
+
+// Masking the transaction-count bits would leave a one-transaction endpoint the device does not have
+void test_audio_host_rejects_high_bandwidth_endpoint(void) {
+  test_speed = TUSB_SPEED_HIGH;
+  mount_descriptors(playback_high_bandwidth_and_ordinary, sizeof(playback_high_bandwidth_and_ordinary));
+
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_config_count(0, 0));
+  tuh_audio_stream_config_t config;
+  TEST_ASSERT_TRUE(tuh_audio_config_get(0, 0, 0, &config));
+  TEST_ASSERT_EQUAL_UINT32(48000, config.sample_rate);
+}
+
 void test_audio_host_uac1_channel_volume_supports_individual_and_stream_controls(void) {
   int16_t volume = 0;
   open_descriptors(playback_fu_channel_volume_only, sizeof(playback_fu_channel_volume_only));
@@ -2034,4 +2676,19 @@ void test_audio_host_sends_silence_when_playback_fifo_has_too_few_frames(void) {
   TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
   TEST_ASSERT_EQUAL_UINT16(176, edpt_xfer_bytes[2]);
   TEST_ASSERT_EQUAL_UINT8_ARRAY(sample, edpt_xfer_data[2], sizeof(sample));
+}
+
+// usbh fails the in-flight discovery request on unplug before closing the driver: discovery stops without a mount
+void test_audio_host_unplug_during_feature_unit_discovery_does_not_mount(void) {
+  open_descriptors(playback_fu_before_terminal, sizeof(playback_fu_before_terminal));
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  complete_control_xfer_with_u16((uint16_t)(-40 * 256));
+
+  device_connected = false;
+  complete_control_xfer(XFER_RESULT_FAILED);
+
+  TEST_ASSERT_EQUAL_UINT8(2, control_xfer_count);
+  TEST_ASSERT_FALSE(tuh_audio_mounted(0));
+  TEST_ASSERT_EQUAL_UINT8(0, set_config_complete_count);
+  audioh_close(AUDIO_DEV_ADDR);
 }

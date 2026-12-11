@@ -404,7 +404,7 @@
         "mcu": "OPT_MCU_CH32F20X",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbhs.c"
+          "wch/usbhs_v1/dcd_wch_usbhs_v1.c"
         ],
         "roles": [
           "device"
@@ -425,7 +425,7 @@
         "mcu": "OPT_MCU_CH32H417",
         "options": {},
         "portable": [
-          "wch/wch_hs2/dcd_wch_hs2.c",
+          "wch/usbhs_v2/dcd_wch_usbhs_v2.c",
           "wch/wch_ss2/dcd_wch_ss2.c"
         ],
         "roles": [
@@ -445,7 +445,7 @@
         "mcu": "OPT_MCU_CH32H417",
         "options": {},
         "portable": [
-          "wch/wch_hs2/dcd_wch_hs2.c",
+          "wch/usbhs_v2/dcd_wch_usbhs_v2.c",
           "wch/wch_ss2/dcd_wch_ss2.c"
         ],
         "roles": [
@@ -464,7 +464,7 @@
         "mcu": "OPT_MCU_CH32V103",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c"
         ],
         "roles": [
           "device"
@@ -480,7 +480,7 @@
         "mcu": "OPT_MCU_CH32V103",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c"
         ],
         "roles": [
           "device"
@@ -502,8 +502,8 @@
         "portable": [
           "st/stm32_fsdev/dcd_stm32_fsdev.c",
           "st/stm32_fsdev/fsdev_common.c",
-          "wch/dcd_ch32_usbfs.c",
-          "wch/hcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c",
+          "wch/usbfs/hcd_wch_usbfs.c"
         ],
         "roles": [
           "device",
@@ -525,8 +525,8 @@
         "portable": [
           "st/stm32_fsdev/dcd_stm32_fsdev.c",
           "st/stm32_fsdev/fsdev_common.c",
-          "wch/dcd_ch32_usbfs.c",
-          "wch/hcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c",
+          "wch/usbfs/hcd_wch_usbfs.c"
         ],
         "roles": [
           "device",
@@ -548,8 +548,8 @@
         "portable": [
           "st/stm32_fsdev/dcd_stm32_fsdev.c",
           "st/stm32_fsdev/fsdev_common.c",
-          "wch/dcd_ch32_usbfs.c",
-          "wch/hcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c",
+          "wch/usbfs/hcd_wch_usbfs.c"
         ],
         "roles": [
           "device",
@@ -563,7 +563,8 @@
     "ch32v307v_r1_1v0": {
       "cmake": {
         "defines": {
-          "CFG_TUD_WCH_USBIP_USBHS": "1"
+          "CFG_TUD_WCH_USBIP_USBHS": "1",
+          "CFG_TUH_WCH_USBIP_USBHS": "1"
         },
         "family_mcus": [
           "CH32V307"
@@ -571,11 +572,15 @@
         "mcu": "OPT_MCU_CH32V307",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c",
-          "wch/dcd_ch32_usbhs.c"
+          "wch/usbfs/dcd_wch_usbfs.c",
+          "wch/usbfs/hcd_wch_usbfs.c",
+          "wch/usbhs_v1/dcd_wch_usbhs_v1.c",
+          "wch/usbhs_v1/hcd_wch_usbhs_v1.c"
         ],
         "roles": [
-          "device"
+          "device",
+          "dual",
+          "host"
         ]
       }
     },
@@ -590,11 +595,15 @@
         "mcu": "OPT_MCU_CH32V307",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c",
-          "wch/dcd_ch32_usbhs.c"
+          "wch/usbfs/dcd_wch_usbfs.c",
+          "wch/usbfs/hcd_wch_usbfs.c",
+          "wch/usbhs_v1/dcd_wch_usbhs_v1.c",
+          "wch/usbhs_v1/hcd_wch_usbhs_v1.c"
         ],
         "roles": [
-          "device"
+          "device",
+          "dual",
+          "host"
         ]
       }
     }
@@ -609,7 +618,7 @@
         "mcu": "OPT_MCU_CH32V4X7",
         "options": {},
         "portable": [
-          "wch/wch_hs2/dcd_wch_hs2.c"
+          "wch/usbhs_v2/dcd_wch_usbhs_v2.c"
         ],
         "roles": [
           "device"
@@ -627,7 +636,7 @@
         "mcu": "OPT_MCU_CH32X035",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c"
         ],
         "roles": [
           "device"
@@ -669,7 +678,7 @@
         "mcu": "OPT_MCU_CH583",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c"
         ],
         "roles": [
           "device"
@@ -687,7 +696,7 @@
         "mcu": "OPT_MCU_CH583",
         "options": {},
         "portable": [
-          "wch/dcd_ch32_usbfs.c"
+          "wch/usbfs/dcd_wch_usbfs.c"
         ],
         "roles": [
           "device"
@@ -891,6 +900,26 @@
         ]
       }
     },
+    "adafruit_metro_esp32p4": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "ESP32P4"
+        ],
+        "mcu": "OPT_MCU_ESP32P4",
+        "options": {},
+        "portable": [
+          "synopsys/dwc2/dcd_dwc2.c",
+          "synopsys/dwc2/dwc2_common.c",
+          "synopsys/dwc2/hcd_dwc2.c"
+        ],
+        "roles": [
+          "device",
+          "dual",
+          "host"
+        ]
+      }
+    },
     "adafruit_metro_esp32s2": {
       "cmake": {
         "defines": {
@@ -906,6 +935,26 @@
         },
         "portable": [
           "analog/max3421/hcd_max3421.c",
+          "synopsys/dwc2/dcd_dwc2.c",
+          "synopsys/dwc2/dwc2_common.c",
+          "synopsys/dwc2/hcd_dwc2.c"
+        ],
+        "roles": [
+          "device",
+          "dual",
+          "host"
+        ]
+      }
+    },
+    "adafruit_metro_esp32s3": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "ESP32S3"
+        ],
+        "mcu": "OPT_MCU_ESP32S3",
+        "options": {},
+        "portable": [
           "synopsys/dwc2/dcd_dwc2.c",
           "synopsys/dwc2/dwc2_common.c",
           "synopsys/dwc2/hcd_dwc2.c"
@@ -1048,6 +1097,26 @@
       }
     },
     "espressif_s31_function_core": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "ESP32S31"
+        ],
+        "mcu": "OPT_MCU_ESP32S31",
+        "options": {},
+        "portable": [
+          "synopsys/dwc2/dcd_dwc2.c",
+          "synopsys/dwc2/dwc2_common.c",
+          "synopsys/dwc2/hcd_dwc2.c"
+        ],
+        "roles": [
+          "device",
+          "dual",
+          "host"
+        ]
+      }
+    },
+    "espressif_s31_korvo_1": {
       "cmake": {
         "defines": {},
         "family_mcus": [
@@ -4740,6 +4809,27 @@
         "roles": [
           "device",
           "host"
+        ]
+      }
+    }
+  },
+  "synergy": {
+    "dk_s124": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "SYNERGY",
+          "s124"
+        ],
+        "mcu": "OPT_MCU_SYNERGY",
+        "options": {},
+        "portable": [
+          "renesas/rusb2/dcd_rusb2.c",
+          "renesas/rusb2/hcd_rusb2.c",
+          "renesas/rusb2/rusb2_common.c"
+        ],
+        "roles": [
+          "device"
         ]
       }
     }

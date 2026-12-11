@@ -108,7 +108,8 @@ _NONCODE_RE = re.compile(
 # Deliberately NOT here, and still full: .circleci/**, .github/workflows/build*.yml,
 # .github/actions/**, .github/scripts/** - those decide what gets built. The line is
 # "does any Build step read this file", not "is it source": code_size_ci.py is read by
-# pr_comment.yml only, so it is metadata.
+# pr_comment.yml only, and membrowse_pr_message.j2 by membrowse-comment.yml only, so
+# they are metadata.
 #
 # test/{fuzz,unit-test} have their own jobs (cifuzz.yml, the unit-test pre-commit hook
 # and workflow); the Build matrix never compiles them, and test/hil is rule 2.
@@ -130,8 +131,8 @@ _META_RE = re.compile(
     r'test/(fuzz|unit-test)/|test/hil/test/|'
     # .github, minus the build machinery named in _FULL_RE and _CI_BOARDS_RE
     r'\.github/(FUNDING\.yml$|labeler\.yml$|'
-    r'ISSUE_TEMPLATE/|scripts/code_size_ci\.py$|'
-    r'workflows/(cifuzz|claude|claude-code-review|labeler|'
+    r'ISSUE_TEMPLATE/|scripts/code_size_ci\.py$|membrowse_pr_message\.j2$|'
+    r'workflows/(cifuzz|claude|claude-code-review|labeler|membrowse-comment|'
     r'pr_comment|pre-commit|static_analysis|trigger)\.yml$)|'
     # tools/ scripts no build invokes (tools/build*.py and local tooling are handled separately)
     r'tools/(check_example_pids|file2carray|iar_gen|mksunxi|pcapng_to_corpus)\.py$|'
@@ -270,6 +271,15 @@ def port_option_gates(repo_root: str) -> dict:
         text = _read(os.path.join(repo_root, 'hw/bsp/family_support.cmake'))
     except OSError:
         return gates
+    for line, opts in cmake_option_scopes(text):
+        m = _CM_PORT_RE.search(line)
+        if opts and m:
+            gates.setdefault(m.group(1), set()).update(opts)
+    return gates
+
+
+def cmake_option_scopes(text: str):
+    """(stripped line, options of the `if (OPT STREQUAL "1")` blocks it sits in) per CMake line."""
     stack = []                                  # one entry per open if(): its option, or None
     for line in text.splitlines():
         line = line.strip()
@@ -282,11 +292,17 @@ def port_option_gates(repo_root: str) -> dict:
         elif _CM_ENDIF_RE.match(line):
             if stack:
                 stack.pop()
-        opts = {o for o in stack if o}
-        m = _CM_PORT_RE.search(line)
-        if opts and m:
-            gates.setdefault(m.group(1), set()).update(opts)
-    return gates
+        yield line, frozenset(o for o in stack if o)
+
+
+# Families whose build compiles a port only for boards with the option family_support.cmake gates
+# it on (port_option_gates), so HIL selection reaches their boards through that option alone. The
+# build still compiles those families, which hold the option boards. A reviewed invariant, not
+# inferred from CMake (rp2040 names hcd_max3421.c in an interface library declared unconditionally
+# and linked under `if (MAX3421_HOST STREQUAL "1")`); TestFamilyOptionOnlyPorts guards the structure.
+FAMILY_OPTION_ONLY_PORTS = {
+    'analog/max3421': {'espressif', 'rp2040'},
+}
 
 
 _CM_SET_RE = re.compile(r'set\s*\(\s*([A-Za-z_]\w*)\s+([^)\s]+)\s*\)')
@@ -788,12 +804,15 @@ def _classify_one(path, repo_root, roster_boards, extras: set, s: _Sel,
         # from the roster on metro_m4_express, or from its own board.cmake), which its
         # family file never names
         gates = port_option_gates(repo_root).get(port, set())
+        native = fams - FAMILY_OPTION_ONLY_PORTS.get(port, set())
         boards = [b['name'] for b in roster_boards
-                  if (board_family(b['name'], repo_root) in fams or
+                  if (board_family(b['name'], repo_root) in native or
                       (gates and board_options(b, repo_root) & gates)) and (board_roles(b) & roles)]
         tests = role_tests(roles, extras)
         s.roles.update(roles)
         why = f'{path}: port {port} -> families {sorted(fams)}'
+        if native != fams:
+            why += f' ({sorted(fams - native)} only via option)'
         if gates:
             why += f' + option {sorted(gates)}'
         s.add(boards, tests, f'{why} -> boards {boards} ({"/".join(sorted(roles))})')

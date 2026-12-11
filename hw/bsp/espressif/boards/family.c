@@ -28,6 +28,8 @@
    manufacturer: Espressif
 */
 
+#include <fcntl.h>
+
 #include "bsp/board_api.h"
 #include "board.h"
 
@@ -40,6 +42,11 @@
 #ifdef NEOPIXEL_PIN
 #include "led_strip.h"
 static led_strip_handle_t led_strip;
+#endif
+
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #endif
 
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
@@ -57,6 +64,15 @@ static bool usb_init(uint8_t rhport, bool is_host);
 
 // Initialize on-board peripherals : led, button, uart and USB
 void board_init(void) {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+  // without the driver, the console flushes its TX FIFO only on '\n', so a partial line never reaches the host
+  usb_serial_jtag_driver_config_t usj_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+  if (usb_serial_jtag_driver_install(&usj_config) == ESP_OK) {
+    usb_serial_jtag_vfs_use_driver();
+    fcntl(fileno(stdin), F_SETFL, O_NONBLOCK); // keep board_getchar() non-blocking, as it was without the driver
+  }
+#endif
+
 #ifdef NEOPIXEL_PIN
   #ifdef NEOPIXEL_POWER_PIN
   gpio_reset_pin(NEOPIXEL_POWER_PIN);
@@ -102,6 +118,12 @@ void board_init(void) {
   gpio_reset_pin(HIL_TS3USB30_MODE_PIN);
   gpio_set_direction(HIL_TS3USB30_MODE_PIN, GPIO_MODE_OUTPUT);
   gpio_set_level(HIL_TS3USB30_MODE_PIN, CFG_TUD_ENABLED ? HIL_TS3USB30_MODE_DEVICE : (1-HIL_TS3USB30_MODE_DEVICE));
+#endif
+
+#if CFG_TUH_ENABLED && defined(USB_HOST_VBUS_EN_PIN)
+  gpio_reset_pin(USB_HOST_VBUS_EN_PIN);
+  gpio_set_level(USB_HOST_VBUS_EN_PIN, 1); // before the direction, so the pin never drives the reset-time 0
+  gpio_set_direction(USB_HOST_VBUS_EN_PIN, GPIO_MODE_OUTPUT);
 #endif
 
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
@@ -185,7 +207,11 @@ bool usb_init(uint8_t rhport, bool is_host) {
   usb_phy_config_t phy_conf = {
     .controller = USB_PHY_CTRL_OTG,
 #if defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
+  #if CONFIG_IDF_TARGET_ESP32P4
+    .target = (rhport == 1) ? USB_PHY_TARGET_UTMI : USB_PHY_TARGET_INT, // port0 is OTG FS on the internal FSLS PHY
+  #else
     .target = USB_PHY_TARGET_UTMI,
+  #endif
 #else
     .target = USB_PHY_TARGET_INT,
 #endif

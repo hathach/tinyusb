@@ -32,7 +32,14 @@
  * - ENDPOINT_EXCLUSIVE_NUMBER: endpoint number with different direction IN and OUT aren't allowed,
  *                              e.g EP1 OUT & EP1 IN cannot exist together
  * - RHPORT_HIGHSPEED: support highspeed with on-chip PHY
+ * - DCD_MEM_ALIGN, HCD_MEM_ALIGN: alignment in bytes the device/host controller needs for a transfer buffer,
+ *              default 1 (no requirement). usbd/usbh assert every transfer buffer meets them, and
+ *              CFG_TUD_MEM_ALIGN/CFG_TUH_MEM_ALIGN default to them, at least 4
  */
+
+// IP3511 endpoint command list holds the buffer address offset in 64-byte units: address bits 21:6 relative to
+// DATABUFSTART on a full-speed port, bits 16:6 relative to USB_RAM on a high-speed port (dcd_lpc_ip3511.c)
+#define TUP_IP3511_MEM_ALIGN 64
 
 //--------------------------------------------------------------------+
 // NXP
@@ -40,6 +47,7 @@
 #if TU_CHECK_MCU(OPT_MCU_LPC11UXX, OPT_MCU_LPC13XX, OPT_MCU_LPC15XX)
   #define TUP_USBIP_IP3511
   #define TUP_DCD_ENDPOINT_MAX 5
+  #define TUP_DCD_MEM_ALIGN    TUP_IP3511_MEM_ALIGN
 
 #elif TU_CHECK_MCU(OPT_MCU_LPC175X_6X, OPT_MCU_LPC177X_8X, OPT_MCU_LPC40XX)
   #define TUP_DCD_ENDPOINT_MAX 16
@@ -50,6 +58,7 @@
 #elif TU_CHECK_MCU(OPT_MCU_LPC51UXX)
   #define TUP_USBIP_IP3511
   #define TUP_DCD_ENDPOINT_MAX 5
+  #define TUP_DCD_MEM_ALIGN    TUP_IP3511_MEM_ALIGN
 
 #elif TU_CHECK_MCU(OPT_MCU_LPC54)
   #include "fsl_device_registers.h"
@@ -65,6 +74,7 @@
   #endif
 
   #define TUP_DCD_ENDPOINT_MAX 6
+  #define TUP_DCD_MEM_ALIGN    TUP_IP3511_MEM_ALIGN
 
 #elif TU_CHECK_MCU(OPT_MCU_LPC55)
   // TODO USB0 has 5, USB1 has 6
@@ -75,6 +85,7 @@
   #define TUP_OHCI_RHPORTS     1 // 1 downstream port
 
   #define TUP_DCD_ENDPOINT_MAX 6
+  #define TUP_DCD_MEM_ALIGN    TUP_IP3511_MEM_ALIGN
 
 #elif TU_CHECK_MCU(OPT_MCU_LPC18XX, OPT_MCU_LPC43XX)
   // USB0 has 6 with HS PHY, USB1 has 4 only FS
@@ -126,14 +137,6 @@
     #define CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT 32
   #endif
 
-  // Errata ERR050101, listed for RT1015/RT1020/RT1024/RT1050 (no fix scheduled) and for
-  // RT1060/RT1064 rev A (fixed in rev B); not listed for RT1010 or the RT11xx family.
-  #if defined(MIMXRT1015_SERIES) || defined(MIMXRT1021_SERIES) || defined(MIMXRT1024_SERIES) || \
-      defined(MIMXRT1051_SERIES) || defined(MIMXRT1052_SERIES) || defined(MIMXRT1061_SERIES) || \
-      defined(MIMXRT1062_SERIES) || defined(MIMXRT1064_SERIES)
-    #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 1
-  #endif
-
 #elif TU_CHECK_MCU(OPT_MCU_KINETIS_KL, OPT_MCU_KINETIS_K32L, OPT_MCU_KINETIS_K)
   #define TUP_USBIP_CHIPIDEA_FS
   #define TUP_USBIP_CHIPIDEA_FS_KINETIS
@@ -162,6 +165,8 @@
 //--------------------------------------------------------------------+
 #elif TU_CHECK_MCU(OPT_MCU_SAMD11, OPT_MCU_SAML2X, OPT_MCU_SAMD21) || TU_CHECK_MCU(OPT_MCU_SAMD51, OPT_MCU_SAME5X)
   #define TUP_DCD_ENDPOINT_MAX 8
+  #define TUP_DCD_EDPT_OUT_WHOLE_PACKET 1 // MULTI_PACKET_SIZE of an OUT transfer: whole packets (dcd_samd.c)
+  #define TUP_HCD_EDPT_IN_WHOLE_PACKET  1 // an IN packet is written in full (hcd_samd.c)
 
 #elif TU_CHECK_MCU(OPT_MCU_SAMG)
   #define TUP_DCD_ENDPOINT_MAX 6
@@ -529,7 +534,7 @@
 //--------------------------------------------------------------------+
 // Renesas
 //--------------------------------------------------------------------+
-#elif TU_CHECK_MCU(OPT_MCU_RX63X, OPT_MCU_RX65X, OPT_MCU_RX72N, OPT_MCU_RAXXX)
+#elif TU_CHECK_MCU(OPT_MCU_RX63X, OPT_MCU_RX65X, OPT_MCU_RX72N, OPT_MCU_RAXXX, OPT_MCU_SYNERGY)
   #define TUP_USBIP_RUSB2
   #define TUP_DCD_ENDPOINT_MAX 10
 
@@ -580,12 +585,13 @@
 #elif TU_CHECK_MCU(OPT_MCU_F1C100S)
   #define TUP_DCD_ENDPOINT_MAX 4
   #define TUP_DCD_EDPT_CLOSE_API
+  #define TUP_DCD_MEM_ALIGN    4 // dcd_sunxi_musb.c copies the FIFO by words, and ARMv5 has no unaligned word access
 
 //--------------------------------------------------------------------+
 // WCH
 //--------------------------------------------------------------------+
 #elif TU_CHECK_MCU(OPT_MCU_CH32F20X)
-  #define TUP_USBIP_WCH_USBHS
+  #define TUP_USBIP_WCH_USBHS_V1
   #define TUP_USBIP_WCH_USBFS
   #define TUP_USBD_XFER_ISR 0
 
@@ -599,6 +605,7 @@
 
   #define TUP_RHPORT_HIGHSPEED CFG_TUD_WCH_USBIP_USBHS
   #define TUP_DCD_ENDPOINT_MAX (CFG_TUD_WCH_USBIP_USBHS ? 16 : 8)
+  #define TUP_DCD_MEM_ALIGN    (CFG_TUD_WCH_USBIP_USBHS ? 4 : 1) // USBHS endpoint DMA address (#4488)
 
   #if CFG_TUD_WCH_USBIP_USBHS
     #define TUP_DCD_EDPT_CLOSE_API
@@ -655,9 +662,17 @@
 
 #elif TU_CHECK_MCU(OPT_MCU_CH32V307)
   // v307 support both FS and HS, default to HS
-  #define TUP_USBIP_WCH_USBHS
+  #define TUP_USBIP_WCH_USBHS_V1
   #define TUP_USBIP_WCH_USBFS
   #define TUP_USBD_XFER_ISR 0
+
+  // Keep USBFS as the default host; USBHS v1 is explicitly selectable.
+  #ifndef CFG_TUH_WCH_USBIP_USBHS
+    #define CFG_TUH_WCH_USBIP_USBHS 0
+  #endif
+  #ifndef CFG_TUH_WCH_USBIP_USBFS
+    #define CFG_TUH_WCH_USBIP_USBFS (!CFG_TUH_WCH_USBIP_USBHS)
+  #endif
 
   #if !defined(CFG_TUD_WCH_USBIP_USBFS)
     #define CFG_TUD_WCH_USBIP_USBFS 0
@@ -668,6 +683,11 @@
   #endif
 
   #define TUP_RHPORT_HIGHSPEED CFG_TUD_WCH_USBIP_USBHS
+  #define TUP_HCD_HIGHSPEED CFG_TUH_WCH_USBIP_USBHS
+
+  // USBHS endpoint and host DMA addresses (#4488); USBFS copies into its own buffers or bounces
+  #define TUP_DCD_MEM_ALIGN (CFG_TUD_WCH_USBIP_USBHS ? 4 : 1)
+  #define TUP_HCD_MEM_ALIGN (CFG_TUH_WCH_USBIP_USBHS ? 4 : 1)
   #define TUP_DCD_ENDPOINT_MAX (CFG_TUD_WCH_USBIP_USBHS ? 16 : 8)
 
   #if CFG_TUD_WCH_USBIP_USBHS
@@ -676,8 +696,8 @@
 
 #elif TU_CHECK_MCU(OPT_MCU_CH583)
   // CH582/583 USBFS: older WCH USBFS IP with a single combined per-endpoint control register
-  // (like CH32V103), driven by the shared dcd_ch32_usbfs.c on USB0 (rhport 0). Device only:
-  // the shared hcd_ch32_usbfs.c is CH32V20x-specific and does not support CH58x, so host /
+  // (like CH32V103), driven by the shared dcd_wch_usbfs.c on USB0 (rhport 0). Device only:
+  // the shared hcd_wch_usbfs.c supports CH32V20x/CH32V30x and does not support CH58x, so host /
   // USB2 (rhport 1) is not provided here.
   #define TUP_USBIP_WCH_USBFS
   #define TUP_USBD_XFER_ISR 0
@@ -729,7 +749,7 @@
 #elif TU_CHECK_MCU(OPT_MCU_CH32H417)
   // CH32H416/CH32H417: USB3.0 SuperSpeed device (USBSS @0x40034000, officially documented in the
   // reference manual; same LINK-layer IP as the CH569 but a reworked chain-DMA endpoint engine)
-  // plus a USB2.0 high-speed device (USBHS @0x40030000, WCH HS2 IP: wch_hs2/dcd_wch_hs2.c) and a
+  // plus a USB2.0 high-speed device (USBHS @0x40030000, WCH HS2 IP: usbhs_v2/dcd_wch_usbhs_v2.c) and a
   // full-speed USBFS/OTG (not supported). One controller is selected at compile time
   // (SPEED=super|high), both on rhport 0. With CFG_TUD_WCH_USB30_FALLBACK the USB30 dcd owns both
   // controllers and falls back to USB2 at runtime when the SuperSpeed link does not train.
@@ -769,10 +789,11 @@
   #define TUP_DCD_EDPT_CLOSE_API
 
 #elif TU_CHECK_MCU(OPT_MCU_CH32V4X7)
-  // Two WCH HS2 controllers with built-in HS PHY: rhport 0 = USBHS1, rhport 1 = USBHS2 (instances, not IP versions)
-  #define TUP_USBIP_WCH_HS2
+  // Two WCH USBHS v2 controllers with built-in HS PHY: rhport 0 = USBHS1, rhport 1 = USBHS2 (instances, not IP versions)
+  #define TUP_USBIP_WCH_USBHS_V2
   #define TUP_RHPORT_HIGHSPEED 1
   #define TUP_DCD_ENDPOINT_MAX 8
+  #define TUP_DCD_MEM_ALIGN    4 // endpoint DMA address, CH32V407RM 22.2.1.23-24 (dcd_wch_usbhs_v2.c)
   #define TUP_DCD_EDPT_CLOSE_API
 
 //--------------------------------------------------------------------+
@@ -876,6 +897,47 @@
   #define TUP_MCU_MULTIPLE_CORE 0
 #endif
 
+// Transfer buffer alignment the device/host controller needs: 1 for a controller that copies the data with the CPU
+// or whose DMA takes any byte address. An MCU block above sets it for its own controller.
+#ifndef TUP_DCD_MEM_ALIGN
+  #if defined(TUP_USBIP_DWC2)
+    #define TUP_DCD_MEM_ALIGN (CFG_TUD_DWC2_DMA_ENABLE ? 4 : 1) // DIEPDMA/DOEPDMA need a DWORD-aligned address
+  #else
+    #define TUP_DCD_MEM_ALIGN 1
+  #endif
+#endif
+
+#ifndef TUP_HCD_MEM_ALIGN
+  #if defined(TUP_USBIP_DWC2)
+    #define TUP_HCD_MEM_ALIGN (CFG_TUH_DWC2_DMA_ENABLE ? 4 : 1) // HCDMA needs a DWORD-aligned address
+  #elif defined(TUP_USBIP_CHIPIDEA_FS)
+    #define TUP_HCD_MEM_ALIGN 4 // the BDT DMA writes 4-byte units (hcd_ci_fs.c)
+  #else
+    #define TUP_HCD_MEM_ALIGN 1
+  #endif
+#endif
+
+// Whether the controller writes a full packet whatever an OUT (device) or IN (host) transfer has left. Device: an OUT
+// buffer must hold the transfer rounded up to whole packets, class buffers are sized for it; a control OUT goes to the
+// usbd control buffer (whole EP0 packets). Host: a non-control IN transfer that is not whole packets is not
+// guaranteed, its driver logs a warning; a control IN buffer must hold TUH_CTRL_BUFSIZE(wLength) (host/usbh.h). Other
+// controllers cut such a packet to what the transfer has left.
+#ifndef TUP_DCD_EDPT_OUT_WHOLE_PACKET
+  #if defined(TUP_USBIP_DWC2)
+    #define TUP_DCD_EDPT_OUT_WHOLE_PACKET CFG_TUD_DWC2_DMA_ENABLE // DOEPDMA: the core DMAs the whole packet
+  #else
+    #define TUP_DCD_EDPT_OUT_WHOLE_PACKET 0
+  #endif
+#endif
+
+#ifndef TUP_HCD_EDPT_IN_WHOLE_PACKET
+  #if defined(TUP_USBIP_DWC2)
+    #define TUP_HCD_EDPT_IN_WHOLE_PACKET CFG_TUH_DWC2_DMA_ENABLE // HCDMA: the core DMAs the whole packet
+  #else
+    #define TUP_HCD_EDPT_IN_WHOLE_PACKET 0
+  #endif
+#endif
+
 #if !defined(TUP_DCD_ENDPOINT_MAX) && defined(CFG_TUD_ENABLED) && CFG_TUD_ENABLED
   #warning "TUP_DCD_ENDPOINT_MAX is not defined for this MCU, default to 8"
   #define TUP_DCD_ENDPOINT_MAX 8
@@ -886,27 +948,38 @@
   #define TUP_RHPORT_HIGHSPEED 0
 #endif
 
+// Host and device may select different controllers on the same MCU.
+#ifndef TUP_HCD_HIGHSPEED
+  #define TUP_HCD_HIGHSPEED TUP_RHPORT_HIGHSPEED
+#endif
+
 // fast function, normally mean placing function in SRAM
 #ifndef TU_ATTR_FAST_FUNC
   #define TU_ATTR_FAST_FUNC
 #endif
 
-// TUP_DCD_EDPT_CLOSE_API is deprecated: these USBIPs implement dcd_edpt_close() and lack the
-// ISO alloc & activate API. IP3511, RUSB2 and NRF5X have been migrated to ISO_ALLOC; the remaining
-// CLOSE_API MCUs (mm32, pic, da1469x, f1c100s, ch32-usbhs) are pending per-board verification.
+// TUP_DCD_EDPT_CLOSE_API is deprecated: the USBIPs that set it implement dcd_edpt_close() and lack the
+// ISO alloc & activate API; each moves to ISO_ALLOC once verified on its boards.
 #ifndef TUP_DCD_EDPT_CLOSE_API
   #define TUP_DCD_EDPT_ISO_ALLOC
 #endif
 
-// Set by silicon whose isochronous IN endpoint can be unprimed by an IN token sent to that same
-// endpoint number on ANOTHER device sharing the host, taking one of this device's OUT endpoints
-// down with it - undetectable in software. Descriptors must then give an isochronous IN endpoint
-// a number no other device on the bus uses; a number is only safe while it stays unique, so two
-// affected boards on one hub must not pick the same one. Default 0 (no such conflict). Set it to
-// 0 by hand on RT1060/RT1064 rev B, which carry the fix - the revision cannot be told apart at
-// compile time, so the affected parts are assumed to be rev A.
+// Set by silicon where, while an isochronous IN endpoint is in use, an IN token the host sends to
+// that endpoint number on ANOTHER device sharing the hub can unprime one of this device's primed OUT
+// endpoints, of any number - undetectable in software. Descriptors must then give an isochronous IN
+// endpoint a number no other device on the bus uses; a number is only safe while it stays unique, so two
+// affected boards on one hub must not pick the same one. Defaults to 1 on the parts errata ERR050101
+// lists (RT1015/RT1020/RT1024, RT1050, RT1060/RT1064; not RT1010 or RT11xx), 0 elsewhere. Set it to
+// 0 by hand on RT1015/RT1020/RT1024 rev A1 and RT1060/RT1064 rev B, which carry the fix - the
+// revision cannot be told apart at compile time, so the affected parts are assumed unfixed.
 #ifndef CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101
-  #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 0
+  #if defined(MIMXRT1015_SERIES) || defined(MIMXRT1021_SERIES) || defined(MIMXRT1024_SERIES) || \
+      defined(MIMXRT1051_SERIES) || defined(MIMXRT1052_SERIES) || defined(MIMXRT1061_SERIES) || \
+      defined(MIMXRT1062_SERIES) || defined(MIMXRT1064_SERIES)
+    #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 1
+  #else
+    #define CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101 0
+  #endif
 #endif
 
 // Some USBIPs (SAMG, SAMX7X, PIC32, MAX3266x/MAX78002) cannot assign the same endpoint

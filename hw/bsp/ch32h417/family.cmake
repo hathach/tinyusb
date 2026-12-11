@@ -109,7 +109,7 @@ function(family_configure_example TARGET RTOS)
     ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/family.c
     ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../board.c
     ${TOP}/src/portable/wch/wch_ss2/dcd_wch_ss2.c
-    ${TOP}/src/portable/wch/wch_hs2/dcd_wch_hs2.c
+    ${TOP}/src/portable/wch/usbhs_v2/dcd_wch_usbhs_v2.c
     ${STARTUP_FILE_${CMAKE_C_COMPILER_ID}}
     )
   target_include_directories(${TARGET} PUBLIC

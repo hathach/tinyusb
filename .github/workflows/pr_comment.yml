@@ -9,8 +9,10 @@ on:
 jobs:
   # Resolve the PR number from trusted workflow_run metadata, NOT from build artifacts: a forked PR
   # controls its own Build run and could plant any number, which the privileged jobs below would
-  # then post to. Same-repo PRs populate workflow_run.pull_requests; for forks it is empty, so look
-  # the PR up by the trusted head SHA.
+  # then post to. agentrc's gh_pr_comment.py (at the default branch's pin) takes a same-repo PR from
+  # workflow_run.pull_requests whose base is this repo, else a fork's open PR by its trusted head
+  # repo, branch and SHA. None, or several, leave the number empty and the comment jobs skip; an
+  # API error fails this job, never read as "no PR".
   pr_number:
     if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
@@ -20,6 +22,11 @@ jobs:
     outputs:
       number: ${{ steps.resolve.outputs.number }}
     steps:
+      - name: Checkout default branch scripts
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - name: Resolve PR number
         id: resolve
         env:
@@ -30,17 +37,10 @@ jobs:
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
-          # Every lookup is best-effort: on any miss the number stays empty and the comment jobs
-          # below simply skip (never a failed check).
-          # Same-repo PRs: workflow_run.pull_requests is populated.
-          num=$(printf '%s' "$PRS_JSON" | jq -r '.[0].number // empty')
-          # Fork PRs: pull_requests is empty. Find the open PR by its trusted head ref and confirm
-          # its head SHA matches the built commit.
-          if [ -z "$num" ] && [ -n "$HEAD_BRANCH" ] && [ -n "$HEAD_REPO" ]; then
-            num=$(gh api --method GET "repos/$REPO/pulls" \
-              -f state=open -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" \
-              --jq '[.[] | select(.head.sha == env.HEAD_SHA)][0].number // empty' 2>/dev/null || true)
-          fi
+          # assignments, so a failed fetch or lookup (exit 2: the API cannot tell) fails the step
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          num=$(python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" pr --repo "$REPO" --head-sha "$HEAD_SHA" \
+            --head-branch "$HEAD_BRANCH" --head-repo "$HEAD_REPO" --prs "$PRS_JSON")
           echo "number=$num" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------
@@ -55,6 +55,11 @@ jobs:
       github.event.workflow_run.conclusion != 'cancelled' &&
       needs.pr_number.outputs.number != ''
     runs-on: ubuntu-latest
+    # one sticky post at a time per PR, every pending job queued in order (as code-size-comment)
+    concurrency:
+      group: hil-comment-${{ needs.pr_number.outputs.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       actions: read
@@ -68,6 +73,11 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      # agentrc at the default branch's pin: gh_pr_comment.py and the SystemView decoder; without it the post cannot
+      # tell (exit 2) and fails, so a failed fetch fails here first
+      - name: Get agentrc
+        run: python3 test/hil/helper/agentrc.py fetch
 
       - name: Download HIL reports
         uses: actions/download-artifact@v5
@@ -109,8 +119,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
 
-      # a run a newer push or attempt supersedes would only discard the SystemView work below; "Skip a superseded
-      # run" checks again before posting
+      # a run a newer push or attempt supersedes would only discard the SystemView work below; the post checks again
+      # right before its write
       - name: Check the run is still the PR's latest
         id: early-current
         env:
@@ -135,10 +145,16 @@ jobs:
             echo '_SystemView report unavailable: checking the HIL reports for captures failed (see the job log)._' \
               > "$SV/notice.md"
           fi
-          if python3 .github/scripts/code_size_ci.py is-current --repo "$REPO" --pr "$PR" \
-               --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA"; then
-            echo "current=true" >> "$GITHUB_OUTPUT"
-          fi
+          # 1: superseded, nothing to render; 2: unknown, left to the post to fail on
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          rc=0
+          python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" fresh --repo "$REPO" --pr "$PR" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" --workflow build.yml || rc=$?
+          case $rc in
+            0) echo "current=true" >> "$GITHUB_OUTPUT" ;;
+            1) ;;
+            *) echo "::warning::cannot tell whether run $RUN_ID is still the PR's latest (exit $rc): no SystemView" ;;
+          esac
 
       # Every SystemView step is best effort and bounded: a failure or a step its timeout cut leaves a notice in the
       # section, never the HIL comment unposted.
@@ -189,8 +205,7 @@ jobs:
               note: "the captures of baseline run \($run) did not download (see the job log)"}' > "$SV/baseline.json"
             rm -rf "$SV/base" && mkdir "$SV/base"
           fi
-          # the default branch's decoder (agentrc at its pin); a failed fetch leaves every record undecoded
-          python3 test/hil/helper/agentrc.py fetch || true
+          # the default branch's decoder: agentrc at its pin, which "Get agentrc" fetched
           python3 test/hil/sysview_ci.py decode "$SV/pr" --budget-s 300 || true
           python3 test/hil/sysview_ci.py decode "$SV/base" --budget-s 300 || true
           if python3 test/hil/sysview_ci.py report "$SV/base" "$SV/pr" --baseline-info "$SV/baseline.json" \
@@ -243,29 +258,26 @@ jobs:
           zwsp=$(printf '\342\200\213')
           sed -i -E "s/@([A-Za-z0-9_-])/@${zwsp}\1/g" hil_combined.md
           cat hil_combined.md
-          echo "found=true" >> "$GITHUB_OUTPUT"
 
-      - name: Skip a superseded run
-        id: current
-        if: steps.combine.outputs.found == 'true'
+      # agentrc's sticky post keeps marocchino's marker for the header, so it updates that action's earlier comment.
+      # It rechecks freshness right before the write: 1: superseded, a newer run posts; 2: unknown, never a silent skip
+      - name: Post HIL report as sticky PR comment
         env:
           PR: ${{ needs.pr_number.outputs.number }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if python3 .github/scripts/code_size_ci.py is-current --repo "$REPO" --pr "$PR" \
-               --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA"; then
-            echo "post=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Post HIL report as sticky PR comment
-        if: steps.current.outputs.post == 'true'
-        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
-        with:
-          header: hil-report
-          path: hil_combined.md
-          number: ${{ needs.pr_number.outputs.number }}
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          rc=0
+          python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" post --repo "$REPO" --pr "$PR" --header hil-report \
+            --body-file hil_combined.md --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" \
+            --workflow build.yml || rc=$?
+          case $rc in
+            0|1) ;;
+            *) echo "::error::HIL report comment not posted (exit $rc): see the reason above"
+               exit 1 ;;
+          esac
 
   # ---------------------------------------
   # Code size of the PR's CI-pinned boards against the master push run of the commit it was
@@ -280,6 +292,12 @@ jobs:
       needs.pr_number.outputs.number != ''
     runs-on: ubuntu-latest
     continue-on-error: true
+    # the sticky post is a lookup then a write: one at a time per PR, every pending job queued in order (as
+    # membrowse-comment.yml), so a superseded one stops at its freshness check and the newest posts last
+    concurrency:
+      group: code-size-comment-${{ needs.pr_number.outputs.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       actions: read
@@ -352,23 +370,22 @@ jobs:
           name: code-size-report
           path: ${{ runner.temp }}/code-size/out/code-size.*
 
-      - name: Skip a superseded run
-        id: current
+      # agentrc's sticky post keeps marocchino's marker for the header, so it updates that action's earlier comment.
+      # It rechecks freshness right before the write: 1: superseded, a newer run posts; 2: unknown, never a silent skip
+      - name: Post code size as sticky PR comment
         env:
           PR: ${{ needs.pr_number.outputs.number }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if python3 .github/scripts/code_size_ci.py is-current --repo "$REPO" --pr "$PR" \
-               --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA"; then
-            echo "post=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Post code size as sticky PR comment
-        if: steps.current.outputs.post == 'true'
-        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
-        with:
-          header: code-size
-          path: ${{ runner.temp }}/code-size/out/comment.md
-          number: ${{ needs.pr_number.outputs.number }}
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          rc=0
+          python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" post --repo "$REPO" --pr "$PR" --header code-size \
+            --body-file "$RUNNER_TEMP/code-size/out/comment.md" --run-id "$RUN_ID" --attempt "$ATTEMPT" \
+            --head-sha "$HEAD_SHA" --workflow build.yml || rc=$?
+          case $rc in
+            0|1) ;;
+            *) echo "::error::code size comment not posted (exit $rc): see the reason above"
+               exit 1 ;;
+          esac

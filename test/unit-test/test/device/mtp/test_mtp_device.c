@@ -73,9 +73,7 @@ typedef struct {
 static xfer_t xfers[2][16]; // [dir][epnum]
 
 static int dcd_refuse_ep; // the dcd refuses the next transfer on this endpoint, once; -1: none
-// an interrupt that fires, once, at the next dcd_int_enable() (after the stack held interrupts off
-// to take an event) or the next stall of EP_IN; NULL: none
-static void (*isr_at_int_enable)(void);
+// an interrupt that fires, once, at the next stall of EP_IN; NULL: none
 static void (*isr_at_in_stall)(void);
 
 static uint32_t app_received_now(void);
@@ -115,19 +113,38 @@ static void stub_edpt_clear_stall(uint8_t rhport, uint8_t ep, int n) {
   (void) rhport; (void) n;
   log_calls[log_count++] = (dcd_call_t){ .type = DCD_CLEAR_STALL, .ep = ep };
 }
+// a dcd that supports dcd_edpt_abort_xfer(): the transfer is dropped without a stall
+static uint32_t abort_calls;
+static bool stub_edpt_abort_xfer(uint8_t rhport, uint8_t ep, int n) {
+  (void) rhport; (void) n;
+  abort_calls++;
+  xfer_of(ep)->active = false;
+  return true;
+}
 static void stub_int_enable(uint8_t rhport, int n) {
   (void) rhport; (void) n;
-  fire(&isr_at_int_enable);
 }
 // the host drained the abandoned data IN after the dcd reported its next command
 static void isr_in_drained(void) {
   xfer_of(EP_IN)->active = false; // not host_finish(): the command already overwrote the buffer
   dcd_event_xfer_complete(RHPORT, EP_IN, BUFSIZE, XFER_RESULT_SUCCESS, true);
 }
-// interrupt producers take every free slot of the (empty) event queue; the events do nothing
+// events the usbd queue accepted: usbd invokes the hook only for an event it queued
+static uint32_t events_queued;
+void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
+  (void) rhport; (void) eventid; (void) in_isr;
+  events_queued++;
+}
+// interrupt producers queue n filler events, every one accepted; a filler runs func (NULL: nothing)
+static void isr_send_fillers(unsigned n, osal_task_func_t func) {
+  const dcd_event_t filler = { .rhport = RHPORT, .event_id = USBD_EVENT_FUNC_CALL, .func_call = { .func = func } };
+  const uint32_t queued = events_queued;
+  for (unsigned i = 0; i < n; i++) dcd_event_handler(&filler, true);
+  TEST_ASSERT_EQUAL_MESSAGE(n, events_queued - queued, "filler event rejected by a full queue");
+}
+// interrupt producers take every slot of the (empty) event queue
 static void isr_fill_queue(void) {
-  const dcd_event_t filler = { .rhport = RHPORT, .event_id = USBD_EVENT_FUNC_CALL };
-  for (unsigned i = 0; i < CFG_TUD_TASK_QUEUE_SZ; i++) dcd_event_handler(&filler, true);
+  isr_send_fillers(CFG_TUD_TASK_QUEUE_SZ, NULL);
 }
 static void run_task_until_idle(void) {
   for (unsigned i = 0; i < CFG_TUD_TASK_QUEUE_SZ / CFG_TUD_TASK_EVENTS_PER_RUN + 2; i++) tud_task();
@@ -402,9 +419,9 @@ void setUp(void) {
   dcd_edpt_xfer_Stub(stub_edpt_xfer);
   dcd_edpt_stall_Stub(stub_edpt_stall);
   dcd_edpt_clear_stall_Stub(stub_edpt_clear_stall);
+  dcd_edpt_abort_xfer_IgnoreAndReturn(false); // the stall + clear-stall stand-in, which the call log records
   memset(xfers, 0, sizeof(xfers));
   dcd_refuse_ep = -1;
-  isr_at_int_enable = NULL;
   isr_at_in_stall = NULL;
   log_reset();
 
@@ -928,7 +945,22 @@ void test_early_response_mid_data_out_is_a_cancel(void) {
   app.resp_code = MTP_RESP_INVALID_PARAMETER;
   host_out(pkt, BUFSIZE);
   TEST_ASSERT_EQUAL(0, app.complete_calls);
-  expect_call(DCD_XFER, EP_IN, HDR); // the response was queued, then retired by the stall
+  // nothing is queued on ep_in: a DCD keeping a loaded IN packet across the stall and clear-halt
+  // would otherwise answer the next command with this response
+  recover_from_error(EP_OUT, EP_IN);
+}
+
+// same, answered from a 2nd packet that still does not end the phase
+void test_early_response_mid_data_out_headerless_is_a_cancel(void) {
+  open_device(TUSB_SPEED_HIGH);
+  uint8_t pkt[BUFSIZE];
+  start_data_out(3 * BUFSIZE - HDR, pkt);
+  host_out(pkt, BUFSIZE);
+  expect_call(DCD_XFER, EP_OUT, BUFSIZE);
+  app.respond_at_xfer = 2;
+  app.resp_code = MTP_RESP_INVALID_PARAMETER;
+  host_out(pkt, BUFSIZE);
+  TEST_ASSERT_EQUAL(0, app.complete_calls);
   recover_from_error(EP_OUT, EP_IN);
 }
 
@@ -1234,12 +1266,12 @@ static uint32_t queue_command_after_cancel_data_in(void) {
   return cmd.header.transaction_id;
 }
 
-// the drain completes after the task took the command, while it waits: absorbed, nothing aborted
+// the drain completes after the dcd reported the command: absorbed, nothing aborted. The task reads the
+// queue without masking interrupts, so this is also the drain landing just after the task took it.
 void test_cancel_in_data_in_drain_completion_after_next_command(void) {
   const uint32_t tid = queue_command_after_cancel_data_in();
-  isr_at_int_enable = isr_in_drained;
+  isr_in_drained();
   tud_task();
-  TEST_ASSERT_NULL(isr_at_int_enable);
   TEST_ASSERT_EQUAL(2, app.cmd_calls);
   TEST_ASSERT_EQUAL(0, app.xfer_calls);
   TEST_ASSERT_EQUAL(0, app.resp_complete_calls);
@@ -1264,21 +1296,42 @@ void test_cancel_in_data_in_drain_completion_at_abort(void) {
   TEST_ASSERT_EQUAL(1, app.resp_complete_calls);
 }
 
+// first filler behind the command: the task took the command, which now waits, then this filler;
+// interrupt producers retake both slots
+static unsigned refills_after_take;
+static void isr_refill_after_take(void* param) {
+  (void) param;
+  refills_after_take++;
+  isr_send_fillers(2, NULL);
+}
+
 // the command waits for an undrained IN while interrupt producers keep the event queue full: it is
-// still answered, once the queue drains
+// still answered, once the queue drains. isr NULL: they fill it right behind the command, and again
+// once the task has taken it.
 static void check_undrained_in_with_queue_refilled(void (**isr)(void)) {
   const uint32_t tid = queue_command_after_cancel_data_in();
-  *isr = isr_fill_queue;
+  refills_after_take = 0;
+  if (isr != NULL) {
+    *isr = isr_fill_queue;
+  } else {
+    // the command holds one slot, these fill the rest
+    isr_send_fillers(1, isr_refill_after_take);
+    isr_send_fillers(CFG_TUD_TASK_QUEUE_SZ - 2, NULL);
+  }
   run_task_until_idle();
-  TEST_ASSERT_NULL(*isr);
+  if (isr != NULL) {
+    TEST_ASSERT_NULL(*isr);
+  } else {
+    TEST_ASSERT_EQUAL_MESSAGE(1, refills_after_take, "queue not refilled after the task took the command");
+  }
   TEST_ASSERT_EQUAL_MESSAGE(2, app.cmd_calls, "waiting command lost");
   expect_call(DCD_STALL, EP_IN, 0);
   expect_call(DCD_CLEAR_STALL, EP_IN, 0);
   expect_response(tid, MTP_RESP_OK, 0);
 }
-// ... refilled as soon as the task took the command, before it could queue anything
+// ... refilled right behind the command, and to full again once the task has taken it and the command waits
 void test_cancel_in_data_in_queue_refilled_behind_next_command(void) {
-  check_undrained_in_with_queue_refilled(&isr_at_int_enable);
+  check_undrained_in_with_queue_refilled(NULL);
 }
 // ... refilled as the IN is aborted
 void test_cancel_in_data_in_queue_refilled_at_abort(void) {
@@ -1395,6 +1448,28 @@ void test_device_reset_read_refused_stalls(void) {
   TEST_ASSERT_EQUAL(1, app.reset_calls);
   expect_bulk_reset();
   recover_from_error(EP_IN, EP_OUT);
+  expect_next_command_ok();
+}
+
+// a dcd that aborts a transfer: Device Reset returns both bulk endpoints to idle with no stall
+// on the wire and no clear-stall resetting their toggles
+void test_device_reset_in_data_phase_aborts_without_stall(void) {
+  dcd_edpt_abort_xfer_Stub(stub_edpt_abort_xfer);
+  abort_calls = 0;
+  open_device(TUSB_SPEED_HIGH);
+  start_data_in(1000);
+  expect_call(DCD_XFER, EP_IN, BUFSIZE); // busy, never drained by the host
+  TEST_ASSERT_EQUAL(0, host_control(&req_reset, NULL, NULL));
+  TEST_ASSERT_EQUAL(1, app.reset_calls);
+  TEST_ASSERT_EQUAL_MESSAGE(2, abort_calls, "both bulk endpoints aborted");
+  for (uint32_t i = 0; i < log_count; i++) {
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(DCD_STALL, log_calls[i].type, "Device Reset stalled an endpoint");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(DCD_CLEAR_STALL, log_calls[i].type, "Device Reset cleared a stall");
+  }
+  expect_command_read();
+  expect_no_more_calls();
+  expect_status_ok();
+  app.data_mode = APP_NO_DATA;
   expect_next_command_ok();
 }
 

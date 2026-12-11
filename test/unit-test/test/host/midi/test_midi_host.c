@@ -25,15 +25,19 @@ enum {
 #define TEST_MIDI_HEADER_DESC                                                                  \
   7, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(7)
 
-// Audio-class bulk endpoint followed by its CS endpoint with one embedded jack
-#define TEST_MIDI_EP_DESC(_addr, _jack_id)                                                                      \
-  9, TUSB_DESC_ENDPOINT, _addr, TUSB_XFER_BULK, U16_TO_U8S_LE(MIDI_EP_SIZE), 0, 0, 0, 5, TUSB_DESC_CS_ENDPOINT, \
+// Audio-class endpoint followed by its CS endpoint with one embedded jack
+#define TEST_MIDI_EP_DESC_XFER(_addr, _xfer, _size, _jack_id)                                         \
+  9, TUSB_DESC_ENDPOINT, _addr, _xfer, U16_TO_U8S_LE(_size), 0, 0, 0, 5, TUSB_DESC_CS_ENDPOINT,       \
     MIDI_CS_ENDPOINT_GENERAL, 1, _jack_id
+
+#define TEST_MIDI_EP_DESC(_addr, _jack_id) TEST_MIDI_EP_DESC_XFER(_addr, TUSB_XFER_BULK, MIDI_EP_SIZE, _jack_id)
 
 static const uint8_t midi_itf_desc[] = {TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1),
                                         TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
 
 static uint8_t *rx_ep_buf;
+static uint8_t  edpt_open_count;
+static uint8_t  umount_count;
 
 //--------------------------------------------------------------------+
 // Host stack functions called by midi_host.c
@@ -41,6 +45,7 @@ static uint8_t *rx_ep_buf;
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   (void)daddr;
   (void)desc_ep;
+  edpt_open_count++;
   return true;
 }
 
@@ -92,8 +97,21 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
   return tu_fifo_read_n(&s->ff, buffer, (uint16_t)bufsize);
 }
 
+static uint8_t read_xfer_ep_addr;
+static tuh_midi_mount_cb_t mount_data;
+
+void tuh_midi_mount_cb(uint8_t idx, const tuh_midi_mount_cb_t *mount_cb_data) {
+  (void) idx;
+  mount_data = *mount_cb_data;
+}
+
+void tuh_midi_umount_cb(uint8_t idx) {
+  (void) idx;
+  umount_count++;
+}
+
 uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
-  (void)s;
+  read_xfer_ep_addr = s->ep_addr;
   return 0;
 }
 
@@ -110,6 +128,7 @@ static void receive_packets(const uint8_t *data, uint16_t len) {
 //--------------------------------------------------------------------+
 void setUp(void) {
   rx_ep_buf = NULL;
+  umount_count = 0;
   TEST_ASSERT_TRUE(midih_init());
   TEST_ASSERT_NOT_NULL(rx_ep_buf);
   TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
@@ -119,6 +138,59 @@ void setUp(void) {
 
 void tearDown(void) {
   midih_close(MIDI_DEV_ADDR);
+}
+
+// tuh_edpt_open() bounds only bulk to _midi_epbuf: a larger interrupt endpoint is rejected before it is opened
+void test_open_rejects_interrupt_packet_size_over_ep_buffer(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    TEST_MIDI_EP_DESC_XFER(MIDI_EP_IN, TUSB_XFER_INTERRUPT, TUH_EPSIZE_BULK_MAX + 1, 3),
+    TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1)};
+
+  edpt_open_count = 0;
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
+}
+
+// An interface rejected after its IN endpoint opened leaves the slot free: the next interface given that slot must
+// not read from the rejected one's IN endpoint
+void test_open_rejected_after_in_leaves_no_stale_rx(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t rejected[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_IN, 3),
+    TEST_MIDI_EP_DESC_XFER(MIDI_EP_OUT, TUSB_XFER_INTERRUPT, TUH_EPSIZE_BULK_MAX + 1, 1)};
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)rejected, sizeof(rejected)));
+
+  static const uint8_t out_only[] = {
+    9, TUSB_DESC_INTERFACE, MIDI_ITF_NUM, 0, 1, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_MIDI_STREAMING, 0, 0,
+    TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1)};
+  TEST_ASSERT_EQUAL(sizeof(out_only),
+                    midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *)out_only, sizeof(out_only)));
+
+  read_xfer_ep_addr = 0xff;
+  TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR + 1, MIDI_ITF_NUM));
+  TEST_ASSERT_EQUAL_HEX8(0, read_xfer_ep_addr);
+
+  // nor report the rejected interface's IN cables
+  TEST_ASSERT_EQUAL(0, mount_data.rx_cable_count);
+  TEST_ASSERT_EQUAL(1, mount_data.tx_cable_count);
+  midih_close(MIDI_DEV_ADDR + 1);
+}
+
+// usbh closes the drivers of a device whose configuration failed to parse: an interface the application never got
+// tuh_midi_mount_cb() for gets no tuh_midi_umount_cb(), and its slot is still freed
+void test_close_unmounted_interface_skips_umount_cb(void) {
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(1, umount_count);
+
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
+                    midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(1, umount_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_midi_itf_get_index(MIDI_DEV_ADDR, MIDI_ITF_NUM));
 }
 
 // A message larger than the room left in the buffer must stay in the FIFO, not be written past bufsize
@@ -142,6 +214,78 @@ void test_stream_read_stays_within_bufsize(void) {
   TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x90, 0x3C, 0x7F}), buf, 3);
   TEST_ASSERT_EACH_EQUAL_HEX8(0xAA, buf + 4, sizeof(buf) - 4);
 
+  TEST_ASSERT_EQUAL(0, tuh_midi_read_available(0));
+}
+
+// Audio Control, then a 3-byte interface descriptor ahead of the MIDI Streaming one. Read as a full one, its
+// bInterfaceClass and bInterfaceSubClass would be the next descriptor's bInterfaceNumber 1 (TUSB_CLASS_AUDIO) and
+// bAlternateSetting 0 (not MIDI Streaming), so a walk reading them would skip it and accept the function.
+static const uint8_t midi_short_itf_desc[] = {
+  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+  9, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(9), 1, 1,
+  3, TUSB_DESC_INTERFACE, 0,
+  9, TUSB_DESC_INTERFACE, 1, 0, 2, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_MIDI_STREAMING, 0, 0,
+  TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)
+};
+
+// A short interface descriptor ends the walk past Audio Control and is rejected, not read past its bLength
+void test_short_interface_after_audio_control_is_rejected(void) {
+  midih_close(MIDI_DEV_ADDR); // free the slot setUp took
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *) midi_short_itf_desc,
+                                  sizeof(midi_short_itf_desc)));
+}
+
+// IN endpoint with two embedded jacks: cables 0 and 1
+static void open_two_rx_cables(void) {
+  midih_close(MIDI_DEV_ADDR);
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1),
+    9, TUSB_DESC_ENDPOINT, MIDI_EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(MIDI_EP_SIZE), 0, 0, 0,
+    6, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL, 2, 3, 4};
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR, MIDI_ITF_NUM));
+  TEST_ASSERT_EQUAL(2, mount_data.rx_cable_count);
+}
+
+// A discarded packet must not let the read run on into another cable's packet: each read returns one cable's bytes
+void test_stream_read_discard_keeps_cable_boundary(void) {
+  open_two_rx_cables();
+  const uint8_t packets[] = {
+    0x09, 0x90, 0x3C, 0x7F, // cable 0 note on
+    0x0F, 0x10, 0x20, 0x30, // cable 0 data byte outside SysEx: discarded
+    0x19, 0x91, 0x40, 0x7F, // cable 1 note on
+  };
+  receive_packets(packets, sizeof(packets));
+
+  uint8_t buf[16];
+  uint8_t cable_num = 0xFF;
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL(0, cable_num);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x90, 0x3C, 0x7F}), buf, 3);
+
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL(1, cable_num);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x91, 0x40, 0x7F}), buf, 3);
+  TEST_ASSERT_EQUAL(0, tuh_midi_read_available(0));
+}
+
+// A packet on a cable the device does not have is discarded; with nothing read yet, the next packet sets the cable
+void test_stream_read_discards_out_of_range_cable(void) {
+  open_two_rx_cables();
+  const uint8_t packets[] = {
+    0x09, 0x90, 0x3C, 0x7F, // cable 0 note on
+    0x59, 0x92, 0x01, 0x02, // cable 5: none
+    0x19, 0x91, 0x40, 0x7F, // cable 1 note on
+  };
+  receive_packets(packets, sizeof(packets));
+
+  uint8_t buf[16];
+  uint8_t cable_num = 0xFF;
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL(0, cable_num);
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL(1, cable_num);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x91, 0x40, 0x7F}), buf, 3);
   TEST_ASSERT_EQUAL(0, tuh_midi_read_available(0));
 }
 

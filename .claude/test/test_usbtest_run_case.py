@@ -43,7 +43,7 @@ ROSTER = {
         {'name': 'noflasher', 'uid': 'UID9', 'tests': {'only': ['device/usbtest']}},
         {'name': 'nouid', 'flasher': {'name': 'jlink', 'uid': 'P6x'}, 'tests': {'only': ['device/usbtest']}},
         {'name': 'esp', 'uid': 'UID10', 'tests': {'only': ['device/usbtest']},
-         'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02', 'args': '-f board/esp32p4-builtin.cfg'}},
+         'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01', 'args': '-f board/esp32p4-builtin.cfg'}},
     ],
     'boards-skip': [{'name': 'parked', 'uid': 'UID3', 'flasher': {'name': 'jlink', 'uid': 'P7x'}}],
 }
@@ -96,12 +96,6 @@ class Rig:
             patcher = mock.patch.object(obj, name, value)
             patcher.start()
             test.addCleanup(patcher.stop)
-        # the suite runs under CI too, whose job variables would preempt run_case's own openocd_esp refusal
-        patcher = mock.patch.dict(os.environ)
-        patcher.start()
-        test.addCleanup(patcher.stop)
-        for var in run_case.hil_util.openocd_esp().CI_JOB_ENV:
-            os.environ.pop(var, None)
 
     def run(self, *argv):
         out, err = io.StringIO(), io.StringIO()

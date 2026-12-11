@@ -20,38 +20,25 @@ EVENT_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper", "
 WORKLOAD_EVENT_NAME = "tud_cdc_read"
 
 def workload_event():
-    """The workload window's anchor: the span of tud_cdc_read activity, the throughput test's
+    """The workload window's anchor: the span of tud_cdc_read activity, the CDC echo workload's
     own footprint."""
-    with open(EVENT_MAP) as f:
+    with open(EVENT_MAP, encoding="utf-8") as f:
         return next(int(i) for i, n in json.load(f).items() if n == WORKLOAD_EVENT_NAME)
 
 GATE_MIN_N = 50
-# A tail percentile needs roughly n >= 1/(1-p) samples to estimate anything: 100 for p99.
-P99_MIN_N = 100
-CHART_MAX_BARS = 8
+# p99 from n samples rests on its n/100 slowest: fewer than 1000 leaves it a handful of outliers, which swing from
+# one capture to the next (an f407 usbd_edpt_xfer at n=123 read 11.0 then 19.9 µs with its p50 unchanged)
+P99_MIN_N = 1000
 HEADER = "## ⚡ SystemView performance — HIL"
-LEGEND = ("<sub>**Legend** — **p50/p99**: median / 99th-percentile duration over all calls "
-          "in the capture window (µs; p50 = typical cost, p99 = tail latency). **Δ**: "
-          "change vs base branch; **−** is faster/better; **+∞%** marks a jump from an "
-          "(effectively) zero base -- not literally infinite, just too big to express as a "
-          "normal percentage; **gone** marks a row base had that PR does not (work that used to "
-          "run no longer does, or was renamed -- investigate before merging). **pt**: "
-          "percentage points. **CPU load, workload win**: context's busy share summed from the raw scheduling events over the workload window (the span of `tud_cdc_read` activity -- the throughput test's own footprint); falls back to the whole-recording share, labelled as such. "
-          "**stack high-water**: peak bytes of stack used. Function rows/bars are ordered by "
-          "CPU occupancy (calls × p50) in the PR capture, hottest first; base-only rows sort "
-          "after them. **– ⚠︎**: metric withheld — RTT ring overflowed (`overflow N`), no "
-          "timestamp frequency (`no time base`), or too few samples (`n<50` for p50; p99 needs "
-          "`n>100` for the tail estimate to be statistically meaningful, so it can show `n=<n>` "
-          "even on a row whose p50 is shown); withheld beats wrong. Durations read "
-          "**p50 / p99 / max**, all as captured — spliced CALL/RET pairs are discarded "
-          "upstream and counted in `dropped_pairs`.</sub>")
+PERCENTILES = ("- **P50** — typical time: half the calls finished faster than this.\n"
+               "- **P99** — near-worst time: 99 of every 100 calls finished faster than this.")
 
 def load_set(d):
     out = {}
     # recursive: a base download puts each artifact in its own subdirectory
     for p in glob.glob(os.path.join(d, "**", "sysview-*.json"), recursive=True):
         try:
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 j = json.load(f)
         except (OSError, ValueError):
             continue
@@ -120,49 +107,30 @@ def gate(side, name_metrics):
     if overflow > 0:
         return f"overflow {overflow}"
     if name_metrics is not None and name_metrics.get("n", 0) < GATE_MIN_N:
-        return f"n={name_metrics.get('n', 0)}"
+        return f"n<{GATE_MIN_N}"
     return None
 
 def gate_p99(side, name_metrics):
-    """Like gate(), but withholds p99 whenever n <= P99_MIN_N even though p50 (n >= GATE_MIN_N)
+    """Like gate(), but withholds p99 whenever n < P99_MIN_N even though p50 (n >= GATE_MIN_N)
     is shown."""
     reason = gate(side, name_metrics)
     if reason is not None:
         return reason
     n = name_metrics.get("n", 0) if name_metrics else 0
-    if n <= P99_MIN_N:
-        return f"n={n}"
+    if n < P99_MIN_N:
+        return f"n<{P99_MIN_N}"
     return None
 
 def by_name(mlist):
     return {m["name"]: m for m in (mlist or [])}
 
 def fmt_delta(b, p):
-    if b is None and p is None:
-        return "—"
-    if b is None:
-        return "new"
-    if p is None:
-        # base had this row, PR does not -- a real disappearance, not "no change" (the
-        # bare "—" a normal near-zero delta would show).
-        return "**gone**"
     if b == 0:
         # a base that rounds to 0 has no ratio; a nonzero PR against it is still a jump
         return "—" if p == 0 else "**+∞%**"
     d = (p - b) / b * 100
-    if abs(d) < 1.0:
-        return "—"
-    mark = " ✅" if d < 0 else ""
-    bold = ("**", "**") if abs(d) >= 5 else ("", "")
-    return f"{bold[0]}{d:+.1f}%{bold[1]}{mark}"
-
-def metric_cell(side_json, m, fmt):
-    reason = gate(side_json, m)
-    if reason is None:
-        return fmt(m), None
-    if reason in ("new", "failed"):
-        return None, reason
-    return f"– ⚠︎ {reason}", reason
+    # a single capture per side: no verdict, and under 1 % is within its rounding
+    return "—" if abs(d) < 1.0 else f"{d:+.1f}%"
 
 def missing_reason(side_j, key, absent="gone"):
     """Why a row the other side has is absent here: `absent` ("gone" for the PR, "new" for the
@@ -173,59 +141,29 @@ def missing_reason(side_j, key, absent="gone"):
         return reason
     return "not measured" if ((side_j or {}).get("metrics") or {}).get(key) is None else absent
 
-def row(label, bmap, pmap, name, base_j, pr_j, table, key="p50_us", unit=" µs"):
-    bm, pm = bmap.get(name), pmap.get(name)
-    if pm is None and bm is None:
-        return None
-    fmt = lambda m: f"{m[key]:.1f}{unit}" if m else "—"
-    def cell(side_j, m, absent):
-        if m:
-            return metric_cell(side_j, m, fmt)
-        reason = missing_reason(side_j, table, absent)
-        return ("—", None) if reason == absent else (f"– ⚠︎ {reason}", reason)
-    bcell, bgate = cell(base_j, bm, "new")
-    pcell, pgate = cell(pr_j, pm, "gone")
-    if bgate or pgate:
-        delta = "—"
-        bcell, pcell = bcell or "—", pcell or "—"
-    else:
-        delta = fmt_delta(bm and bm[key], pm and pm[key])
-    return f"| {label} | {bcell} | {pcell} | {delta} |"
+def withheld(reason):
+    return f"– ({reason})"
 
-def gated_pair(base_j, pr_j, b, p, fmt, delta_fn, table):
-    """Render (base_cell, pr_cell, delta) for a base/PR value pair that has no per-sample "n"
-    of its own (contexts' cpu_pct, stack's bytes_used) -- gated through gate() the same as every
-    duration metric, passing name_metrics=None so gate()'s n<GATE_MIN_N check no-ops.
-    Mirrors row()/metric_cell()'s Δ precedence: a gate reason on either side wins over "new",
-    which wins over an actual delta.
+def side_reasons(base_j, pr_j, b, p, table, gate_fn=lambda side, m: gate(side, None)):
+    """(base, PR) gate reason of one row, None where usable; a side without the row is "new" (base) or "gone"
+    (PR) from a usable capture that measured `table`. The default gate_fn is for a value without a per-sample
+    "n" of its own (contexts' cpu_pct, stack's bytes_used)."""
+    return (missing_reason(base_j, table, "new") if b is None else gate_fn(base_j, b),
+            missing_reason(pr_j, table) if p is None else gate_fn(pr_j, p))
 
-    p is None: this name is base-only (union iteration in board_section() found no PR-side
-    entry at all) -- gate(pr_j, None) can't tell that apart from "PR side is fine, this metric
-    just wasn't asked for", so it must be special-cased here rather than left to fall through."""
-    if p is None:
-        breason = gate(base_j, None)
-        pr_missing = missing_reason(pr_j, table)
-        if pr_missing != "gone":
-            return (fmt(b) if breason is None else f"– ⚠︎ {breason}"), f"– ⚠︎ {pr_missing}", "—"
-        if breason is None:
-            return fmt(b), "—", "**gone**"
-        return f"– ⚠︎ {breason}", "—", "—"  # base itself unusable -- can't confirm "gone" either
-    preason = gate(pr_j, None)
-    breason = missing_reason(base_j, table, "new") if b is None else gate(base_j, None)
-    pcell = fmt(p) if preason is None else ("—" if preason == "new" else f"– ⚠︎ {preason}")
-    if breason is None:
-        bcell = fmt(b)
-    elif breason == "new":
-        bcell = "—"
-    else:
-        bcell = f"– ⚠︎ {breason}"
-    if preason or (breason not in (None, "new")):
+def pair(breason, preason, b, p, fmt, delta_fn):
+    """(base cell, PR cell, Δ): a gate reason on either side wins over "new", which wins over an actual delta;
+    "gone" only from a usable base."""
+    half = lambda m, r: fmt(m) if r is None else "—" if r in ("new", "gone") else withheld(r)
+    if preason == "gone" and breason is None:
+        delta = "**gone**"
+    elif preason or breason not in (None, "new"):
         delta = "—"
     elif breason == "new":
         delta = "new"
     else:
         delta = delta_fn(b, p)
-    return bcell, pcell, delta
+    return half(b, breason), half(p, preason), delta
 
 def md(text):
     """PR-built text as plain Markdown inside a line it does not start: no HTML, emphasis, link, image, table cell
@@ -238,10 +176,6 @@ def code(text):
     """PR-built text as one code span, also inside a table cell: GFM splits a cell on | even in code."""
     return "`" + re.sub(r"\s+", " ", str(text)).strip().replace("`", "'").replace("|", "\\|") + "`"
 
-def mermaid_label(text):
-    """PR-built text as a mermaid xychart label: no quote, bracket, comma or newline to end it."""
-    return re.sub(r"[^A-Za-z0-9_.:-]", "_", str(text))
-
 def config_line(j):
     """The capture's own configuration (capture_config), as recorded beside its numbers."""
     c = (j.get("capture") or {}).get("config")
@@ -253,6 +187,9 @@ def config_line(j):
                  f"{c.get('buffer')} · {events} · workload {j.get('workload')} "
                  f"r{c.get('workload_rev')} {j.get('duration_s')} s · OpenOCD RTT channel {r.get('channel')}") + "*"
 
+def change_line(label, bcell, pcell, delta):
+    return f"- {label}: {bcell} → {pcell}" + ("" if delta == "—" else f" ({delta})")
+
 def board_section(name, base_j, pr_j, base_dropped=None):
     pm_all = pr_j.get("metrics") or {}
     live_window_s = pm_all.get("live_window_s", (pr_j.get("capture") or {}).get("live_window_s"))
@@ -261,119 +198,78 @@ def board_section(name, base_j, pr_j, base_dropped=None):
         # The report header states the PR-side config only, so a dropped baseline has to say
         # here why every row reads "new" -- otherwise it looks like base never captured.
         heading += f" — base dropped, {md(', '.join(base_dropped))}"
-    lines = [heading, "", config_line(pr_j), ""]
+    lines = [heading, ""]
     # the board left without its park image, whether or not the capture itself failed
     park_error = (pr_j.get("capture") or {}).get("park_error")
     if pr_j.get("error"):
         # one plain line each: tool output must not add headings, fences or HTML
-        return "\n".join(lines + [f"capture failed: {md(pr_j['error'])}", ""]
+        return "\n".join(lines + [config_line(pr_j), "", f"capture failed: {md(pr_j['error'])}", ""]
                          + ([f"> ⚠︎ {md(park_error)}", ""] if park_error else []))
     if not pm_all:
         # a malformed capture JSON must not abort the whole report
-        return "\n".join(lines + ["capture failed: missing metrics", ""])
+        return "\n".join(lines + [config_line(pr_j), "", "capture failed: missing metrics", ""])
     bm_all = (base_j or {}).get("metrics") or {}
     # reported, not gated: e.g. the decoder's timing warnings (agentrc sysview.md)
     warnings = (pm_all.get("warnings") or []) + ([park_error] if park_error else [])
-    warnings = [f"> ⚠︎ {md(w)}" for w in warnings]
-    lines += warnings + [""] if warnings else []  # a blank line ends the quote before the table
-    lines += ["| metric | base | PR | Δ |", "|---|---:|---:|---:|"]
+    lines += [f"> ⚠︎ {md(w)}" for w in warnings] + [""] if warnings else []  # a blank line ends the quote
+    # CPU load prefers cpu_pct_workload -- busy time summed from the raw scheduling events over the workload window
+    # (span of tud_cdc_read activity), the load while the echo ran -- else the whole recording's, labelled as such.
+    bwl, pwl = by_name(bm_all.get("contexts_workload")), by_name(pm_all.get("contexts_workload"))
+    use_wl = bool(pwl)
+    bctx, pctx = (bwl, pwl) if use_wl else (by_name(bm_all.get("contexts")), by_name(pm_all.get("contexts")))
+    key = "cpu_pct_workload" if use_wl else "cpu_pct"
+    summary = []
+    for cname in sorted(set(pctx) | set(bctx)):
+        is_isr = cname.lower() == "isr" or cname.lower().startswith("isr ")
+        if is_isr or cname.lower() in ("usbd", "usbh"):
+            b, p = bctx.get(cname), pctx.get(cname)
+            cells = pair(*side_reasons(base_j, pr_j, b, p, "contexts_workload" if use_wl else "contexts"), b, p,
+                         lambda m: "—" if m[key] is None else f"{m[key]:.1f} %",
+                         # sysview_report.py nulls a load it cannot compute
+                         lambda b_, p_: ("—" if None in (b_[key], p_[key]) or abs(p_[key] - b_[key]) < 0.1
+                                         else f"{p_[key]-b_[key]:+.1f} pt"))
+            where = md(cname) if is_isr else code(cname)
+            summary.append(change_line(f"CPU load in {where}" + ("" if use_wl else ", whole recording"), *cells))
+    bst, pst = by_name(bm_all.get("stack")), by_name(pm_all.get("stack"))
+    for sname in sorted(set(pst) | set(bst)):
+        b, p = bst.get(sname), pst.get(sname)
+        cells = pair(*side_reasons(base_j, pr_j, b, p, "stack"), b, p, lambda m: f"{m['bytes_used']} B",
+                     lambda b_, p_: ("—" if b_['bytes_used'] == p_['bytes_used'] else
+                                     f"{p_['bytes_used']-b_['bytes_used']:+d} B"))
+        summary.append(change_line(f"Stack high-water {code(sname)}", *cells))
+    lines += summary + [""] if summary else []
+    rows, detail = [], []
+    def duration(table, bm, pm, key, gate_fn):
+        reasons = side_reasons(base_j, pr_j, bm, pm, table, gate_fn)
+        bcell, pcell, delta = pair(*reasons, bm, pm, lambda m: f"{m[key]:.1f}",
+                                   lambda b_, p_: fmt_delta(b_[key], p_[key]))
+        if reasons[0] == reasons[1] and reasons[0] not in (None, "new", "gone"):
+            return withheld(reasons[0]), delta  # both withheld for one reason
+        if None in reasons:
+            # one unit for two numbers, else on the number beside a withheld or absent half
+            bcell, pcell = (bcell, pcell + " µs") if reasons == (None, None) else \
+                (c + " µs" if r is None else c for c, r in zip((bcell, pcell), reasons))
+        return f"{bcell} → {pcell}", delta
+    def add_row(label, table, bm, pm):
+        rows.append("| {} | {} | {} | {} | {} |".format(label, *duration(table, bm, pm, "p50_us", gate),
+                                                        *duration(table, bm, pm, "p99_us", gate_p99)))
+        if pm:
+            reason = gate(pr_j, pm)
+            detail.append(f"| {label} | {pm['n']} | "
+                          + (f"{pm['max_us']:.1f} µs" if reason is None else withheld(reason)) + " |")
     bisr, pisr = by_name(bm_all.get("isr")), by_name(pm_all.get("isr"))
     # both sides' rows: one only base has (work that no longer runs) still renders
     for iname in sorted(set(pisr) | set(bisr)):
-        pm, bm = pisr.get(iname), bisr.get(iname)
-        # p50 and p99 are gated independently -- p99 needs n>P99_MIN_N (see its comment)
-        # for the tail estimate to be meaningful, a stricter bar than p50's GATE_MIN_N, so
-        # p99 can be withheld on a row whose p50 still shows. "gone"/"new" (pm/bm respectively
-        # absent) are per-half reasons here too, same precedence as an ordinary gate() withhold.
-        preason50 = missing_reason(pr_j, "isr") if pm is None else gate(pr_j, pm)
-        preason99 = missing_reason(pr_j, "isr") if pm is None else gate_p99(pr_j, pm)
-        breason50 = missing_reason(base_j, "isr", "new") if bm is None else gate(base_j, bm)
-        breason99 = missing_reason(base_j, "isr", "new") if bm is None else gate_p99(base_j, bm)
-        def _half(m, reason, key):
-            if reason is None:
-                return f"{m[key]:.1f}"
-            return "—" if reason in ("new", "gone") else f"– ⚠︎ {reason}"
-        def _cell(m, r50, r99):
-            # spliced CALL/RET pairs are already dropped by sysview_report.py (dropped_pairs)
-            return (f"{_half(m, r50, 'p50_us')} / {_half(m, r99, 'p99_us')} / "
-                    f"{_half(m, r50, 'max_us')} µs")
-        def _one_delta(preason, breason, bm_, pm_, key):
-            if preason == "gone" and breason is None:
-                return "**gone**"
-            if preason or (breason not in (None, "new")):
-                return "—"
-            if breason == "new":
-                return "new"
-            return fmt_delta(bm_[key], pm_[key])
-        def _delta():
-            d50 = _one_delta(preason50, breason50, bm, pm, 'p50_us')
-            d99 = _one_delta(preason99, breason99, bm, pm, 'p99_us')
-            return f"{d50} / {d99}"
-        lines.append(f"| {md(iname)} p50 / p99 | {_cell(bm, breason50, breason99)} | "
-                     f"{_cell(pm, preason50, preason99)} | {_delta()} |")
+        add_row(md(iname), "isr", bisr.get(iname), pisr.get(iname))
     bfn, pfn = by_name(bm_all.get("functions")), by_name(pm_all.get("functions"))
-    # PR-side rows keep their existing CPU-occupancy order; base-only rows have no PR
-    # occupancy to rank by, so they sort alphabetically after every PR-ranked row.
-    order = sorted(pfn, key=lambda k: pfn[k]["n"] * pfn[k]["p50_us"], reverse=True)
-    order += sorted(set(bfn) - set(pfn))
-    for fname in order:
-        r = row(f"{code(fname)} p50", bfn, pfn, fname, base_j, pr_j, "functions")
-        if r: lines.append(r)
-    # CPU load rows prefer cpu_pct_workload -- busy time summed from the raw scheduling
-    # events over the workload window (span of tud_cdc_read activity), the number that
-    # answers "load while the throughput test ran". Falls back to the
-    # whole-recording cpu_pct, labelled as such, when no workload window was found.
-    bwl, pwl = by_name(bm_all.get("contexts_workload")), by_name(pm_all.get("contexts_workload"))
-    use_wl = bool(pwl)
-    bctx, pctx = (bwl, pwl) if use_wl else \
-        (by_name(bm_all.get("contexts")), by_name(pm_all.get("contexts")))
-    key = "cpu_pct_workload" if use_wl else "cpu_pct"
-    label = "CPU load, workload win" if use_wl else "CPU load, whole recording"
-    for cname in sorted(set(pctx) | set(bctx)):
-        if cname.lower() in ("usbd", "usbh", "isr") or cname.lower().startswith("isr "):
-            b, c = bctx.get(cname), pctx.get(cname)
-            bcell, pcell, d = gated_pair(
-                base_j, pr_j, b, c, lambda m: "—" if m[key] is None else f"{m[key]:.1f} %",
-                # sysview_report.py nulls a load it cannot compute
-                lambda b_, p_: ("—" if None in (b_[key], p_[key]) or abs(p_[key] - b_[key]) < 0.1
-                                else f"{p_[key]-b_[key]:+.1f} pt"),
-                "contexts_workload" if use_wl else "contexts")
-            lines.append(f"| {label} ({md(cname)}) | {bcell} | {pcell} | {d} |")
-    bst, pst = by_name(bm_all.get("stack")), by_name(pm_all.get("stack"))
-    for sname in sorted(set(pst) | set(bst)):
-        b, sm = bst.get(sname), pst.get(sname)
-        bcell, pcell, d = gated_pair(
-            base_j, pr_j, b, sm, lambda m: f"{m['bytes_used']} B",
-            lambda b_, p_: ("—" if b_['bytes_used'] == p_['bytes_used'] else
-                            f"{p_['bytes_used']-b_['bytes_used']:+d} B"),
-            "stack")
-        lines.append(f"| {code(sname)} stack high-water | {bcell} | {pcell} | {d} |")
-    # chart: occupancy order, PR-gate-eligible only, capped; base series only if
-    # every charted function is ungated on the base side too (no holes in a mermaid series).
-    # `c in pfn` excludes base-only rows: the chart is explicitly "hot functions ... in the
-    # PR capture" (see LEGEND), and a base-only row has no PR bar to plot.
-    eligible = [c for c in order if c in pfn and gate(pr_j, pfn[c]) is None][:CHART_MAX_BARS]
-    if eligible:
-        base_ok = (gate(base_j, None) is None and
-                   all(c in bfn and gate(base_j, bfn[c]) is None for c in eligible))
-        short = [mermaid_label(re.sub(r'^(tud_|tuh_|dcd_|hcd_)', '', c)) for c in eligible]
-        pv = [f"{pfn[c]['p50_us']:.1f}" for c in eligible]
-        bars = [f"    bar [{', '.join(pv)}]"]
-        values = list(pv)
-        if base_ok:
-            bv = [f"{bfn[c]['p50_us']:.1f}" for c in eligible]
-            bars = [f"    bar [{', '.join(bv)}]"] + bars
-            values += bv
-        peak = max(float(v) for v in values)
-        # every charted p50 rounding to 0.0 gives mermaid a "0 --> 0" axis, which fails to
-        # render and leaves a raw, broken code fence in the PR comment -- skip the chart
-        # entirely rather than publish that (the table above already shows every value).
-        if peak > 0:
-            ymax = max(peak * 1.3, 0.1)
-            lines += ["", "```mermaid", "xychart-beta",
-                      '    title "hot functions p50 µs (base vs PR)"',
-                      f"    x-axis [{', '.join(short)}]",
-                      f'    y-axis "µs" 0 --> {ymax:.1f}'] + bars + ["```"]
+    # slowest PR p50 first; base-only rows have no PR value to rank by, so they follow alphabetically
+    for fname in sorted(pfn, key=lambda k: -pfn[k]["p50_us"]) + sorted(set(bfn) - set(pfn)):
+        add_row(code(fname), "functions", bfn.get(fname), pfn.get(fname))
+    if rows:
+        lines += ["| | P50 base → PR | Δ | P99 base → PR | Δ |", "|---|---:|---:|---:|---:|"] + rows + [""]
+    lines += ["<details><summary>Calls, max, capture setup</summary>", ""]
+    lines += ["| PR | calls | max |", "|---|---:|---:|"] + detail + [""] if detail else []
+    lines += [config_line(pr_j), "", "</details>"]
     return "\n".join(lines) + "\n"
 
 CAPTURE_CFG_KEYS = ("example", "workload", "duration_s")
@@ -431,9 +327,9 @@ def unrecorded_boards(reports_dir, pr_dir, roster_dir=None):
     for p in glob.glob(os.path.join(reports_dir, "hil-report-*", hil_report.REPORT_JSON)):
         roster = os.path.join(roster_dir, os.path.basename(os.path.dirname(p))[len("hil-report-"):])
         try:
-            with open(roster) as f:
+            with open(roster, encoding="utf-8") as f:
                 cfg = json.load(f)
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 doc = json.load(f)
             rows = {r["board"]: r.get("cells") for r in doc.get("rows") or []
                     if isinstance(r, dict) and isinstance(r.get("board"), str) and not r.get("retired")}
@@ -470,7 +366,7 @@ def report(base_dir, pr_dir, baseline_info=None, unrecorded=()):
     any_pr = next(iter(pr.values()))
     # .get throughout: one malformed capture JSON must not abort the whole report -- the same
     # rule gate()/board_section() already follow one layer down.
-    parts = [HEADER, "", baseline_line(baseline_info, base, any_pr), ""]
+    parts = [HEADER, "", baseline_line(baseline_info, base, any_pr), "", PERCENTILES, ""]
     for b in boards:
         if baseline_info is not None and b in base and base[b].get("sha") != baseline_info.get("sha"):
             changed = [f"base record of commit {str(base[b].get('sha'))[:10]}, not the baseline's"]
@@ -480,8 +376,7 @@ def report(base_dir, pr_dir, baseline_info=None, unrecorded=()):
         parts.append(board_section(b, None if changed else base.get(b), pr[b], changed))
     if unrecorded:
         parts += [unrecorded_line(unrecorded), ""]
-    parts.append(LEGEND)
-    return "\n".join(parts) + "\n"
+    return "\n".join(parts).rstrip("\n") + "\n"
 
 # ---------------------------------------------------------------- capture
 def capture_ocd_args(board):
@@ -549,7 +444,7 @@ _BUILD_PY_KEYS = {"BOARD", "TOOLCHAIN", "MEMBROWSE_BOARD", "CFLAGS_CLI"}
 def read_manifest(fw):
     """The image's <target>.sysview.json (family_support.cmake) and the image's sha256."""
     import hashlib
-    with open(os.path.splitext(fw)[0] + ".sysview.json") as f:
+    with open(os.path.splitext(fw)[0] + ".sysview.json", encoding="utf-8") as f:
         m = json.load(f)
     with open(fw, "rb") as f:
         return m, hashlib.sha256(f.read()).hexdigest()
@@ -647,7 +542,7 @@ def capture_result(board, commit, capture=None, error=None, park_error=None, ide
             "metrics": None, "error": error or (NOT_DECODED if capture else None), **(identity or {})}
 
 def write_result(out_dir, result):
-    with open(os.path.join(out_dir, f"sysview-{result['board']}.json"), "w") as f:
+    with open(os.path.join(out_dir, f"sysview-{result['board']}.json"), "w", encoding="utf-8") as f:
         json.dump(result, f)
 
 def capture_one(board, fw, manifest, out_dir):
@@ -856,7 +751,7 @@ def baseline(repo, pr, current):
     records = []
     for p in glob.glob(os.path.join(current, "**", "sysview-*.json"), recursive=True):
         try:
-            with open(p) as f:
+            with open(p, encoding="utf-8") as f:
                 records.append(json.load(f))
         except (OSError, ValueError):
             records.append(None)
@@ -922,17 +817,17 @@ def main():
             info = baseline(args.repo, args.pr, args.current)
         except Exception as e:   # an API failure or an unexpected reply is a result, the comment says so
             info = {**NO_BASELINE, "note": f"the baseline lookup failed: {type(e).__name__}: {e}"}
-        with open(args.info, "w") as f:
+        with open(args.info, "w", encoding="utf-8") as f:
             json.dump(info, f)
         print(json.dumps(info))
     elif args.cmd == "report":
         info = None
         if args.baseline_info:
-            with open(args.baseline_info) as f:
+            with open(args.baseline_info, encoding="utf-8") as f:
                 info = json.load(f)
         unrecorded = unrecorded_boards(args.hil_reports, args.pr_dir) if args.hil_reports else ()
         md = report(args.base_dir, args.pr_dir, info, unrecorded)
-        with open(args.out, "w") as f:
+        with open(args.out, "w", encoding="utf-8") as f:
             f.write(md)
         print(f"{'empty (no captures)' if not md else args.out}")
     elif args.cmd == "unrecorded":
@@ -945,13 +840,13 @@ def main():
         # recursive: a downloaded artifact sits in its own subdirectory, its raw files beside its records
         for path in sorted(glob.glob(os.path.join(args.dir, "**", "sysview-*.json"), recursive=True)):
             try:
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     result = json.load(f)
                 capture = result.get("capture") or {}
                 # an undecoded capture only: a decoded one may have no raw left beside it to decode again
                 if capture.get("status") == "captured" and result.get("error") == NOT_DECODED:
                     result = decode_one(result, os.path.dirname(path), deadline)
-                    with open(path, "w") as f:
+                    with open(path, "w", encoding="utf-8") as f:
                         json.dump(result, f)
                 park_error = capture.get("park_error")
                 print(f"{result['board']}: {result['error'] or 'ok'}" + (f" ({park_error})" if park_error else ""))

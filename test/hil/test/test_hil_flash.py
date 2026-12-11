@@ -25,6 +25,9 @@ HIL_DIR = Path(__file__).resolve().parents[1]
 REPO = str(HIL_DIR.parents[1])
 sys.path.insert(0, str(HIL_DIR))
 sys.path.insert(0, os.path.join(REPO, 'tools'))
+if sys.platform == 'win32':
+    raise unittest.SkipTest("agentrc's flash provider imports hil_process (fcntl, process groups): POSIX only")
+
 import change_impact  # noqa: E402
 import hil_flash  # noqa: E402
 import wch_uart_flash  # noqa: E402
@@ -40,9 +43,37 @@ BOARDS = {
     'lm4flash': {'name': 'lm4flash', 'uid': 'S1', 'args': ''},
     'pyocd': {'name': 'pyocd', 'uid': 'S1', 'vid_pid': '0x1fc9 0x0090', 'args': '-t lpc55s28'},
     'esptool': {'name': 'esptool', 'uid': 'S1', 'args': '--baud 921600'},
-    'openocd_esp': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02', 'args': '-f board/esp32p4-builtin.cfg'},
+    'openocd_esp': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01', 'args': '-f board/esp32p4-builtin.cfg'},
     'wch_uart_loader': {'name': 'wch_uart_loader', 'uid': 'E8E68F066EEE', 'args': ''},
 }
+
+
+# the provider's refusals, pending record and receipt kinds, which a fake openocd_esp keeps real
+OPENOCD_ESP_API = ('refusal', 'admit', 'is_ftdi', 'admit_read', 'pending', 'pending_refusal',
+                   'pending_entries', 'receipt_kind', 'describe', 'latch', 'CLEANUP_TIMEOUT')
+
+
+def fake_openocd_esp(case, lock_dir, **operations):
+    """hil_util.openocd_esp() stand-in for `case`: the real provider's OPENOCD_ESP_API with its pending
+    records in `lock_dir`, and `operations` (flash, reset, read_security...) in place of its own; this
+    run's hil_flash.left_pending and the provider's unlisted entries start empty."""
+    real = hil_util.openocd_esp()
+    for obj, name, value in ((real.hil_lock, 'BOARD_LOCK_DIR', str(lock_dir)), (real, '_UNLISTED', {}),
+                             (hil_flash, 'left_pending', {}), (hil_util, 'openocd_esp', None)):
+        case.addCleanup(setattr, obj, name, getattr(obj, name))
+        setattr(obj, name, value)
+    fake = types.SimpleNamespace(**{**{k: getattr(real, k) for k in OPENOCD_ESP_API}, **operations})
+    hil_util.openocd_esp = lambda: fake
+    return fake
+
+
+def admit_flash(flasher, security):
+    """flash_openocd_esp's admission of `security`, as the provider refuses it: read_security's Operation of
+    the flashed USJ (its `serial` the flasher's `uid`), proven ended (admit_read)."""
+    if getattr(security, 'serial', None) != flasher.get('uid'):
+        raise ValueError(f'security read of USJ {getattr(security, "serial", None)!r}: want read_security\'s '
+                         f'Operation of the flashed USJ {flasher.get("uid")!r}')
+    return hil_util.openocd_esp().admit_read(security)
 
 
 class Provider:
@@ -151,7 +182,8 @@ class Adapters(unittest.TestCase):
         # the busy check refuses a board whose flasher it cannot look up, so a roster must not name one;
         # the provider's device lookup and /proc walk are stubbed: no host I/O
         real = self.provider.real
-        usj = types.SimpleNamespace(load_file=lambda path: types.SimpleNamespace(usj_node=lambda uid: '/dev/null'))
+        usj = types.SimpleNamespace(load_file=lambda path: types.SimpleNamespace(usj_node=lambda uid: '/dev/null',
+                                                                                 is_ftdi=lambda f: False))
         with mock.patch.object(real, '_probe_nodes', return_value=set()), \
                 mock.patch.object(real, 'esptool_port', return_value='/dev/null'), \
                 mock.patch.object(real, 'hil_load', usj), \
@@ -476,9 +508,9 @@ def hil_test_stdout(case, board: dict, *more: dict, argv=(), **env) -> str:
 
 class OpenocdEsp(unittest.TestCase):
     """flash_openocd_esp hands the provider the segments its segments_from_flash_args gives for
-    the build (merge-bin through tinyusb's runner, as argv plus env) and the evidence its
-    read_security reads, each as a caller that retains the lock; a refusal or a failed step
-    stops before the flash."""
+    the build (merge-bin through tinyusb's runner, as argv plus env) and the Operation its
+    read_security returns, each as a caller that retains the lock; a refusal or a failed step
+    stops before the flash. The provider's pending record lives in a temp lock dir."""
 
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -494,15 +526,8 @@ class OpenocdEsp(unittest.TestCase):
         self.rewrite = False
         self.calls, self.flashed, self.reads = [], [], []
         self.patch(hil_util, 'run_cmd', self.esptool)
-        self.patch(hil_flash, 'cleanup_pending', {})
         self.patch(hil_flash, 'OPENOCD_ESP_DIR', Path(td.name) / 'work')
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
-        for var in hil_util.openocd_esp().CI_JOB_ENV:
-            os.environ.pop(var, None)
         real = self.real = hil_util.openocd_esp()
-        self.ci_job_env = real.CI_JOB_ENV
         self.session = Path(td.name) / 'session'
         self.session.mkdir()
         self.security = {'flashEncryption': 'off', 'secureBoot': 'off', 'source': 'esptool 5.3.1 on /dev/ttyACM0'}
@@ -511,16 +536,18 @@ class OpenocdEsp(unittest.TestCase):
             self.reads.append((serial, kw))
             if isinstance(self.security, Exception):
                 raise self.security
-            return types.SimpleNamespace(returncode=0, cleanup='done', receipts=(), security=self.security)
+            self.read_op = types.SimpleNamespace(returncode=0, cleanup='done', receipts=(), security=self.security,
+                                                 serial=serial)
+            return self.read_op
 
         def flash(flasher, segments, **kw):
+            if not hil_util.openocd_esp().is_ftdi(flasher):
+                admit_flash(flasher, kw['security'])
             self.flashed.append((flasher, segments, kw))
             return types.SimpleNamespace(returncode=0, cleanup='done', receipts=(),
                                          session={'dir': str(self.session)})
-        fake = self.fake = types.SimpleNamespace(admit=real.admit, refusal=real.refusal,
-                                     segments_from_flash_args=real.segments_from_flash_args,
+        self.fake = fake_openocd_esp(self, Path(td.name) / 'locks', segments_from_flash_args=real.segments_from_flash_args,
                                      read_security=read_security, flash_openocd_esp=flash)
-        self.patch(hil_util, 'openocd_esp', lambda: fake)
 
     def patch(self, obj, name, value):
         self.addCleanup(setattr, obj, name, getattr(obj, name))
@@ -553,16 +580,28 @@ class OpenocdEsp(unittest.TestCase):
                          [(0x2000, str(self.fw_dir / 'bootloader/bootloader.bin'), 5),
                           (0x8000, str(self.fw_dir / 'pt.bin'), 4), (0x10000, str(self.fw_dir / 'cdc_msc.bin'), 12)])
         self.assertTrue(all(len(s['sha256']) == 64 for s in segments))
-        self.assertEqual((kw['timeout'], kw['workdir'], kw['retains_lock'], kw['security']),
-                         (9, str(hil_flash.OPENOCD_ESP_DIR), True, self.security))
+        self.assertEqual((kw['timeout'], kw['workdir'], kw['retains_lock']), (9, str(hil_flash.OPENOCD_ESP_DIR), True))
+        self.assertIs(kw['security'], self.read_op)
         (argv, cwd, timeout, env), = self.calls
         self.assertEqual((argv[:4], cwd, timeout, env), (['esptool', '--chip', 'esp32p4', 'merge-bin'],
                                                          str(self.fw_dir), 9, {'NO_COLOR': '1'}))
         self.assertIn('--flash-mode=dio', argv)
         (serial, kw), = self.reads
-        self.assertEqual((serial, kw['chip'], kw['workdir'], kw['timeout'], kw['retains_lock'], kw['run']),
+        self.assertEqual((serial, kw['chip'], kw['workdir'], kw['timeout'], kw['retains_lock'], kw['reap_grace'],
+                          kw['verbose']),
                          (self.board['flasher']['uid'], 'esp32p4', str(hil_flash.OPENOCD_ESP_DIR), 9, True,
-                          hil_flash._tracked))
+                          hil_util.REAP_GRACE, hil_util.verbose))
+        self.assertNotIn('run', kw)       # the provider's own runner, which lists its state dir first
+
+    def test_an_ftdi_route_reads_no_security_over_esptool_and_hands_the_provider_none(self):
+        self.board['flasher'] = {'name': 'openocd_esp', 'uid': '86666369', 'args': '-f board/esp32s3-ftdi.cfg'}
+        (self.fw_dir / 'config.env').write_text(json.dumps({'IDF_TARGET': 'esp32s3'}))
+        self.assertEqual(self.flash().returncode, 0)
+        self.assertEqual(self.reads, [])
+        (flasher, segments, kw), = self.flashed
+        self.assertIsNone(kw['security'])
+        self.assertEqual((kw['timeout'], kw['workdir'], kw['retains_lock']), (9, str(hil_flash.OPENOCD_ESP_DIR), True))
+        self.assertEqual([s['offset'] for s in segments], [0x2000, 0x8000, 0x10000])
 
     def real_security_read(self, cleanup):
         """The provider's own read_security over a tracked child that printed off/off evidence and
@@ -576,9 +615,9 @@ class OpenocdEsp(unittest.TestCase):
         self.receipt = None if cleanup == 'done' else {   # run_tracked's receipt schema
             'token': 't0k', 'supervisor': {'pid': 1, 'start': '1', 'lock': [1, 2]}, 'lock': '/s/hil_op_t0k.lock',
             'record': '/s/hil_op_t0k.json', 'log': '/s/hil_op_t0k.log', 'survivors': None}
-        tracked = []
+        tracked = self.tracked = []
 
-        def run_tracked(argv, cwd=None, *, timeout, settle, state_dir, reap_grace, verbose, env=None):
+        def run_tracked(argv, cwd=None, *, timeout, settle, state_dir, reap_grace, verbose, quiet, env=None):
             tracked.append((argv, state_dir, env, settle, reap_grace, verbose))
             r = subprocess.CompletedProcess(argv, 0, line + '\n', None)
             r.cleanup, r.receipt = cleanup, self.receipt
@@ -591,20 +630,22 @@ class OpenocdEsp(unittest.TestCase):
         self.assertEqual(self.flash().returncode, 0)
         (argv, state_dir, env, settle, reap_grace, verbose), = tracked
         self.assertEqual((argv[0], argv[-1].endswith('ops.json'), env), (sys.executable, True, {'NO_COLOR': '1'}))
-        self.assertEqual((settle, reap_grace, verbose), (2.0, hil_util.REAP_GRACE, hil_util.verbose))
-        self.assertEqual(state_dir, str(hil_flash.OPENOCD_ESP_DIR / 'tracked'))
-        self.assertEqual(self.flashed[0][2]['security']['flashEncryption'], 'off')
+        self.assertEqual((settle, reap_grace, verbose),
+                         (self.real.SECURITY_SETTLE, hil_util.REAP_GRACE, hil_util.verbose))
+        self.assertEqual(state_dir, str(hil_flash.OPENOCD_ESP_DIR / self.real.SECURITY_STATE))
+        self.assertEqual(self.flashed[0][2]['security'].security['flashEncryption'], 'off')
 
-    def test_a_security_read_not_proven_ended_stops_before_the_session_and_latches_its_receipt(self):
+    def test_a_security_read_not_proven_ended_stops_before_the_session_and_is_listed(self):
         # valid evidence, rc 0, but run_tracked found a descendant left: no openocd beside it
         tracked = self.real_security_read('pending')
-        with self.assertRaisesRegex(RuntimeError, 'cleanup pending') as cm:
+        with self.assertRaisesRegex(RuntimeError, 'not proven ended') as cm:
             self.flash()
         self.assertEqual(self.flashed, [])
         op = cm.exception.operation
         self.assertEqual((op.cleanup, op.receipts), ('pending', (self.receipt,)))
-        self.assertEqual(hil_flash.cleanup_pending, {'esp': (self.receipt,)})
-        self.assertEqual(hil_flash.receipt_text(self.receipt), 'esptool child, record /s/hil_op_t0k.json')
+        serial = hil_flash.openocd_esp_serial(self.board)
+        # the child's receipt, its state dir's write-ahead entry withdrawn once the receipt is listed
+        self.assertEqual(self.real.pending(serial).read(), [{'receipt': self.receipt}])
         with self.assertRaisesRegex(RuntimeError, 'esptool child, record /s/hil_op_t0k.json'):
             self.flash()                                       # nothing more starts on the board
         self.assertEqual(len(tracked), 1)
@@ -613,26 +654,33 @@ class OpenocdEsp(unittest.TestCase):
         self.real_security_read('unknown')
         self.refused(RuntimeError)
 
-    def test_a_callers_runner_runs_both_esptool_children(self):
+    def test_a_callers_runner_runs_the_merge_bin_never_the_security_read(self):
         mine = []
 
         def run(argv, **kw):
             mine.append(argv[3])
             return self.esptool(argv, **kw)
         hil_flash.flash_openocd_esp(self.board, str(self.fw_dir / 'cdc_msc.bin'), timeout=9, run=run)
-        self.assertEqual((mine, self.reads[0][1]['run']), (['merge-bin'], run))
+        self.assertEqual(mine, ['merge-bin'])
+        self.assertNotIn('run', self.reads[0][1])
 
     def refused(self, exc=(ValueError, RuntimeError)):
         with self.assertRaises(exc):
             self.flash()
         self.assertEqual(self.flashed, [])
 
-    def test_ci_refusal_and_pending_cleanup_refuse_before_any_esptool(self):
-        with mock.patch.dict(os.environ, {self.ci_job_env[0]: 'x'}):
-            self.refused(RuntimeError)
-        self.patch(hil_flash, 'cleanup_pending', {'esp': ('/x/receipt.json',)})
-        self.refused(RuntimeError)
-        self.assertEqual((self.calls, self.reads), ([], []))
+    def test_a_pending_record_or_this_runs_latch_refuse_before_any_esptool(self):
+        self.real_security_read('done')
+        serial = hil_flash.openocd_esp_serial(self.board)
+        self.real.pending(serial).add([{'receipt': '/x/receipt.json'}])
+        with self.assertRaisesRegex(RuntimeError, 'openocd_esp session, receipt /x/receipt.json'):
+            self.flash()
+        self.real.pending(serial).clear(lambda e: False, note='test')
+        hil_flash.left_pending[serial] = {'receipts': [{'token': 't'}], 'retained': [],
+                                          'unrecheckable': []}
+        with self.assertRaisesRegex(RuntimeError, 'earlier in this run'):
+            self.flash()
+        self.assertEqual((self.calls, self.tracked, self.flashed), ([], [], []))   # not even merge-bin
 
     def test_a_failed_security_read_stops_before_the_flash(self):
         self.security = ValueError('SPI_BOOT_CRYPT_CNT 0x3: neither off (0) nor an odd count')
@@ -647,14 +695,17 @@ class OpenocdEsp(unittest.TestCase):
         self.flash()
         self.assertFalse(self.session.exists())
 
-    def test_never_convoy_safe(self):
-        self.assertFalse(hil_flash.convoy_safe(self.board['flasher']))
+    def test_convoy_safe_on_either_route(self):
+        usj = self.board['flasher']
+        ftdi = {**usj, 'uid': '86666369', 'args': '-f board/esp32s3-ftdi.cfg'}
+        self.assertEqual((hil_flash.convoy_safe(usj), hil_flash.convoy_safe(ftdi)), (True, True))
 
 
 class ReceiptOrigins(unittest.TestCase):
-    """cleanup_pending holds receipts of two origins, told apart by the provider's own schemas: a
-    run_tracked receipt (an esptool child, ended once its recheck answers done) and an openocd_esp
-    session's, its receipt path or, when that file could not be written, the native record."""
+    """The pending record holds receipts of two origins, which hil_test's verdict splits by the
+    provider's receipt_kind: a real run_tracked receipt (an esptool child, ended once its recheck
+    answers done) and a real openocd_esp session's, its receipt path or, when that file could
+    not be written, the native record."""
 
     def setUp(self):
         td = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
@@ -668,8 +719,9 @@ class ReceiptOrigins(unittest.TestCase):
         # a descendant outliving the settle, its output detached so the child's own exit is seen
         r = p.run_tracked(['sh', '-c', 'sleep 2 >/dev/null 2>&1 &'], timeout=10, settle=0.2, state_dir=str(state))
         self.assertEqual(r.cleanup, 'pending')
-        self.assertTrue(hil_flash.tracked_receipt(r.receipt))
-        self.assertEqual(hil_flash.receipt_text(r.receipt), f'esptool child, record {r.receipt["record"]}')
+        oe = hil_util.openocd_esp()
+        self.assertEqual(oe.receipt_kind(r.receipt), 'tracked')
+        self.assertEqual(oe.describe(r.receipt), f'esptool child, record {r.receipt["record"]}')
         deadline = time.monotonic() + 10
         while p.recheck(r.receipt) != 'done' and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -691,18 +743,103 @@ class ReceiptOrigins(unittest.TestCase):
             s.release()
         (native,) = op.receipts
         self.assertEqual((op.cleanup, native['pid']), ('pending', s.proc.pid))
-        self.assertFalse(hil_flash.tracked_receipt(native))
-        self.assertEqual(hil_flash.receipt_text(native),
+        self.assertEqual(real.receipt_kind(native), 'session')
+        self.assertEqual(real.describe(native),
                          f'openocd_esp session pid {s.proc.pid} start {native["startTime"]}, receipt file unwritten, '
                          f'log {self.dir / "openocd.log"}')
-        self.assertFalse(hil_flash.tracked_receipt(s.receipt))
-        self.assertEqual(hil_flash.receipt_text(s.receipt), str(self.dir / 'receipt.json'))
+        self.assertEqual(real.receipt_kind(s.receipt), 'session')
+        self.assertEqual(real.describe(s.receipt), f'openocd_esp session, receipt {self.dir / "receipt.json"}')
+
+
+class UsbtestRecoveryLeft(unittest.TestCase):
+    """What an openocd_esp hang recovery in the usbtest.py child leaves not proven ended reaches the
+    parent run: the child's latch (hil_flash.left_pending) ends with it and the provider's record can
+    clear the entry before hil_test checks the board, so the battery's JSON carries it and hil_test
+    keeps it in its own latch."""
+
+    FLASHER = {'name': 'openocd_esp', 'uid': '86666369', 'args': '-f board/esp32s3-ftdi.cfg'}
+    RECEIPT = '/x/receipt.json'   # a session's receipt path
+
+    def setUp(self):
+        import usbtest_harness  # noqa: F401 - stubs serial before hil_test is imported
+        import hil_test
+        import usbtest
+        self.h, self.hil_test, self.usbtest = usbtest_harness, hil_test, usbtest
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.fake = fake_openocd_esp(self, Path(td.name) / 'locks')
+        usbtest_harness.patch(self, hil_flash, 'OPENOCD_ESP_DIR', Path(td.name) / 'work')
+        self.board = {'name': 'esp', 'uid': 'U', 'flasher': dict(self.FLASHER)}
+
+    def battery(self, reset):
+        """usbtest.main's --json result for a battery whose one case hangs and whose recovery's reset
+        is the provider's `reset`."""
+        h, usbtest = self.h, self.usbtest
+        self.fake.reset_openocd_esp = reset
+        reaped = types.SimpleNamespace(wait=lambda timeout=None: 0)
+        h.stub_device(self, usbtest, lambda num, *a: {'num': num, 'name': 'x', 'params': '', 'status': 'HUNG',
+                                                      '_proc': reaped})
+        h.patch(self, usbtest, 'bind_usbtest', lambda d: None)
+        h.patch(self, usbtest, 'RECOVER_SETTLE', 0)
+        h.argv(self, '--recover-board', json.dumps(self.board), '--recover-fw', '/x/fw.bin')
+        out = h.Out()
+        with mock.patch('sys.stdout', out), mock.patch('sys.stderr', io.StringIO()):
+            usbtest.main()
+        text = out.getvalue()
+        return json.loads(text[text.find('{'):])
+
+    def test_the_batterys_json_carries_what_the_recovery_left(self):
+        op = types.SimpleNamespace(returncode=0, cleanup='pending', receipts=(self.RECEIPT,), session={})
+        data = self.battery(lambda flasher, **kw: op)
+        self.assertEqual(data['left_pending'],
+                         {self.FLASHER['uid']: {'receipts': [], 'retained': [self.RECEIPT], 'unrecheckable': []}})
+
+    def test_a_recovery_that_raised_is_carried_too(self):
+        def reset(flasher, **kw):
+            e = RuntimeError('interrupted')
+            e.operation = types.SimpleNamespace(returncode=1, cleanup='unknown', receipts=(), session={})
+            raise e
+        data = self.battery(reset)
+        self.assertEqual(data['left_pending'][self.FLASHER['uid']]['unrecheckable'],
+                         [{'unreceipted': 'openocd_esp operation: cleanup unknown', 'serial': self.FLASHER['uid']}])
+
+    def test_a_recovery_proven_ended_leaves_nothing(self):
+        session = Path(hil_flash.OPENOCD_ESP_DIR) / 's'
+        session.mkdir(parents=True)
+        op = types.SimpleNamespace(returncode=0, cleanup='done', receipts=(), session={'dir': str(session)})
+        self.assertEqual(self.battery(lambda flasher, **kw: op)['left_pending'], {})
+
+    def device_usbtest(self, left):
+        """hil_test's usbtest test of the board over a battery that hung and reported `left`."""
+        from helper import usb_observe
+        h, hil_test = self.h, self.hil_test
+        out = json.dumps({'serial': 'U', 'speed': '480', 'tier': 1, 'passed': 0, 'failed': 1, 'notrun': 0,
+                          'wedged': False, 'cases': [{'num': 1, 'status': 'HUNG'}], 'left_pending': left})
+        h.patch(self, hil_util, 'run_cmd', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, out.encode(), b''))
+        h.patch(self, usb_observe, 'usb_scan', lambda **kw: [{'busport': '3-1', 'dir': '/x/3-1', 'serial': 'U'}])
+        for name, value in (('USBTEST_SETTLE', 0), ('_current_fw', '/x/fw.bin'), ('skip_flash', False),
+                            ('board_wedged', ''), ('board_pci', 'P'), ('board_pending', '')):
+            h.patch(self, hil_test, name, value)
+        self.assertEqual(hil_test.cleanup_pending(self.board), '')     # the provider's record lists nothing
+        with self.assertRaises(hil_test.TestFail):
+            hil_test.test_device_usbtest(self.board)
+
+    def test_hil_test_latches_it_after_the_record_clears(self):
+        self.device_usbtest({self.FLASHER['uid']: {'receipts': [], 'retained': [self.RECEIPT], 'unrecheckable': []}})
+        self.assertIn('earlier in this run', self.hil_test.cleanup_pending(self.board))
+        self.assertEqual(self.hil_test.pending_evidence(self.board, 'why'), {'receipts': [], 'retained': [self.RECEIPT]})
+
+    def test_a_field_of_another_shape_latches_the_board_unrecheckable(self):
+        self.device_usbtest(['not', 'evidence'])
+        self.assertIn('earlier in this run', self.hil_test.cleanup_pending(self.board))
+        self.assertEqual(self.hil_test.pending_evidence(self.board, 'why')['receipts'], [{'unrecheckable': (
+            "an operation that left no receipt: usbtest.py left_pending of another shape: ['not', 'evidence']")}])
 
 
 class OpenocdEspRoster(unittest.TestCase):
     """The roster lint is the provider's admission: the documented shape passes, a vid_pid,
     other args or a missing uid fail, in hil_test before any board is touched."""
-    SHAPE = {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02', 'args': '-f board/esp32p4-builtin.cfg'}
+    SHAPE = {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01', 'args': '-f board/esp32p4-builtin.cfg'}
     RECOVER = {k: v for k, v in SHAPE.items() if k != 'uid'}   # a recovery entry reaches the primary's probe
 
     def test_the_documented_shape_is_admitted(self):
@@ -726,35 +863,13 @@ class OpenocdEspRoster(unittest.TestCase):
         self.assertIn('ERROR: openocd_esp flasher refused: b: openocd_esp takes no vid_pid',
                       hil_test_stdout(self, {'flasher': {**self.SHAPE, 'vid_pid': '0x303a 0x1001'}}))
 
-    def test_hil_test_refuses_the_route_under_a_ci_job(self):
-        # The provider still refuses a CI job, whose end kills its tracked processes.
-        for var in hil_util.openocd_esp().CI_JOB_ENV:
-            with self.subTest(var=var):
-                self.assertIn('ERROR: openocd_esp flasher refused: b: openocd_esp is refused under a CI job',
-                              hil_test_stdout(self, {'flasher': self.SHAPE}, **{var: 'true'}))
-
-    def test_hil_test_refuses_a_recovery_entry_under_a_ci_job_and_passes_an_ordinary_board(self):
-        jlink = BOARDS['jlink']
-        self.assertIn('ERROR: openocd_esp flasher refused: b: openocd_esp is refused under a CI job',
-                      hil_test_stdout(self, {'flasher': jlink, 'flasher_recover': self.RECOVER}, GITHUB_ACTIONS='true'))
-        # past the openocd_esp check, refused by the next one (an RTT console the CI build lacks)
-        out = hil_test_stdout(self, {'flasher': jlink, 'logger': 'rtt'}, GITHUB_ACTIONS='true')
-        self.assertNotIn('openocd_esp', out)
-        self.assertIn('ERROR: "logger": "rtt" board has a variant without LOGGER=rtt', out)
-
     def test_an_entry_point_that_does_not_retain_the_lock_is_refused(self):
         jlink = BOARDS['jlink']
-        with mock.patch.dict(os.environ):
-            for var in hil_util.openocd_esp().CI_JOB_ENV:
-                os.environ.pop(var, None)
-            for board in ({'flasher': self.SHAPE}, {'flasher': jlink, 'flasher_recover': self.SHAPE}):
-                self.assertIn('does not declare retains_lock=True',
-                              hil_flash.openocd_esp_refused(board, retains_lock=False))
+        for board in ({'flasher': self.SHAPE}, {'flasher': jlink, 'flasher_recover': self.SHAPE}):
+            self.assertIn('does not declare retains_lock=True', hil_flash.openocd_esp_refused(board, retains_lock=False))
+            with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'):     # a CI job is admitted like any other caller
                 self.assertEqual(hil_flash.openocd_esp_refused(board, retains_lock=True), '')
-            self.assertEqual(hil_flash.openocd_esp_refused({'flasher': jlink}, retains_lock=False), '')
-            with mock.patch.dict(os.environ, GITHUB_ACTIONS='x'):
-                self.assertIn('refused under a CI job',
-                              hil_flash.openocd_esp_refused({'flasher': self.SHAPE}, retains_lock=True))
+        self.assertEqual(hil_flash.openocd_esp_refused({'flasher': jlink}, retains_lock=False), '')
 
 
 class HilTestRefusesAMalformedPin(unittest.TestCase):
@@ -886,7 +1001,8 @@ class Rosters(unittest.TestCase):
         resets re-enumerated it and its wedge drill passed (2026-10-06); the ~80% seen 2026-09-22
         did not reproduce in 70 resets. ra6m5_ek is reset-only the same way (SYSRESETREQ is an
         internal MCU reset, RA6M5 UM 5.3.7): 20/20 resets re-enumerated it at 480 Mbps and 3/3
-        wedge drills passed (ci.lan 2026-10-09).
+        wedge drills passed (ci.lan 2026-10-09). ra4m2_ek (hfp.json) is reset-only like ra4m1_ek:
+        3/3 resets each re-enumerated the DUT (tusb 2026-11-17).
         mimxrt1064_evk is reset-only: openocd 0ce743125 has no target cfg and no flash driver for
         it (FlexSPI), so its entry declares a bare SWD DAP and Cortex-M target with SYSRESETREQ;
         3/3 resets each re-enumerated the DUT (2026-09-22). Same trade as
@@ -911,7 +1027,7 @@ class Rosters(unittest.TestCase):
         demonstrated = {'nrf52840dk', 'metro_m4_express', 'stm32f072disco',
                         'stm32f407disco', 'stm32f723disco', 'stm32l476disco', 'lpcxpresso11u37',
                         'ea4088_quickstart', 'nrf54lm20dk', 'nrf5340dk', 'frdm_k64f', 'mimxrt1064_evk',
-                        'lpcxpresso43s67',   # hfp.json, demonstrated on tusb
+                        'lpcxpresso43s67', 'ra4m2_ek',   # hfp.json, demonstrated on tusb
                         'stm32h743nucleo', 'stm32g0b1nucleo', 'stm32u083nucleo', 'ek_tm4c123gxl',
                         'ra4m1_ek', 'ra6m5_ek', 'lpcxpresso55s69', 'max32666fthr'}
         reset_only = {'mimxrt1064_evk': ('-f interface/jlink.cfg -c "transport select swd" -c "adapter speed 1000" '
@@ -923,6 +1039,11 @@ class Rosters(unittest.TestCase):
                                    '-c "swd newdap ra4m1 cpu -expected-id 0" '
                                    '-c "dap create ra4m1.dap -chain-position ra4m1.cpu" '
                                    '-c "target create ra4m1.cpu cortex_m -dap ra4m1.dap" '
+                                   '-c "cortex_m reset_config sysresetreq"'),
+                      'ra4m2_ek': ('-f interface/jlink.cfg -c "transport select swd" -c "adapter speed 1000" '
+                                   '-c "swd newdap ra4m2 cpu -expected-id 0" '
+                                   '-c "dap create ra4m2.dap -chain-position ra4m2.cpu" '
+                                   '-c "target create ra4m2.cpu cortex_m -dap ra4m2.dap" '
                                    '-c "cortex_m reset_config sysresetreq"'),
                       'ra6m5_ek': ('-f interface/jlink.cfg -c "transport select swd" -c "adapter speed 1000" '
                                    '-c "swd newdap ra6m5 cpu -expected-id 0" '
@@ -983,17 +1104,22 @@ class TestUsbtestRecoveryCoverage(unittest.TestCase):
     flasher (usbtest.recover_hang); every other board stays wedged for the rest of the run.
     So every board the roster runs usbtest on must have one."""
 
-    # not yet demonstrated on hardware; drop a board once its recovery flasher is proven
+    # no convoy-safe recovery flasher yet
     PENDING = {'tinyusb.json': set(), 'hfp.json': set()}
+    # a convoy-safe recovery flasher not yet demonstrated freeing a hung testusb on hardware
+    UNPROVEN = {'tinyusb.json': {'adafruit_metro_esp32s3', 'espressif_p4_function_ev'}, 'hfp.json': set()}
 
     def test_every_usbtest_board_can_be_recovered(self):
-        uncovered = {}
+        uncovered, eligible = {}, {}
         for name in self.PENDING:
             with open(os.path.join(REPO, 'test/hil', name)) as f:
                 boards = hil_util.hil_boards().resolve_roster(json.load(f))['boards']
-            uncovered[name] = {b['name'] for b in boards if 'device/usbtest' in change_impact.board_tests(b)
-                               and not hil_flash.convoy_safe(hil_flash.recover_flasher(b))}
+            usbtest = [b for b in boards if 'device/usbtest' in change_impact.board_tests(b)]
+            uncovered[name] = {b['name'] for b in usbtest if not hil_flash.convoy_safe(hil_flash.recover_flasher(b))}
+            eligible[name] = {b['name'] for b in usbtest} - uncovered[name]
         self.assertEqual(uncovered, self.PENDING)
+        for name, boards in self.UNPROVEN.items():
+            self.assertLessEqual(boards, eligible[name], name)
 
 
 if __name__ == '__main__':

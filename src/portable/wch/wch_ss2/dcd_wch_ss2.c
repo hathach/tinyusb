@@ -22,7 +22,7 @@
 //
 // With CFG_TUD_WCH_USB30_FALLBACK this dcd owns both controllers: it counts failed SuperSpeed
 // training attempts (LINK DISABLE/INACTIVE) with a TIM12 backstop and hands rhport 0 to the USB2
-// driver (wch_hs2_* in wch_hs2/dcd_wch_hs2.c) when the host has no SuperSpeed port.
+// driver (wch_hs2_* in usbhs_v2/dcd_wch_usbhs_v2.c) when the host has no SuperSpeed port.
 //
 // Hardware-verified on nanoch32h417 at 5 Gbps: 12/12 HIL examples and usbtest 29/30
 // (case 13 quirk-skipped, bcdDevice 0x20 - a halted endpoint answers exactly one STALL).
@@ -35,7 +35,7 @@
 #include "device/dcd.h"
 #include "device/usbd_pvt.h" // usbd_spin_lock()
 #if CFG_TUD_WCH_USB30_FALLBACK
-  #include "portable/wch/wch_hs2/dcd_wch_hs2.h"
+  #include "portable/wch/usbhs_v2/dcd_wch_usbhs_v2.h"
 #endif
 #include "wch_ss2_reg.h"
 

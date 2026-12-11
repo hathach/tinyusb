@@ -1,7 +1,9 @@
-/*
+﻿/*
  * SPDX-FileCopyrightText: Copyright (c) 2026 TinyUSB contributors
  * SPDX-License-Identifier: MIT
  */
+
+#include <string.h>
 
 #include "unity.h"
 #include "tusb_option.h"
@@ -18,6 +20,7 @@ enum {
   EP_IN     = 0x81,
   MAX_XFERS = 8,
   MAX_CTRL  = 8,
+  BULK_MPS  = 512, // the test's bulk endpoints: a CSW or a data tail is armed as one whole packet
 };
 
 static uint8_t  xfer_ep[MAX_XFERS];
@@ -33,12 +36,14 @@ static msc_csw_t complete_csw;
 static bool     retry_submitted;
 static uint8_t  enum_buf[64];
 static uint8_t  data[98304];
-static uint8_t  edpt_open_count;
+
+static uint8_t opened_ep[4];
+static uint8_t opened_count;
 
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   (void) daddr;
-  (void) desc_ep;
-  edpt_open_count++;
+  TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(opened_ep), opened_count);
+  opened_ep[opened_count++] = desc_ep->bEndpointAddress;
   return true;
 }
 
@@ -83,6 +88,12 @@ bool tuh_connected(uint8_t daddr) {
 
 uint8_t *usbh_get_enum_buf(void) {
   return enum_buf;
+}
+
+static uint32_t now_ms;
+
+uint32_t tusb_time_millis_api(void) {
+  return now_ms;
 }
 
 void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
@@ -145,6 +156,51 @@ static bool record_complete(uint8_t daddr, const tuh_msc_complete_data_t *cb_dat
   return true;
 }
 
+static uint8_t desc_buf[64];
+static uint16_t bulk_mps; // wMaxPacketSize of both bulk endpoints build_bot() makes, BULK_MPS unless a test changes it
+
+// interface + two endpoint descriptors with the given bLength each, packed back to back; padding bytes are 0xA5
+static uint16_t build_bot(uint8_t itf_len, uint8_t num_ep, uint8_t ep1_len, uint8_t ep1_addr, uint8_t ep2_len,
+                          uint8_t ep2_addr) {
+  memset(desc_buf, 0xA5, sizeof(desc_buf));
+  const tusb_desc_interface_t itf = {itf_len, TUSB_DESC_INTERFACE, ITF_NUM, 0, num_ep, TUSB_CLASS_MSC,
+                                     MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0};
+  const tusb_desc_endpoint_t ep1 = {ep1_len, TUSB_DESC_ENDPOINT, ep1_addr, {.xfer = TUSB_XFER_BULK}, bulk_mps, 0};
+  const tusb_desc_endpoint_t ep2 = {ep2_len, TUSB_DESC_ENDPOINT, ep2_addr, {.xfer = TUSB_XFER_BULK}, bulk_mps, 0};
+  // each descriptor writes its standard fields, the next one starts at its bLength
+  memcpy(desc_buf, &itf, sizeof(itf));
+  uint16_t len = itf_len;
+  memcpy(desc_buf + len, &ep1, sizeof(ep1));
+  len += ep1_len;
+  memcpy(desc_buf + len, &ep2, sizeof(ep2));
+  return (uint16_t) (len + ep2_len);
+}
+
+// a rejected interface opens no endpoint, an accepted one opens both bulk endpoints in descriptor order.
+// Opens on a fresh device: an address that already has an interface refuses another one.
+static void open_expect_at(uint8_t daddr, uint16_t max_len, uint16_t expected) {
+  msch_close(daddr);
+  opened_count = 0;
+  TEST_ASSERT_EQUAL(expected, msch_open(0, daddr, (const tusb_desc_interface_t *) desc_buf, max_len));
+  if (expected == 0) {
+    TEST_ASSERT_EQUAL(0, opened_count);
+  } else {
+    const tusb_desc_endpoint_t *ep1 = (const tusb_desc_endpoint_t *) tu_desc_next(desc_buf);
+    const tusb_desc_endpoint_t *ep2 = (const tusb_desc_endpoint_t *) tu_desc_next(ep1);
+    TEST_ASSERT_EQUAL(2, opened_count);
+    TEST_ASSERT_EQUAL_HEX8(ep1->bEndpointAddress, opened_ep[0]);
+    TEST_ASSERT_EQUAL_HEX8(ep2->bEndpointAddress, opened_ep[1]);
+  }
+}
+
+static void open_expect(uint16_t max_len, uint16_t expected) {
+  open_expect_at(DADDR, max_len, expected);
+}
+
+static void check_open(uint8_t itf_len, uint8_t num_ep, uint8_t out_len, uint8_t in_len, uint16_t expected) {
+  open_expect(build_bot(itf_len, num_ep, out_len, EP_OUT, in_len, EP_IN), expected);
+}
+
 // like the enumeration and msc_file_explorer, issue the next command straight from the callback
 static bool retry_complete(uint8_t daddr, const tuh_msc_complete_data_t *cb_data) {
   (void) record_complete(daddr, cb_data);
@@ -152,28 +208,12 @@ static bool retry_complete(uint8_t daddr, const tuh_msc_complete_data_t *cb_data
   return true;
 }
 
-static void (*umount_hook)(void);
-
 void tuh_msc_umount_cb(uint8_t dev_addr) {
   (void) dev_addr;
-  if (umount_hook != NULL) {
-    umount_hook();
-  }
 }
 
 static void open_bot_interface(void) {
-  struct TU_ATTR_PACKED {
-    tusb_desc_interface_t itf;
-    tusb_desc_endpoint_t  ep_out;
-    tusb_desc_endpoint_t  ep_in;
-  } const desc = {
-    .itf    = {sizeof(tusb_desc_interface_t), TUSB_DESC_INTERFACE, ITF_NUM, 0, 2, TUSB_CLASS_MSC, MSC_SUBCLASS_SCSI,
-               MSC_PROTOCOL_BOT, 0},
-    .ep_out = {sizeof(tusb_desc_endpoint_t), TUSB_DESC_ENDPOINT, EP_OUT, {.xfer = TUSB_XFER_BULK}, 512, 0},
-    .ep_in  = {sizeof(tusb_desc_endpoint_t), TUSB_DESC_ENDPOINT, EP_IN, {.xfer = TUSB_XFER_BULK}, 512, 0},
-  };
-
-  TEST_ASSERT_EQUAL(sizeof(desc), msch_open(0, DADDR, &desc.itf, sizeof(desc)));
+  check_open(9, 2, 7, 7, 9 + 2 * 7);
 }
 
 // usbh resumes enumeration from the interface it is told completed
@@ -247,34 +287,59 @@ void setUp(void) {
   busy_ep         = 0;
   claimed_ep      = 0;
   claim_preempt   = NULL;
-  umount_hook     = NULL;
   device_connected = true;
+  now_ms          = 0;
+  bulk_mps        = BULK_MPS;
   msch_init();
   mount_bot_interface();
 }
 
 void tearDown(void) {}
 
-static void check_open_at(uint8_t daddr, uint8_t itf_len, uint8_t num_ep, uint8_t out_len, uint8_t in_len,
-                          uint16_t expected) {
-  struct TU_ATTR_PACKED {
-    tusb_desc_interface_t itf;
-    tusb_desc_endpoint_t  ep_out;
-    tusb_desc_endpoint_t  ep_in;
-  } const desc = {
-    .itf    = {itf_len, TUSB_DESC_INTERFACE, 0, 0, num_ep, TUSB_CLASS_MSC, MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0},
-    .ep_out = {out_len, TUSB_DESC_ENDPOINT, EP_OUT, {.xfer = TUSB_XFER_BULK}, 512, 0},
-    .ep_in  = {in_len, TUSB_DESC_ENDPOINT, EP_IN, {.xfer = TUSB_XFER_BULK}, 512, 0},
-  };
-  TEST_ASSERT_EQUAL(expected, msch_open(0, daddr, &desc.itf, sizeof(desc)));
-}
-
-static void check_open(uint8_t itf_len, uint8_t num_ep, uint8_t out_len, uint8_t in_len, uint16_t expected) {
-  check_open_at(DADDR, itf_len, num_ep, out_len, in_len, expected);
-}
-
 void test_msc_host_open_valid(void) {
   check_open(9, 2, 7, 7, 9 + 2 * 7);
+}
+
+// USB 2.0 9.5: a longer descriptor is valid, its extra bytes are ignored and the next descriptor follows its bLength
+void test_msc_host_open_accepts_longer_descriptors(void) {
+  check_open(12, 2, 7, 7, 12 + 2 * 7);
+  check_open(9, 2, 9, 9, 9 + 2 * 9);
+}
+
+// check_open lists OUT first; an IN-first interface opens IN first
+void test_msc_host_open_in_first(void) {
+  open_expect(build_bot(9, 2, 7, EP_IN, 7, EP_OUT), 9 + 2 * 7);
+  open_expect(build_bot(12, 2, 9, EP_IN, 9, EP_OUT), 12 + 2 * 9);
+}
+
+// BOT allows 8-byte bulk endpoints: the 13-byte CSW spans two packets and is armed as 16 bytes, not one packet
+void test_msc_host_csw_over_small_packets(void) {
+  msch_close(DADDR);
+  bulk_mps = 8;
+  mount_bot_interface();
+  get_max_lun_stalled();
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t))); // TUR CBW
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[xfer_count - 1]);
+  TEST_ASSERT_EQUAL(16, xfer_len[xfer_count - 1]);
+  const uint8_t count = xfer_count;
+  reply_csw_passed(); // 8 + 5 bytes, one transfer
+  // the CSW was taken: enumeration goes on with READ CAPACITY's CBW, a rejected CSW desyncs instead
+  TEST_ASSERT_EQUAL(count + 1, xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, xfer_ep[xfer_count - 1]);
+}
+
+// A whole-packet controller cuts a data stage to whole packets by masking: a Bulk-In size that is not a power of 2
+// (non-compliant, e.g. 24) is refused rather than armed with a transfer that is not whole packets
+void test_msc_host_open_rejects_non_power_of_2_bulk_in(void) {
+  bulk_mps = 24;
+  check_open(9, 2, 7, 7, 0);
+}
+
+// The endpoint buffers are per device: a second device opens beside the first, whatever CFG_TUH_MSC (1 here)
+void test_msc_host_second_device_opens(void) {
+  const uint16_t len = build_bot(9, 2, 7, EP_OUT, 7, EP_IN);
+  open_expect_at(DADDR, len, len);
+  open_expect_at(DADDR + 1, len, len);
 }
 
 void test_msc_host_open_rejects_bad_num_endpoints(void) {
@@ -282,22 +347,92 @@ void test_msc_host_open_rejects_bad_num_endpoints(void) {
   check_open(9, 3, 7, 7, 0);
 }
 
-void test_msc_host_open_rejects_bad_interface_length(void) {
-  check_open(23, 2, 7, 7, 0);
+void test_msc_host_open_rejects_short_interface(void) {
   check_open(8, 2, 7, 7, 0);
 }
 
-void test_msc_host_open_rejects_bad_endpoint_length(void) {
+void test_msc_host_open_rejects_short_endpoint(void) {
   check_open(9, 2, 6, 7, 0);
-  check_open(9, 2, 7, 8, 0);
-  check_open(9, 2, 0, 7, 0);
+  check_open(9, 2, 7, 6, 0);
+  check_open(9, 2, 7, 3, 0); // last in the span: fits by its bLength, fields read past it
+
+  // zero bLength: tu_desc_next() would not advance
+  build_bot(9, 2, 7, EP_OUT, 7, EP_IN);
+  desc_buf[9] = 0;
+  open_expect(23, 0);
+}
+
+void test_msc_host_open_rejects_descriptor_past_end(void) {
+  // interface claims the whole span, the endpoints start at its end
+  build_bot(23, 2, 7, EP_OUT, 7, EP_IN);
+  open_expect(23, 0);
+
+  // second endpoint's bLength runs one byte past the end
+  build_bot(9, 2, 7, EP_OUT, 8, EP_IN);
+  open_expect(23, 0);
+
+  // interface itself longer than the span
+  build_bot(9, 2, 7, EP_OUT, 7, EP_IN);
+  open_expect(8, 0);
+}
+
+void test_msc_host_open_rejects_same_direction(void) {
+  open_expect(build_bot(9, 2, 7, EP_OUT, 7, 0x02), 0);
 }
 
 // usbh addresses a hub-class device above CFG_TUH_DEVICE_MAX and still offers its interfaces to every driver
 void test_msc_host_open_rejects_hub_address(void) {
-  edpt_open_count = 0;
-  check_open_at(CFG_TUH_DEVICE_MAX + 1, 9, 2, 7, 7, 0);
-  TEST_ASSERT_EQUAL(0, edpt_open_count);
+  open_expect_at(CFG_TUH_DEVICE_MAX + 1, build_bot(9, 2, 7, EP_OUT, 7, EP_IN), 0);
+}
+
+// open without closing the address first, as usbh offers each interface of one device; returns the claimed length
+static uint16_t open_on_device(uint8_t itf_num, uint8_t ep_out, uint8_t ep_in) {
+  const uint16_t len = build_bot(9, 2, 7, ep_out, 7, ep_in);
+  ((tusb_desc_interface_t *) desc_buf)->bInterfaceNumber = itf_num;
+  opened_count = 0;
+  return msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len);
+}
+
+// The state is per device (#4480): a second Bulk-Only interface is left unclaimed, opening none of its endpoints, and
+// the first one keeps its endpoints and interface number and still enumerates
+void test_msc_host_open_second_interface_refused(void) {
+  msch_close(DADDR);
+  TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
+  TEST_ASSERT_EQUAL(0, open_on_device(ITF_NUM + 1, 0x02, 0x82));
+  TEST_ASSERT_EQUAL(0, opened_count);
+
+  TEST_ASSERT_TRUE(msch_set_config(DADDR, ITF_NUM));
+  TEST_ASSERT_EQUAL(ITF_NUM, ctrl_req[ctrl_count - 1].wIndex); // Get Max LUN
+  enumerate();
+  // Test Unit Ready went out on the first interface's endpoints
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, xfer_ep[0]);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[1]);
+}
+
+// usbh ignores set_config's result: an interface number the driver did not open still ends the configuration
+void test_msc_host_set_config_unopened_interface_completes(void) {
+  const uint8_t ctrl_before = ctrl_count;
+  set_config_count = 0;
+  TEST_ASSERT_FALSE(msch_set_config(DADDR, ITF_NUM + 1));
+  TEST_ASSERT_EQUAL(1, set_config_count);
+  TEST_ASSERT_EQUAL(DADDR, set_config_daddr);
+  TEST_ASSERT_EQUAL(ITF_NUM + 1, set_config_itf);
+  TEST_ASSERT_EQUAL(ctrl_before, ctrl_count);
+
+  msch_close(DADDR);
+  set_config_count = 0;
+  TEST_ASSERT_FALSE(msch_set_config(DADDR, ITF_NUM));
+  TEST_ASSERT_EQUAL(1, set_config_count);
+  TEST_ASSERT_EQUAL(ctrl_before, ctrl_count);
+}
+
+// a device removed between open and set config is closed too, so the next device at its address opens
+void test_msc_host_close_before_set_config_allows_reopen(void) {
+  msch_close(DADDR);
+  TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
+  msch_close(DADDR);
+  TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
+  TEST_ASSERT_EQUAL(2, opened_count);
 }
 
 static void start_data_in_cb(tuh_msc_complete_cb_t complete_cb) {
@@ -309,6 +444,26 @@ static void start_data_in_cb(tuh_msc_complete_cb_t complete_cb) {
 
 static void start_data_in(void) {
   start_data_in_cb(record_complete);
+}
+
+// The CBW and CSW share the endpoint buffer: a command submitted from the completion callback must not change the
+// status the callback reads afterwards
+static uint8_t resubmit_status;
+static bool resubmit_then_read_status(uint8_t daddr, const tuh_msc_complete_data_t *cb_data) {
+  const msc_cbw_t next = {.signature = MSC_CBW_SIGNATURE, .tag = 0x9999, .dir = TUSB_DIR_IN_MASK};
+  TEST_ASSERT_TRUE(tuh_msc_scsi_command(daddr, &next, NULL, NULL, 0));
+  resubmit_status = cb_data->csw->status;
+  return true;
+}
+
+static void start_no_data_cb(tuh_msc_complete_cb_t complete_cb);
+
+void test_msc_host_status_kept_across_resubmit_from_callback(void) {
+  enumerate();
+  resubmit_status = 0xFF;
+  start_no_data_cb(resubmit_then_read_status);
+  reply_csw(MSC_CSW_STATUS_FAILED);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_FAILED, resubmit_status);
 }
 
 static void start_no_data_cb(tuh_msc_complete_cb_t complete_cb) {
@@ -339,7 +494,7 @@ void test_msc_host_data_stage_over_64k(void) {
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, xfer_len[2]));
   TEST_ASSERT_EQUAL(4, xfer_count);
   TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[3]);
-  TEST_ASSERT_EQUAL(sizeof(msc_csw_t), xfer_len[3]);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[3]);
 }
 
 // A short transfer ends the data stage early: go straight to the CSW
@@ -349,7 +504,101 @@ void test_msc_host_data_stage_short_ends_early(void) {
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512));
 
   TEST_ASSERT_EQUAL(3, xfer_count);
-  TEST_ASSERT_EQUAL(sizeof(msc_csw_t), xfer_len[2]);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[2]);
+}
+
+static void start_data_in_len(uint32_t len) {
+  memset(data, 0xA5, sizeof(data));
+  const msc_cbw_t cbw = {.signature = MSC_CBW_SIGNATURE, .tag = 0x1234, .total_bytes = len, .dir = TUSB_DIR_IN_MASK};
+  TEST_ASSERT_TRUE(tuh_msc_scsi_command(DADDR, &cbw, data, record_complete, 0));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+}
+
+// A reply shorter than a packet (a 36-byte INQUIRY) is armed as a whole packet into the endpoint buffer: a device
+// answering a full packet cannot write past the caller's buffer, and only the asked bytes are kept
+void test_msc_host_short_reply_through_bounce_buffer(void) {
+  enumerate();
+  start_data_in_len(36);
+  TEST_ASSERT_EQUAL(2, xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[1]);
+  TEST_ASSERT_TRUE(xfer_buf[1] != data);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[1]);
+
+  memset(xfer_buf[1], 0x5A, BULK_MPS);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, BULK_MPS)); // over-answers with a full packet
+  for (uint32_t i = 0; i < 36; i++) {
+    TEST_ASSERT_EQUAL_HEX8(0x5A, data[i]);
+  }
+  TEST_ASSERT_EQUAL_HEX8(0xA5, data[36]);
+
+  TEST_ASSERT_EQUAL(3, xfer_count); // CSW next
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[2]);
+  reply_csw_passed();
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(0, complete_csw.data_residue);
+}
+
+// Whole packets go straight to the caller's buffer, the tail through the endpoint buffer
+void test_msc_host_data_tail_through_bounce_buffer(void) {
+  enumerate();
+  start_data_in_len(600);
+  TEST_ASSERT_EQUAL(2, xfer_count);
+  TEST_ASSERT_EQUAL_PTR(data, xfer_buf[1]);
+  TEST_ASSERT_EQUAL(512, xfer_len[1]);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512));
+
+  TEST_ASSERT_EQUAL(3, xfer_count);
+  TEST_ASSERT_TRUE(xfer_buf[2] != data + 512);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[2]);
+  memset(xfer_buf[2], 0x5A, BULK_MPS);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 88));
+  TEST_ASSERT_EQUAL_HEX8(0x5A, data[599]);
+  TEST_ASSERT_EQUAL_HEX8(0xA5, data[600]);
+
+  TEST_ASSERT_EQUAL(4, xfer_count); // CSW next
+  reply_csw_passed();
+  TEST_ASSERT_EQUAL(0, complete_csw.data_residue);
+}
+
+// A CSW transfer that fails or comes up short must not complete the command with the previous command's CSW
+static void assert_status_stage_failed(xfer_result_t result, uint32_t len) {
+  enumerate();
+  start_no_data_cb(record_complete);
+  reply_csw_passed(); // leaves a passed CSW behind in the buffer
+  TEST_ASSERT_EQUAL(1, complete_count);
+
+  start_data_in();
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, result, len));
+  TEST_ASSERT_EQUAL(2, complete_count);
+  // a CSW built for this command, not the stale one (tag 0) left in the buffer
+  TEST_ASSERT_EQUAL_HEX32(MSC_CSW_SIGNATURE, complete_csw.signature);
+  TEST_ASSERT_EQUAL_HEX32(0x1234, complete_csw.tag);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
+  TEST_ASSERT_EQUAL(sizeof(data) - 512, complete_csw.data_residue);
+  TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
+}
+
+void test_msc_host_status_stage_failed_not_stale_csw(void) {
+  assert_status_stage_failed(XFER_RESULT_FAILED, 0);
+}
+
+void test_msc_host_status_stage_short_csw_fails(void) {
+  assert_status_stage_failed(XFER_RESULT_SUCCESS, sizeof(msc_csw_t) - 1);
+}
+
+// A failed CBW transfer leaves nothing pending: the command must still complete
+void test_msc_host_cbw_failed_completes(void) {
+  enumerate();
+  const msc_cbw_t cbw = {.signature = MSC_CBW_SIGNATURE, .tag = 0x1234, .total_bytes = sizeof(data), .dir = TUSB_DIR_IN_MASK};
+  TEST_ASSERT_TRUE(tuh_msc_scsi_command(DADDR, &cbw, data, record_complete, 0));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_FAILED, 0));
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL_HEX32(MSC_CSW_SIGNATURE, complete_csw.signature);
+  TEST_ASSERT_EQUAL_HEX32(0x1234, complete_csw.tag);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
+  TEST_ASSERT_EQUAL(sizeof(data), complete_csw.data_residue);
+  TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
 }
 
 // The LUN count is the GET_MAX_LUN response plus one, clamped to CFG_TUH_MSC_MAXLUN; a STALL means one LUN
@@ -403,9 +652,12 @@ static void complete_enumeration_capacity_as_lun(uint8_t lun, uint32_t block_cou
   ((msc_cbw_t*) xfer_buf[1])->lun = lun;
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
 
-  scsi_read_capacity10_resp_t* resp = (scsi_read_capacity10_resp_t*) (uintptr_t) enum_buf;
-  resp->last_lba   = tu_htonl(block_count - 1);
-  resp->block_size = tu_htonl(block_size);
+  // the device answers into the transfer's buffer: an 8-byte reply is received through the driver's endpoint buffer
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[xfer_count - 1]);
+  scsi_read_capacity10_resp_t resp;
+  resp.last_lba   = tu_htonl(block_count - 1);
+  resp.block_size = tu_htonl(block_size);
+  memcpy(xfer_buf[xfer_count - 1], &resp, sizeof(resp));
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, sizeof(scsi_read_capacity10_resp_t)));
   reply_csw_passed();
   TEST_ASSERT_TRUE(tuh_msc_mounted(DADDR));
@@ -414,6 +666,13 @@ static void complete_enumeration_capacity_as_lun(uint8_t lun, uint32_t block_cou
 void test_msc_host_geometry_of_lun_0(void) {
   complete_enumeration_capacity_as_lun(0, 1000, 512);
   TEST_ASSERT_EQUAL(1000, tuh_msc_get_block_count(DADDR, 0));
+  TEST_ASSERT_EQUAL(512, tuh_msc_get_block_size(DADDR, 0));
+}
+
+// Devices over 2^32 blocks report 0xFFFFFFFF as the last LBA, the block count must not wrap to 0
+void test_msc_host_geometry_last_lba_max(void) {
+  complete_enumeration_capacity_as_lun(0, 0, 512); // last_lba = 0 - 1 = 0xFFFFFFFF
+  TEST_ASSERT_EQUAL_UINT32(UINT32_MAX, tuh_msc_get_block_count(DADDR, 0));
   TEST_ASSERT_EQUAL(512, tuh_msc_get_block_size(DADDR, 0));
 }
 
@@ -491,7 +750,7 @@ void test_msc_host_data_stage_status_submit_fail_completes(void) {
   start_data_in_cb(retry_complete);
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512));
 
-  TEST_ASSERT_EQUAL(sizeof(msc_csw_t), xfer_len[2]);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[2]);
   assert_submit_fail_completed(3, sizeof(data) - 512);
 }
 
@@ -538,7 +797,7 @@ static void assert_enum_ended_unmounted(uint8_t submitted) {
   TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
 }
 
-// a device Phase Error (BOT 1.0 §5.3.3.1) leaves the unmounted interface fenced: no further CBW reaches the device
+// a device Phase Error (BOT 1.0 搂5.3.3.1) leaves the unmounted interface fenced: no further CBW reaches the device
 static void assert_enum_fenced(uint8_t submitted) {
   assert_enum_ended_unmounted(submitted);
   assert_fenced(submitted, 0);
@@ -649,6 +908,98 @@ void test_msc_host_enum_request_sense_passed_tur_submit_fail(void) {
   assert_enum_ended_unmounted(6);
 }
 
+//------------- Test Unit Ready retry bound (#3898, #3985) -------------//
+// fixed-format sense data: key in byte 2, ASC and ASCQ in bytes 12 and 13
+static const uint8_t sense_becoming_ready[18] = {
+    0x70, 0, SCSI_SENSE_NOT_READY, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x04, 0x01};
+static const uint8_t sense_medium_not_present[18] = {
+    0x70, 0, SCSI_SENSE_NOT_READY, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x3A, 0x00};
+static const uint8_t sense_tray_closed[18] = {
+    0x70, 0, SCSI_SENSE_NOT_READY, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x3A, 0x01};
+
+// The queued Test Unit Ready CBW is sent and fails; its Request Sense returns `len` bytes of `sense` and passes.
+// Transfers are counted from that CBW's completion: TUR CSW, Request Sense CBW, data and CSW, then a retried TUR.
+static void tur_failed_with_sense(const uint8_t *sense, uint16_t len) {
+  xfer_count = 0;
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  reply_csw(MSC_CSW_STATUS_FAILED);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  TEST_ASSERT_EQUAL(3, xfer_count);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[2]); // 18-byte sense: one whole packet into the endpoint buffer
+  if (len > 0) {
+    memcpy(xfer_buf[2], sense, len);
+  }
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, len));
+  reply_csw_passed();
+}
+
+static void assert_tur_retried(void) {
+  TEST_ASSERT_EQUAL(5, xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, xfer_ep[4]);
+  TEST_ASSERT_EQUAL_HEX8(SCSI_CMD_TEST_UNIT_READY, ((msc_cbw_t *) xfer_buf[4])->command[0]);
+  TEST_ASSERT_EQUAL(0, set_config_count);
+}
+
+// a unit becoming ready is retried within the bound, then read and mounted once Test Unit Ready passes
+void test_msc_host_enum_not_ready_retried_until_ready(void) {
+  get_max_lun_stalled();
+  for (uint8_t i = 0; i < 3; i++) {
+    now_ms += CFG_TUH_MSC_READY_TIMEOUT_MS / 4;
+    tur_failed_with_sense(sense_becoming_ready, sizeof(sense_becoming_ready));
+    assert_tur_retried();
+  }
+
+  xfer_count = 0;
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  reply_csw_passed(); // Test Unit Ready passes: Read Capacity follows
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  scsi_read_capacity10_resp_t cap = {.last_lba = tu_htonl(1023), .block_size = tu_htonl(512)};
+  memcpy(xfer_buf[xfer_count - 1], &cap, sizeof(cap));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, sizeof(cap)));
+  reply_csw_passed();
+
+  TEST_ASSERT_TRUE(tuh_msc_mounted(DADDR));
+  assert_config_completed();
+}
+
+// the bound is measured from the first Test Unit Ready, across a wrap of the millisecond counter; once it has passed
+// the enumeration ends with the interface unmounted, and the in-sync interface is not fenced
+void test_msc_host_enum_not_ready_timeout(void) {
+  now_ms = UINT32_MAX - CFG_TUH_MSC_READY_TIMEOUT_MS / 2;
+  get_max_lun_stalled();
+  now_ms += CFG_TUH_MSC_READY_TIMEOUT_MS - 1;
+  tur_failed_with_sense(sense_becoming_ready, sizeof(sense_becoming_ready));
+  assert_tur_retried();
+
+  now_ms += 1;
+  tur_failed_with_sense(sense_becoming_ready, sizeof(sense_becoming_ready));
+  assert_enum_ended_unmounted(4);
+  const msc_cbw_t cbw = {.signature = MSC_CBW_SIGNATURE};
+  TEST_ASSERT_TRUE(tuh_msc_scsi_command(DADDR, &cbw, NULL, record_complete, 0));
+}
+
+// NOT READY / MEDIUM NOT PRESENT, measured on an empty card reader slot in #3898: no retry, the enumeration ends
+void test_msc_host_enum_medium_not_present_stops(void) {
+  get_max_lun_stalled();
+  tur_failed_with_sense(sense_medium_not_present, sizeof(sense_medium_not_present));
+  assert_enum_ended_unmounted(4);
+}
+
+// only 02/3A/00 stops early: other sense data is retried within the bound
+void test_msc_host_enum_other_not_ready_sense_retried(void) {
+  get_max_lun_stalled();
+  tur_failed_with_sense(sense_tray_closed, sizeof(sense_tray_closed));
+  assert_tur_retried();
+}
+
+// a Request Sense returning no data must not be read as the sense an earlier response left in the buffer
+void test_msc_host_enum_empty_sense_not_stale(void) {
+  get_max_lun_stalled();
+  memcpy(enum_buf, sense_medium_not_present, sizeof(sense_medium_not_present));
+  tur_failed_with_sense(NULL, 0);
+  assert_tur_retried();
+}
+
 void test_msc_host_enum_read_capacity_submit_fail(void) {
   xfer_fail_index = 3; // TUR CBW and CSW, Read Capacity CBW, then its data stage fails
   get_max_lun_stalled();
@@ -670,35 +1021,15 @@ void test_msc_host_enum_get_max_lun_submit_fail(void) {
   assert_enum_ended_unmounted(0);
 }
 
-// usbh closes the driver before failing the in-flight Get Max LUN, and has already ended the enumeration
+// usbh fails the in-flight Get Max LUN before closing the driver, and has already ended the enumeration
 void test_msc_host_enum_unplug_during_get_max_lun(void) {
+  device_connected = false;
+  complete_ctrl(XFER_RESULT_FAILED);
   msch_close(DADDR);
-  tuh_xfer_t ctrl = ctrl_xfer;
-  ctrl.result = XFER_RESULT_FAILED;
-  ctrl.complete_cb(&ctrl);
 
   TEST_ASSERT_EQUAL(0, xfer_count);
   TEST_ASSERT_EQUAL(0, set_config_count);
   TEST_ASSERT_FALSE(tuh_msc_mounted(DADDR));
-}
-
-// usbh fails a Get Max LUN still queued when its device left, even once the address is re-enumerated:
-// it belongs to the earlier open and must not touch the reopened interface or end its configuration
-void test_msc_host_enum_stale_get_max_lun_after_reopen(void) {
-  tuh_xfer_t stale = ctrl_xfer;
-  msch_close(DADDR);
-  set_config_count = 0;
-  mount_bot_interface();
-
-  stale.result = XFER_RESULT_FAILED;
-  stale.complete_cb(&stale);
-
-  TEST_ASSERT_EQUAL(0, xfer_count);
-  TEST_ASSERT_EQUAL(0, set_config_count);
-  TEST_ASSERT_EQUAL(0, tuh_msc_get_maxlun(DADDR));
-
-  // the reopened interface's own Get Max LUN still enumerates it
-  enumerate();
 }
 
 //--------------------------------------------------------------------+
@@ -795,7 +1126,7 @@ static void complete_recovery(void) {
   complete_ctrl(XFER_RESULT_SUCCESS); // Clear HALT Bulk-Out
 }
 
-// BOT 1.0 §5.3.4 order, each Clear HALT followed by its host toggle reset; the fence holds until the last one
+// BOT 1.0 搂5.3.4 order, each Clear HALT followed by its host toggle reset; the fence holds until the last one
 void test_msc_host_reset_recovers_fenced_interface(void) {
   enumerate_and_fence();
 
@@ -1014,69 +1345,24 @@ void test_msc_host_reset_after_cbw_submit_fail(void) {
   TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
 }
 
-// unplugged mid-recovery: usbh fails the request after closing the driver; no callback, the umount callback reports it
+// unplugged mid-recovery: usbh fails the request before closing the driver; no callback, the umount callback reports it
 void test_msc_host_reset_unplug_discards(void) {
   enumerate_and_fence();
   TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
   complete_ctrl(XFER_RESULT_SUCCESS);
 
-  unplug();
+  device_connected = false;
   complete_ctrl(XFER_RESULT_FAILED);
+  unplug();
 
   TEST_ASSERT_EQUAL(0, reset_cb_count);
   TEST_ASSERT_EQUAL(2, ctrl_count);
   TEST_ASSERT_EQUAL(0, clear_stall_count);
 }
 
-// a request of the earlier open completing after the address was re-enumerated must not advance the new
-// interface's own recovery
-void test_msc_host_reset_stale_completion_after_reopen(void) {
-  enumerate_and_fence();
-  TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
-  tuh_xfer_t stale = ctrl_xfer;
-
-  unplug();
-  set_config_count = 0;
-  mount_bot_interface();
-  enumerate();
-  reset_counters();
-  TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
-
-  stale.result = XFER_RESULT_SUCCESS;
-  stale.complete_cb(&stale);
-  TEST_ASSERT_EQUAL(0, reset_cb_count);
-  TEST_ASSERT_EQUAL(1, ctrl_count);
-
-  complete_recovery();
-  TEST_ASSERT_EQUAL(1, reset_cb_count);
-  TEST_ASSERT_TRUE(reset_success);
-  assert_unfenced();
-}
-
-static void deliver_ctrl_success(void) {
-  complete_ctrl(XFER_RESULT_SUCCESS);
-}
-
-// an application driving tuh_task() from its umount callback delivers the recovery's queued last request: it must
-// neither call back nor let the callback start a command on the closing interface
-void test_msc_host_reset_completion_from_umount_callback_discarded(void) {
-  enumerate_and_fence();
-  TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, reset_then_command, RESET_ARG));
-  complete_ctrl(XFER_RESULT_SUCCESS); // Bulk-Only Mass Storage Reset
-  complete_ctrl(XFER_RESULT_SUCCESS); // Clear HALT Bulk-In
-
-  umount_hook = deliver_ctrl_success;
-  unplug();
-
-  TEST_ASSERT_EQUAL(0, reset_cb_count);
-  TEST_ASSERT_FALSE(retry_submitted);
-  TEST_ASSERT_EQUAL(0, xfer_count);
-  TEST_ASSERT_EQUAL(1, clear_stall_count);
-}
-
-// usbh runs tuh_umount_cb() before msch_close(), with the device already removing: an application driving tuh_task()
-// from it delivers the recovery's last request, which must neither call back nor let the callback start a command
-void test_msc_host_reset_completion_from_device_umount_callback_discarded(void) {
+// a completion of the recovery's last request while the device is already removing (usbh fails it before
+// tuh_umount_cb() and msch_close()) must neither call back nor let the callback start a command
+void test_msc_host_reset_completion_while_removing_discarded(void) {
   const xfer_result_t results[] = {XFER_RESULT_SUCCESS, XFER_RESULT_TIMEOUT};
   for (size_t i = 0; i < TU_ARRAY_SIZE(results); i++) {
     device_connected = true;
@@ -1086,7 +1372,7 @@ void test_msc_host_reset_completion_from_device_umount_callback_discarded(void) 
     complete_ctrl(XFER_RESULT_SUCCESS); // Clear HALT Bulk-In
 
     device_connected = false;
-    complete_ctrl(results[i]); // Clear HALT Bulk-Out, from inside tuh_umount_cb()
+    complete_ctrl(results[i]); // Clear HALT Bulk-Out, while removing
 
     TEST_ASSERT_EQUAL(0, reset_cb_count);
     TEST_ASSERT_FALSE(retry_submitted);
@@ -1178,6 +1464,38 @@ void test_msc_host_command_refused_while_another_runs(void) {
   reply_csw_passed();
   TEST_ASSERT_EQUAL(1, complete_count);
   assert_unfenced();
+}
+
+// #4481: between stages usbh has freed both endpoints, but the command is still running. A task preempting the usbh
+// task there is told the interface is not ready and its command is refused, at each stage.
+static bool ready_in_callback;
+
+static bool record_ready_complete(uint8_t daddr, const tuh_msc_complete_data_t *cb_data) {
+  ready_in_callback = tuh_msc_ready(daddr);
+  return record_complete(daddr, cb_data);
+}
+
+void test_msc_host_ready_false_while_command_runs(void) {
+  enumerate();
+  reset_counters();
+  TEST_ASSERT_TRUE(tuh_msc_ready(DADDR));
+
+  start_data_in_cb(record_ready_complete); // CBW sent, data stage queued
+  TEST_ASSERT_EQUAL(0, claimed_ep);
+  TEST_ASSERT_EQUAL(0, busy_ep);
+  TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
+  TEST_ASSERT_FALSE(tuh_msc_test_unit_ready(DADDR, 0, record_complete, 0));
+
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512)); // status stage queued
+  TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
+  TEST_ASSERT_FALSE(tuh_msc_test_unit_ready(DADDR, 0, record_complete, 0));
+  TEST_ASSERT_EQUAL(3, xfer_count);
+
+  // ready again once completed, already in its own callback
+  reply_csw_passed();
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_TRUE(ready_in_callback);
+  TEST_ASSERT_TRUE(tuh_msc_ready(DADDR));
 }
 
 // the recovery is refused and frees the claim: the command completes, and a recovery may start after it

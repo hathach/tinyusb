@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,7 @@ def real_rosters():
     rosters = []
     for name in ('tinyusb.json', 'hfp.json'):
         path = os.path.join(REPO, 'test/hil', name)
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             rosters.append((f'test/hil/{name}', json.load(f)['boards']))
     return rosters
 
@@ -58,7 +59,7 @@ def roster_flashers():
     name went stale."""
     for name in ('tinyusb.json', 'hfp.json'):
         path = os.path.join(REPO, 'test/hil', name)
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             cfg = hil_boards().resolve_roster(json.load(f))
         for key in ('boards', 'boards-skip'):
             for b in cfg.get(key, []):
@@ -394,7 +395,7 @@ class TestRealRosterPortFamilies(unittest.TestCase):
     """Regression for port_families() missing espressif's dwc2 reference, which
     lives in a component CMakeLists.txt rather than family.cmake/family.mk."""
     def test_dwc2_change_selects_espressif_boards(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -474,6 +475,123 @@ class TestOptionGatedPort(unittest.TestCase):
         self.assertEqual(s['boards'], {})
 
 
+class TestFamilyOptionOnlyPorts(unittest.TestCase):
+    """FAMILY_OPTION_ONLY_PORTS: espressif and rp2040 compile hcd_max3421.c only for boards with
+    MAX3421_HOST, so a max3421 change selects no native-host board of theirs. The guards pin the
+    CMake structure that invariant rests on; a failing guard means re-review the table entry."""
+    MAX3421 = 'portable/analog/max3421'
+    LIB = 'tinyusb_host_max3421'
+    WARN_LOOP_BODY = (
+        'get_target_property(TINYUSB_SOURCES ${TINYUSB_TARGET} INTERFACE_SOURCES)',
+        'set_source_files_properties(${TINYUSB_SOURCES} PROPERTIES COMPILE_OPTIONS '
+        '"${WARN_FLAGS_${CMAKE_C_COMPILER_ID}}")',
+    )
+
+    def espressif_violations(self, text):
+        return [l for l, opts in change_impact.cmake_option_scopes(text)
+                if self.MAX3421 in l and 'MAX3421_HOST' not in opts]
+
+    def rp2040_violations(self, text):
+        bad, in_sources, in_loop = [], False, False
+        for line, opts in change_impact.cmake_option_scopes(text):
+            gated = 'MAX3421_HOST' in opts
+            if 'tinyusb_host_${' in line:
+                bad.append(line)                       # a constructed name hides the links from this guard
+            if line.startswith(f'target_sources({self.LIB} INTERFACE'):
+                in_sources = True
+            elif in_sources and line.startswith(')'):
+                in_sources = False
+            elif self.MAX3421 in line and not in_sources:
+                bad.append(line)
+            if line.startswith('foreach(TINYUSB_TARGET'):
+                in_loop = True
+            elif line.startswith('endforeach('):
+                in_loop = False
+            elif in_loop and line not in self.WARN_LOOP_BODY:
+                bad.append(line)                       # the warn-flags loop only sets compile options
+            if self.LIB in line and not (
+                    re.match(rf'(add_library|target_\w+)\({self.LIB} INTERFACE', line) or
+                    line.startswith('foreach(TINYUSB_TARGET IN ITEMS') or
+                    (gated and line.startswith('target_link_libraries(${TARGET} PUBLIC'))):
+                bad.append(line)
+        return bad
+
+    def test_table_matches_referencing_families(self):
+        self.assertEqual(change_impact.port_families('analog/max3421', REPO),
+                         change_impact.FAMILY_OPTION_ONLY_PORTS['analog/max3421'])
+
+    def test_table_ports_have_the_shared_option_gate(self):
+        # the table drops those families from HIL selection: their option boards are reached through
+        # family_support.cmake's gate alone, which must be the option the guards below check
+        for port in change_impact.FAMILY_OPTION_ONLY_PORTS:
+            self.assertIn('MAX3421_HOST', change_impact.port_option_gates(REPO).get(port, set()), port)
+
+    def test_espressif_reference_is_gated(self):
+        text = _read(os.path.join(REPO, 'hw/bsp/espressif/components/tinyusb_src/CMakeLists.txt'))
+        self.assertIn(self.MAX3421, text)
+        self.assertEqual(self.espressif_violations(text), [])
+
+    def test_rp2040_library_link_is_gated(self):
+        text = _read(os.path.join(REPO, 'hw/bsp/rp2040/family.cmake'))
+        self.assertIn(self.MAX3421, text)
+        self.assertEqual(self.rp2040_violations(text), [])
+
+    def test_guards_catch_an_ungated_path(self):
+        esp = _read(os.path.join(REPO, 'hw/bsp/espressif/components/tinyusb_src/CMakeLists.txt'))
+        self.assertTrue(self.espressif_violations(
+            esp + '\nlist(APPEND srcs ${tusb_src}/portable/analog/max3421/hcd_max3421.c)\n'))
+        rp = _read(os.path.join(REPO, 'hw/bsp/rp2040/family.cmake'))
+        for extra in (f'target_link_libraries(${{TARGET}} PUBLIC {self.LIB})',
+                      'set(c max3421)\ntarget_link_libraries(${TARGET} PUBLIC tinyusb_host_${c})',
+                      'target_sources(${TARGET} PUBLIC ${TOP}/src/portable/analog/max3421/hcd_max3421.c)'):
+            self.assertTrue(self.rp2040_violations(rp + '\n' + extra + '\n'), extra)
+        loop = self.WARN_LOOP_BODY[0]
+        self.assertEqual(rp.count(loop), 1)
+        self.assertTrue(self.rp2040_violations(
+            rp.replace(loop, loop + '\ntarget_sources(${TARGET} PRIVATE ${TINYUSB_SOURCES})')))
+
+    NATIVE_ROSTER = [('test/hil/opt.json', [
+        {'name': 'espressif_kaluga_1', 'uid': 'n1', 'flasher': {'name': 'esptool'},
+         'tests': {'device': True, 'host': True, 'dual': True}},
+        {'name': 'raspberry_pi_pico', 'uid': 'n2', 'flasher': {'name': 'openocd'},
+         'tests': {'device': True, 'host': True, 'dual': True}},
+        {'name': 'adafruit_feather_esp32s3', 'uid': 'n3', 'flasher': {'name': 'esptool'},
+         'tests': {'device': False, 'host': True, 'dual': False}},
+        {'name': 'feather_rp2040_max3421', 'uid': 'n4', 'flasher': {'name': 'openocd'},
+         'tests': {'device': False, 'host': True, 'dual': False}},
+        {'name': 'raspberry_pi_pico2', 'uid': 'n5', 'flasher': {'name': 'openocd'},
+         'variant': [{'name': 'raspberry_pi_pico2', 'defines': ['MAX3421_HOST=1']}],
+         'tests': {'device': True, 'host': True, 'dual': True}},
+    ])]
+
+    def test_native_host_family_boards_not_selected(self):
+        s = change_impact.classify(['src/portable/analog/max3421/hcd_max3421.c'], REPO, self.NATIVE_ROSTER)
+        self.assertFalse(s['full'])
+        self.assertEqual(set(s['boards']),
+                         {'adafruit_feather_esp32s3', 'feather_rp2040_max3421', 'raspberry_pi_pico2'})
+        self.assertEqual(set(s['families']), {'espressif', 'rp2040'})   # metadata unchanged
+
+    def test_other_ports_of_those_families_unchanged(self):
+        s = change_impact.classify(['src/portable/raspberrypi/rp2040/hcd_rp2040.c',
+                                    'src/portable/analog/max3421/hcd_max3421.c'], REPO, self.NATIVE_ROSTER)
+        self.assertIn('raspberry_pi_pico', s['boards'])
+        self.assertNotIn('espressif_kaluga_1', s['boards'])
+
+    def test_real_roster_selects_only_option_boards(self):
+        on_roster(self, 'metro_m4_express')
+        rosters = real_rosters()
+        s = change_impact.classify(['src/portable/analog/max3421/hcd_max3421.c'], REPO, rosters)
+        for _, entries in rosters:
+            for b in entries:
+                if b['name'] in s['boards']:
+                    self.assertIn('MAX3421_HOST', change_impact.board_options(b, REPO), b['name'])
+
+    def test_build_selection_keeps_families(self):
+        b = change_impact.classify_build(['src/portable/analog/max3421/hcd_max3421.c'], REPO)
+        for fam in ('espressif', 'rp2040'):
+            self.assertIn('host/device_info', b['family_examples'][fam])
+
+
 class TestPortFamiliesCmakeOnly(unittest.TestCase):
     """port_families() is CMake-only (HIL CI never builds with Make) and matches on
     'port_dir/' so a port dir is not a prefix of a sibling."""
@@ -548,7 +666,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
     """Regression for roster-only-list tests (e.g. espressif's hid_composite_freertos)
     being invisible to the selector because it only knew the shared hil_util lists."""
     def test_only_list_example_change_selects_it(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['examples/device/hid_composite_freertos/src/main.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -557,7 +675,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
     def test_dual_mode_example_change_selects_only_list_boards(self):
         # cdc_msc_throughput is not a *_freertos example: espressif builds it only via
         # build.py's extra list, and selects it only via the roster only-list
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['examples/device/cdc_msc_throughput/src/main.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -566,7 +684,7 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
             ['examples/device/cdc_msc_throughput/src/main.c'], REPO)['families'])
 
     def test_class_change_includes_only_list_boards(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/class/hid/hid_device.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -579,7 +697,7 @@ class TestPortAndCoreRoleUseExtras(unittest.TestCase):
     or device-stack change doesn't silently drop espressif's only-list tests
     (e.g. hid_composite_freertos) that aren't in the shared device_tests list."""
     def test_dcd_change_includes_only_list_test(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -592,7 +710,7 @@ class TestPortAndCoreRoleUseExtras(unittest.TestCase):
             self.assertIn('device/usbtest', tests)
 
     def test_core_device_change_includes_only_list_test(self):
-        boards = on_roster(self, 'espressif_s3_devkitm', 'espressif_p4_function_ev')
+        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
         s = change_impact.classify(['src/device/usbd.c'], REPO, real_rosters())
         self.assertFalse(s['full'])
         for board in boards:
@@ -887,7 +1005,7 @@ class TestOrphanInvariant(unittest.TestCase):
     # gets no compile coverage (ci_set_matrix treats a selection that intersects
     # family_list to nothing as unusable -> full matrix). espressif is NOT here: it is
     # in family_list with no toolchain, since hil-build-esp builds its boards by name.
-    UNBUILT_FAMILIES = {'pic32mz', 'py32f0'}
+    UNBUILT_FAMILIES = {'pic32mz', 'py32f0', 'synergy'}
 
     def test_every_bsp_family_is_in_the_ci_matrix(self):
         sys.path.insert(0, os.path.join(REPO, '.github/scripts'))
@@ -993,7 +1111,7 @@ class TestCachesAreKeyedOnTheTree(unittest.TestCase):
                 # the board does not exist in this tree at all -> unknown board -> skip
                 self.assertTrue(build_utils.skip_example('host/bare_api', 'metro_m0_express'),
                                 'the empty tree was answered from the repo tree cache')
-            os.chdir(REPO)
+                os.chdir(REPO)              # Windows cannot remove the cwd
             self.assertFalse(build_utils.skip_example('host/bare_api', 'metro_m0_express'),
                              'and the repo answer must survive the excursion')
         finally:
@@ -1085,8 +1203,10 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/test_hil_farm_check.py',
             'test/hil/test/test_hil_flash.py',
             'test/hil/test/test_hil_lock.py',
+            'test/hil/test/test_hil_msc_dd.py',
         'test/hil/test/test_hil_mtp_raw.py',
             'test/hil/test/test_hil_net.py',
+            'test/hil/test/test_hil_pool_signal.py',
             'test/hil/test/test_hil_pr_comment.py',
             'test/hil/test/test_hil_pyocd.py',
             'test/hil/test/test_hil_remote.py',
@@ -1103,6 +1223,7 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/test_hil_usbtest_verdict.py',
             'test/hil/test/test_hil_util.py',
             'test/hil/test/test_hil_wedge_sweep.py',
+            'test/hil/test/test_hook_steps.py',
             'test/hil/test/test_membrowse_cli.py',
             'test/hil/test/test_membrowse_targets.py',
             'test/hil/test/test_setup_toolchain.py',
@@ -1510,7 +1631,7 @@ class TestLibRule(unittest.TestCase):
         self.assertEqual((b['full'], b['families']), (False, []))
 
     def test_hil_the_systemview_pin_selects_the_capture_boards(self):
-        with open(os.path.join(REPO, 'tools/get_deps.py')) as f:
+        with open(os.path.join(REPO, 'tools/get_deps.py'), encoding='utf-8') as f:
             real = f.read()
         sys.path.insert(0, os.path.join(REPO, 'tools'))
         import get_deps
@@ -1630,7 +1751,7 @@ class TestGetDepsChangedFamilies(unittest.TestCase):
 
 
     def test_real_get_deps_parses(self):
-        with open(os.path.join(REPO, 'tools/get_deps.py')) as f:
+        with open(os.path.join(REPO, 'tools/get_deps.py'), encoding='utf-8') as f:
             real = f.read()
         self.assertEqual(change_impact.get_deps_changed_families(real, real, REPO), set())
         # a real optional entry bumped resolves to that entry's real family. The commit
@@ -1696,7 +1817,7 @@ class TestGetDepsRule(unittest.TestCase):
         self.assertTrue(change_impact.classify(['tools/get_deps.py'], REPO, ROSTERS)['full'])
 
     def test_a_dep_bump_selects_only_its_families(self):
-        with open(os.path.join(REPO, 'tools/get_deps.py')) as f:
+        with open(os.path.join(REPO, 'tools/get_deps.py'), encoding='utf-8') as f:
             real = f.read()
         sys.path.insert(0, os.path.join(REPO, 'tools'))
         import get_deps
@@ -1934,6 +2055,7 @@ class TestBuildClassifier(unittest.TestCase):
                   '.clang-format', '.idea/misc.xml', 'version.yml', 'library.json',
                   'examples/CMakePresets.json', 'test/fuzz/fuzz.cc',
                   'test/unit-test/project.yml', '.github/workflows/pr_comment.yml',
+                  '.github/workflows/membrowse-comment.yml', '.github/membrowse_pr_message.j2',
                   '.github/scripts/code_size_ci.py', '.claude/skills/build-doc/scripts/gen_doc.py', '.agents'):
             s = self.b([p])
             self.assertFalse(s['full'], p)
@@ -2149,7 +2271,7 @@ class TestHilExamplesDuplicateRosters(unittest.TestCase):
 class TestCliJson(unittest.TestCase):
     def test_build_key_without_rosters(self):
         r = subprocess.run([sys.executable, os.path.join(REPO, 'tools/change_impact.py'),
-                            '--diff-file', '/dev/null'], capture_output=True, text=True)
+                            '--diff-file', os.devnull], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         j = json.loads(r.stdout)
         self.assertIn('build', j)
@@ -2214,7 +2336,7 @@ class TestCiSetMatrix(unittest.TestCase):
         pinned = _json.loads(self.run_matrix('--pinned').stdout)
         full = _json.loads(self.run_matrix().stdout)
         self.assertEqual(set(pinned), set(full))  # every toolchain key kept
-        with open(os.path.join(REPO, '.github', 'ci-pinned-boards.json')) as f:
+        with open(os.path.join(REPO, '.github', 'ci-pinned-boards.json'), encoding='utf-8') as f:
             boards = {e['board'] for e in _json.load(f)['boards']}
         fams = set().union(*pinned.values())
         for fam in fams:
@@ -2455,7 +2577,7 @@ class TestCiSetMatrix(unittest.TestCase):
     def test_every_rp2040_board_gets_the_pico_sdk(self):
         # cmake-required hands get_deps a bare `-b <board>`: the action keys the SDK
         # checkout on the arg's spelling, so every rp2040 board must match it
-        with open(os.path.join(REPO, '.github', 'actions', 'get_deps', 'action.yml')) as f:
+        with open(os.path.join(REPO, '.github', 'actions', 'get_deps', 'action.yml'), encoding='utf-8') as f:
             text = f.read()
         cond = text[text.index('- name: Checkout pico-sdk'):text.index('uses:', text.index('- name: Checkout pico-sdk'))]
         keys = re.findall(r"contains\(inputs\.arg, '([^']+)'\)", cond)
@@ -2476,7 +2598,7 @@ class TestCiSetMatrix(unittest.TestCase):
     def test_membrowse_partition_covers_every_leg_once(self):
         full_pinned = json.loads(self.run_matrix('--pinned').stdout)
         m, esp = self.membrowse(full_pinned)
-        with open(os.path.join(REPO, '.github', 'ci-pinned-boards.json')) as f:
+        with open(os.path.join(REPO, '.github', 'ci-pinned-boards.json'), encoding='utf-8') as f:
             pinned = sorted(e['board'] for e in json.load(f)['boards'] if not e['board'].startswith('espressif'))
         self.assertEqual(m['all'], [f'-b {b}' for b in pinned] + esp)
         self.assertEqual(m['identical'], [])  # a full build measures everything
@@ -2609,16 +2731,12 @@ class TestHilCiSetMatrixExamples(unittest.TestCase):
     def test_an_esp_idf_variant_must_name_itself(self):
         # hil-build-esp sizes and uploads every leg under its --build-name: an unnamed
         # esp-idf variant would collide with the plain board; other buckets never upload
-        import tempfile
         other = {'name': 'metro_m4_express', 'uid': 'm', 'flasher': {'name': 'jlink', 'uid': 'p'},
                  'variant': [{'name': 'metro_m4_express', 'defines': ['MAX3421_HOST=1']}]}
         for vname, ok in (('espressif_s3_devkitm', False), ('espressif_s3_devkitm-X', True)):
             esp = {'name': 'espressif_s3_devkitm', 'uid': 'u', 'flasher': {'name': 'esptool', 'uid': 'p'},
                    'variant': [{'name': vname, 'defines': ['X=1']}]}
-            with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
-                json.dump({'boards': [esp, other]}, f)
-                f.flush()
-                r = subprocess.run([sys.executable, HIL_SET_MATRIX, f.name], capture_output=True, text=True)
+            r = self._matrix_of([esp, other])
             self.assertEqual(r.returncode == 0, ok, r.stderr)
             if ok:
                 self.assertEqual(json.loads(r.stdout)['arm-gcc'], ['-b metro_m4_express -DMAX3421_HOST=1'])
@@ -2626,11 +2744,13 @@ class TestHilCiSetMatrixExamples(unittest.TestCase):
                 self.assertIn('an esp-idf variant needs a name of its own', r.stderr)
 
     def _matrix_of(self, boards, *args):
-        import tempfile
-        with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
+        # a closed file: Windows cannot reopen a NamedTemporaryFile the test still holds
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        path = os.path.join(d, 'roster.json')
+        with open(path, 'w', encoding='utf-8') as f:
             json.dump({'boards': boards}, f)
-            f.flush()
-            return subprocess.run([sys.executable, HIL_SET_MATRIX, *args, f.name], capture_output=True, text=True)
+        return subprocess.run([sys.executable, HIL_SET_MATRIX, *args, path], capture_output=True, text=True)
 
     def test_the_traced_leg_only_beside_a_device_or_dual_test(self):
         # hil_test.py captures only then: the park image alone or a host-only selection builds no traced image
@@ -2668,12 +2788,8 @@ class TestHilCiSetMatrixExamples(unittest.TestCase):
         self.assertIn('cannot tell which one to trace', r.stderr)
 
     def test_an_openocd_esp_board_builds_under_esp_idf(self):
-        import tempfile
         p4 = {'name': 'espressif_p4_function_ev', 'uid': 'u', 'flasher': {'name': 'openocd_esp', 'uid': 'p'}}
-        with tempfile.NamedTemporaryFile('w', suffix='.json') as f:
-            json.dump({'boards': [p4]}, f)
-            f.flush()
-            r = subprocess.run([sys.executable, HIL_SET_MATRIX, f.name], capture_output=True, text=True)
+        r = self._matrix_of([p4])
         self.assertEqual(r.returncode, 0, r.stderr)
         m = json.loads(r.stdout)
         self.assertEqual((m['esp-idf'], m['arm-gcc']), (['-b espressif_p4_function_ev'], []))

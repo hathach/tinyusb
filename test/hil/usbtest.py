@@ -72,6 +72,8 @@ def recovery_reserve(flasher: dict) -> int:
     import hil_flash
     name = (flasher.get('name') or '').lower()
     step = RECOVER_RESET_TIMEOUT if hil_flash.reset_primitive(name) else RECOVER_FLASH_TIMEOUT
+    if name == 'openocd_esp':
+        step += _hu().openocd_esp().CLEANUP_TIMEOUT    # its timeout bounds init; reset run and shutdown get this on top
     return (WEDGE_CONFIRM_S + step + _hu().REAP_GRACE + RECOVER_SETTLE + RECOVER_REAP
             + RECOVER_OVERHEAD)
 
@@ -88,6 +90,11 @@ TIER_CASES = {
 }
 
 UNLINK_CASES = (11, 12, 24)   # URB unlink mid-transfer: can strand a hub TT buffer (hil_tt)
+# A sibling port's failing enumeration holds the hub's device lock for its whole retry run
+# (~30 s, ~65 s when the hub driver power-cycles the port); hil_tt refuses while the
+# timed-out helper still waits on it, then resets again.
+TT_SETTLE = 90
+TT_POLL = 2
 
 # Per-case testusb parameters (full speed / high speed). All -s/-v values are multiples
 # of 512 so transfers stay packet-aligned at both speeds: the device streams whole max-size
@@ -150,6 +157,22 @@ def _tt():
 def _uo():
     from helper import usb_observe
     return usb_observe
+
+
+def reset_tt_settled(dev, budget_end=None):
+    """Reset_TT on the device's hub port, retried for up to TT_SETTLE s and none started past
+    `budget_end` (monotonic): True once confirmed."""
+    deadline = time.monotonic() + TT_SETTLE
+    if budget_end is not None:
+        deadline = min(deadline, budget_end)
+    while True:
+        if _tt().reset_tt(dev['sysname'], dev['speed'], run=lambda cmd, **kw: _hu().run_cmd(cmd, **kw)):
+            return True
+        if time.monotonic() + TT_POLL > deadline:
+            return False
+        time.sleep(TT_POLL)
+        if time.monotonic() > deadline:   # overslept
+            return False
 
 
 def find_device(serial):
@@ -246,6 +269,13 @@ def recover_hang(board_json, fw, proc, dev):
         return False
     print('recovery freed the device: testusb reaped', file=sys.stderr)
     return True
+
+
+def recovery_left() -> dict:
+    """What recover_hang's openocd_esp operation left not proven ended, by USJ serial
+    (hil_flash.left_pending): this process's latch ends with it, and the provider's record can
+    clear an entry before the parent checks the board, so the --json result hands it on."""
+    return getattr(sys.modules.get('hil_flash'), 'left_pending', {})
 
 
 def strays_on(serial):
@@ -424,10 +454,9 @@ def main():
                                                     r.pop('_proc'), dev)
                 break
             if (num in UNLINK_CASES or r['status'] != 'PASS') and \
-                    not _tt().reset_tt(dev['sysname'], dev['speed'],
-                                       run=lambda cmd, **kw: _hu().run_cmd(cmd, **kw)):
-                # unconfirmed (hil_tt.reset_tt): the rest may stall on the same port. Not a
-                # wedge of this device -- a sibling port's enumeration can hold the hub.
+                    not reset_tt_settled(dev, t_start + args.budget if args.budget else None):
+                # unconfirmed (hil_tt.reset_tt) even after waiting out a hub-lock stall: the rest
+                # may stall on the same port. Not a wedge of this device.
                 abort_reason = f'Reset_TT after case {num} unconfirmed'
                 if r['status'] == 'PASS':   # the battery must not read as a clean pass
                     r.update(status='FAIL', detail=abort_reason)
@@ -490,6 +519,7 @@ def main():
                           'passed': ran - len(failed) - len(notrun) - skipped,
                           'failed': len(failed), 'notrun': len(notrun), 'skipped': skipped,
                           'wedged': bool(unrecovered_hang),
+                          'left_pending': recovery_left(),
                           'cases': results}, indent=2))
     else:
         print(f"{ran - len(failed) - len(notrun) - skipped}/{ran} passed"

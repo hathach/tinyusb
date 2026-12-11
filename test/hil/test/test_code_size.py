@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..'))
@@ -75,13 +76,15 @@ class LinkInputs(unittest.TestCase):
             open(os.path.join(build, 'build.ninja'), 'w').close()
             elf = os.path.join(build, 'device', 'x', 'x.elf')
             os.makedirs(os.path.dirname(elf))
-            commands = 'cc -Wl,--script=/sdk/memmap.ld -Wl,--defsym=X=1 -o device/x/x.elf\n'
+            commands = 'cc -Wl,--script=/sdk/memmap.ld -Wl,--defsym=X=1 -Wl,-L,/sdk/include -o device/x/x.elf\n'
             with mock.patch.object(prof, 'link_command', return_value=commands) as link:
                 cwd, inputs = prof.link_inputs(elf)
             link.assert_called_once_with('ninja', build, elf)
             self.assertEqual(cwd, build)
             self.assertEqual(inputs[:2], [elf, '/sdk/memmap.ld'])
             self.assertEqual(inputs[inputs.index('--def') + 1], 'X=1')
+            # pico-sdk 2.3's memmap_default.ld INCLUDEs its MEMORY block from a -L directory
+            self.assertEqual(inputs[inputs.index('--ld-include-dir') + 1], '/sdk/include')
 
     @no_esp_on_windows
     def test_an_esp_idf_build_uses_its_generated_scripts(self):
@@ -89,7 +92,7 @@ class LinkInputs(unittest.TestCase):
             open(os.path.join(build, 'build.ninja'), 'w').close()
             ld = os.path.join(build, 'esp-idf', 'esp_system', 'ld')
             os.makedirs(ld)
-            commands = 'cc -T memory.ld -T sections.ld -T esp32s3.rom.ld -Wl,--defsym=X=1 -o x.elf\n'
+            commands = 'cc -T memory.ld -T sections.ld -T esp32s3.rom.ld -Wl,--defsym=X=1 -L /x -o x.elf\n'
             open(os.path.join(ld, 'memory.ld'), 'w').close()
             elf = os.path.join(build, 'x.elf')
             with mock.patch.object(prof, 'link_command', return_value=commands), \
@@ -98,7 +101,8 @@ class LinkInputs(unittest.TestCase):
             open(os.path.join(ld, 'sections.ld'), 'w').close()
             with mock.patch.object(prof, 'link_command', return_value=commands):
                 self.assertEqual(prof.link_inputs(elf),
-                                 (build, [elf, f'{ld}/memory.ld {ld}/sections.ld', '--def', 'X=1']))
+                                 (build, [elf, f'{ld}/memory.ld {ld}/sections.ld', '--ld-include-dir', '/x',
+                                          '--def', 'X=1']))
 
     def test_no_build_graph_or_linker_script_is_an_error_not_default_regions(self):
         with tempfile.TemporaryDirectory() as build:
@@ -183,9 +187,10 @@ class Build(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _touch(tmp, 'device/a/a.elf', 'device/a/sub/bs2_default.elf', '_deps/picotool/x/enc.elf',
                    'host/b/b.elf')
-            self.assertEqual(sorted(os.path.relpath(e, tmp) for e in prof.elfs(tmp, None)),
-                             ['device/a/a.elf', 'host/b/b.elf'])
-            self.assertEqual([os.path.relpath(e, tmp) for e in prof.elfs(tmp, 'device/a')], ['device/a/a.elf'])
+            def rel(e):
+                return Path(os.path.relpath(e, tmp)).as_posix()
+            self.assertEqual(sorted(rel(e) for e in prof.elfs(tmp, None)), ['device/a/a.elf', 'host/b/b.elf'])
+            self.assertEqual([rel(e) for e in prof.elfs(tmp, 'device/a')], ['device/a/a.elf'])
 
 
 class Espressif(unittest.TestCase):
@@ -194,7 +199,8 @@ class Espressif(unittest.TestCase):
         hops, as a base worktree's: src -> checkout -> main checkout."""
         src = os.path.join(tmp, 'src')
         os.makedirs(os.path.join(src, 'hw', 'bsp', 'espressif', 'boards', 'esp'))
-        # an ESP-IDF component, which get_examples('espressif') requires
+        # an example (its CMakeLists.txt) with an ESP-IDF component, which get_examples('espressif') requires
+        _touch(src, 'examples/device/a_freertos/CMakeLists.txt')
         _touch(src, 'examples/device/a_freertos/src/CMakeLists.txt')
         _touch(src, 'examples/device/no_idf/CMakeLists.txt')
         os.makedirs(os.path.join(src, 'tools'))
@@ -348,6 +354,8 @@ class CiBoardSet(unittest.TestCase):
             self.assertEqual(built, ['extra', 'b1', 'b2'])
 
     @mock.patch.object(sd, 'WINDOWS', new=False)
+    @mock.patch.object(sd, 'out_dir_lock', new=contextlib.nullcontext)   # fcntl's, with WINDOWS False
+    @mock.patch.object(prof, '_idf_image', new=lambda: True)   # CI's image, whether or not docker is here
     def test_ci_builds_pinned_espressif_boards_too(self):
         with tempfile.TemporaryDirectory() as tmp:
             built = self._boards_built(tmp, '{"boards": [{"board": "b1"}, '

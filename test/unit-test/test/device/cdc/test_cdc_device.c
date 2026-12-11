@@ -1,8 +1,6 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 Ha Thach (tinyusb.org)
+ * SPDX-FileCopyrightText: Copyright (c) 2026 TinyUSB contributors
  * SPDX-License-Identifier: MIT
- *
- * This file is part of the TinyUSB stack.
  */
 
 // cdcd_open() must never read a descriptor's bDescriptorType past desc_end. A final 1-byte descriptor
@@ -11,10 +9,14 @@
 
 #include "unity.h"
 
+#include "tusb_option.h"
 #include "osal/osal.h"
 #include "tusb_fifo.h"
 #include "tusb.h"
-#include "usbd.h"
+#include "device/usbd.h"
+#include "device/usbd_pvt.h"
+TEST_SOURCE_FILE("usbd.c")
+TEST_SOURCE_FILE("usbd_control.c")
 TEST_SOURCE_FILE("cdc_device.c")
 
 #include "mock_dcd.h"
@@ -77,4 +79,45 @@ void test_open_ignores_one_byte_trailer_before_data_interface(void) {
 void test_open_rejects_one_byte_bulk_endpoint(void) {
   const uint8_t buf[] = { CTRL_ITF_DESC, DATA_ITF_DESC(1), 1, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, 64, 0, 0 };
   TEST_ASSERT_EQUAL_UINT16(0, open_itf(buf, 19));
+}
+
+// CDC ACM communication interface without endpoints, as the start of a descriptor whose walk ends after it
+#define CDC_COMM_ITF \
+  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, CDC_COMM_PROTOCOL_NONE, 0
+
+//--------------------------------------------------------------------+
+// FIFO transfer default (project.yml leaves CFG_TUD_EDPT_XFER_FIFO unset)
+//--------------------------------------------------------------------+
+
+// CDC moves its stream FIFOs with usbd_edpt_xfer_fifo(): with a dedicated hardware FIFO the default turns FIFO
+// transfers and the tu_fifo <-> hardware FIFO copies on
+void test_edpt_xfer_fifo_default_on_with_cdc(void) {
+  TEST_ASSERT_EQUAL(1, CFG_TUD_EDPT_DEDICATED_HWFIFO);
+  TEST_ASSERT_EQUAL(1, CFG_TUD_EDPT_XFER_FIFO);
+  TEST_ASSERT_EQUAL(1, CFG_TUSB_FIFO_HWFIFO_XFER);
+}
+
+//--------------------------------------------------------------------+
+// Class-specific descriptor skip loop (#4387)
+// The byte past max_len is a CS_INTERFACE guard: an ENDPOINT or INTERFACE guard would stop the loop and hide the
+// over-read.
+//--------------------------------------------------------------------+
+
+// A trailing bLength 1 descriptor is not a class-specific descriptor to skip: its bDescriptorType would be the guard
+// byte past max_len. The interface ends before it.
+void test_cdcd_open_trailing_blength1(void) {
+  const uint8_t desc[] = { CDC_COMM_ITF, 1, TUSB_DESC_CS_INTERFACE, TUSB_DESC_CS_INTERFACE };
+  TEST_ASSERT_EQUAL_UINT16(9, cdcd_open(0, (const tusb_desc_interface_t*) desc, 10));
+}
+
+// A bLength 0 CS_INTERFACE descriptor would make the skip loop spin in place
+void test_cdcd_open_blength0_cs_interface(void) {
+  const uint8_t desc[] = { CDC_COMM_ITF, 0, TUSB_DESC_CS_INTERFACE, TUSB_DESC_CS_INTERFACE };
+  TEST_ASSERT_EQUAL_UINT16(9, cdcd_open(0, (const tusb_desc_interface_t*) desc, 11));
+}
+
+// The interface ends exactly at max_len: nothing past it is read as an endpoint or data interface
+void test_cdcd_open_ends_at_max_len(void) {
+  const uint8_t desc[] = { CDC_COMM_ITF, 2, TUSB_DESC_ENDPOINT };
+  TEST_ASSERT_EQUAL_UINT16(9, cdcd_open(0, (const tusb_desc_interface_t*) desc, 9));
 }
