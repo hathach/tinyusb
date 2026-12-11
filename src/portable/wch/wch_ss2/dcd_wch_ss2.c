@@ -111,6 +111,13 @@ static volatile uint8_t fb_fail_count;
 static void usbss_device_init(bool enable);
 static void fallback_timer_start(bool enable);
 
+// TIM12 and the LINK ISR both hand the port to USB2: mask them before choosing a controller by fb_state
+static void fallback_irq_mask(void) {
+  NVIC_DisableIRQ(TIM12_IRQn);
+  NVIC_DisableIRQ(USBSS_IRQn);
+  NVIC_DisableIRQ(USBSS_LINK_IRQn);
+}
+
 // Stop TIM12 first: once FB_USB2_ACTIVE, dcd_int_handler never clears the TIM12 flag, so a running timer would storm
 static void fallback_to_usb2(uint8_t rhport) {
   fallback_timer_start(false);
@@ -711,6 +718,9 @@ static void link_state_reset(void) {
 // and a LINK event or timer expiry mid-teardown would bring USB2 up on a port being shut down.
 static void usbss_stop(uint8_t rhport) {
   dcd_int_disable(rhport);
+  if (usbss_clocks_off) {
+    return; // already stopped (tud_deinit() runs dcd_disconnect() then dcd_deinit()): USBSSD is clock-gated
+  }
   // ep0_superseded() then short-circuits before reading the clock-gated USB_STATUS
   setup_rcv_tagid++;
   backoff_armed = false;
@@ -815,14 +825,25 @@ void dcd_remote_wakeup(uint8_t rhport) {
 }
 
 void dcd_disconnect(uint8_t rhport) {
+#ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
+  // a takeover after the state test would have usbss_stop() cut the USB2 controller's interrupt and UTMI clock
+  fallback_irq_mask();
+#endif
   USB2_FORWARD(wch_usbhs_v2_disconnect(rhport));
   usbss_stop(rhport);
 }
 
 void dcd_connect(uint8_t rhport) {
+#ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
+  // a takeover after the state test would have usbss_start() re-init USB3 under USB2
+  fallback_irq_mask();
+#endif
   USB2_FORWARD(wch_usbhs_v2_connect(rhport));
   (void)rhport;
   if (!usbss_clocks_off) {
+#ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
+    dcd_int_enable(rhport); // undo the mask above
+#endif
     return; // already connected: re-running the init would drop and retrain a live link
   }
   usbss_start();
