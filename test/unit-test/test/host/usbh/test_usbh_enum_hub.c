@@ -942,6 +942,65 @@ void test_hub_addressed_child_failure_disables_port(void) {
   TEST_ASSERT_TRUE(hub_status_polled());
 }
 
+// a driver binding the vendor interface of the child's configuration, numbered beyond itf2drv: the binding is refused
+static uint16_t vendor_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
+  (void) rhport;
+  (void) daddr;
+  (void) max_len;
+  return desc_itf->bInterfaceClass == TUSB_CLASS_VENDOR_SPECIFIC ? sizeof(tusb_desc_interface_t) : 0;
+}
+
+static void vendor_close(uint8_t daddr) {
+  (void) daddr;
+}
+
+static const usbh_class_driver_t vendor_driver = {
+  .name  = "VENDOR",
+  .open  = vendor_open,
+  .close = vendor_close,
+};
+
+// the child, configured, fails to bind its class drivers
+static void bind_fail_addressed_child(void) {
+  static const uint8_t desc_cfg[] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 9), 1, 1, 0, 0x80, 50,
+    9, TUSB_DESC_INTERFACE, CFG_TUH_INTERFACE_MAX, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+  };
+  _app_driver       = &vendor_driver;
+  _app_driver_count = 1;
+  address_child();
+  memcpy(_usbh_epbuf.ctrl, desc_cfg, sizeof(desc_cfg));
+
+  tuh_xfer_t xfer = {.daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = ENUM_CONFIG_DRIVER};
+  process_enumeration(&xfer);
+}
+
+// the hub reports a status change on port, as usbh delivers its interrupt transfer
+static void hub_poll_reports_port(uint8_t port) {
+  get_hub_itf(HUB_ADDR)->bNbrPorts          = HUB_PORT + 1;
+  get_hub_epbuf(HUB_ADDR)->status_change[0] = (uint8_t) TU_BIT(port);
+  get_device(HUB_ADDR)->ep_status[tu_edpt_number(HUB_EP_IN)][tu_edpt_dir(HUB_EP_IN)] = 0;
+  TEST_ASSERT_TRUE(hub_xfer_cb(HUB_ADDR, HUB_EP_IN, XFER_RESULT_SUCCESS, 1));
+}
+
+// the child's drivers failed to bind: the hub stays unpolled until its port is disabled, then resumes once, so a
+// sibling's port change starts a single status sequence, not a second one into the same ctrl_buf
+void test_hub_addressed_child_bind_failure_resumes_poll_once(void) {
+  bind_fail_addressed_child();
+  assert_port_disabled();
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->mounted);
+
+  control_xfer_complete(HUB_ADDR, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(hub_status_polled());
+
+  hub_poll_reports_port(HUB_PORT + 1);
+  TEST_ASSERT_EQUAL(2, setup_count);
+  TEST_ASSERT_EQUAL(HUB_REQUEST_GET_STATUS, last_setup.bRequest);
+  TEST_ASSERT_EQUAL(HUB_PORT + 1, tu_le16toh(last_setup.wIndex));
+  TEST_ASSERT_FALSE(hub_status_polled()); // the sequence resumes it once done
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
 // SET_CONFIGURATION aborted while loaded behind another request, never sent: the child is neither configured nor
 // mounted, and fails as on any other failed request, its port disabled
 void test_hub_addressed_child_set_config_aborted_unsent_fails(void) {

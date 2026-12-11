@@ -2734,13 +2734,6 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       TU_LOG_USBH("Device configured\r\n");
       dev->configured = 1;
 
-  #if CFG_TUH_HUB
-      // get next hub status now since device can be unplugged before set_configure() is complete
-      if (_usbh_data.dev0_bus.hub_addr != 0) {
-        hub_edpt_status_xfer(_usbh_data.dev0_bus.hub_addr);
-      }
-  #endif
-
       // Parse configuration & set up drivers
       // driver_open() must not make any usb transfer
       if (!enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl)) {
@@ -2760,6 +2753,14 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         is_enum_failed = true;
         break;
       }
+
+  #if CFG_TUH_HUB
+      // get next hub status now since device can be unplugged before set_configure() is complete. Not before the bind:
+      // on its failure enum_full_complete() resumes polling, a second arm could start a second port status sequence
+      if (_usbh_data.dev0_bus.hub_addr != 0) {
+        hub_edpt_status_xfer(_usbh_data.dev0_bus.hub_addr);
+      }
+  #endif
 
       // Start the Set Configuration process for interfaces (itf = TUSB_INDEX_INVALID_8)
       // Since driver can perform control transfer within its set_config, this is done asynchronously.
