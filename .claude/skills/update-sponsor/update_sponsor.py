@@ -252,7 +252,7 @@ def entitlements(sponsors, config):
 
   # Rules mirror .github/workflows/labeler.yml, which applies these same labels
   # when a ticket is opened. This pass backfills what the workflow cannot reach:
-  # tickets older than it, and private sponsors its GITHUB_TOKEN cannot see.
+  # tickets older than it.
   for s in sponsors:
     # A private sponsor gets NO label. Every candidate set was measured against the
     # live repo and each one identifies them: withholding `Sponsor 💖` leaves a bare
@@ -371,7 +371,8 @@ def print_rules():
   """The applied policy, read out of the constants above so it cannot drift."""
   print("Label rules mirror .github/workflows/labeler.yml (the source of truth for new "
         "tickets).\nThis script backfills what that workflow cannot reach: tickets older "
-        "than it, and\nprivate sponsors, which its GITHUB_TOKEN cannot see at all.\n")
+        "than it.\nPrivate sponsors, whom its GITHUB_TOKEN cannot see, get no sponsor-tier "
+        "label from either\n(Adafruit public members still get the Adafruit labels; below).\n")
   row = "  {:<9} {:>5}  {:<17} {:<22} {}"
   print(row.format("Tier", "$/mo", "README section", "Listed as", "Labels"))
   for key, floor, marker, _placeholder, size in TIERS:
@@ -385,9 +386,10 @@ def print_rules():
         "\n  an org admin sees concealed members too, and the Adafruit label would publish"
         "\n  an affiliation those people deliberately hid."
         "\nA private sponsor is masked in the README (first 3 chars, no avatar, no link) and"
-        "\n  gets NO label at all: any label applied only to private sponsors is itself the"
-        "\n  disclosure. Measured live - a bare Prio Top 🚨 is emitted by nothing else in the"
-        "\n  repo, and a bare Prio 📌 by 1 of 204 open issues. Honour their perk off-ticket."
+        "\n  gets NO sponsor-tier label: any label applied only to private sponsors is itself"
+        "\n  the disclosure. Measured live - a bare Prio Top 🚨 is emitted by nothing else in"
+        "\n  the repo, and a bare Prio 📌 by 1 of 204 open issues. Honour their perk off-ticket."
+        "\n  A public Adafruit member still gets the Adafruit labels, which every member gets."
         "\nRules are first-match-only (Adafruit, then tier), never a union: two priority"
         "\n  labels on one ticket double-count it in triage."
         "\nOnly OPEN tickets are labelled, labels are only ever added, and a ticket reopened"
