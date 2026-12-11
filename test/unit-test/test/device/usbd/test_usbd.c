@@ -1861,18 +1861,11 @@ void test_usbd_function_wakeup_shared_across_iad_with_separate_claims(void)
 {
   switch_to_superspeed();
   desc_configuration = data_desc_config_iad_two_itf;
-  tusb_control_request_t const req_set_config = {
-    .bmRequestType = 0x00,
-    .bRequest = TUSB_REQ_SET_CONFIGURATION,
-    .wValue = 1,
-    .wIndex = 0,
-    .wLength = 0
-  };
-  dcd_event_setup_received(rhport, (uint8_t*) &req_set_config, false);
+  dcd_event_setup_received(rhport, (uint8_t*) &req_set_configuration, false);
   mscd_open_IgnoreAndReturn(9); // one claim per interface
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
-  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_config, 1);
+  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_configuration, 1);
   tud_task();
 
   enable_function_remote_wake(0);
