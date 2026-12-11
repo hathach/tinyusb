@@ -47,6 +47,8 @@ static uint8_t  chip_revision;
 static bool     chip_oscok;
 static unsigned spi_frames;
 static uint32_t now_ms;
+static bool     handler_at_next_tick; // run a task-context handler pending from before init, as on ESP32
+static unsigned handler_frames;
 
 void tuh_max3421_spi_cs_api(uint8_t rhport, bool active) {
   (void) rhport;
@@ -70,6 +72,12 @@ void tuh_max3421_int_api(uint8_t rhport, bool enabled) {
 }
 
 uint32_t tusb_time_millis_api(void) {
+  if (handler_at_next_tick) {
+    handler_at_next_tick = false;
+    const unsigned frames = spi_frames;
+    hcd_int_handler(0, false);
+    handler_frames = spi_frames - frames;
+  }
   return now_ms++; // each read advances, so the OSCOK wait times out
 }
 
@@ -93,6 +101,7 @@ void setUp(void) {
   chip_oscok = true;
   spi_frames = 0;
   now_ms = 0;
+  handler_at_next_tick = false;
 }
 
 void tearDown(void) {
@@ -159,4 +168,15 @@ void test_failed_spi_mutex_creation_is_retried_by_the_next_init(void) {
   fail_mdef = NULL;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
   assert_mutexes_kept(); // the handler mutex was not created again
+}
+
+void test_handler_pending_before_init_stays_off_the_chip_until_init_ends(void) {
+  handler_at_next_tick = true; // first tick is the CHIPRES hold
+  TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
+  TEST_ASSERT_FALSE(handler_at_next_tick);
+  TEST_ASSERT_EQUAL_UINT(0, handler_frames);
+
+  const unsigned frames = spi_frames;
+  hcd_int_handler(0, false);
+  TEST_ASSERT_GREATER_THAN_UINT(frames, spi_frames);
 }

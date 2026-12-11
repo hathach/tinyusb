@@ -218,7 +218,7 @@ typedef struct {
   }sndfifo_owner;
 
   bool xact_busy; // transaction in flight or handler owns starting the next one
-  bool inited;    // between hcd_init() and hcd_deinit()
+  bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
@@ -536,15 +536,6 @@ bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
   return true;
 }
 
-// usbh marks the controller inactive on a failed init, so hcd_deinit() never runs
-static bool init_failed(void) {
-  // as hcd_deinit(): a task-context handler must not reach the chip once init failed
-  handler_lock(false);
-  _hcd_data.inited = false;
-  handler_unlock(false);
-  return false;
-}
-
 // Initialize controller to host mode
 bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   (void) rh_init;
@@ -568,7 +559,6 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   }
   TU_ASSERT(_spi_mutex != NULL);
 #endif
-  _hcd_data.inited = true;
 
   // full duplex, interrupt negative edge
   reg_write(rhport, PINCTL_ADDR, _tuh_cfg.pinctl | PINCTL_FDUPSPI, false);
@@ -577,7 +567,7 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // Note: v1 and v2 has host OUT errata whose workaround is not implemented in this driver
   uint8_t const revision = reg_read(rhport, REVISION_ADDR, false);
   TU_LOG2_HEX(revision);
-  TU_ASSERT(revision == 0x01 || revision == 0x12 || revision == 0x13, init_failed());
+  TU_ASSERT(revision == 0x01 || revision == 0x12 || revision == 0x13, false);
 
   // Software reset via CHIPRES. Per the Programming Guide, CHIPRES stops the internal oscillator;
   // clearing it restarts the oscillator, and OSCOKIRQ latches on the resulting OSCOK 0->1 edge.
@@ -596,7 +586,7 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
       TU_LOG1("MAX3421: OSCOK timeout\r\n");
       reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
       reg_write(rhport, USBCTL_ADDR, USBCTL_PWRDOWN, false);
-      return init_failed();
+      return false;
     }
   }
 
@@ -611,6 +601,11 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   // Enable IRQ
   hien_write(rhport, DEFAULT_HIEN, false);
+
+  // Only now: each SPI access above unmasks INT, and a handler, task or ISR, must not reach the chip mid-setup
+  handler_lock(false);
+  _hcd_data.inited = true;
+  handler_unlock(false);
 
   tuh_max3421_int_api(rhport, true);
 
