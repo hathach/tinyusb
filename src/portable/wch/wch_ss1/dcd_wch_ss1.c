@@ -925,14 +925,16 @@ void dcd_connect(uint8_t rhport) {
 #endif
   (void)rhport;
   _hw_reinit_deferred = false; // cancel a stale deferred re-init: this init supersedes it
+  // With FALLBACK, init before unmasking: a LINK_IF_DISABLE taken mid-init would hand the port to USB2 under it.
+  // Events latched during init stay pending and are serviced on unmask.
+  usb30_hw_init(); // restore terminations and restart link detection
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-  fallback_enter(FB_USB3_TRAINING); // restart the training/fallback ladder alongside the link
+  fallback_enter(FB_USB3_TRAINING); // restart the training/fallback ladder (unmasks TMR0)
   // The ladder masked both vectors when it gave up on SuperSpeed, and usbd does not call dcd_int_enable()
   // after tud_connect()
   PFIC_EnableIRQ(USBSS_IRQn);
   PFIC_EnableIRQ(LINK_IRQn);
 #endif
-  usb30_hw_init(); // restore terminations and restart link detection
 }
 
 void dcd_sof_enable(uint8_t rhport, bool en) {
