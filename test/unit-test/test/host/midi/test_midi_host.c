@@ -235,6 +235,36 @@ void test_short_interface_after_audio_control_is_rejected(void) {
                                   sizeof(midi_short_itf_desc)));
 }
 
+// A CS endpoint too short to hold bNumEmbMIDIJack is rejected, not read past its bLength
+void test_open_rejects_short_cs_endpoint(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    9, TUSB_DESC_ENDPOINT, MIDI_EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(MIDI_EP_SIZE), 0, 0, 0,
+    3, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL,
+    TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
+
+  edpt_open_count = 0;
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
+}
+
+// An endpoint descriptor shorter than defined is rejected, not read past its bLength into its CS endpoint
+void test_open_rejects_short_endpoint(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  static const uint8_t desc[] = {
+    TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC,
+    4, TUSB_DESC_ENDPOINT, MIDI_EP_OUT, TUSB_XFER_BULK,
+    5, TUSB_DESC_CS_ENDPOINT, MIDI_CS_ENDPOINT_GENERAL, 1, 1,
+    TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
+
+  edpt_open_count = 0;
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
+}
+
 // IN endpoint with two embedded jacks: cables 0 and 1
 static void open_two_rx_cables(void) {
   midih_close(MIDI_DEV_ADDR);
