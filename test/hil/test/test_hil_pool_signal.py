@@ -163,7 +163,7 @@ if mode == 'spec':
 if mode == 'report':
     hil_test.hil_report.accumulate_report = sigterm_first(hil_test.hil_report.accumulate_report)
 
-cfg = {'boards': [{'name': n, 'uid': str(i), 'flasher': {'name': 'jlink', 'uid': 'fake-' + n}}
+cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'fake-' + n}}
                   for i, n in enumerate(('done', 'cut'))]}
 (out / 'rig.json').write_text(json.dumps(cfg))
 os.environ['HIL_REPORT_DIR'] = str(out)
