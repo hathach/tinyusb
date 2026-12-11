@@ -196,6 +196,9 @@ typedef struct {
   uint16_t expired_events; // events processed since the deadline passed (CFG_TUH_CONTROL_TIMEOUT_MS)
 } usbh_ctrl_xfer_info_t;
 
+// host-only slot stage, beyond tusb_types.h's: a completion took the queue's head into the slot, its SETUP not sent yet
+enum { USBH_CONTROL_STAGE_LOADED = CONTROL_STAGE_ACK + 1 };
+
 // deadline checks compare (int32_t)(timeout_at_ms - now)
 TU_VERIFY_STATIC(CFG_TUH_CONTROL_TIMEOUT_MS > 0 && CFG_TUH_CONTROL_TIMEOUT_MS <= INT32_MAX,
                  "CFG_TUH_CONTROL_TIMEOUT_MS must be in 1..INT32_MAX");
@@ -222,9 +225,8 @@ typedef struct {
   uint8_t                daddr;
 } usbh_pending_ctrl_t;
 
-// FIFO for pending async control transfers since we only execute 1 control transfer at a time. One entry more than
-// CFG_TUH_CONTROL_PENDING_QUEUE_SZ: while the slot is idle the queue's head holds its place, see tuh_control_xfer()
-TU_FIFO_DEF(_usbh_pending_ctrl_q, (CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1) * sizeof(usbh_pending_ctrl_t), false);
+// FIFO for pending control transfers since we only execute 1 control transfer at a time
+TU_FIFO_DEF(_usbh_pending_ctrl_q, CFG_TUH_CONTROL_PENDING_QUEUE_SZ * sizeof(usbh_pending_ctrl_t), false);
 
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
@@ -400,6 +402,7 @@ static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size);
 static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
 static void control_xfer_dispatch_pending(void);
 static void control_xfer_complete(uint8_t daddr, xfer_result_t result);
+static void control_xfer_complete_ext(uint8_t daddr, xfer_result_t result, bool load_next);
 static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending);
 static void control_xfer_cancel_device(uint8_t daddr);
 static void control_xfer_timeout_expired(void);
@@ -456,6 +459,27 @@ TU_ATTR_ALWAYS_INLINE static inline void control_xfer_set_stage(uint8_t stage) {
     _usbh_data.ctrl_xfer_info.stage = stage;
     (void) osal_mutex_unlock(_usbh_mutex);
   }
+}
+
+// the slot's request was sent: the watchdog and the HCD's events apply to it
+TU_ATTR_ALWAYS_INLINE static inline bool control_xfer_in_flight(void) {
+  const uint8_t stage = _usbh_data.ctrl_xfer_info.stage;
+  return stage != CONTROL_STAGE_IDLE && stage != USBH_CONTROL_STAGE_LOADED;
+}
+
+// the usbh task has a request to send: one loaded by a completion, or a queued one for the idle slot
+TU_ATTR_ALWAYS_INLINE static inline bool control_xfer_dispatch_ready(void) {
+  const uint8_t stage = _usbh_data.ctrl_xfer_info.stage;
+  return stage == USBH_CONTROL_STAGE_LOADED || (stage == CONTROL_STAGE_IDLE && !tu_fifo_empty(&_usbh_pending_ctrl_q));
+}
+
+// a host task blocked in its queue wait does not see work another task made ready
+static void usbh_wake_task(void) {
+#if CFG_TUSB_OS_HAS_SCHEDULER
+  if (osal_task_get_current_handle() != _usbh_data.task_hdl) {
+    usbh_defer_func(NULL, NULL, false);
+  }
+#endif
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool hcd_edpt_xfer_traced(uint8_t rhport, uint8_t daddr, uint8_t ep_addr,
@@ -606,8 +630,11 @@ static void usbh_stack_deinit(void) {
   _usbh_daq = NULL;
   #endif
 
-  // Fire FAILED cb for any async control xfer still queued, e.g. for a device on another rhport, so callers aren't
+  // Fire FAILED cb for any control xfer still loaded or queued, e.g. for a device on another rhport, so callers aren't
   // stranded.
+  if (_usbh_data.ctrl_xfer_info.stage == USBH_CONTROL_STAGE_LOADED) {
+    control_xfer_complete_ext(_usbh_data.ctrl_xfer_info.daddr, XFER_RESULT_FAILED, false);
+  }
   usbh_pending_ctrl_t pending;
   while (tu_fifo_read_n(&_usbh_pending_ctrl_q, &pending, sizeof(pending)) == sizeof(pending)) {
     control_xfer_cancel_pending(&pending);
@@ -791,9 +818,7 @@ bool tuh_task_event_ready(void) {
   }
   #endif
 
-  // Pending control xfer waiting for an idle slot
-  if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE &&
-      !tu_fifo_empty(&_usbh_pending_ctrl_q)) {
+  if (control_xfer_dispatch_ready()) {
     return true;
   }
 
@@ -802,8 +827,7 @@ bool tuh_task_event_ready(void) {
   }
 
   // in-flight control transfer watchdog expired
-  if (_usbh_data.ctrl_xfer_info.stage != CONTROL_STAGE_IDLE &&
-      deadline_passed(_usbh_data.ctrl_xfer_info.timeout_at_ms)) {
+  if (control_xfer_in_flight() && deadline_passed(_usbh_data.ctrl_xfer_info.timeout_at_ms)) {
     return true;
   }
 
@@ -1000,13 +1024,9 @@ static bool usbh_task_run_events(uint32_t timeout_ms, bool in_isr, bool stoppabl
       }
     }
 
-    // Drain pending async control xfers. Slot transitions and dispatch are
-    // decoupled: completion / abort / device_close set stage = IDLE via
-    // control_xfer_set_stage() and the actual FIFO drain happens here in the
-    // event loop. The check is a fast non-mutex sanity gate; the dispatcher
-    // itself re-checks under the mutex.
-    if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE &&
-        !tu_fifo_empty(&_usbh_pending_ctrl_q)) {
+    // Send the request a completion loaded into the slot, or a queued one for an idle slot: requests are only sent here
+    // or by tuh_control_xfer() claiming an idle slot. A fast non-mutex gate; the dispatcher re-checks under the mutex.
+    if (control_xfer_dispatch_ready()) {
       control_xfer_dispatch_pending();
     }
 
@@ -1029,8 +1049,7 @@ static bool usbh_task_run_events(uint32_t timeout_ms, bool in_isr, bool stoppabl
     // has been processed since it expired (sustained traffic). After dispatch_pending(), which can
     // set a fresh deadline.
     usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-    const bool ctrl_xfer_expired = ctrl_info->stage != CONTROL_STAGE_IDLE &&
-                                   deadline_clamp(ctrl_info->timeout_at_ms, &timeout_ms);
+    const bool ctrl_xfer_expired = control_xfer_in_flight() && deadline_clamp(ctrl_info->timeout_at_ms, &timeout_ms);
     if (ctrl_xfer_expired && ctrl_info->expired_events >= CFG_TUH_TASK_QUEUE_SZ) {
       control_xfer_timeout_expired();
       continue;
@@ -1131,10 +1150,6 @@ static void control_xfer_sync_complete(tuh_xfer_t* xfer) {
   s->result     = xfer->result;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
-  return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
-}
-
 // In the callback of a request refused at dispatch, run by the usbh task: another task's request made meanwhile keeps
 // its place behind the queue
 TU_ATTR_ALWAYS_INLINE static inline bool ctrl_in_refused_callback(void) {
@@ -1143,6 +1158,81 @@ TU_ATTR_ALWAYS_INLINE static inline bool ctrl_in_refused_callback(void) {
 #else
   return _usbh_data.ctrl_dispatch_refused;
 #endif
+}
+
+// Caller holds _usbh_mutex. The request takes the slot unsent; control_xfer_slot_start() before sending it
+static void control_xfer_slot_load(const usbh_pending_ctrl_t* entry) {
+  usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  ctrl_info->stage        = USBH_CONTROL_STAGE_LOADED;
+  ctrl_info->daddr        = entry->daddr;
+  ctrl_info->actual_len   = 0;
+  ctrl_info->failed_count = 0;
+  ctrl_info->buffer       = entry->buffer;
+  ctrl_info->complete_cb  = entry->complete_cb;
+  ctrl_info->user_data    = entry->user_data;
+  _usbh_epbuf.request     = entry->setup;
+}
+
+// Caller holds _usbh_mutex: the loaded request is about to be sent, its deadline starts now
+static void control_xfer_slot_start(void) {
+  usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  ctrl_info->timeout_at_ms  = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
+  ctrl_info->expired_events = 0;
+  ctrl_info->stage          = CONTROL_STAGE_SETUP;
+}
+
+// a request taken out of the slot, its setup copied: the slot moves on before its callback runs
+typedef struct {
+  tuh_xfer_t             xfer;
+  tusb_control_request_t setup;
+  bool                   loaded_next;
+} usbh_ctrl_done_t;
+
+// Caller holds _usbh_mutex. Take the slot's request into done, then hand the slot to the queue's head, unsent, so the
+// request's callback finds the slot taken and queues a chained request behind the others. Nothing is loaded while a
+// cancel runs, whose queued requests of the removed device must stay in the FIFO it drains, nor during deinit
+static void control_xfer_slot_release(uint8_t daddr, xfer_result_t result, bool load_next, usbh_ctrl_done_t* done) {
+  usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  done->setup = _usbh_epbuf.request;
+  done->xfer  = (tuh_xfer_t) {
+    .daddr       = daddr,
+    .ep_addr     = 0,
+    .result      = result,
+    .setup       = &done->setup,
+    .actual_len  = (uint32_t) ctrl_info->actual_len,
+    .buffer      = ctrl_info->buffer,
+    .complete_cb = ctrl_info->complete_cb,
+    .user_data   = ctrl_info->user_data
+  };
+
+  usbh_pending_ctrl_t head;
+  done->loaded_next = load_next && !_usbh_data.ctrl_cancelling && !_usbh_data.deinit_teardown &&
+                      tu_fifo_read_n(&_usbh_pending_ctrl_q, &head, sizeof(head)) == sizeof(head);
+  if (done->loaded_next) {
+    control_xfer_slot_load(&head);
+  } else {
+    ctrl_info->stage = CONTROL_STAGE_IDLE;
+  }
+}
+
+// After the mutex is released: report a request control_xfer_slot_release() took out of the slot
+static void control_xfer_notify(usbh_ctrl_done_t* done) {
+  if (done->loaded_next) {
+    usbh_wake_task();
+  }
+  if (done->xfer.complete_cb != NULL) {
+    done->xfer.complete_cb(&done->xfer);
+  }
+}
+
+// Send the request in the slot, its deadline started
+static bool control_xfer_send(uint8_t daddr) {
+  const tusb_control_request_t* request = &_usbh_epbuf.request;
+  TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(daddr), daddr,
+              (request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && request->bRequest <= TUSB_REQ_SYNCH_FRAME) ?
+                  tu_str_std_request[request->bRequest] : "Class Request");
+  TU_LOG_BUF_USBH(request, 8);
+  return hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) request);
 }
 
 // TODO timeout_ms is not supported yet
@@ -1159,7 +1249,7 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
 #if CFG_TUSB_OS_HAS_SCHEDULER
   // Sync (complete_cb == NULL) from a host-stack callback is forbidden on
   // RTOS targets — the event-loop driver can't block on its own pending xfer
-  // (deadlock if other control xfers are queued behind). Use async with a
+  // (deadlock if other control xfers are queued). Use async with a
   // chained cb instead. OS_NONE / OS_PICO are exempt: they have a single
   // execution context and the recursive-drive path is the only way to wait.
   TU_ASSERT(!(xfer->complete_cb == NULL &&
@@ -1169,18 +1259,27 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   TU_VERIFY(!(xfer->complete_cb == NULL && _usbh_data.ctrl_cancelling));
 #endif
 
-  // Slot is single-threaded — when busy, sync callers block until it frees
-  // (blocking semantics require the result); async callers get queued in the
-  // pending FIFO and submitted by control_xfer_complete() when the slot
-  // drains. The test-and-{claim|enqueue} is one critical section so a slot
-  // that becomes IDLE between the check and the enqueue can't strand an async
-  // request in a queue nothing else drains.
+  // One request runs in the slot; the others wait in the pending FIFO in submit order, sync requests included: a sync
+  // caller then blocks until its own request completes. The test-and-{claim|enqueue} is one critical section so a slot
+  // that becomes IDLE between the check and the enqueue can't strand a request in a queue nothing else drains.
   const bool is_nonblocking = (xfer->complete_cb != NULL);
   // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
   TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
+
+  // a sync request completes through control_xfer_sync_complete(), queued or not: its result and length are captured
+  // before the slot moves on
+  volatile control_xfer_sync_param_t sync_state = { .result = XFER_RESULT_INVALID, .actual_len = 0 };
+  const usbh_pending_ctrl_t entry = {
+    .setup       = *xfer->setup,
+    .buffer      = xfer->buffer,
+    .complete_cb = is_nonblocking ? xfer->complete_cb : control_xfer_sync_complete,
+    .user_data   = is_nonblocking ? xfer->user_data : (uintptr_t) &sync_state,
+    .daddr       = daddr
+  };
+
+  bool claimed = false;
   while (true) {
     TU_VERIFY(tuh_connected(daddr)); // before the lock: tuh_deinit() removes every device, then deletes the mutex
-    bool claimed = false;
     bool is_queued = false;
     bool slot_idle = false;
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
@@ -1188,55 +1287,36 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     const bool connected = tuh_connected(daddr);
     if (connected) {
       slot_idle = ctrl_info->stage == CONTROL_STAGE_IDLE;
-      // an idle slot goes to the queued requests first, usbh_task_run() dispatches them: one chained from a completion
-      // callback queues behind them, in the place their head leaves for the slot, rather than starving them. Claimed
-      // anyway from a cancel callback, whose queue holds the removed device's requests about to fail, or from the
+      // a completion hands the slot to the queue's head itself; an idle slot with requests queued, left by a cancel, a
+      // request refused at dispatch or a failed send, goes to them first, usbh_task_run() dispatches them. Claimed
+      // anyway while a cancel runs, whose queue holds the removed device's requests about to fail, or from the
       // callback of a request refused at dispatch: its retry takes the slot that request was refused, answered at once
-      const bool queue_first = is_nonblocking && !tu_fifo_empty(&_usbh_pending_ctrl_q) &&
-                               !_usbh_data.ctrl_cancelling && !ctrl_in_refused_callback();
-      const uint16_t queue_depth = CFG_TUH_CONTROL_PENDING_QUEUE_SZ + (slot_idle ? 1 : 0);
-      if (is_nonblocking && (!slot_idle || queue_first) && control_xfer_pending_count() < queue_depth) {
-        const usbh_pending_ctrl_t entry = {
-          .setup       = *xfer->setup,
-          .buffer      = xfer->buffer,
-          .complete_cb = xfer->complete_cb,
-          .user_data   = xfer->user_data,
-          .daddr       = daddr
-        };
-        is_queued = tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)) == sizeof(entry);
-      }
+      const bool queue_first = !tu_fifo_empty(&_usbh_pending_ctrl_q) && !_usbh_data.ctrl_cancelling &&
+                               !ctrl_in_refused_callback();
       if (slot_idle && !queue_first) {
-        ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
-        ctrl_info->expired_events = 0;
-        ctrl_info->stage        = CONTROL_STAGE_SETUP;
-        ctrl_info->daddr        = daddr;
-        ctrl_info->actual_len   = 0;
-        ctrl_info->failed_count = 0;
-
-        ctrl_info->buffer       = xfer->buffer;
-        ctrl_info->complete_cb  = xfer->complete_cb;
-        ctrl_info->user_data    = xfer->user_data;
-        _usbh_epbuf.request     = (*xfer->setup);
+        control_xfer_slot_load(&entry);
+        control_xfer_slot_start();
         claimed = true;
+      } else {
+        is_queued = tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)) == sizeof(entry);
       }
     }
 
     (void) osal_mutex_unlock(_usbh_mutex);
     TU_VERIFY(connected);
 
-    if (claimed) {
+    if (claimed || is_queued) {
+      if (is_queued && slot_idle) {
+        usbh_wake_task(); // the idle slot's queue waits for the usbh task
+      }
       break;
     }
 
     if (is_nonblocking) {
-#if CFG_TUSB_OS_HAS_SCHEDULER
-      if (is_queued && slot_idle && osal_task_get_current_handle() != _usbh_data.task_hdl) {
-        usbh_defer_func(NULL, NULL, false); // a host task blocked in its queue wait has not seen the idle slot
-      }
-#endif
-      return is_queued;
+      return false; // the pending queue is full
     }
 
+    // sync with the pending queue full, wait for room
     // - OS_HAS_SCHEDULER: delay 1 ms
     // - Otherwise: single execution context; drive the loop ourselves to progress the in-flight transfer.
 #if CFG_TUSB_OS_HAS_SCHEDULER
@@ -1245,36 +1325,21 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     (void) usbh_task_run(0, false, false);
 #endif
   }
-  TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(daddr), daddr,
-              (xfer->setup->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && xfer->setup->bRequest <= TUSB_REQ_SYNCH_FRAME) ?
-                  tu_str_std_request[xfer->setup->bRequest] : "Class Request");
-  TU_LOG_BUF_USBH(xfer->setup, 8);
 
-  // Sync: wire control_xfer_sync_complete BEFORE submit so a fast completion
-  // event has the cb in place. control_xfer_complete() captures both result
-  // and actual_len through this cb before release_slot overwrites ctrl_info.
-  volatile control_xfer_sync_param_t sync_state;
-  if (!is_nonblocking) {
-    sync_state.result = XFER_RESULT_INVALID;
-    sync_state.actual_len = 0;
-    ctrl_info->user_data   = (uintptr_t) &sync_state;
-    ctrl_info->complete_cb = control_xfer_sync_complete;
-  }
+  if (claimed) {
+    if (!control_xfer_send(daddr)) {
+      control_xfer_set_stage(CONTROL_STAGE_IDLE);
+      if (!tu_fifo_empty(&_usbh_pending_ctrl_q)) {
+        usbh_wake_task(); // requests queued meanwhile wait for the usbh task
+      }
+      return false;
+    }
 
-  if (!hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request)) {
-    control_xfer_set_stage(CONTROL_STAGE_IDLE);
-    return false;
+    usbh_wake_task(); // a host task blocked in its queue wait has not seen this deadline
   }
-
-#if CFG_TUSB_OS_HAS_SCHEDULER
-  if (osal_task_get_current_handle() != _usbh_data.task_hdl) {
-    usbh_defer_func(NULL, NULL, false); // a host task blocked in its queue wait has not seen this deadline
-  }
-#endif
 
   if (!is_nonblocking) {
-    // No tuh_connected() escape needed: usbh_device_close() routes through
-    // control_xfer_complete(daddr, FAILED) on disconnect, which fires
+    // No tuh_connected() escape needed: usbh_device_close() fails the request, sent or queued, which fires
     // sync_complete and unblocks this poll.
     while (sync_state.result == XFER_RESULT_INVALID) {
 #if CFG_TUSB_OS_HAS_SCHEDULER
@@ -1300,27 +1365,26 @@ static void control_xfer_dispatch_pending(void) {
   usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
 
   while (true) {
-    usbh_pending_ctrl_t xfer;
+    usbh_pending_ctrl_t head;
+    usbh_ctrl_done_t stale;
     bool has_xfer = false;
     bool is_stale = false;
 
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     if (ctrl_info->stage == CONTROL_STAGE_IDLE &&
-        tu_fifo_read_n(&_usbh_pending_ctrl_q, &xfer, sizeof(xfer)) == sizeof(xfer)) {
+        tu_fifo_read_n(&_usbh_pending_ctrl_q, &head, sizeof(head)) == sizeof(head)) {
+      control_xfer_slot_load(&head);
+    }
+    const uint8_t daddr = ctrl_info->daddr;
+    if (ctrl_info->stage == USBH_CONTROL_STAGE_LOADED) {
       has_xfer = true;
-      // a removing device's request, e.g. dispatched from another device's teardown callback: fail it unsent
-      is_stale = !tuh_connected(xfer.daddr);
-      if (!is_stale) {
-        ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
-        ctrl_info->expired_events = 0;
-        ctrl_info->stage        = CONTROL_STAGE_SETUP;
-        ctrl_info->daddr        = xfer.daddr;
-        ctrl_info->actual_len   = 0;
-        ctrl_info->failed_count = 0;
-        ctrl_info->buffer       = xfer.buffer;
-        ctrl_info->complete_cb  = xfer.complete_cb;
-        ctrl_info->user_data    = xfer.user_data;
-        _usbh_epbuf.request     = xfer.setup;
+      // a removing device's request, e.g. dispatched from another device's teardown callback: fail it unsent, taken out
+      // of the slot here so an abort meanwhile cannot replace it
+      is_stale = !tuh_connected(daddr);
+      if (is_stale) {
+        control_xfer_slot_release(daddr, XFER_RESULT_FAILED, false, &stale);
+      } else {
+        control_xfer_slot_start();
       }
     }
     (void) osal_mutex_unlock(_usbh_mutex);
@@ -1332,24 +1396,25 @@ static void control_xfer_dispatch_pending(void) {
     if (is_stale) {
       // its callback may drive tuh_task(), which must not process events while the removal is in progress
       _usbh_data.ctrl_cancelling = true;
-      control_xfer_cancel_pending(&xfer);
+      control_xfer_notify(&stale);
       _usbh_data.ctrl_cancelling = false; // only usbh_task_run() dispatches, never while cancelling
       continue;
     }
 
-    TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(xfer.daddr), xfer.daddr,
-                (xfer.setup.bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && xfer.setup.bRequest <= TUSB_REQ_SYNCH_FRAME) ?
-                    tu_str_std_request[xfer.setup.bRequest] : "Class Request");
-    TU_LOG_BUF_USBH(&xfer.setup, 8);
-    if (hcd_setup_send(usbh_get_rhport(xfer.daddr), xfer.daddr, (uint8_t const *) &_usbh_epbuf.request)) {
+    if (control_xfer_send(daddr)) {
       return; // transfer kicked-off, we are done
     }
 
-    // complete callback as FAILED and continue with next pending xfer
+    // complete callback as FAILED and continue with next pending xfer. The slot stays idle for its callback: a retry
+    // claims it and is answered at once
     _usbh_data.ctrl_dispatch_refused = true;
-    control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
+    control_xfer_complete_ext(daddr, XFER_RESULT_FAILED, false);
     _usbh_data.ctrl_dispatch_refused = false;
   }
+}
+
+TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
+  return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
 }
 
 // Remove the oldest queued request of daddr; the others keep their order
@@ -1377,6 +1442,7 @@ static void control_xfer_cancel_device(uint8_t daddr) {
   const bool was_cancelling = _usbh_data.ctrl_cancelling;
   _usbh_data.ctrl_cancelling = true;
 
+  // in flight or loaded
   if (daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE) {
     control_xfer_complete(daddr, XFER_RESULT_FAILED);
   }
@@ -1389,30 +1455,19 @@ static void control_xfer_cancel_device(uint8_t daddr) {
   _usbh_data.ctrl_cancelling = was_cancelling;
 }
 
-// Complete the transfer in the control slot and release the slot
-static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
+// Complete the request in the control slot and hand the slot to the queue's head before its callback, see
+// control_xfer_slot_release(). Not loaded (load_next false) for a request refused at dispatch, or aborted
+static void control_xfer_complete_ext(uint8_t daddr, xfer_result_t result, bool load_next) {
   TU_LOG_USBH("\r\n");
-  const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  usbh_ctrl_done_t done;
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  control_xfer_slot_release(daddr, result, load_next, &done);
+  (void) osal_mutex_unlock(_usbh_mutex);
+  control_xfer_notify(&done);
+}
 
-  // duplicate xfer since user can execute control transfer within callback
-  tusb_control_request_t const request = _usbh_epbuf.request;
-  tuh_xfer_t xfer_temp = {
-    .daddr       = daddr,
-    .ep_addr     = 0,
-    .result      = result,
-    .setup       = &request,
-    .actual_len  = (uint32_t) ctrl_info->actual_len,
-    .buffer      = ctrl_info->buffer,
-    .complete_cb = ctrl_info->complete_cb,
-    .user_data   = ctrl_info->user_data
-  };
-
-  // set to IDLE before callback since cb can invoke another transfer
-  control_xfer_set_stage(CONTROL_STAGE_IDLE);
-
-  if (xfer_temp.complete_cb != NULL) {
-    xfer_temp.complete_cb(&xfer_temp);
-  }
+static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
+  control_xfer_complete_ext(daddr, result, true);
 }
 
 // Fail a request already taken off the FIFO, never sent: its device is removed or the host deinits. The control slot
@@ -1441,9 +1496,9 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
   tusb_control_request_t const * request = &_usbh_epbuf.request;
   usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
 
-  // Drop stale completions: slot already released (abort/close fired its cb)
-  // or now owns a different device's xfer (a pending entry was dispatched).
-  if (ctrl_info->stage == CONTROL_STAGE_IDLE || ctrl_info->daddr != daddr) {
+  // Drop stale completions: slot already released (abort/close fired its cb), holds a request not sent yet, or owns a
+  // different device's xfer (a pending entry was dispatched).
+  if (!control_xfer_in_flight() || ctrl_info->daddr != daddr) {
     return true;
   }
 
@@ -1565,11 +1620,30 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
     // Also include dev0 for aborting enumerating
     const uint8_t rhport = usbh_get_rhport(daddr);
 
-    // control transfer: only 1 control at a time, check if we are aborting the current one
+    // control transfer: only 1 control at a time, check if we are aborting the current one. A loaded one never reached
+    // the HCD: taken out of the slot in the critical section the dispatcher sends it from. An abort loads nothing, the
+    // usbh task dispatches the queue: from another task it can land between a sender's unlock and its hcd_setup_send(),
+    // which then sends whatever _usbh_epbuf.request holds
     const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-    TU_VERIFY(daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE);
-    hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
-    control_xfer_complete(daddr, XFER_RESULT_ABORTED);
+    usbh_ctrl_done_t done;
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    const bool owned  = daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE;
+    const bool unsent = owned && ctrl_info->stage == USBH_CONTROL_STAGE_LOADED;
+    if (unsent) {
+      control_xfer_slot_release(daddr, XFER_RESULT_ABORTED, false, &done);
+    }
+    (void) osal_mutex_unlock(_usbh_mutex);
+    TU_VERIFY(owned);
+
+    if (unsent) {
+      control_xfer_notify(&done);
+    } else {
+      hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
+      control_xfer_complete_ext(daddr, XFER_RESULT_ABORTED, false);
+    }
+    if (!tu_fifo_empty(&_usbh_pending_ctrl_q)) {
+      usbh_wake_task();
+    }
   } else {
     usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev);
@@ -2840,7 +2914,7 @@ void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
 // device already has a new transfer in flight (#4070).
 static void control_xfer_timeout_expired(void) {
   const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-  TU_VERIFY(ctrl_info->stage != CONTROL_STAGE_IDLE, );
+  TU_VERIFY(control_xfer_in_flight(), );
   const uint8_t daddr = ctrl_info->daddr;
 
   const tusb_control_request_t* request = &_usbh_epbuf.request;
