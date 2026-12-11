@@ -22,6 +22,7 @@ static unsigned callback_count;
 static unsigned configured_count;
 static unsigned opened_count;
 static uint8_t  edpt_open_fail_addr; // tuh_edpt_open() fails for this endpoint, 0 for none
+static unsigned umount_count;
 
 //--------------------------------------------------------------------+
 // Host stack and bulk stream stubs. Control requests use the real CDC driver.
@@ -61,6 +62,11 @@ bool tuh_control_xfer(tuh_xfer_t *xfer) {
   pending = true;
   request_count++;
   return true;
+}
+
+void tuh_cdc_umount_cb(uint8_t idx) {
+  (void) idx;
+  umount_count++;
 }
 
 static bool device_connected; // false once usbh starts removing the device, ahead of its class close
@@ -187,6 +193,7 @@ void setUp(void) {
   request_count = callback_count = configured_count = 0;
   opened_count = 0;
   edpt_open_fail_addr = 0;
+  umount_count = 0;
   TEST_ASSERT_TRUE(cdch_init());
 }
 
@@ -329,4 +336,25 @@ void test_set_config_unplug_stops_configuration(void) {
   TEST_ASSERT_EQUAL(0, configured_count);
   TEST_ASSERT_EQUAL(0, tuh_cdc_itf_get_index(DEV_ADDR, 0));
   TEST_ASSERT_FALSE(tuh_cdc_mounted(0));
+}
+
+// usbh closes every driver when a later interface fails to bind: an interface never configured was never reported
+// mounted, so its close reports no unmount either, while a mounted one does
+void test_close_reports_umount_only_for_mounted_interface(void) {
+  device_desc.idVendor = 0x0403;
+  device_desc.idProduct = 0x6001;
+  device_desc.bcdDevice = 0x0600;
+  const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0xff, 0xff, 0,
+    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  };
+  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  cdch_close(DEV_ADDR);
+  TEST_ASSERT_EQUAL(0, umount_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+
+  open_ftdi(0x0600, 0);
+  cdch_close(DEV_ADDR);
+  TEST_ASSERT_EQUAL(1, umount_count);
 }

@@ -37,6 +37,7 @@ static const uint8_t midi_itf_desc[] = {TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DES
 
 static uint8_t *rx_ep_buf;
 static uint8_t  edpt_open_count;
+static uint8_t  umount_count;
 
 //--------------------------------------------------------------------+
 // Host stack functions called by midi_host.c
@@ -104,6 +105,11 @@ void tuh_midi_mount_cb(uint8_t idx, const tuh_midi_mount_cb_t *mount_cb_data) {
   mount_data = *mount_cb_data;
 }
 
+void tuh_midi_umount_cb(uint8_t idx) {
+  (void) idx;
+  umount_count++;
+}
+
 uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
   read_xfer_ep_addr = s->ep_addr;
   return 0;
@@ -121,7 +127,8 @@ static void receive_packets(const uint8_t *data, uint16_t len) {
 // Tests
 //--------------------------------------------------------------------+
 void setUp(void) {
-  rx_ep_buf = NULL;
+  rx_ep_buf    = NULL;
+  umount_count = 0;
   TEST_ASSERT_TRUE(midih_init());
   TEST_ASSERT_NOT_NULL(rx_ep_buf);
   TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
@@ -224,4 +231,16 @@ void test_stream_read_rejects_buffer_smaller_than_event(void) {
   uint8_t cable_num = 0;
   TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL(sizeof(packet), tuh_midi_read_available(0));
+}
+
+// usbh closes every driver when a later interface fails to bind: an interface never configured was never reported
+// mounted, so its close reports no unmount either, while a mounted one does
+void test_close_reports_umount_only_for_mounted_interface(void) {
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(1, umount_count);
+
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
+                    midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(1, umount_count);
 }
