@@ -1524,7 +1524,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
             // A class that implements altsettings handles SET_INTERFACE itself and returns true,
             // so reaching here means the class does not — where only alt 0 is valid. Any non-zero
             // alt (unimplemented, or rejected as invalid by the class) is a Request Error (stall).
-            TU_VERIFY(tu_u16_low(p_request->wValue) == 0);
+            TU_VERIFY(p_request->wValue == 0);
             #if TUD_OPT_SUPER_SPEED
             func_wakeup_clear_itf(itf); // Table 9-10, after the request is known to be accepted
             #endif

@@ -2052,3 +2052,33 @@ void test_usbd_edpt_xfer_fifo_refused_releases_endpoint(void) {
   dcd_edpt_xfer_fifo_ExpectAndReturn(rhport, EDPT_MSC_IN, &ff, 64, false, true);
   TEST_ASSERT_TRUE(usbd_edpt_xfer_fifo(rhport, EDPT_MSC_IN, &ff, 64, false));
 }
+
+//--------------------------------------------------------------------+
+// SET_INTERFACE answered by the core
+//--------------------------------------------------------------------+
+
+// USB 3.2 9.4.10: wValue is the whole Alternate Setting, so 0x0100 names a nonexistent one and is a
+// Request Error that must also leave the function's remote wake armed (9.2.6). wValue 0 is still accepted.
+void test_usbd_set_interface_wvalue_high_byte_is_stalled(void) {
+  tusb_control_request_t req = {
+    .bmRequestType = 0x01, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = 0x0100, .wIndex = 0, .wLength = 0
+  };
+  switch_to_superspeed();
+  switch_to_configured_one_itf();
+  enable_function_remote_wake(0);
+
+  dcd_event_setup_received(rhport, (const uint8_t*) &req, false);
+  mscd_control_xfer_cb_IgnoreAndReturn(false);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+  tud_task();
+  expect_itf_status(0, 1);
+
+  req.wValue = 0;
+  dcd_event_setup_received(rhport, (const uint8_t*) &req, false);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
+  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req, 1);
+  tud_task();
+  expect_itf_status(0, 0);
+}
