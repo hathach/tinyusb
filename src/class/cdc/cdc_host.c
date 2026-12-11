@@ -664,7 +664,9 @@ void cdch_close(uint8_t daddr) {
     cdch_interface_t *p_cdc = &cdch_data[idx];
     if (p_cdc->daddr == daddr) {
       TU_LOG_CDC(p_cdc, "close");
-      tuh_cdc_umount_cb(idx); // invoke callback
+      if (p_cdc->mounted) {
+        tuh_cdc_umount_cb(idx); // only an interface the application got tuh_cdc_mount_cb() for
+      }
 
       p_cdc->daddr            = 0;
       p_cdc->bInterfaceNumber = 0;

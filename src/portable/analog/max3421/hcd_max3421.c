@@ -62,8 +62,7 @@ enum {
 };
 
 enum {
-  TIME_TO_EXIT_SUSPEND_MS = 4u, // datasheet: PWRDOWN = 1 to 0 to OSCOKIRQ = 3 ms + 1 ms margin
-  TIME_CHIPRES_DELAY_MS   = 2u  // CHIPRES hold: 2 guarantees >= 1 ms actual despite ms-tick quantization
+  TIME_OSCOK_TIMEOUT_MS   = 10u, // datasheet: OSCOKIRQ after 3 ms typ, crystal dependent, no max given
 };
 
 enum {
@@ -195,7 +194,7 @@ typedef struct {
   uint8_t* buf;
 } max3421_ep_t;
 
-TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 12, "size is not correct");
+TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 8 + sizeof(uint8_t*), "size is not correct"); // 12 on 32-bit targets
 
 typedef struct {
   volatile uint16_t frame_count;
@@ -218,15 +217,10 @@ typedef struct {
   }sndfifo_owner;
 
   bool xact_busy; // transaction in flight or handler owns starting the next one
-  bool inited;    // between hcd_init() and hcd_deinit()
+  bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
-
-#if OSAL_MUTEX_REQUIRED
-  OSAL_MUTEX_DEF(spi_mutexdef);
-  osal_mutex_t spi_mutex;
-#endif
 
   max3421_ep_t ep[CFG_TUH_MAX3421_ENDPOINT_TOTAL]; // [0] is reserved for addr0
 } max3421_data_t;
@@ -234,10 +228,13 @@ typedef struct {
 static max3421_data_t _hcd_data;
 
 #if OSAL_MUTEX_REQUIRED
-// Outside _hcd_data, which hcd_init() clears, and never deleted: hcd_deinit() cannot keep a task-context handler from
-// taking it afterwards, only make it return
+// Outside _hcd_data, which hcd_init() clears, created once and never deleted: hcd_deinit() cannot keep a task-context
+// handler from taking _handler_mutex afterwards, only make it return, and the application may call the register API
+// across a failed init or a deinit
 static OSAL_MUTEX_DEF(_handler_mutexdef);
 static osal_mutex_t _handler_mutex;
+static OSAL_MUTEX_DEF(_spi_mutexdef);
+static osal_mutex_t _spi_mutex;
 #endif
 
 // max NAK before giving up in a frame. 0 means infinite NAKs
@@ -257,7 +254,7 @@ static tuh_configure_max3421_t _tuh_cfg = {
 static void max3421_spi_lock(uint8_t rhport, bool in_isr) {
   // disable interrupt and mutex lock (for pre-emptive RTOS) if not in_isr
   if (!in_isr) {
-    (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     tuh_max3421_int_api(rhport, false);
   }
 
@@ -272,7 +269,7 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
   // mutex unlock and re-enable interrupt
   if (!in_isr) {
     tuh_max3421_int_api(rhport, true);
-    (void) osal_mutex_unlock(_hcd_data.spi_mutex);
+    (void) osal_mutex_unlock(_spi_mutex);
   }
 }
 
@@ -295,13 +292,13 @@ static void handler_unlock(bool in_isr) {
 // usbh makes no endpoint call after hcd_deinit().
 static void max3421_driver_lock(uint8_t rhport) {
   handler_lock(false);
-  (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   tuh_max3421_int_api(rhport, false);
 }
 
 static void max3421_driver_unlock(uint8_t rhport) {
   tuh_max3421_int_api(rhport, true);
-  (void) osal_mutex_unlock(_hcd_data.spi_mutex);
+  (void) osal_mutex_unlock(_spi_mutex);
   handler_unlock(false);
 }
 
@@ -329,6 +326,15 @@ bool tuh_max3421_reg_write(uint8_t rhport, uint8_t reg, uint8_t data, bool in_is
   _hcd_data.hirq = rx_buf[0];
 
   return ret;
+}
+
+// Wait out the partial tick the ms clock is in, so a coarse RTOS tick (10 ms on ESP-IDF's default 100 Hz) cannot cut
+// short a wait measured from the returned value
+static uint32_t ms_next_tick(void) {
+  const uint32_t prev_ms = tusb_time_millis_api();
+  uint32_t now_ms;
+  while ((now_ms = tusb_time_millis_api()) == prev_ms) {}
+  return now_ms;
 }
 
 //--------------------------------------------------------------------
@@ -544,10 +550,11 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     _handler_mutex = osal_mutex_create(&_handler_mutexdef);
   }
   TU_ASSERT(_handler_mutex != NULL);
-  _hcd_data.spi_mutex = osal_mutex_create(&_hcd_data.spi_mutexdef);
-  TU_ASSERT(_hcd_data.spi_mutex != NULL);
+  if (_spi_mutex == NULL) {
+    _spi_mutex = osal_mutex_create(&_spi_mutexdef);
+  }
+  TU_ASSERT(_spi_mutex != NULL);
 #endif
-  _hcd_data.inited = true;
 
   // full duplex, interrupt negative edge
   reg_write(rhport, PINCTL_ADDR, _tuh_cfg.pinctl | PINCTL_FDUPSPI, false);
@@ -561,18 +568,23 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // Software reset via CHIPRES. Per the Programming Guide, CHIPRES stops the internal oscillator;
   // clearing it restarts the oscillator, and OSCOKIRQ latches on the resulting OSCOK 0->1 edge.
   // Back-to-back writes hold reset for only ~us, too short for the high-Q crystal to actually stop,
-  // so no edge is generated and OSCOK never re-latches - this is the startup hang. Hold reset >= 1 ms
+  // so no edge is generated and OSCOK never re-latches - this is the startup hang. Hold reset across a full ms tick
   // (datasheet "PWRDOWN = 1 to oscillator stop = 5 us") so the oscillator fully stops and the edge fires.
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
-  const uint32_t reset_start_ms = tusb_time_millis_api();
-  while (tusb_time_millis_api() - reset_start_ms < TIME_CHIPRES_DELAY_MS) {} // hold reset so the oscillator stops
+  ms_next_tick();
+  ms_next_tick(); // hold reset across a full ms tick so the oscillator stops
   reg_write(rhport, USBCTL_ADDR, 0, false);
 
-  // Wait for OSCOK (12 MHz oscillator + 48 MHz PLL relock). Bounded as a safety net, so the host never
-  // hangs if the edge is still missed on some board - the clock is running regardless.
-  const uint32_t oscok_start_ms = tusb_time_millis_api();
-  while (!(reg_read(rhport, USBIRQ_ADDR, false) & USBIRQ_OSCOK_IRQ) &&
-         (tusb_time_millis_api() - oscok_start_ms < TIME_TO_EXIT_SUSPEND_MS)) {}
+  // Wait for OSCOK (12 MHz oscillator + 48 MHz PLL relock): the chip is not ready to operate before it
+  const uint32_t oscok_start_ms = ms_next_tick();
+  while (!(reg_read(rhport, USBIRQ_ADDR, false) & USBIRQ_OSCOK_IRQ)) {
+    if (tusb_time_millis_api() - oscok_start_ms >= TIME_OSCOK_TIMEOUT_MS) {
+      TU_LOG1("MAX3421: OSCOK timeout\r\n");
+      reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
+      reg_write(rhport, USBCTL_ADDR, USBCTL_PWRDOWN, false);
+      return false;
+    }
+  }
 
   // Mode: Host and DP/DM pull down
   mode_write(rhport, MODE_DPPULLDN | MODE_DMPULLDN | MODE_HOST, false);
@@ -585,6 +597,11 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   // Enable IRQ
   hien_write(rhport, DEFAULT_HIEN, false);
+
+  // Only now: each SPI access above unmasks INT, and a handler, task or ISR, must not reach the chip mid-setup
+  handler_lock(false);
+  _hcd_data.inited = true;
+  handler_unlock(false);
 
   tuh_max3421_int_api(rhport, true);
 
@@ -609,11 +626,6 @@ bool hcd_deinit(uint8_t rhport) {
   // reset max3421 and power down
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
   reg_write(rhport, USBCTL_ADDR, USBCTL_PWRDOWN, false);
-
-  #if OSAL_MUTEX_REQUIRED
-  osal_mutex_delete(_hcd_data.spi_mutex);
-  _hcd_data.spi_mutex = NULL;
-  #endif
 
   return true;
 }

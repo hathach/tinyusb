@@ -112,7 +112,7 @@ bool hub_port_clear_feature(uint8_t hub_addr, uint8_t hub_port, uint8_t feature,
   };
 
   TU_LOG_DRV("HUB Clear Feature: %s, addr = %u port = %u\r\n", _hub_feature_str[feature], hub_addr, hub_port);
-  TU_ASSERT(tuh_control_xfer(&xfer));
+  TU_VERIFY(tuh_control_xfer(&xfer)); // refused e.g. while the pending control queue is full: callers retry or re-poll
   return true;
 }
 
@@ -355,7 +355,8 @@ static void config_power_next_port(uint8_t daddr, uint8_t prev_port) {
 static void config_set_port_power (tuh_xfer_t* xfer) {
   uint8_t const daddr = xfer->daddr;
   TU_VERIFY(tuh_connected(daddr),);
-  if (XFER_RESULT_SUCCESS != xfer->result) {
+  // a short reply leaves stale ctrl_buf bytes where bNbrPorts and bPwrOn2PwrGood are read
+  if (XFER_RESULT_SUCCESS != xfer->result || xfer->actual_len <= offsetof(hub_desc_cs_t, bPwrOn2PwrGood)) {
     TU_LOG_DRV("HUB Get Hub Descriptor failed, addr = %u: no port is served\r\n", daddr);
     config_complete(daddr, false);
     return;
