@@ -206,8 +206,13 @@ uint16_t hidd_open(uint8_t rhport, tusb_desc_interface_t const *desc_itf, uint16
   TU_VERIFY(TUSB_CLASS_HID == desc_itf->bInterfaceClass, 0);
 
   // len = interface + hid + n*endpoints
-  uint16_t const drv_len = (uint16_t) (sizeof(tusb_desc_interface_t) + sizeof(tusb_hid_descriptor_hid_t) +
-                                       desc_itf->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
+  uint16_t drv_len = (uint16_t) (sizeof(tusb_desc_interface_t) + sizeof(tusb_hid_descriptor_hid_t) +
+                                 desc_itf->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
+  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
+  const uint8_t* desc_end = (const uint8_t*)desc_itf + max_len;
+  const uint8_t* p_hid_desc = tu_desc_next(desc_itf);
+  const uint8_t* p_ep = tu_desc_in_bounds(p_hid_desc, desc_end) ? tu_desc_next(p_hid_desc) : desc_end; // 1st endpoint
+  drv_len += usbd_ss_ep_companion_len(p_ep, desc_end, desc_itf->bNumEndpoints);
   TU_ASSERT(max_len >= drv_len, 0);
 
   // Find available interface
@@ -237,7 +242,7 @@ uint16_t hidd_open(uint8_t rhport, tusb_desc_interface_t const *desc_itf, uint16
   // dwc2 DMA), and is cut short, losing the end of the report, on the others. Failing here fails the open, so
   // SET_CONFIGURATION stalls. A whole-packet controller is armed with the whole packets that fit the buffer: with a
   // buffer that is not a multiple of the packet size, a report longer than those arrives in two callbacks
-  uint8_t const *p_ep = p_desc;
+  p_ep = p_desc;
   for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
     tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) p_ep;
     if (tu_desc_type(p_ep) == TUSB_DESC_ENDPOINT && tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_OUT) {
@@ -249,10 +254,10 @@ uint16_t hidd_open(uint8_t rhport, tusb_desc_interface_t const *desc_itf, uint16
       p_hid->out_xfer_len = (uint16_t) (CFG_TUD_HID_EP_BUFSIZE - (CFG_TUD_HID_EP_BUFSIZE % ep_mps));
   #endif
     }
-    p_ep = tu_desc_next(p_ep);
+    p_ep = usbd_skip_ss_ep_companion(tu_desc_next(p_ep), desc_end);
   }
 
-  TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, desc_itf->bNumEndpoints, TUSB_XFER_INTERRUPT, &p_hid->ep_out, &p_hid->ep_in), 0);
+  TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, desc_end, desc_itf->bNumEndpoints, TUSB_XFER_INTERRUPT, &p_hid->ep_out, &p_hid->ep_in), 0);
 
   if (desc_itf->bInterfaceSubClass == HID_SUBCLASS_BOOT) {
     p_hid->itf_protocol = desc_itf->bInterfaceProtocol;

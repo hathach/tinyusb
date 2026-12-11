@@ -70,7 +70,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     // init device stack CFG_TUSB_RHPORTx_MODE must be defined
     const tusb_rhport_init_t dev_init = {
       .role = TUSB_ROLE_DEVICE,
-      .speed = TUD_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL
+      .speed = TUD_OPT_SUPER_SPEED ? TUSB_SPEED_SUPER : (TUD_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL)
     };
     TU_ASSERT ( tud_rhport_init(TUD_OPT_RHPORT, &dev_init) );
     _tusb_rhport_role[TUD_OPT_RHPORT] = TUSB_ROLE_DEVICE;
@@ -242,26 +242,27 @@ bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex) {
 
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   const uint16_t max_packet_size = tu_edpt_packet_size(desc_ep);
-  const bool     is_highspeed    = (speed == TUSB_SPEED_HIGH);
+  const bool     is_superspeed   = (speed == TUSB_SPEED_SUPER);
+  const bool     above_fullspeed = (speed == TUSB_SPEED_HIGH) || is_superspeed;
   uint16_t       spec_max;
   bool           compliant = true;
   TU_LOG2("  Open EP %02X with Size = %u\r\n", desc_ep->bEndpointAddress, max_packet_size);
 
   switch (desc_ep->bmAttributes.xfer) {
     case TUSB_XFER_ISOCHRONOUS:
-      spec_max = is_highspeed ? 1024 : 1023;
+      spec_max = above_fullspeed ? 1024 : 1023;
       break;
 
     case TUSB_XFER_BULK:
-      spec_max = is_highspeed ? 512 : 64;
-      // Bulk highspeed must be exactly 512, fullspeed 8, 16, 32 or 64
-      compliant = is_highspeed ? (max_packet_size == 512)
-                               : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
-                                  max_packet_size == 64);
+      spec_max = is_superspeed ? 1024 : above_fullspeed ? 512 : 64;
+      // Bulk superspeed must be exactly 1024, highspeed 512, fullspeed 8, 16, 32 or 64
+      compliant = above_fullspeed ? (max_packet_size == spec_max)
+                                  : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
+                                     max_packet_size == 64);
       break;
 
     case TUSB_XFER_INTERRUPT:
-      spec_max = is_highspeed ? 1024 : 64;
+      spec_max = above_fullspeed ? 1024 : 64;
       // Interrupt lowspeed is at most 8, above that only non-compliant: buffers are sized to the fullspeed bound
       compliant = (speed != TUSB_SPEED_LOW) || (max_packet_size <= 8);
       break;
@@ -537,7 +538,7 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
 #include <ctype.h>
 
 #if CFG_TUSB_DEBUG >= CFG_TUH_LOG_LEVEL || CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
-char const* const tu_str_speed[] = {"Full", "Low", "High"};
+char const* const tu_str_speed[] = {"Full", "Low", "High", "Super"};
 char const* const tu_str_std_request[] = {
     "Get Status",
     "Clear Feature",

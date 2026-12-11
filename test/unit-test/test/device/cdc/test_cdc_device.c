@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+// cdcd_open() must never read a descriptor past desc_end. The bytes after desc_end form the descriptor it would be
+// mistaken for, so a read past the end changes the result instead of passing silently.
+
 #include "unity.h"
 
 #include "tusb_option.h"
@@ -17,17 +20,65 @@ TEST_SOURCE_FILE("cdc_device.c")
 
 #include "mock_dcd.h"
 
+#if !TUD_OPT_SUPER_SPEED
+#error "test_cdc_device needs a SuperSpeed build (no CFG_TUD_MAX_SPEED in project.yml)"
+#endif
+
+enum { RHPORT = 0, EP_NOTIF = 0x81, EP_OUT = 0x02, EP_IN = 0x82 };
+
+#define CTRL_ITF_DESC \
+  9, TUSB_DESC_INTERFACE, 0, 0, 1, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, CDC_COMM_PROTOCOL_NONE, 0
+#define DATA_ITF_DESC(_ep_count) 9, TUSB_DESC_INTERFACE, 1, 0, _ep_count, TUSB_CLASS_CDC_DATA, 0, 0, 0
+
 uint32_t tusb_time_millis_api(void) { return 0; }
 const uint8_t* tud_descriptor_device_cb(void) { return NULL; }
 const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return NULL; }
 const uint16_t* tud_descriptor_string_cb(uint8_t index, uint16_t langid) { (void) index; (void) langid; return NULL; }
 
-// CDC ACM communication interface without endpoints, as the start of a descriptor whose walk ends after it
-#define CDC_COMM_ITF \
-  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, CDC_COMM_PROTOCOL_NONE, 0
+static uint16_t open_itf(const uint8_t* desc, uint16_t len) {
+  return cdcd_open(RHPORT, (const tusb_desc_interface_t*) desc, len);
+}
 
-void setUp(void) {}
+void setUp(void) {
+  dcd_int_disable_Ignore();
+  dcd_int_enable_Ignore();
+  if (!tud_inited()) {
+    tusb_rhport_init_t dev_init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_AUTO};
+    dcd_init_ExpectAndReturn(RHPORT, &dev_init, true);
+    tusb_init(RHPORT, &dev_init);
+  }
+  cdcd_init();
+}
+
 void tearDown(void) {}
+
+void test_open_full_interface(void) {
+  const uint8_t desc[] = { TUD_CDC_DESCRIPTOR(0, 0, EP_NOTIF, 8, EP_OUT, EP_IN, 64) };
+  const uint8_t* itf = desc + 8; // after the IAD
+  const uint16_t len = (uint16_t) (sizeof(desc) - 8);
+
+  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 28), true);
+  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 44), true);
+  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 51), true);
+  dcd_edpt_xfer_IgnoreAndReturn(true);
+  dcd_edpt_xfer_fifo_IgnoreAndReturn(true);
+  TEST_ASSERT_EQUAL_UINT16(len, open_itf(itf, len));
+}
+
+void test_open_ignores_one_byte_trailer_before_notification(void) {
+  const uint8_t buf[] = { CTRL_ITF_DESC, 1, TUSB_DESC_ENDPOINT, 0x83, TUSB_XFER_INTERRUPT, 8, 0, 16 };
+  TEST_ASSERT_EQUAL_UINT16(9, open_itf(buf, 10));
+}
+
+void test_open_ignores_one_byte_trailer_before_data_interface(void) {
+  const uint8_t buf[] = { CTRL_ITF_DESC, 1, TUSB_DESC_INTERFACE, 1, 0, 0, TUSB_CLASS_CDC_DATA, 0, 0, 0 };
+  TEST_ASSERT_EQUAL_UINT16(9, open_itf(buf, 10));
+}
+
+void test_open_rejects_one_byte_bulk_endpoint(void) {
+  const uint8_t buf[] = { CTRL_ITF_DESC, DATA_ITF_DESC(1), 1, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, 64, 0, 0 };
+  TEST_ASSERT_EQUAL_UINT16(0, open_itf(buf, 19));
+}
 
 //--------------------------------------------------------------------+
 // FIFO transfer default (project.yml leaves CFG_TUD_EDPT_XFER_FIFO unset)
@@ -50,18 +101,18 @@ void test_edpt_xfer_fifo_default_on_with_cdc(void) {
 // A trailing bLength 1 descriptor is not a class-specific descriptor to skip: its bDescriptorType would be the guard
 // byte past max_len. The interface ends before it.
 void test_cdcd_open_trailing_blength1(void) {
-  const uint8_t desc[] = { CDC_COMM_ITF, 1, TUSB_DESC_CS_INTERFACE, TUSB_DESC_CS_INTERFACE };
-  TEST_ASSERT_EQUAL_UINT16(9, cdcd_open(0, (const tusb_desc_interface_t*) desc, 10));
+  const uint8_t desc[] = { CTRL_ITF_DESC, 1, TUSB_DESC_CS_INTERFACE, TUSB_DESC_CS_INTERFACE };
+  TEST_ASSERT_EQUAL_UINT16(9, open_itf(desc, 10));
 }
 
 // A bLength 0 CS_INTERFACE descriptor would make the skip loop spin in place
 void test_cdcd_open_blength0_cs_interface(void) {
-  const uint8_t desc[] = { CDC_COMM_ITF, 0, TUSB_DESC_CS_INTERFACE, TUSB_DESC_CS_INTERFACE };
-  TEST_ASSERT_EQUAL_UINT16(9, cdcd_open(0, (const tusb_desc_interface_t*) desc, 11));
+  const uint8_t desc[] = { CTRL_ITF_DESC, 0, TUSB_DESC_CS_INTERFACE, TUSB_DESC_CS_INTERFACE };
+  TEST_ASSERT_EQUAL_UINT16(9, open_itf(desc, 11));
 }
 
 // The interface ends exactly at max_len: nothing past it is read as an endpoint or data interface
 void test_cdcd_open_ends_at_max_len(void) {
-  const uint8_t desc[] = { CDC_COMM_ITF, 2, TUSB_DESC_ENDPOINT };
-  TEST_ASSERT_EQUAL_UINT16(9, cdcd_open(0, (const tusb_desc_interface_t*) desc, 9));
+  const uint8_t desc[] = { CTRL_ITF_DESC, 2, TUSB_DESC_ENDPOINT };
+  TEST_ASSERT_EQUAL_UINT16(9, open_itf(desc, 9));
 }

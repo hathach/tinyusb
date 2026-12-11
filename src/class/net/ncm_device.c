@@ -1044,8 +1044,9 @@ uint16_t netd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16
 
   uint16_t drv_len = sizeof(tusb_desc_interface_t);
   uint8_t const *p_desc = tu_desc_next(itf_desc);
-  while (tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE && drv_len <= max_len) {
-    if (tu_desc_subtype(p_desc) == CDC_FUNC_DESC_NCM) {
+  uint8_t const * const desc_end = (uint8_t const *) itf_desc + max_len;
+  while (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE && drv_len <= max_len) {
+    if (tu_desc_len(p_desc) >= 3 && tu_desc_subtype(p_desc) == CDC_FUNC_DESC_NCM) {
       TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_cdc_ncm_func_t), 0);
       tusb_desc_cdc_ncm_func_t const *ncm_func = (tusb_desc_cdc_ncm_func_t const *) p_desc;
       ncm_interface.bm_capabilities = ncm_func->bmCapabilities;
@@ -1055,26 +1056,33 @@ uint16_t netd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16
   }
 
   // get notification endpoint
-  TU_ASSERT(tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT, 0);
+  TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t) &&
+            tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT, 0);
   TU_ASSERT(usbd_edpt_open(rhport, (tusb_desc_endpoint_t const *) p_desc), 0);
   ncm_interface.ep_notif = ((tusb_desc_endpoint_t const *) p_desc)->bEndpointAddress;
-  drv_len += tu_desc_len(p_desc);
-  p_desc = tu_desc_next(p_desc);
+
+  // SuperSpeed: the endpoint's companion descriptor(s) follow it
+  const uint16_t notif_comp_len = usbd_ss_ep_companion_len(p_desc, desc_end, 1);
+  drv_len += (uint16_t) (tu_desc_len(p_desc) + notif_comp_len);
+  p_desc = tu_desc_next(p_desc) + notif_comp_len;
 
   // skip the following TUSB_DESC_INTERFACE entries (which must be TUSB_CLASS_CDC_DATA)
-  while (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE && drv_len <= max_len) {
+  while (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_INTERFACE && drv_len <= max_len) {
     tusb_desc_interface_t const *data_itf_desc = (tusb_desc_interface_t const *) p_desc;
-    TU_ASSERT(data_itf_desc->bInterfaceClass == TUSB_CLASS_CDC_DATA, 0);
+    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t) &&
+              data_itf_desc->bInterfaceClass == TUSB_CLASS_CDC_DATA, 0);
 
     drv_len += tu_desc_len(p_desc);
     p_desc = tu_desc_next(p_desc);
   }
 
   // a TUSB_DESC_ENDPOINT (actually two) must follow, open these endpoints
-  TU_ASSERT(tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT, 0);
-  TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, 2, TUSB_XFER_BULK, &ncm_interface.ep_out, &ncm_interface.ep_in));
+  TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t) &&
+            tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT, 0);
+  TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, desc_end, 2, TUSB_XFER_BULK, &ncm_interface.ep_out, &ncm_interface.ep_in));
   ncm_interface.ep_size = tu_edpt_packet_size((tusb_desc_endpoint_t const *) p_desc);
-  drv_len += 2 * sizeof(tusb_desc_endpoint_t);
+  // SuperSpeed: each bulk endpoint is followed by its companion descriptor(s)
+  drv_len += 2 * sizeof(tusb_desc_endpoint_t) + usbd_ss_ep_companion_len(p_desc, desc_end, 2);
 
   return drv_len;
 } // netd_open

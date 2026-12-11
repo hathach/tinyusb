@@ -118,7 +118,9 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t tud_network_link_bitrate(void) {
   if (CFG_TUD_NET_LINK_BITRATE) {
     return (uint32_t) (CFG_TUD_NET_LINK_BITRATE);
   }
-  return (tud_speed_get() == TUSB_SPEED_HIGH) ? 480000000U : 12000000U;
+  const tusb_speed_t speed = tud_speed_get();
+  // the notification field is 32-bit bits/s: 5 Gbps exceeds UINT32_MAX, report the cap
+  return (speed == TUSB_SPEED_SUPER) ? UINT32_MAX : (speed == TUSB_SPEED_HIGH) ? 480000000U : 12000000U;
 }
 
 //--------------------------------------------------------------------+

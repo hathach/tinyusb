@@ -73,8 +73,15 @@
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
 
+// Enable SuperSpeed code paths for testing. High speed stays enabled (matching the RHPORT0_MODE above, and real SS
+// hardware is always HS-capable); tusb_option.h sizes EP0 to 512 for it. A suite sets CFG_TUD_MAX_SPEED (project.yml
+// per-test :defines: matcher) to build the FS/HS shape instead - the one every shipping port runs, whose #else
+// branches would otherwise never be compiled at all (see test_usbd_fshs.c).
+#ifndef CFG_TUD_MAX_SPEED
+  #define CFG_TUD_MAX_SPEED (OPT_MODE_HIGH_SPEED | OPT_MODE_SUPER_SPEED)
+#endif
+
 #define CFG_TUD_TASK_QUEUE_SZ    100
-#define CFG_TUD_ENDPOINT0_SIZE    64
 
 //------------- CLASS -------------//
 //#define CFG_TUD_CDC              0

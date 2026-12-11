@@ -90,7 +90,8 @@ TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE >= 64, "CFG_TUD_MSC_EP_BUFSIZE must be a
 // packets (TUP_DCD_EDPT_OUT_WHOLE_PACKET). A compliant bulk size divides TUD_EPSIZE_BULK_MAX, mscd_open() still checks
 // the endpoints the configuration opens
 TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE % TUD_EPSIZE_BULK_MAX == 0,
-                 "CFG_TUD_MSC_EP_BUFSIZE must be a multiple of the bulk packet size (512 high speed, 64 full speed)");
+                 "CFG_TUD_MSC_EP_BUFSIZE must be a multiple of the bulk packet size "
+                 "(1024 SuperSpeed, 512 high speed, 64 full speed)");
 
 //--------------------------------------------------------------------+
 // INTERNAL OBJECT & FUNCTION DECLARATION
@@ -408,7 +409,10 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   TU_VERIFY(TUSB_CLASS_MSC    == itf_desc->bInterfaceClass &&
             MSC_SUBCLASS_SCSI == itf_desc->bInterfaceSubClass &&
             MSC_PROTOCOL_BOT  == itf_desc->bInterfaceProtocol, 0);
-  uint16_t const drv_len = sizeof(tusb_desc_interface_t) + 2*sizeof(tusb_desc_endpoint_t);
+  const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
+  uint16_t drv_len = sizeof(tusb_desc_interface_t) + 2*sizeof(tusb_desc_endpoint_t);
+  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
+  drv_len += usbd_ss_ep_companion_len(tu_desc_next(itf_desc), desc_end, 2);
   TU_ASSERT(max_len >= drv_len, 0); // Max length must be at least 1 interface + 2 endpoints
 
   // A full READ10 chunk must end on a packet boundary of the Bulk-In endpoint this configuration opens: one ending in a
@@ -416,7 +420,8 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   // one, and a whole-packet controller (e.g. dwc2 DMA) stores a longer last packet in full. A failure fails the open, so
   // SET_CONFIGURATION stalls; checked before the endpoints are opened, so it leaves nothing opened, like the checks above
   tusb_desc_endpoint_t const* desc_in  = (tusb_desc_endpoint_t const*) tu_desc_next(itf_desc);
-  tusb_desc_endpoint_t const* desc_out = (tusb_desc_endpoint_t const*) tu_desc_next(desc_in);
+  tusb_desc_endpoint_t const* desc_out =
+    (tusb_desc_endpoint_t const*) usbd_skip_ss_ep_companion(tu_desc_next(desc_in), desc_end);
   if (tu_edpt_dir(desc_in->bEndpointAddress) != TUSB_DIR_IN) {
     tusb_desc_endpoint_t const* tmp = desc_in;
     desc_in  = desc_out;
@@ -432,7 +437,7 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   p_msc->rhport = rhport;
 
   // Open endpoint pair
-  TU_ASSERT(usbd_open_edpt_pair(rhport, tu_desc_next(itf_desc), 2, TUSB_XFER_BULK, &p_msc->ep_out, &p_msc->ep_in), 0);
+  TU_ASSERT(usbd_open_edpt_pair(rhport, tu_desc_next(itf_desc), desc_end, 2, TUSB_XFER_BULK, &p_msc->ep_out, &p_msc->ep_in), 0);
   p_msc->ep_in_mps = ep_in_mps;
   p_msc->ep_out_mps = ep_out_mps;
 
