@@ -1617,6 +1617,7 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   const uint8_t dir   = tu_edpt_dir(ep_addr);
 
   if (epnum == 0) {
+    TU_VERIFY(tuh_inited()); // before the lock: tuh_deinit() deletes the mutex, nothing to abort then
     // Also include dev0 for aborting enumerating
     const uint8_t rhport = usbh_get_rhport(daddr);
 

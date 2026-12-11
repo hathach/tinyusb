@@ -472,8 +472,10 @@ void test_remove_cancel_callback_abort_loads_nothing(void) {
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
   xfer_hook = submit_then_abort_from_cancel;
+  _usbh_controller_id = RHPORT; // tuh_inited(): tuh_edpt_abort_xfer() refuses before init
 
   remove_device_tree(RHPORT, HUB_1, 1);
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
 
   TEST_ASSERT_TRUE(submit_b_ok);
   TEST_ASSERT_EQUAL(4, event_count);
@@ -507,7 +509,9 @@ void test_stale_dispatch_takes_request_before_unlock(void) {
   event_count     = 0;
   unlock_abort_ok = true;
   unlock_hook     = abort_a_at_unlock;
+  _usbh_controller_id = RHPORT; // tuh_inited(): tuh_edpt_abort_xfer() refuses before init
   control_xfer_dispatch_pending();
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
 
   TEST_ASSERT_FALSE(unlock_abort_ok);
   TEST_ASSERT_EQUAL(1, event_count);
