@@ -192,7 +192,7 @@ bool hub_deinit(void) {
 
 // interrupt status endpoint descriptor at p_desc, NULL unless it lies within desc_end
 static const tusb_desc_endpoint_t *get_status_ep_desc(const uint8_t *p_desc, const uint8_t *desc_end) {
-  TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), NULL);
+  TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
   const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *) p_desc;
   TU_VERIFY(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
   return desc_ep;
@@ -203,8 +203,7 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
   const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
 
   TU_VERIFY(dev_addr > CFG_TUH_DEVICE_MAX, 0); // only a hub-class device gets a hub address
-  TU_VERIFY(tu_desc_in_bounds((const uint8_t *) itf_desc, desc_end) &&
-              tu_desc_len(itf_desc) >= sizeof(tusb_desc_interface_t), 0);
+  TU_VERIFY(tu_desc_in_bounds_min((const uint8_t *) itf_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(TUSB_CLASS_HUB == itf_desc->bInterfaceClass && 0 == itf_desc->bInterfaceSubClass, 0);
 
   // Descriptors longer than defined are valid and their extra bytes are skipped (USB 2.0 9.5): walk by bLength
@@ -220,7 +219,7 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
   bool               mtt = false;
   tusb_desc_device_t desc_dev;
   if (tuh_descriptor_get_device_local(dev_addr, &desc_dev) && desc_dev.bDeviceProtocol == HUB_PROTOCOL_HIGH_SPEED_MTT) {
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
+    TU_ASSERT(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
     const tusb_desc_interface_t *desc_alt1 = (const tusb_desc_interface_t *) p_desc;
     TU_ASSERT(desc_alt1->bDescriptorType == TUSB_DESC_INTERFACE && desc_alt1->bInterfaceClass == TUSB_CLASS_HUB &&
                 desc_alt1->bInterfaceProtocol == HUB_PROTOCOL_HIGH_SPEED_MTT,
