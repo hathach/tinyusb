@@ -590,8 +590,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   TU_VERIFY(dev_addr <= CFG_TUH_DEVICE_MAX, 0); // per-device arrays have no slot for hub addresses
   const uint8_t *desc_end = (const uint8_t *) desc_itf + max_len;
 
-  TU_VERIFY(tu_desc_in_bounds((const uint8_t *) desc_itf, desc_end) &&
-              tu_desc_len(desc_itf) >= sizeof(tusb_desc_interface_t), 0);
+  TU_VERIFY(tu_desc_in_bounds_min((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
   TU_VERIFY(2 == desc_itf->bNumEndpoints, 0);
 
@@ -608,7 +607,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   const tusb_desc_endpoint_t *ep_out = NULL;
   const uint8_t              *p_desc = tu_desc_next(desc_itf);
   for (uint32_t i = 0; i < 2; i++) {
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
+    TU_ASSERT(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
     const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p_desc;
     TU_ASSERT(TUSB_DESC_ENDPOINT == ep->bDescriptorType && TUSB_XFER_BULK == ep->bmAttributes.xfer, 0);
     if (TUSB_DIR_IN == tu_edpt_dir(ep->bEndpointAddress)) {

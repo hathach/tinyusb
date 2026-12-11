@@ -29,6 +29,7 @@ typedef struct {
    const char *name;
    bool (*const init)(void);
    bool (*const deinit)(void);
+   // Caller guarantees sizeof(tusb_desc_interface_t) <= itf_desc->bLength <= max_len
    uint16_t (*const open)(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t *itf_desc, uint16_t max_len);
    // Return value is ignored: completion, success or failure, is reported only by usbh_driver_set_config_complete()
    bool (*const set_config)(uint8_t dev_addr, uint8_t itf_num);
@@ -84,6 +85,9 @@ bool usbh_edpt_release(uint8_t dev_addr, uint8_t ep_addr);
 
 // Check if endpoint transferring is complete
 bool usbh_edpt_busy(uint8_t dev_addr, uint8_t ep_addr);
+
+// True if a class driver bound by an earlier interface of the device owns the endpoint
+bool usbh_edpt_is_bound(uint8_t dev_addr, uint8_t ep_addr);
 
 // Reset the host side of an idle non-control endpoint to DATA0 after its CLEAR_FEATURE(ENDPOINT_HALT) succeeded.
 // Sends no request and aborts nothing; false if the HCD cannot do it.

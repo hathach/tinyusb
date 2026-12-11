@@ -636,7 +636,7 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
       p_desc = tu_desc_next(p_desc);
       desc_itf = (const tusb_desc_interface_t *) p_desc;
     }
-    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
+    TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
     TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
   }
 

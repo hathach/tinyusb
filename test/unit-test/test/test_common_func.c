@@ -222,3 +222,17 @@ void test_tu_desc_in_bounds(void) {
   desc[8] = 2;
   TEST_ASSERT_TRUE(tu_desc_in_bounds(desc + 8, desc_end));
 }
+
+// min_len is a lower bound on bLength: a longer descriptor is valid (USB 2.0 9.5)
+void test_tu_desc_in_bounds_min(void) {
+  uint8_t desc[10] = {9, TUSB_DESC_ENDPOINT, 0, 0, 0, 0, 0, 0, 0, 0};
+  const uint8_t *desc_end = desc + sizeof(desc);
+
+  TEST_ASSERT_TRUE(tu_desc_in_bounds_min(desc, desc_end, sizeof(tusb_desc_endpoint_t)));
+  TEST_ASSERT_TRUE(tu_desc_in_bounds_min(desc, desc_end, 9));
+  TEST_ASSERT_FALSE(tu_desc_in_bounds_min(desc, desc_end, 10));
+
+  desc[0] = 4; // too short for an endpoint, still walkable
+  TEST_ASSERT_FALSE(tu_desc_in_bounds_min(desc, desc_end, sizeof(tusb_desc_endpoint_t)));
+  TEST_ASSERT_TRUE(tu_desc_in_bounds_min(desc, desc_end, 2));
+}

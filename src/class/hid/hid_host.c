@@ -502,8 +502,7 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
   (void) rhport;
   const uint8_t *desc_end = (const uint8_t *) desc_itf + max_len;
 
-  TU_VERIFY(tu_desc_in_bounds((const uint8_t *) desc_itf, desc_end) &&
-              tu_desc_len(desc_itf) >= sizeof(tusb_desc_interface_t), 0);
+  TU_VERIFY(tu_desc_in_bounds_min((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(TUSB_CLASS_HID == desc_itf->bInterfaceClass, 0);
   TU_LOG_DRV("[%u] HID opening Interface %u\r\n", daddr, desc_itf->bInterfaceNumber);
 
@@ -512,7 +511,7 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
   // HID descriptor: mostly right after interface descriptor, in some rare case it might be after endpoint descriptors
   const uint8_t                   *p_desc   = tu_desc_next(desc_itf);
   const tusb_hid_descriptor_hid_t *desc_hid = NULL;
-  if (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_hid_descriptor_hid_t) &&
+  if (tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
       tu_desc_type(p_desc) == HID_DESC_TYPE_HID) {
     // HID after interface
     desc_hid = (const tusb_hid_descriptor_hid_t *) p_desc;
@@ -521,14 +520,14 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
 
   const uint8_t *desc_ep_first = p_desc;
   for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
+    TU_ASSERT(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
     TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
     p_desc = tu_desc_next(p_desc);
   }
 
   if (desc_hid == NULL) {
     // HID after endpoint
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_hid_descriptor_hid_t) &&
+    TU_ASSERT(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
                 tu_desc_type(p_desc) == HID_DESC_TYPE_HID, 0);
     desc_hid = (const tusb_hid_descriptor_hid_t *) p_desc;
     p_desc   = tu_desc_next(p_desc);

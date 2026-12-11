@@ -463,8 +463,8 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
   }
 
   // 2nd Interface is MIDI Streaming
-  TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_INTERFACE == tu_desc_type(p_desc) &&
-              tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t),
+  TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+              TUSB_DESC_INTERFACE == tu_desc_type(p_desc),
             0);
   const tusb_desc_interface_t* desc_midi = (const tusb_desc_interface_t*) p_desc;
 

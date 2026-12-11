@@ -140,9 +140,11 @@
       - CFG_TUSB_FIFO_HWFIFO_ADDR_STRIDE=0
     :test_cdc_host_ftdi:
       - CFG_TUH_ENABLED=1
-      - CFG_TUH_CDC=1
+      - CFG_TUH_CDC=2
       - CFG_TUH_CDC_FTDI=1
+      - CFG_TUH_ENDPOINT_MAX=8 # below 16, so a descriptor can list an endpoint number usbh has no state for
       - CFG_TUSB_DEBUG=0
+      - CFG_TUSB_DEBUG_BREAKPOINT=cdc_breakpoint_hook
     :test_audio_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_AUDIO=2
@@ -265,6 +267,32 @@
     :test_audio_device_close_api:
       - TUP_DCD_EDPT_CLOSE_API
       - CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP=1
+    # keys match by substring: this also configures test_vendor_device_alt
+    :test_vendor_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_RX_EPSIZE=64
+      - CFG_TUD_VENDOR_RX_BUFSIZE=0
+      - CFG_TUD_VENDOR_TX_BUFSIZE=0
+    :test_vendor_device_alt:
+      - CFG_TUD_VENDOR_ALT_SETTINGS=1
+    # buffered, on the suite's default dedicated HW FIFO: no RX endpoint buffer
+    :test_vendor_buffered_hwfifo:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_RX_EPSIZE=64
+      - CFG_TUD_VENDOR_RX_BUFSIZE=1024
+      - CFG_TUD_VENDOR_TX_BUFSIZE=1024
+    :test_ncm_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUSB_DEBUG=0
+    # two receive NTBs, so tud_network_recv_hold() can keep one while the other receives
+    :test_ncm_recv_hold:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUD_NCM_OUT_NTB_N=2
+      - CFG_TUSB_DEBUG=0
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1

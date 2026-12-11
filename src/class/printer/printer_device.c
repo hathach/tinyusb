@@ -197,7 +197,7 @@ uint16_t printerd_open(uint8_t rhport, const tusb_desc_interface_t *itf_desc, ui
 
   p_desc = tu_desc_next(itf_desc);
   for (uint8_t e = 0; e < itf_desc->bNumEndpoints; e++) {
-    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end), 0);
+    TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
     TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_BULK == desc_ep->bmAttributes.xfer, 0);
 

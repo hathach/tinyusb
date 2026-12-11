@@ -229,7 +229,7 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
       desc_itf = (const tusb_desc_interface_t *)p_desc;
     }
     // the loop also stops at a malformed descriptor, which is not the MIDI Streaming interface
-    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
+    TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
     TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
   }
   TU_VERIFY(AUDIO_SUBCLASS_MIDI_STREAMING == desc_itf->bInterfaceSubClass, 0);
@@ -281,10 +281,11 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
         break;
 
       case TUSB_DESC_ENDPOINT: {
+        TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
         const tusb_desc_endpoint_t *p_ep = (const tusb_desc_endpoint_t *) p_desc;
 
         p_desc = tu_desc_next(p_desc); // next to CS endpoint
-        TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end), 0);
+        TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(midi_desc_cs_endpoint_t)), 0);
         const midi_desc_cs_endpoint_t *p_csep = (const midi_desc_cs_endpoint_t *) p_desc;
 
         TU_LOG_DRV("  Endpoint and CS_Endpoint descriptor %02x\r\n", p_ep->bEndpointAddress);
