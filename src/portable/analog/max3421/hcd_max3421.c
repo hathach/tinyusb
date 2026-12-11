@@ -330,7 +330,7 @@ bool tuh_max3421_reg_write(uint8_t rhport, uint8_t reg, uint8_t data, bool in_is
 
 // Wait out the partial tick the ms clock is in, so a coarse RTOS tick (10 ms on ESP-IDF's default 100 Hz) cannot cut
 // short a wait measured from the returned value
-static uint32_t ms_clock_next_step(void) {
+static uint32_t ms_next_tick(void) {
   const uint32_t prev_ms = tusb_time_millis_api();
   uint32_t now_ms;
   while ((now_ms = tusb_time_millis_api()) == prev_ms) {}
@@ -568,15 +568,15 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // Software reset via CHIPRES. Per the Programming Guide, CHIPRES stops the internal oscillator;
   // clearing it restarts the oscillator, and OSCOKIRQ latches on the resulting OSCOK 0->1 edge.
   // Back-to-back writes hold reset for only ~us, too short for the high-Q crystal to actually stop,
-  // so no edge is generated and OSCOK never re-latches - this is the startup hang. Hold reset across a full ms clock
-  // step (datasheet "PWRDOWN = 1 to oscillator stop = 5 us") so the oscillator fully stops and the edge fires.
+  // so no edge is generated and OSCOK never re-latches - this is the startup hang. Hold reset across a full ms tick
+  // (datasheet "PWRDOWN = 1 to oscillator stop = 5 us") so the oscillator fully stops and the edge fires.
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
-  ms_clock_next_step();
-  ms_clock_next_step(); // hold reset across a full clock step so the oscillator stops
+  ms_next_tick();
+  ms_next_tick(); // hold reset across a full ms tick so the oscillator stops
   reg_write(rhport, USBCTL_ADDR, 0, false);
 
   // Wait for OSCOK (12 MHz oscillator + 48 MHz PLL relock): the chip is not ready to operate before it
-  const uint32_t oscok_start_ms = ms_clock_next_step();
+  const uint32_t oscok_start_ms = ms_next_tick();
   while (!(reg_read(rhport, USBIRQ_ADDR, false) & USBIRQ_OSCOK_IRQ)) {
     if (tusb_time_millis_api() - oscok_start_ms >= TIME_OSCOK_TIMEOUT_MS) {
       TU_LOG1("MAX3421: OSCOK timeout\r\n");
