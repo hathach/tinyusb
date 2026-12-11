@@ -553,7 +553,10 @@ void ch56x_usb2_int_handler(uint8_t rhport) {
     const uint16_t len   = R16_USB_RX_LEN;
 
     if (token == UIS_TOKEN_SOF) {
-      uint32_t frame_count = R16_USB_FRAME_NO & 0x7FF;
+      // FRAME_NO: frame number in bits 10:0, high-speed microframe in bits 15:13 (CH569DS1 R16_USB_FRAME_NO).
+      // usbd counts microframes at high speed, the only speed this driver reports
+      const uint16_t frame_no    = R16_USB_FRAME_NO;
+      const uint32_t frame_count = ((uint32_t) (frame_no & 0x7FF) << 3) | (frame_no >> 13);
       dcd_event_sof(rhport, frame_count, true);
     } else if (ep_num >= EP_MAX) {
       // RB_DEV_ENDP_MASK is 4-bit but this block implements 8 endpoints: a spurious/reserved
