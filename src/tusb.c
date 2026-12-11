@@ -253,6 +253,12 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
       break;
 
     case TUSB_XFER_BULK:
+      if (speed == TUSB_SPEED_SUPER) {
+        // Bulk superspeed must be exactly 1024
+        spec_max  = 1024;
+        compliant = (max_packet_size == 1024);
+        break;
+      }
       spec_max = is_highspeed ? 512 : 64;
       // Bulk highspeed must be exactly 512, fullspeed 8, 16, 32 or 64
       compliant = is_highspeed ? (max_packet_size == 512)
@@ -537,7 +543,7 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
 #include <ctype.h>
 
 #if CFG_TUSB_DEBUG >= CFG_TUH_LOG_LEVEL || CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
-char const* const tu_str_speed[] = {"Full", "Low", "High"};
+char const* const tu_str_speed[] = {"Full", "Low", "High", "Super"};
 char const* const tu_str_std_request[] = {
     "Get Status",
     "Clear Feature",

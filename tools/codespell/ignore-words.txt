@@ -5,6 +5,7 @@ endianess
 fro
 hsi
 inout
+ist
 linke
 mot
 ore

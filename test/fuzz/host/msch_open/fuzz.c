@@ -92,6 +92,14 @@ uint32_t tusb_time_millis_api(void) {
   return 0;
 }
 
+// the descriptor after an endpoint: past its SuperSpeed endpoint companion when one follows
+static const uint8_t *skip_ss_companion(const uint8_t *p, const uint8_t *end) {
+  if (tu_desc_in_bounds(p, end) && tu_desc_type(p) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) {
+    return tu_desc_next(p);
+  }
+  return p;
+}
+
 //--------------------------------------------------------------------+
 // Fuzz entry
 //--------------------------------------------------------------------+
@@ -123,10 +131,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     CHECK(ret <= max_len);
     CHECK(open_count == 2);
 
-    // the claimed length is the interface plus both endpoints, each by its own bLength
+    // the claimed length is the interface plus both endpoints, each by its own bLength, and the SuperSpeed endpoint
+    // companion that may follow each endpoint
     const uint8_t *ep1 = desc + desc[0];
-    const uint8_t *ep2 = ep1 + ep1[0];
-    CHECK(ret == (uint16_t) (desc[0] + ep1[0] + ep2[0]));
+    const uint8_t *ep2 = skip_ss_companion(ep1 + ep1[0], span_end);
+    CHECK(ret == (uint16_t) (skip_ss_companion(ep2 + ep2[0], span_end) - desc));
 
     const msch_interface_t *p_msc = get_itf(TEST_DADDR);
     CHECK(tu_edpt_dir(p_msc->ep_in) == TUSB_DIR_IN);

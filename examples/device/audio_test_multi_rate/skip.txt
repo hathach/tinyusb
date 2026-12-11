@@ -4,3 +4,4 @@ family:espressif
 mcu:CH583
 mcu:CH32X035
 board:spresense
+mcu:AGILEX5

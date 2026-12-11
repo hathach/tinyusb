@@ -44,6 +44,7 @@
     "dcd_pio_usb": "PIO-USB device role needs Pico-PIO-USB lib config no CI board enables by default",
     "dcd_sunxi_musb": "f1c100s unpinned - maintainer trimmed the pinned set",
     "hcd_lpc_ip3516": "no pinned board builds it: lpc55 defaults RHPORT_HOST=0 (ohci); needs a build variant",
+    "hcd_dwc3": "socfpga (agilex5) only: aarch64-none-elf toolchain and the Altera SDK are not in CI",
     "hcd_max3421": "feather_rp2040_max3421 unpinned - needs a board with MAX3421_HOST=1",
     "hcd_musb": "msp432e4 unpinned - no host-role musb board in the pinned set"
   }

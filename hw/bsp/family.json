@@ -3437,6 +3437,35 @@
       }
     }
   },
+  "socfpga": {
+    "agilex5": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "AGILEX5"
+        ],
+        "mcu": "OPT_MCU_SOCFPGA",
+        "options": {},
+        "portable": [
+          "synopsys/dwc2/dwc2_common.c",
+          "synopsys/dwc2/hcd_dwc2.c",
+          "synopsys/dwc3/hcd_dwc3.c",
+          "xhci/xhci.c",
+          "xhci/xhci_cap.c",
+          "xhci/xhci_commands.c",
+          "xhci/xhci_common.c",
+          "xhci/xhci_context.c",
+          "xhci/xhci_doorbell.c",
+          "xhci/xhci_endpoints.c",
+          "xhci/xhci_events.c",
+          "xhci/xhci_rings.c"
+        ],
+        "roles": [
+          "host"
+        ]
+      }
+    }
+  },
   "stm32c0": {
     "stm32c071nucleo": {
       "cmake": {
