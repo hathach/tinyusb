@@ -444,6 +444,17 @@ static void handle_ep0_rx(uint8_t rhport) {
 // Data endpoints
 //--------------------------------------------------------------------+
 
+// Bytes of the armed burst that left the endpoint, from the NUMP (packets left) of a TX_CTRL snapshot
+static uint16_t in_burst_sent(const xfer_ctl_t *xfer, uint32_t ctrl) {
+  const uint8_t nump_left = (uint8_t)((ctrl & USBSS_EP_NUMP_MASK) >> USBSS_EP_NUMP_SHIFT);
+  if (nump_left == 0) {
+    return xfer->armed_len;
+  }
+  const uint8_t nump_armed = (uint8_t)TU_DIV_CEIL(xfer->armed_len, xfer->mps);
+  // NUMP at/above what was armed: nothing left the endpoint (the difference would wrap)
+  return (nump_left >= nump_armed) ? 0 : (uint16_t)((nump_armed - nump_left) * xfer->mps);
+}
+
 static void handle_ep_in(uint8_t rhport, uint8_t ep) {
   xfer_ctl_t *xfer = &xfer_status[ep][TUSB_DIR_IN];
   const uint32_t ctrl = USBSS_TX_CTRL(ep);
@@ -458,13 +469,7 @@ static void handle_ep_in(uint8_t rhport, uint8_t ep) {
   }
 
   // the host may drain only part of the burst
-  const uint8_t nump_left = (uint8_t)((ctrl & USBSS_EP_NUMP_MASK) >> USBSS_EP_NUMP_SHIFT);
-  uint16_t sent = xfer->armed_len;
-  if (nump_left) {
-    const uint8_t nump_armed = (uint8_t)TU_DIV_CEIL(xfer->armed_len, xfer->mps);
-    // NUMP at/above what was armed: nothing left the endpoint (the difference would wrap)
-    sent = (nump_left >= nump_armed) ? 0 : (uint16_t)((nump_armed - nump_left) * xfer->mps);
-  }
+  const uint16_t sent = in_burst_sent(xfer, ctrl);
   xfer->queued_len += TU_MIN(sent, (uint16_t)(xfer->total_len - xfer->queued_len));
 
   if (xfer->queued_len >= xfer->total_len) {
@@ -532,13 +537,20 @@ static void usb3_shutdown(void) {
   usb30_hw_deinit();
 }
 
+// The fallback tick and the LINK ISR both hand the port to USB2: mask them before choosing a controller by _fb_state
+static void fallback_irq_mask(void) {
+  PFIC_DisableIRQ(TMR0_IRQn);
+  PFIC_DisableIRQ(USBSS_IRQn);
+  PFIC_DisableIRQ(LINK_IRQn);
+}
+
 static void usb2_takeover(uint8_t rhport) {
   fallback_enter(FB_USB2_ACTIVE);
   USBSS->LINK_INT_FLAG = 0xFFFFFFFFu;
   PFIC_ClearPendingIRQ(USBSS_IRQn);
   PFIC_ClearPendingIRQ(LINK_IRQn);
   PFIC_ClearPendingIRQ(TMR0_IRQn);
-  ch56x_usb2_init(rhport, NULL);
+  TU_ASSERT(ch56x_usb2_init(rhport, NULL), );
   ch56x_usb2_int_enable(rhport);
 }
 #else
@@ -561,6 +573,15 @@ static void handle_link_irq(uint8_t rhport) {
       _link_suspended = false;
       dcd_event_bus_signal(rhport, DCD_EVENT_RESUME, true);
     }
+  }
+  // TXEQ (polling handshake done) precedes READY (U0): latched together, READY must see _lmp_pending
+  if (flag & USBSS_LINK_IF_TXEQ) {
+#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+    _fb_saw_terms = true;
+#endif
+    _lmp_pending = true;
+    USBSS->LINK_INT_FLAG = USBSS_LINK_IF_TXEQ;
+    link_set_power_mode(0);
   }
   if (flag & USBSS_LINK_IF_RDY) {
     USBSS->LINK_INT_FLAG = USBSS_LINK_IF_RDY;
@@ -625,14 +646,6 @@ static void handle_link_irq(uint8_t rhport) {
       usb30_bus_reset_from_isr();
       return; // the link is torn down: the remaining flags are stale
     }
-  }
-  if (flag & USBSS_LINK_IF_TXEQ) {
-#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-    _fb_saw_terms = true;
-#endif
-    _lmp_pending = true;
-    USBSS->LINK_INT_FLAG = USBSS_LINK_IF_TXEQ;
-    link_set_power_mode(0);
   }
   if (flag & USBSS_LINK_IF_WARM_RESET) {
     USBSS->LINK_INT_FLAG = USBSS_LINK_IF_WARM_RESET;
@@ -789,7 +802,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
 
   _hw_reinit_deferred = false; // cancel any reinit queued before this re-init
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-  ch56x_usb2_deinit(rhport); // keep the USB2 controller quiescent while SS trains
+  TU_ASSERT(ch56x_usb2_deinit(rhport)); // keep the USB2 controller quiescent while SS trains
   fallback_enter(FB_USB3_TRAINING);
 #endif
 
@@ -889,12 +902,14 @@ void dcd_remote_wakeup(uint8_t rhport) {
 }
 
 void dcd_disconnect(uint8_t rhport) {
-  USB2_FORWARD(ch56x_usb2_disconnect(rhport));
-  (void)rhport;
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  // kept masked through the USB3 teardown; dcd_connect() re-enables them
+  fallback_irq_mask();
+  USB2_FORWARD(ch56x_usb2_disconnect(rhport));
   // a TMR0 tick would re-init the link (or bring USB2 up), undoing the disconnect
   fallback_timer_stop();
 #endif
+  (void)rhport;
   // Mask link events before clearing the flag: dropping the terminations raises TERM_PRESENT, whose ISR would
   // defer a re-init that re-attaches. usb30_hw_init() restores LINK_INT_CTRL in dcd_connect.
   USBSS->LINK_INT_CTRL = 0;
@@ -903,7 +918,11 @@ void dcd_disconnect(uint8_t rhport) {
 }
 
 void dcd_connect(uint8_t rhport) {
+#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  // as dcd_disconnect(): a takeover after the state test would leave USB3 re-initialised under USB2
+  fallback_irq_mask();
   USB2_FORWARD(ch56x_usb2_connect(rhport));
+#endif
   (void)rhport;
   _hw_reinit_deferred = false; // cancel a stale deferred re-init: this init supersedes it
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
@@ -1101,7 +1120,6 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   USB2_FORWARD(ch56x_usb2_edpt_clear_stall(rhport, ep_addr));
-  (void)rhport;
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir = tu_edpt_dir(ep_addr);
 
@@ -1117,9 +1135,20 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   usbd_spin_lock(false);
   xfer->stalled = false;
   if (dir == TUSB_DIR_IN) {
+    const uint32_t ctrl = USBSS_TX_CTRL(ep_num);
     USBSS_TX_CTRL(ep_num) = 0;
     if (xfer->active) {
-      xfer_in_arm(ep_num);
+      // queued_len advances only at burst completion: count what this burst already sent, or it goes out twice
+      const uint16_t sent = in_burst_sent(xfer, ctrl);
+      xfer->queued_len += TU_MIN(sent, (uint16_t)(xfer->total_len - xfer->queued_len));
+      // an armed ZLP (armed_len 0) is sent only once NUMP reaches 0
+      const bool zlp_pending = (xfer->armed_len == 0) && ((ctrl & USBSS_EP_NUMP_MASK) != 0);
+      if (xfer->queued_len >= xfer->total_len && !zlp_pending) {
+        xfer->active = false;
+        dcd_event_xfer_complete(rhport, ep_addr, xfer->queued_len, XFER_RESULT_SUCCESS, false);
+      } else {
+        xfer_in_arm(ep_num);
+      }
     }
   } else {
     USBSS_RX_CTRL(ep_num) = 0;
