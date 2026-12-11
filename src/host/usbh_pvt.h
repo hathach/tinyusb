@@ -29,6 +29,7 @@ typedef struct {
    const char *name;
    bool (*const init)(void);
    bool (*const deinit)(void);
+   // Caller guarantees sizeof(tusb_desc_interface_t) <= itf_desc->bLength <= max_len
    uint16_t (*const open)(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t *itf_desc, uint16_t max_len);
    // Return value is ignored: completion, success or failure, is reported only by usbh_driver_set_config_complete()
    bool (*const set_config)(uint8_t dev_addr, uint8_t itf_num);

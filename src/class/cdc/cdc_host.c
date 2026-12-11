@@ -739,13 +739,6 @@ bool cdch_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t 
 // Enumeration
 //--------------------------------------------------------------------+
 
-// The descriptor after p_desc when it has at least min_len bytes and its bLength fits before desc_end, else NULL.
-// A descriptor longer than defined is valid, its extra bytes skipped (USB 2.0 9.5).
-static const uint8_t *desc_next_bounded(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t min_len) {
-  TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= min_len, NULL);
-  return tu_desc_next(p_desc);
-}
-
 // Open the two bulk endpoints at p_desc; returns the descriptor after them, or NULL.
 // Both descriptors are checked before either opens; a controller refusal of the second leaves the first to cdch_open().
 // NULL is silent only for an endpoint edpt_is_unowned() refuses (an owned one: USB 2.0 9.6.3 lets alternate settings
@@ -753,13 +746,12 @@ static const uint8_t *desc_next_bounded(const uint8_t *p_desc, const uint8_t *de
 static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
   const tusb_desc_endpoint_t *desc_eps[2];
   for (size_t i = 0; i < 2; i++) {
-    const uint8_t *next = desc_next_bounded(p_desc, desc_end, sizeof(tusb_desc_endpoint_t));
-    TU_ASSERT(next, NULL);
+    TU_ASSERT(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
     desc_eps[i] = (const tusb_desc_endpoint_t *)p_desc;
     TU_ASSERT(TUSB_DESC_ENDPOINT == desc_eps[i]->bDescriptorType && TUSB_XFER_BULK == desc_eps[i]->bmAttributes.xfer,
               NULL);
     TU_VERIFY(edpt_is_unowned(p_cdc->daddr, desc_eps[i]->bEndpointAddress), NULL);
-    p_desc = next;
+    p_desc = tu_desc_next(p_desc);
   }
   // one per stream: cdch_open() closes an opened endpoint through the stream that records it
   TU_ASSERT(tu_edpt_dir(desc_eps[0]->bEndpointAddress) != tu_edpt_dir(desc_eps[1]->bEndpointAddress), NULL);
@@ -781,15 +773,15 @@ static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t
 // An interrupt endpoint, or with allow_bulk also bulk: CDC 1.2 3.4.1 lets a notification element be either.
 static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end,
                                    bool allow_bulk) {
-  const uint8_t *next = desc_next_bounded(p_desc, desc_end, sizeof(tusb_desc_endpoint_t));
+  TU_ASSERT(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
   const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-  TU_ASSERT(next && TUSB_DESC_ENDPOINT == tu_desc_type(desc_ep), NULL);
   TU_ASSERT(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer ||
               (allow_bulk && TUSB_XFER_BULK == desc_ep->bmAttributes.xfer), NULL);
   TU_VERIFY(edpt_is_unowned(p_cdc->daddr, desc_ep->bEndpointAddress), NULL);
   TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep), NULL);
   p_cdc->ep_notif = desc_ep->bEndpointAddress;
-  return next;
+  return tu_desc_next(p_desc);
 }
 
 static uint16_t open_itf(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
@@ -1110,8 +1102,6 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
   const uint8_t *p_desc   = (const uint8_t *)itf_desc;
   const uint8_t *desc_end = p_desc + max_len;
 
-  TU_ASSERT(TUH_VALIDATE_BASIC(tu_desc_len(p_desc) <= max_len), 0);
-
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
   p_cdc->serial_drid = SERIAL_DRIVER_ACM;
@@ -1143,13 +1133,13 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
   }
 
   //------------- Data Interface (if any) -------------//
-  const uint8_t *data_itf_end = desc_next_bounded(p_desc, desc_end, sizeof(tusb_desc_interface_t));
-  if (data_itf_end != NULL && TUSB_DESC_INTERFACE == tu_desc_type(p_desc)) {
+  if (tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+      TUSB_DESC_INTERFACE == tu_desc_type(p_desc)) {
     const tusb_desc_interface_t *data_itf = (const tusb_desc_interface_t *)p_desc;
     if (data_itf->bInterfaceClass == TUSB_CLASS_CDC_DATA) {
       // open_ep_stream_pair consumes exactly two endpoints
       TU_ASSERT(TUH_VALIDATE_BASIC(data_itf->bNumEndpoints == 2), 0);
-      p_desc = open_ep_stream_pair(p_cdc, data_itf_end, desc_end);
+      p_desc = open_ep_stream_pair(p_cdc, tu_desc_next(p_desc), desc_end);
       TU_VERIFY(p_desc, 0);
     }
   }
@@ -1293,12 +1283,11 @@ static uint16_t ftdi_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, 
               itf_desc->bNumEndpoints == 2,
             0);
   const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
-  const uint8_t *p_desc   = desc_next_bounded((const uint8_t *)itf_desc, desc_end, sizeof(tusb_desc_interface_t));
-  TU_VERIFY(p_desc, 0);
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   /* NOTE: Some users have programmed FT232R/FT245R devices
    * with an endpoint size of 0 !!! */
-  TU_VERIFY(desc_next_bounded(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
+  TU_VERIFY(tu_desc_in_bounds_min(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
   TU_ASSERT(((const tusb_desc_endpoint_t *)p_desc)->wMaxPacketSize != 0, 0);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
@@ -1680,8 +1669,7 @@ static uint16_t cp210x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc
   // CP210x Interface includes 1 vendor interface + 2 bulk endpoints
   TU_VERIFY(itf_desc->bInterfaceSubClass == 0 && itf_desc->bInterfaceProtocol == 0 && itf_desc->bNumEndpoints == 2, 0);
   const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
-  const uint8_t *p_desc   = desc_next_bounded((const uint8_t *)itf_desc, desc_end, sizeof(tusb_desc_interface_t));
-  TU_VERIFY(p_desc, 0);
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
@@ -1851,8 +1839,7 @@ static uint16_t ch34x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc,
   // CH34x Interface includes 1 vendor interface + 2 bulk + 1 interrupt endpoints
   TU_VERIFY(itf_desc->bNumEndpoints == 3, 0);
   const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
-  const uint8_t *p_desc   = desc_next_bounded((const uint8_t *)itf_desc, desc_end, sizeof(tusb_desc_interface_t));
-  TU_VERIFY(p_desc, 0);
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   cdch_interface_t * p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
@@ -2186,8 +2173,7 @@ static uint16_t pl2303_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc
   // PL2303 Interface includes 1 vendor interface + 1 interrupt endpoints + 2 bulk
   TU_VERIFY(itf_desc->bNumEndpoints == 3, 0);
   const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
-  const uint8_t *p_desc   = desc_next_bounded((const uint8_t *)itf_desc, desc_end, sizeof(tusb_desc_interface_t));
-  TU_VERIFY(p_desc, 0);
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
