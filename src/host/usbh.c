@@ -2436,7 +2436,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     return;
   }
 
-  // tuh_edpt_abort_xfer() ended the request, possibly unsent: no stage goes on from it, nor is a deliberate abort retried
+  // tuh_edpt_abort_xfer() ended the request, possibly unsent: no stage goes on from it and it is not resent;
+  // a root port still re-enumerates from enum_full_complete() like any failed attach
   if (XFER_RESULT_ABORTED == xfer->result) {
     enum_full_complete(false);
     return;
