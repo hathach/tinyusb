@@ -306,6 +306,9 @@
       - CFG_TUSB_DEBUG=0
     :test_usbh_task_ready:
       - CFG_TUH_HUB=1
+    # tasks and mutex hooked in the test: the paths a preemptive RTOS reaches, on osal_none
+    :test_usbh_scheduler:
+      - CFG_TUSB_OS_HAS_SCHEDULER=1
   :release: []
 
   # Enable to inject name of a test as a unique compilation symbol into its respective executable build.
