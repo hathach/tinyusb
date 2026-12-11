@@ -11,7 +11,7 @@
 #include "common/tusb_common.h"
 #include "device/dcd.h"
 
-// With TUP_USBIP_WCH_HS2_FALLBACK a USB3 dcd owns the dcd_* API and hands rhport 0 to HS2 when
+// With TUP_USBIP_WCH_USBHS_V2_FALLBACK a USB3 dcd owns the dcd_* API and hands rhport 0 to HS2 when
 // SuperSpeed does not train, so dcd_wch_usbhs_v2.c builds its dcd_* entry points under these names.
 bool wch_hs2_init(uint8_t rhport, const tusb_rhport_init_t *rh_init);
 bool wch_hs2_deinit(uint8_t rhport);

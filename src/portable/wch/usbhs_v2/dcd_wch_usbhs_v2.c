@@ -17,7 +17,7 @@
 #if CFG_TUD_ENABLED && defined(TUP_USBIP_WCH_USBHS_V2)
 
 // a USB3 dcd owns dcd_*: build the entry points under the names dcd_wch_usbhs_v2.h declares
-#ifdef TUP_USBIP_WCH_HS2_FALLBACK
+#ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
   #define dcd_init                  wch_hs2_init
   #define dcd_deinit                wch_hs2_deinit
   #define dcd_int_handler           wch_hs2_int_handler
@@ -57,10 +57,10 @@ static const struct {
   #include "ch32h417.h"
   #pragma GCC diagnostic pop
 static const struct {
-  wch_hs2_dev_t *regs;
+  wch_usbhs_v2_dev_t *regs;
   IRQn_Type irqn;
 } usbhs_controllers[] = {
-  {(wch_hs2_dev_t *)USBHSD_BASE, USBHS_IRQn},
+  {(wch_usbhs_v2_dev_t *)USBHSD_BASE, USBHS_IRQn},
 };
 #else
   #error "WCH USBHS v2: MCU not supported"
@@ -335,7 +335,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
 }
 
 bool dcd_deinit(uint8_t rhport) {
-  TU_ASSERT(rhport < WCH_HS2_CONTROLLER_COUNT);
+  TU_ASSERT(rhport < WCH_USBHS_V2_CONTROLLER_COUNT);
   // also valid before any dcd_init(): a USB3 dcd quiesces this controller from its own init
   usbhs = usbhs_controllers[rhport].regs;
   dcd_int_disable(rhport);

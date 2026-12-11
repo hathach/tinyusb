@@ -302,7 +302,7 @@ uint32_t tusb_time_millis_api(void) {
 // Board Init
 //--------------------------------------------------------------------+
 
-#ifdef TUP_USBIP_WCH_HS2
+#ifdef TUP_USBIP_WCH_USBHS_V2
 // 480 MHz USBHS PLL (HSE 25 MHz reference) + UTMI + peripheral clock, from the vendor
 // USBHS_RCC_Init. Without it the controller accepts register writes but the PHY never drives
 // D+/D-, and the host sees only the idle debug-probe level on PB8/PB9 as a phantom low-speed
@@ -417,7 +417,7 @@ void board_init(void) {
   }
 #endif // CFG_BOARD_CH32H417_UART_LOADER
 
-#ifdef TUP_USBIP_WCH_HS2
+#ifdef TUP_USBIP_WCH_USBHS_V2
   usbhs_clock_init(); // after the park window: PB8/PB9 are the HS PHY's D+/D-
 #endif
 

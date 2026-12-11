@@ -769,10 +769,10 @@
     #define CFG_TUD_WCH_USB30_FALLBACK 0
   #endif
   #if CFG_TUD_WCH_USBIP_USBHS || (CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK)
-    #define TUP_USBIP_WCH_HS2
+    #define TUP_USBIP_WCH_USBHS_V2
   #endif
   #if CFG_TUD_WCH_USBIP_USB30 && CFG_TUD_WCH_USB30_FALLBACK
-    #define TUP_USBIP_WCH_HS2_FALLBACK // the USB30 dcd owns dcd_* and drives HS2 through wch_hs2_*
+    #define TUP_USBIP_WCH_USBHS_V2_FALLBACK // the USB30 dcd owns dcd_* and drives HS2 through wch_hs2_*
   #endif
   // Bulk burst size (packets per burst); must be 1: wch_ss2 arms OUT one packet per chain
   #ifndef CFG_TUD_WCH_USB30_MAX_BURST
