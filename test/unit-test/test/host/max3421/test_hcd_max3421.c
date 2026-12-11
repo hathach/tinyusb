@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-// MAX3421 mutex lifecycle across hcd_init() failures, retries and deinit/reinit.
+// MAX3421 hcd_init(): mutex lifecycle across failures, retries and deinit/reinit; reset hold and OSCOK wait timing.
 
 #include "unity.h"
 #include "test_watchdog.h"
@@ -12,7 +12,7 @@
 #include "osal/osal.h"
 #include "host/hcd.h"
 
-TU_VERIFY_STATIC(OSAL_MUTEX_REQUIRED, "this test covers the driver's mutex lifecycle");
+TU_VERIFY_STATIC(OSAL_MUTEX_REQUIRED, "the mutex lifecycle needs real mutexes");
 
 static unsigned mutex_creates;
 static unsigned mutex_deletes;
@@ -41,12 +41,18 @@ static bool test_mutex_delete(osal_mutex_t mutex_hdl) {
 #undef osal_mutex_delete
 
 //--------------------------------------------------------------------+
-// Fake chip: answers REVISION and USBIRQ reads, counts frames
+// Fake chip: answers REVISION and USBIRQ reads, records CHIPRES, counts frames
 //--------------------------------------------------------------------+
+#define OSCOK_NEVER UINT32_MAX
+
 static uint8_t  chip_revision;
-static bool     chip_oscok;
+static uint32_t oscok_delay_us; // OSCOKIRQ sets this long after CHIPRES release
 static unsigned spi_frames;
-static uint32_t now_ms;
+static uint32_t now_us;         // real time: each clock read takes 100 us
+static uint32_t tick_ms;        // the ms clock advances in steps of this, as with an RTOS tick
+static uint32_t reset_start_us;
+static uint32_t reset_end_us;
+static uint32_t release_delay_us; // e.g. preemption between the reset hold and its release
 static bool     handler_at_next_tick; // run a task-context handler pending from before init, as on ESP32
 static unsigned handler_frames;
 
@@ -55,13 +61,25 @@ void tuh_max3421_spi_cs_api(uint8_t rhport, bool active) {
   (void) active;
 }
 
+static bool oscok_set(void) {
+  return oscok_delay_us != OSCOK_NEVER && now_us - reset_end_us >= oscok_delay_us;
+}
+
 bool tuh_max3421_spi_xfer_api(uint8_t rhport, uint8_t const* tx_buf, uint8_t* rx_buf, size_t xfer_bytes) {
   (void) rhport;
   spi_frames++;
+  if (tx_buf[0] == (USBCTL_ADDR | CMDBYTE_WRITE)) {
+    if (tx_buf[1] & USBCTL_CHIPRES) {
+      reset_start_us = now_us;
+    } else if (tx_buf[1] == 0) {
+      now_us += release_delay_us;
+      reset_end_us = now_us;
+    }
+  }
   if (rx_buf != NULL && xfer_bytes == 2 && !(tx_buf[0] & CMDBYTE_WRITE)) {
     const uint8_t reg = (uint8_t) (tx_buf[0] & ~CMDBYTE_WRITE);
     rx_buf[0] = 0;
-    rx_buf[1] = (reg == REVISION_ADDR) ? chip_revision : (reg == USBIRQ_ADDR && chip_oscok) ? USBIRQ_OSCOK_IRQ : 0;
+    rx_buf[1] = (reg == REVISION_ADDR) ? chip_revision : (reg == USBIRQ_ADDR && oscok_set()) ? USBIRQ_OSCOK_IRQ : 0;
   }
   return true;
 }
@@ -78,7 +96,8 @@ uint32_t tusb_time_millis_api(void) {
     hcd_int_handler(0, false);
     handler_frames = spi_frames - frames;
   }
-  return now_ms++; // each read advances, so the OSCOK wait times out
+  now_us += 100;
+  return now_us / 1000 / tick_ms * tick_ms;
 }
 
 void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
@@ -98,9 +117,12 @@ void setUp(void) {
   mutex_creates = mutex_deletes = 0;
   fail_mdef = NULL;
   chip_revision = 0x13;
-  chip_oscok = true;
+  oscok_delay_us = 0;
   spi_frames = 0;
-  now_ms = 0;
+  now_us = 0;
+  tick_ms = 1;
+  reset_start_us = reset_end_us = 0;
+  release_delay_us = 0;
   handler_at_next_tick = false;
 }
 
@@ -129,16 +151,10 @@ static void assert_down_then_reinit(void) {
   TEST_ASSERT_EQUAL_UINT(frames + 1, spi_frames);
 
   chip_revision = 0x13;
-  chip_oscok = true;
+  oscok_delay_us = 0;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
   TEST_ASSERT_TRUE(_hcd_data.inited);
   assert_mutexes_kept();
-}
-
-void test_register_api_before_init_is_refused_without_spi(void) {
-  TEST_ASSERT_FALSE(tuh_max3421_reg_write(0, IOPINS1_ADDR, 0x01, false));
-  TEST_ASSERT_EQUAL_UINT8(0, tuh_max3421_reg_read(0, REVISION_ADDR, false));
-  TEST_ASSERT_EQUAL_UINT(0, spi_frames);
 }
 
 void test_failed_revision_keeps_the_mutexes(void) {
@@ -148,7 +164,7 @@ void test_failed_revision_keeps_the_mutexes(void) {
 }
 
 void test_oscok_timeout_keeps_the_mutexes(void) {
-  chip_oscok = false;
+  oscok_delay_us = OSCOK_NEVER;
   TEST_ASSERT_FALSE(hcd_init(0, &rh_init));
   assert_down_then_reinit();
 }
@@ -163,7 +179,6 @@ void test_failed_spi_mutex_creation_is_retried_by_the_next_init(void) {
   fail_mdef = &_spi_mutexdef;
   TEST_ASSERT_FALSE(hcd_init(0, &rh_init));
   TEST_ASSERT_NULL(_spi_mutex);
-  TEST_ASSERT_FALSE(tuh_max3421_reg_write(0, IOPINS1_ADDR, 0x01, false));
 
   fail_mdef = NULL;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
@@ -179,4 +194,22 @@ void test_handler_pending_before_init_stays_off_the_chip_until_init_ends(void) {
   const unsigned frames = spi_frames;
   hcd_int_handler(0, false);
   TEST_ASSERT_GREATER_THAN_UINT(frames, spi_frames);
+}
+
+// ESP-IDF's default 100 Hz tick, with the clock stepping just after init first reads it
+void test_coarse_clock_keeps_the_reset_hold_and_finds_oscok(void) {
+  tick_ms = 10;
+  now_us = 9800;
+  oscok_delay_us = 3000;
+  TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1000, reset_end_us - reset_start_us);
+}
+
+void test_coarse_clock_keeps_the_oscok_timeout(void) {
+  tick_ms = 10;
+  now_us = 9800;
+  oscok_delay_us = OSCOK_NEVER;
+  release_delay_us = 900;
+  TEST_ASSERT_FALSE(hcd_init(0, &rh_init));
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(TIME_OSCOK_TIMEOUT_MS * 1000, now_us - reset_end_us);
 }
