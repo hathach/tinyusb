@@ -1,0 +1,162 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 TinyUSB contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+// MAX3421 mutex lifecycle across hcd_init() failures, retries and deinit/reinit.
+
+#include "unity.h"
+#include "test_watchdog.h"
+#include "tusb_option.h"
+#include "common/tusb_common.h"
+#include "osal/osal.h"
+#include "host/hcd.h"
+
+TU_VERIFY_STATIC(OSAL_MUTEX_REQUIRED, "this test covers the driver's mutex lifecycle");
+
+static unsigned mutex_creates;
+static unsigned mutex_deletes;
+static osal_mutex_def_t* fail_mdef; // creation of this mutex fails
+
+static osal_mutex_t test_mutex_create(osal_mutex_def_t* mdef) {
+  if (mdef == fail_mdef) {
+    return NULL;
+  }
+  mutex_creates++;
+  return (osal_mutex_create)(mdef);
+}
+
+static bool test_mutex_delete(osal_mutex_t mutex_hdl) {
+  mutex_deletes++;
+  return (osal_mutex_delete)(mutex_hdl);
+}
+
+#define osal_mutex_create(_mdef) test_mutex_create(_mdef)
+#define osal_mutex_delete(_hdl)  test_mutex_delete(_hdl)
+
+// Compile the driver itself so its static mutexes are visible
+#include "../../../../../src/portable/analog/max3421/hcd_max3421.c"
+
+#undef osal_mutex_create
+#undef osal_mutex_delete
+
+//--------------------------------------------------------------------+
+// Fake chip: answers REVISION and USBIRQ reads, counts frames
+//--------------------------------------------------------------------+
+static uint8_t  chip_revision;
+static bool     chip_oscok;
+static unsigned spi_frames;
+static uint32_t now_ms;
+
+void tuh_max3421_spi_cs_api(uint8_t rhport, bool active) {
+  (void) rhport;
+  (void) active;
+}
+
+bool tuh_max3421_spi_xfer_api(uint8_t rhport, uint8_t const* tx_buf, uint8_t* rx_buf, size_t xfer_bytes) {
+  (void) rhport;
+  spi_frames++;
+  if (rx_buf != NULL && xfer_bytes == 2 && !(tx_buf[0] & CMDBYTE_WRITE)) {
+    const uint8_t reg = (uint8_t) (tx_buf[0] & ~CMDBYTE_WRITE);
+    rx_buf[0] = 0;
+    rx_buf[1] = (reg == REVISION_ADDR) ? chip_revision : (reg == USBIRQ_ADDR && chip_oscok) ? USBIRQ_OSCOK_IRQ : 0;
+  }
+  return true;
+}
+
+void tuh_max3421_int_api(uint8_t rhport, bool enabled) {
+  (void) rhport;
+  (void) enabled;
+}
+
+uint32_t tusb_time_millis_api(void) {
+  return now_ms++; // each read advances, so the OSCOK wait times out
+}
+
+void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
+  (void) event;
+  (void) in_isr;
+}
+
+static void spin_watchdog(int sig) {
+  (void) sig;
+  TEST_FAIL_MESSAGE("a mutex was taken while held");
+}
+
+void setUp(void) {
+  test_watchdog_arm(spin_watchdog, 5);
+  _spi_mutex = NULL;
+  _handler_mutex = NULL;
+  mutex_creates = mutex_deletes = 0;
+  fail_mdef = NULL;
+  chip_revision = 0x13;
+  chip_oscok = true;
+  spi_frames = 0;
+  now_ms = 0;
+}
+
+void tearDown(void) {
+  test_watchdog_disarm();
+}
+
+static const tusb_rhport_init_t rh_init = {.role = TUSB_ROLE_HOST, .speed = TUSB_SPEED_AUTO};
+
+// Both mutexes exist, the SPI one is unheld and kept at its static storage, and nothing was deleted
+static void assert_mutexes_kept(void) {
+  TEST_ASSERT_EQUAL_PTR(&_spi_mutexdef, _spi_mutex);
+  TEST_ASSERT_EQUAL_PTR(&_handler_mutexdef, _handler_mutex);
+  TEST_ASSERT_EQUAL_UINT16(1, _spi_mutexdef.count);
+  TEST_ASSERT_EQUAL_UINT(2, mutex_creates);
+  TEST_ASSERT_EQUAL_UINT(0, mutex_deletes);
+}
+
+// After the controller went down: the mutexes stay, the register API still reaches the chip, and the next init
+// succeeds without creating them again
+static void assert_down_then_reinit(void) {
+  TEST_ASSERT_FALSE(_hcd_data.inited);
+  assert_mutexes_kept();
+  const unsigned frames = spi_frames;
+  TEST_ASSERT_TRUE(tuh_max3421_reg_write(0, IOPINS1_ADDR, 0x01, false));
+  TEST_ASSERT_EQUAL_UINT(frames + 1, spi_frames);
+
+  chip_revision = 0x13;
+  chip_oscok = true;
+  TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
+  TEST_ASSERT_TRUE(_hcd_data.inited);
+  assert_mutexes_kept();
+}
+
+void test_register_api_before_init_is_refused_without_spi(void) {
+  TEST_ASSERT_FALSE(tuh_max3421_reg_write(0, IOPINS1_ADDR, 0x01, false));
+  TEST_ASSERT_EQUAL_UINT8(0, tuh_max3421_reg_read(0, REVISION_ADDR, false));
+  TEST_ASSERT_EQUAL_UINT(0, spi_frames);
+}
+
+void test_failed_revision_keeps_the_mutexes(void) {
+  chip_revision = 0;
+  TEST_ASSERT_FALSE(hcd_init(0, &rh_init));
+  assert_down_then_reinit();
+}
+
+void test_oscok_timeout_keeps_the_mutexes(void) {
+  chip_oscok = false;
+  TEST_ASSERT_FALSE(hcd_init(0, &rh_init));
+  assert_down_then_reinit();
+}
+
+void test_deinit_keeps_the_mutexes(void) {
+  TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
+  TEST_ASSERT_TRUE(hcd_deinit(0));
+  assert_down_then_reinit();
+}
+
+void test_failed_spi_mutex_creation_is_retried_by_the_next_init(void) {
+  fail_mdef = &_spi_mutexdef;
+  TEST_ASSERT_FALSE(hcd_init(0, &rh_init));
+  TEST_ASSERT_NULL(_spi_mutex);
+  TEST_ASSERT_FALSE(tuh_max3421_reg_write(0, IOPINS1_ADDR, 0x01, false));
+
+  fail_mdef = NULL;
+  TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
+  assert_mutexes_kept(); // the handler mutex was not created again
+}

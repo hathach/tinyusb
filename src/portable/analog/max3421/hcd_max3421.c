@@ -195,7 +195,7 @@ typedef struct {
   uint8_t* buf;
 } max3421_ep_t;
 
-TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 12, "size is not correct");
+TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 8 + sizeof(uint8_t*), "size is not correct"); // 12 on 32-bit targets
 
 typedef struct {
   volatile uint16_t frame_count;
@@ -223,21 +223,19 @@ typedef struct {
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
-#if OSAL_MUTEX_REQUIRED
-  OSAL_MUTEX_DEF(spi_mutexdef);
-  osal_mutex_t spi_mutex;
-#endif
-
   max3421_ep_t ep[CFG_TUH_MAX3421_ENDPOINT_TOTAL]; // [0] is reserved for addr0
 } max3421_data_t;
 
 static max3421_data_t _hcd_data;
 
 #if OSAL_MUTEX_REQUIRED
-// Outside _hcd_data, which hcd_init() clears, and never deleted: hcd_deinit() cannot keep a task-context handler from
-// taking it afterwards, only make it return
+// Outside _hcd_data, which hcd_init() clears, created once and never deleted: hcd_deinit() cannot keep a task-context
+// handler from taking _handler_mutex afterwards, only make it return, and the application may call the register API
+// across a failed init or a deinit
 static OSAL_MUTEX_DEF(_handler_mutexdef);
 static osal_mutex_t _handler_mutex;
+static OSAL_MUTEX_DEF(_spi_mutexdef);
+static osal_mutex_t _spi_mutex;
 #endif
 
 // max NAK before giving up in a frame. 0 means infinite NAKs
@@ -257,7 +255,7 @@ static tuh_configure_max3421_t _tuh_cfg = {
 static void max3421_spi_lock(uint8_t rhport, bool in_isr) {
   // disable interrupt and mutex lock (for pre-emptive RTOS) if not in_isr
   if (!in_isr) {
-    (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     tuh_max3421_int_api(rhport, false);
   }
 
@@ -272,7 +270,7 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
   // mutex unlock and re-enable interrupt
   if (!in_isr) {
     tuh_max3421_int_api(rhport, true);
-    (void) osal_mutex_unlock(_hcd_data.spi_mutex);
+    (void) osal_mutex_unlock(_spi_mutex);
   }
 }
 
@@ -295,20 +293,20 @@ static void handler_unlock(bool in_isr) {
 // usbh makes no endpoint call after hcd_deinit().
 static void max3421_driver_lock(uint8_t rhport) {
   handler_lock(false);
-  (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   tuh_max3421_int_api(rhport, false);
 }
 
 static void max3421_driver_unlock(uint8_t rhport) {
   tuh_max3421_int_api(rhport, true);
-  (void) osal_mutex_unlock(_hcd_data.spi_mutex);
+  (void) osal_mutex_unlock(_spi_mutex);
   handler_unlock(false);
 }
 
-// The application may call the register API before hcd_init(), or after a failed init or hcd_deinit() freed the mutex
+// The application may call the register API before an hcd_init() created the mutex
 static bool spi_mutex_ready(bool in_isr) {
 #if OSAL_MUTEX_REQUIRED
-  return in_isr || _hcd_data.spi_mutex != NULL;
+  return in_isr || _spi_mutex != NULL;
 #else
   (void) in_isr;
   return true;
@@ -538,16 +536,12 @@ bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
   return true;
 }
 
-// usbh marks the controller inactive on a failed init, so hcd_deinit() never runs to free the mutex
+// usbh marks the controller inactive on a failed init, so hcd_deinit() never runs
 static bool init_failed(void) {
-  // as hcd_deinit(): a task-context handler must not reach the chip through the mutex freed below
+  // as hcd_deinit(): a task-context handler must not reach the chip once init failed
   handler_lock(false);
   _hcd_data.inited = false;
   handler_unlock(false);
-#if OSAL_MUTEX_REQUIRED
-  osal_mutex_delete(_hcd_data.spi_mutex);
-  _hcd_data.spi_mutex = NULL;
-#endif
   return false;
 }
 
@@ -569,8 +563,10 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     _handler_mutex = osal_mutex_create(&_handler_mutexdef);
   }
   TU_ASSERT(_handler_mutex != NULL);
-  _hcd_data.spi_mutex = osal_mutex_create(&_hcd_data.spi_mutexdef);
-  TU_ASSERT(_hcd_data.spi_mutex != NULL);
+  if (_spi_mutex == NULL) {
+    _spi_mutex = osal_mutex_create(&_spi_mutexdef);
+  }
+  TU_ASSERT(_spi_mutex != NULL);
 #endif
   _hcd_data.inited = true;
 
@@ -639,11 +635,6 @@ bool hcd_deinit(uint8_t rhport) {
   // reset max3421 and power down
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
   reg_write(rhport, USBCTL_ADDR, USBCTL_PWRDOWN, false);
-
-  #if OSAL_MUTEX_REQUIRED
-  osal_mutex_delete(_hcd_data.spi_mutex);
-  _hcd_data.spi_mutex = NULL;
-  #endif
 
   return true;
 }

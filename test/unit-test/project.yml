@@ -161,6 +161,13 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_hcd_max3421:
+      - CFG_TUSB_MCU=OPT_MCU_NONE
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - CFG_TUH_MAX3421=1
+      - TUP_MCU_MULTIPLE_CORE=1 # osal_none's mutexes: OSAL_MUTEX_REQUIRED
     :test_osal_none_queue_mc:
       - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
