@@ -1150,6 +1150,14 @@ TU_ATTR_ALWAYS_INLINE static inline bool ctrl_in_refused_callback(void) {
   return _usbh_data.ctrl_dispatch_refused && usbh_in_task();
 }
 
+// After another task frees the slot: a host task blocked in its queue wait has not seen it, nor the requests queued
+// behind it while it was busy
+static void control_xfer_wake_pending(void) {
+  if (!usbh_in_task() && !tu_fifo_empty(&_usbh_pending_ctrl_q)) {
+    usbh_defer_func(NULL, NULL, false);
+  }
+}
+
 // TODO timeout_ms is not supported yet
 bool tuh_control_xfer (tuh_xfer_t* xfer) {
   const uint8_t daddr = xfer->daddr;
@@ -1183,6 +1191,9 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   const bool is_nonblocking = (xfer->complete_cb != NULL);
   // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
   TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
+  // Sync: control_xfer_complete() captures result and actual_len through control_xfer_sync_complete before the slot is
+  // released for the next request
+  volatile control_xfer_sync_param_t sync_state = {.result = XFER_RESULT_INVALID, .actual_len = 0};
   while (true) {
     TU_VERIFY(tuh_connected(daddr)); // before the lock: tuh_deinit() removes every device, then deletes the mutex
     bool claimed = false;
@@ -1220,8 +1231,9 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
         ctrl_info->failed_count = 0;
 
         ctrl_info->buffer       = xfer->buffer;
-        ctrl_info->complete_cb  = xfer->complete_cb;
-        ctrl_info->user_data    = xfer->user_data;
+        // a sync caller's callback is in place before the mutex is released: a cancel before the send wakes its wait
+        ctrl_info->complete_cb  = is_nonblocking ? xfer->complete_cb : control_xfer_sync_complete;
+        ctrl_info->user_data    = is_nonblocking ? xfer->user_data : (uintptr_t) &sync_state;
         _usbh_epbuf.request     = (*xfer->setup);
         claimed = true;
       }
@@ -1254,19 +1266,11 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
                   tu_str_std_request[xfer->setup->bRequest] : "Class Request");
   TU_LOG_BUF_USBH(xfer->setup, 8);
 
-  // Sync: wire control_xfer_sync_complete BEFORE submit so a fast completion
-  // event has the cb in place. control_xfer_complete() captures both result
-  // and actual_len through this cb before release_slot overwrites ctrl_info.
-  volatile control_xfer_sync_param_t sync_state;
-  if (!is_nonblocking) {
-    sync_state.result = XFER_RESULT_INVALID;
-    sync_state.actual_len = 0;
-    ctrl_info->user_data   = (uintptr_t) &sync_state;
-    ctrl_info->complete_cb = control_xfer_sync_complete;
-  }
-
-  if (!hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request)) {
+  // a sync request the usbh task cancelled since the claim (device removed) no longer owns the slot: not sent
+  const bool cancelled = !is_nonblocking && sync_state.result != XFER_RESULT_INVALID;
+  if (!cancelled && !hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request)) {
     control_xfer_set_stage(CONTROL_STAGE_IDLE);
+    control_xfer_wake_pending();
     return false;
   }
 
@@ -1574,6 +1578,7 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
     TU_VERIFY(daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE);
     hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
     control_xfer_complete(daddr, XFER_RESULT_ABORTED);
+    control_xfer_wake_pending();
   } else {
     usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev);
