@@ -48,7 +48,17 @@ static struct {
   // an arm or stall is dropped. A nonzero multiple of 256 bumps while the served tag is unchanged aliases.
   volatile uint8_t setup_rcv_tagid;
   uint8_t          setup_served_tagid;
+
+  // The SETUP last handed to the stack, when it came, and whether a transaction of its control transfer has
+  // completed since: until then the same SETUP again is a retry of the setup stage (ep0_setup_is_retry()).
+  uint32_t setup_packet[2];
+  uint32_t setup_us;
+  bool     setup_valid;
+  bool     xact_done;
 } _ep0;
+
+  // A host retries a setup stage in the same frame or the next one
+  #define EP0_SETUP_RETRY_US 2000u
 
 TU_ATTR_ALWAYS_INLINE static inline hw_endpoint_t *hw_endpoint_get(uint8_t epnum, tusb_dir_t dir) {
   return &hw_endpoints[epnum][dir];
@@ -200,6 +210,20 @@ TU_ATTR_ALWAYS_INLINE static inline bool ep0_superseded(void) {
   return (_ep0.setup_served_tagid != _ep0.setup_rcv_tagid) || (usb_hw->sie_status & USB_SIE_STATUS_SETUP_REC_BITS);
 }
 
+// A host sends a SETUP again when it missed the ACK of the first one. If the stack has armed the first stage of its
+// answer and the host has not taken it yet, that stage serves the retry as well: the host takes it within microseconds
+// of the SETUP, before the stack could arm another one. Aborting it would race with that packet on the wire: when it
+// wins, its completion is discarded with the aborted transfer, the host has its answer while the stack starts the
+// request over, and the control transfer hangs until the host times out (SET_ADDRESS then never takes effect).
+// The same SETUP later than a retry comes is a new request: its answer may differ by then.
+static bool __tusb_irq_path_func(ep0_setup_is_retry)(const uint8_t *setup) {
+  const bool armed = (hw_endpoint_get(0, TUSB_DIR_IN)->state == EPSTATE_ACTIVE) ||
+                     (hw_endpoint_get(0, TUSB_DIR_OUT)->state == EPSTATE_ACTIVE);
+  return armed && _ep0.setup_valid && !_ep0.xact_done && ((time_us_32() - _ep0.setup_us) < EP0_SETUP_RETRY_US) &&
+         (tu_unaligned_read32(setup) == _ep0.setup_packet[0]) &&
+         (tu_unaligned_read32(setup + 4) == _ep0.setup_packet[1]);
+}
+
 static void __tusb_irq_path_func(handle_hw_buff_status)(void) {
   uint32_t buf_status = usb_hw->buf_status;
   pico_trace("buf_status = 0x%08lx\r\n", buf_status);
@@ -225,6 +249,10 @@ static void __tusb_irq_path_func(handle_hw_buff_status)(void) {
     while (usb_hw->buf_status & bit) {
       const uint8_t buf_id     = (usb_hw->buf_cpu_should_handle & bit) ? 1 : 0; // before clear buf_status
       usb_hw_clear->buf_status = bit;
+
+      if (epnum == 0 && ep->state != EPSTATE_IDLE) {
+        _ep0.xact_done = true; // the host is past the setup stage
+      }
 
       if (rp2usb_xfer_continue(ep, ep_reg, buf_reg, buf_id, dir == TUSB_DIR_OUT)) {
         const uint16_t xferred_len = ep->xferred_len;
@@ -288,13 +316,22 @@ static void __tusb_irq_path_func(dcd_rp2040_irq)(void) {
 
   if (status & USB_INTS_SETUP_REQ_BITS) {
     const uint8_t *setup = remove_volatile_cast(const uint8_t *, &usb_dpram->setup_packet);
-    _ep0.setup_rcv_tagid++; // an EP0 arm or stall still to come belongs to the SETUP before this one
 
-    // reset pid to both 1 (data and ack)
-    reset_ep0();
+    // A retry of the SETUP being served is answered by the stage already armed for it
+    if (!ep0_setup_is_retry(setup)) {
+      _ep0.setup_packet[0] = tu_unaligned_read32(setup);
+      _ep0.setup_packet[1] = tu_unaligned_read32(setup + 4);
+      _ep0.setup_us        = time_us_32();
+      _ep0.setup_valid     = true;
+      _ep0.xact_done       = false;
+      _ep0.setup_rcv_tagid++;
 
-    // Pass setup packet to tiny usb
-    dcd_event_setup_received_tagid(0, setup, _ep0.setup_rcv_tagid, true);
+      // reset pid to both 1 (data and ack)
+      reset_ep0();
+
+      // Pass setup packet to tiny usb
+      dcd_event_setup_received_tagid(0, setup, _ep0.setup_rcv_tagid, true);
+    }
     usb_hw_clear->sie_status = USB_SIE_STATUS_SETUP_REC_BITS;
   }
 
@@ -363,6 +400,7 @@ static void __tusb_irq_path_func(dcd_rp2040_irq)(void) {
     pico_trace("BUS RESET\r\n");
     usb_hw->dev_addr_ctrl = 0;
     _ep0.setup_rcv_tagid++; // an EP0 arm or stall still to come belongs to the session before the reset
+    _ep0.setup_valid = false;
     reset_non_control_endpoints();
     dcd_event_bus_reset(0, TUSB_SPEED_FULL, true);
     usb_hw_clear->sie_status = USB_SIE_STATUS_BUS_RESET_BITS;
