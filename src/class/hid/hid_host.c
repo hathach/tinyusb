@@ -722,6 +722,15 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
   // every item takes at least one byte of the uint16_t desc_len, so the depth cannot wrap
   uint16_t ri_collection_depth = 0;
+
+  // Usage Page is a global item (HID 1.11 6.2.2.7, 6.2.2.8): it stays in effect for all following items, in and out of
+  // collections, until another Usage Page item replaces it
+  uint16_t ri_usage_page = 0;
+
+  // Push and Pop save and restore the global items; only the usage page is tracked here.
+  // Only the first 4 levels are saved; an unbalanced Pop is ignored.
+  uint16_t ri_usage_page_stack[4];
+  uint8_t  ri_stack_depth = 0;
   while (desc_len && report_num < arr_count) {
     header.byte = *desc_report++;
     desc_len--;
@@ -763,6 +772,10 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
           case RI_MAIN_OUTPUT: break;
           case RI_MAIN_FEATURE: break;
           case RI_MAIN_COLLECTION:
+            // a top-level collection is reported with the usage page in effect where it opens
+            if (ri_collection_depth == 0) {
+              info->usage_page = ri_usage_page;
+            }
             ri_collection_depth++;
             break;
 
@@ -784,13 +797,10 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
       case RI_TYPE_GLOBAL:
         switch (tag) {
           case RI_GLOBAL_USAGE_PAGE:
-            // only take in account the "usage page" before REPORT ID
-            if (ri_collection_depth == 0) {
-              // zero-extend: a shorter payload must not leave a stale high byte
-              // from a previous usage page item in the same report
-              info->usage_page = 0;
-              memcpy(&info->usage_page, desc_report, TU_MIN(size, sizeof(info->usage_page)));
-            }
+            // zero-extend: a shorter payload must not leave a stale high byte
+            // from a previous usage page item
+            ri_usage_page = 0;
+            memcpy(&ri_usage_page, desc_report, TU_MIN(size, sizeof(ri_usage_page)));
             break;
 
           case RI_GLOBAL_LOGICAL_MIN: break;
@@ -812,8 +822,24 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
           case RI_GLOBAL_UNIT_EXPONENT: break;
           case RI_GLOBAL_UNIT: break;
-          case RI_GLOBAL_PUSH: break;
-          case RI_GLOBAL_POP: break;
+          case RI_GLOBAL_PUSH:
+            // count every Push, so a Pop past the saved depth matches its own Push
+            if (ri_stack_depth < TU_ARRAY_SIZE(ri_usage_page_stack)) {
+              ri_usage_page_stack[ri_stack_depth] = ri_usage_page;
+            }
+            if (ri_stack_depth < UINT8_MAX) {
+              ri_stack_depth++;
+            }
+            break;
+
+          case RI_GLOBAL_POP:
+            if (ri_stack_depth > 0) {
+              ri_stack_depth--;
+              if (ri_stack_depth < TU_ARRAY_SIZE(ri_usage_page_stack)) {
+                ri_usage_page = ri_usage_page_stack[ri_stack_depth];
+              }
+            }
+            break;
 
           default: break;
         }
