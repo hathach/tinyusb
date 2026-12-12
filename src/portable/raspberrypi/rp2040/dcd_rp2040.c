@@ -41,6 +41,25 @@ static struct hw_endpoint hw_endpoints[USB_MAX_ENDPOINTS][2];
 // SOF may be used by remote wakeup as RESUME, this indicates whether SOF is actually used by usbd
 static bool _sof_enable = false;
 
+// EP0 control-transfer identity
+static struct {
+  // Tag bumped on every SETUP handed to the stack and on bus reset, and the tag of the SETUP the stack is serving
+  // (dcd_edpt0_setup_begin()). They differ while an EP0 arm or stall made for an older SETUP is still possible: such
+  // an arm or stall is dropped. A nonzero multiple of 256 bumps while the served tag is unchanged aliases.
+  volatile uint8_t setup_rcv_tagid;
+  uint8_t          setup_served_tagid;
+
+  // The SETUP last handed to the stack, when it came, and whether a transaction of its control transfer has
+  // completed since: until then the same SETUP again is a retry of the setup stage (ep0_setup_is_retry()).
+  uint32_t setup_packet[2];
+  uint32_t setup_us;
+  bool     setup_valid;
+  bool     xact_done;
+} _ep0;
+
+  // A host retries a setup stage in the same frame or the next one
+  #define EP0_SETUP_RETRY_US 2000u
+
 TU_ATTR_ALWAYS_INLINE static inline hw_endpoint_t *hw_endpoint_get(uint8_t epnum, tusb_dir_t dir) {
   return &hw_endpoints[epnum][dir];
 }
@@ -185,6 +204,26 @@ static void hw_endpoint_drop_xfer(struct hw_endpoint *ep, io_rw_32 *buf_reg) {
   restore_interrupts(irq_state);
 }
 
+// An EP0 arm or stall now would belong to a SETUP that a newer one superseded, including one latched but not yet
+// handled by the ISR. Caller keeps interrupts off.
+TU_ATTR_ALWAYS_INLINE static inline bool ep0_superseded(void) {
+  return (_ep0.setup_served_tagid != _ep0.setup_rcv_tagid) || (usb_hw->sie_status & USB_SIE_STATUS_SETUP_REC_BITS);
+}
+
+// A host sends a SETUP again when it missed the ACK of the first one. If the stack has armed the first stage of its
+// answer and the host has not taken it yet, that stage serves the retry as well: the host takes it within microseconds
+// of the SETUP, before the stack could arm another one. Aborting it would race with that packet on the wire: when it
+// wins, its completion is discarded with the aborted transfer, the host has its answer while the stack starts the
+// request over, and the control transfer hangs until the host times out (SET_ADDRESS then never takes effect).
+// The same SETUP later than a retry comes is a new request: its answer may differ by then.
+static bool __tusb_irq_path_func(ep0_setup_is_retry)(const uint8_t *setup) {
+  const bool armed = (hw_endpoint_get(0, TUSB_DIR_IN)->state == EPSTATE_ACTIVE) ||
+                     (hw_endpoint_get(0, TUSB_DIR_OUT)->state == EPSTATE_ACTIVE);
+  return armed && _ep0.setup_valid && !_ep0.xact_done && ((time_us_32() - _ep0.setup_us) < EP0_SETUP_RETRY_US) &&
+         (tu_unaligned_read32(setup) == _ep0.setup_packet[0]) &&
+         (tu_unaligned_read32(setup + 4) == _ep0.setup_packet[1]);
+}
+
 static void __tusb_irq_path_func(handle_hw_buff_status)(void) {
   uint32_t buf_status = usb_hw->buf_status;
   pico_trace("buf_status = 0x%08lx\r\n", buf_status);
@@ -210,6 +249,10 @@ static void __tusb_irq_path_func(handle_hw_buff_status)(void) {
     while (usb_hw->buf_status & bit) {
       const uint8_t buf_id     = (usb_hw->buf_cpu_should_handle & bit) ? 1 : 0; // before clear buf_status
       usb_hw_clear->buf_status = bit;
+
+      if (epnum == 0 && ep->state != EPSTATE_IDLE) {
+        _ep0.xact_done = true; // the host is past the setup stage
+      }
 
       if (rp2usb_xfer_continue(ep, ep_reg, buf_reg, buf_id, dir == TUSB_DIR_OUT)) {
         const uint16_t xferred_len = ep->xferred_len;
@@ -274,11 +317,21 @@ static void __tusb_irq_path_func(dcd_rp2040_irq)(void) {
   if (status & USB_INTS_SETUP_REQ_BITS) {
     const uint8_t *setup = remove_volatile_cast(const uint8_t *, &usb_dpram->setup_packet);
 
-    // reset pid to both 1 (data and ack)
-    reset_ep0();
+    // A retry of the SETUP being served is answered by the stage already armed for it
+    if (!ep0_setup_is_retry(setup)) {
+      _ep0.setup_packet[0] = tu_unaligned_read32(setup);
+      _ep0.setup_packet[1] = tu_unaligned_read32(setup + 4);
+      _ep0.setup_us        = time_us_32();
+      _ep0.setup_valid     = true;
+      _ep0.xact_done       = false;
+      _ep0.setup_rcv_tagid++;
 
-    // Pass setup packet to tiny usb
-    dcd_event_setup_received(0, setup, true);
+      // reset pid to both 1 (data and ack)
+      reset_ep0();
+
+      // Pass setup packet to tiny usb
+      dcd_event_setup_received_tagid(0, setup, _ep0.setup_rcv_tagid, true);
+    }
     usb_hw_clear->sie_status = USB_SIE_STATUS_SETUP_REC_BITS;
   }
 
@@ -346,6 +399,8 @@ static void __tusb_irq_path_func(dcd_rp2040_irq)(void) {
   if (status & USB_INTS_BUS_RESET_BITS) {
     pico_trace("BUS RESET\r\n");
     usb_hw->dev_addr_ctrl = 0;
+    _ep0.setup_rcv_tagid++; // an EP0 arm or stall still to come belongs to the session before the reset
+    _ep0.setup_valid = false;
     reset_non_control_endpoints();
     dcd_event_bus_reset(0, TUSB_SPEED_FULL, true);
     usb_hw_clear->sie_status = USB_SIE_STATUS_BUS_RESET_BITS;
@@ -566,6 +621,15 @@ void dcd_edpt_close_all(uint8_t rhport) {
   reset_non_control_endpoints();
 }
 
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  (void)rhport;
+  const uint32_t irq_state = save_and_disable_interrupts();
+  _ep0.setup_served_tagid  = setup_tagid;
+  const bool current       = !ep0_superseded();
+  restore_interrupts(irq_state);
+  return current;
+}
+
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
   (void)rhport;
   (void)is_isr;
@@ -575,6 +639,19 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   hw_endpoint_t *ep = hw_endpoint_get(epnum, dir);
   io_rw_32      *ep_reg  = get_ep_ctrl(epnum, dir);
   io_rw_32      *buf_reg = get_buf_ctrl(epnum, dir);
+
+  // A SETUP handled by the ISR must not interleave with arming EP0: reset_ep0() would idle the endpoint while its
+  // buffer is being made available, and the next arm panics in bufctrl_write32(). An arm made for a SETUP that a
+  // newer one superseded is dropped: the host abandoned that control transfer, the newer SETUP restarts EP0 in usbd.
+  uint32_t irq_state = 0;
+  if (epnum == 0) {
+    irq_state = save_and_disable_interrupts();
+    if (ep0_superseded()) {
+      restore_interrupts(irq_state);
+      return true;
+    }
+  }
+
   if (ep->state != EPSTATE_IDLE) {
     // A clear-halt on an endpoint that isn't stalled keeps its transfer running (dcd_edpt_clear_stall()) while usbd
     // frees the endpoint, so a class may arm the next transfer over it, e.g. MSC re-arming the CBW receive in Reset
@@ -582,6 +659,10 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
     hw_endpoint_drop_xfer(ep, buf_reg);
   }
   rp2usb_xfer_start(ep, ep_reg, buf_reg, buffer, NULL, total_bytes);
+
+  if (epnum == 0) {
+    restore_interrupts(irq_state);
+  }
   return true;
 }
 
@@ -615,7 +696,16 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   const tusb_dir_t dir   = tu_edpt_dir(ep_addr);
   hw_endpoint_t   *ep    = hw_endpoint_get(epnum, dir);
 
+  uint32_t irq_state = 0;
   if (epnum == 0) {
+    // As for an arm in dcd_edpt_xfer(): a stall made for a superseded SETUP would stall the newer control transfer,
+    // whose SETUP has already cleared EP_STALL_ARM.
+    irq_state = save_and_disable_interrupts();
+    if (ep0_superseded()) {
+      restore_interrupts(irq_state);
+      return;
+    }
+
     // A stall on EP0 has to be armed so it can be cleared on the next setup packet
     usb_hw_set->ep_stall_arm = (dir == TUSB_DIR_IN) ? USB_EP_STALL_ARM_EP0_IN_BITS : USB_EP_STALL_ARM_EP0_OUT_BITS;
   }
@@ -624,6 +714,10 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   hw_endpoint_abort_xfer(ep);
   io_rw_32 *buf_reg = get_buf_ctrl(epnum, dir);
   *buf_reg          = USB_BUF_CTRL_STALL;
+
+  if (epnum == 0) {
+    restore_interrupts(irq_state);
+  }
 }
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
