@@ -1203,6 +1203,7 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/test_hil_farm_check.py',
             'test/hil/test/test_hil_flash.py',
             'test/hil/test/test_hil_lock.py',
+            'test/hil/test/test_hil_msc_dd.py',
         'test/hil/test/test_hil_mtp_raw.py',
             'test/hil/test/test_hil_net.py',
             'test/hil/test/test_hil_pool_signal.py',

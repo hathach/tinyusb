@@ -1096,8 +1096,9 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
   audiod_function_t *audio = &_audiod_fct[func_id];
 
 // Look if there is an EP to be closed - for this driver, there are only 3 possible EPs which may be closed (only AS related EPs can be closed, AC EP (if present) is always open)
+// A closed EP has address and AS interface number 0: without the address check, SET_INTERFACE to interface 0 closes EP0
 #if CFG_TUD_AUDIO_ENABLE_EP_IN
-  if (audio->ep_in_as_intf_num == itf) {
+  if (audio->ep_in != 0 && audio->ep_in_as_intf_num == itf) {
     audio->ep_in_as_intf_num = 0;
     audio->ep_in_alt = 0;
   #ifndef TUP_DCD_EDPT_ISO_ALLOC
@@ -1121,7 +1122,7 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
 #endif// CFG_TUD_AUDIO_ENABLE_EP_IN
 
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
-  if (audio->ep_out_as_intf_num == itf) {
+  if (audio->ep_out != 0 && audio->ep_out_as_intf_num == itf) {
     audio->ep_out_as_intf_num = 0;
     audio->ep_out_alt = 0;
   #ifndef TUP_DCD_EDPT_ISO_ALLOC
@@ -1139,7 +1140,9 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
     // Close corresponding feedback EP
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
     #ifndef TUP_DCD_EDPT_ISO_ALLOC
-    usbd_edpt_close(rhport, audio->ep_fb);
+    if (audio->ep_fb != 0) { // an alternate setting without a feedback EP
+      usbd_edpt_close(rhport, audio->ep_fb);
+    }
     #endif
     audio->ep_fb = 0;
     tu_memclr(&audio->feedback, sizeof(audio->feedback));

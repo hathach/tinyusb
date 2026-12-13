@@ -177,7 +177,7 @@ class UsbtestRecovery(unittest.TestCase):
                          usbtest.RECOVER_RESET_TIMEOUT + fixed)
         self.assertEqual(usbtest.recovery_reserve({'name': 'esptool', 'args': ''}),
                          usbtest.RECOVER_FLASH_TIMEOUT + fixed)
-        self.assertEqual(usbtest.recovery_reserve({'name': 'openocd_esp', 'uid': 'port:any'}),
+        self.assertEqual(usbtest.recovery_reserve({'name': 'openocd_esp', 'uid': '86666369'}),
                          usbtest.RECOVER_RESET_TIMEOUT + _hu.openocd_esp().CLEANUP_TIMEOUT + fixed)
 
     def test_the_reserve_leaves_room_for_the_work_no_step_bounds(self):
@@ -276,7 +276,7 @@ class BuildBoardContract(unittest.TestCase):
         """SIGTERM (or Ctrl-C) reaches main after run_boards stopped its board processes: the rows
         that finished are the report's, the rest are named in its banner and the re-run spec."""
         from helper import hil_report
-        cfg = {'boards': [{'name': n, 'uid': str(i), 'flasher': {'name': 'jlink', 'uid': 'p'}}
+        cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'p'}}
                           for i, n in enumerate(('done', 'cut'))]}
         done = ('done', 0, [], [('done', {'device/cdc_msc': 'pass'}, '1s')], None)
         for interrupt, rc in ((hil_test.RunInterrupted(signal.SIGTERM), 143), (KeyboardInterrupt(), 130)):
@@ -295,7 +295,7 @@ class BuildBoardContract(unittest.TestCase):
         clause past the spec, the report and _exit_past_left_boards."""
         from unittest import mock
         from helper import hil_report
-        cfg = {'boards': [{'name': n, 'uid': str(i), 'flasher': {'name': 'jlink', 'uid': 'p'}}
+        cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'p'}}
                           for i, n in enumerate(('done', 'cut'))]}
         done = ('done', 0, [], [('done', {'device/cdc_msc': 'pass'}, '1s')], None)
         write_spec = hil_test._write_failed_spec

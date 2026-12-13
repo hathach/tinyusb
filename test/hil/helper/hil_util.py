@@ -202,8 +202,6 @@ def strip_workflow_markers(line: str) -> str:
 
 # get usb serial by id
 def get_serial_dev(id, vendor_str, product_str, ifnum):
-    if id.startswith('port:'):
-        return openocd_esp().ftdi_tty(id, ifnum)
     if vendor_str and product_str:
         # known vendor and product
         vendor_str = vendor_str.replace(' ', '_')

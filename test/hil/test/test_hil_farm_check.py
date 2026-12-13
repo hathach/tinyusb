@@ -186,30 +186,6 @@ class Probe(unittest.TestCase):
         self.bus([('1-1', '000000', '1366:0101'), ('1-2', '123456', '1366:0101')])
         self.assertEqual(self.candidates('0'), [])
 
-    def test_a_port_uid_names_the_serial_less_adapter_at_its_busport(self):
-        # ESP32-S2-Kaluga-1's FT2232 has no EEPROM, so openocd_esp names it port:<busport>
-        self.bus([('21-1.3', None, '0403:6010'), ('21-1.4', '7cdfa100a60a', '303a:1001')])
-        self.assertEqual(self.candidates('port:21-1.3', 'openocd_esp'), ['21-1.3'])
-        self.bus([('21-1.4', '7cdfa100a60a', '303a:1001')])
-        self.assertEqual(self.candidates('port:21-1.3', 'openocd_esp'), [])
-        self.bus([('21-1.3', None, 'cafe:4001')])
-        self.assertEqual(self.candidates('port:21-1.3', 'openocd_esp'), [])
-
-    def test_port_any_names_every_serial_less_ftdi_adapter(self):
-        self.bus([('21-1.3', None, '0403:6010'), ('5-4.4', '86666369', '0403:6010'), ('7-1', None, 'cafe:4001')])
-        self.assertEqual(self.candidates('port:any', 'openocd_esp'), ['21-1.3'])
-        self.assertEqual(self.candidates('port:any'), [])        # a port uid names nothing for another flasher
-        self.bus([('5-4.4', '86666369', '0403:6010')])
-        self.assertEqual(self.candidates('port:any', 'openocd_esp'), [])
-
-    def test_the_scan_keeps_a_device_without_a_readable_serial(self):
-        patch(self, farm_profile.usb_observe, 'usb_devices', lambda: [
-            {'busport': '21-1.3', 'vid': '0403', 'pid': '6010'}, {'busport': '1-1', 'vid': '1366', 'pid': '0101'}])
-        patch(self, farm_profile.usb_observe, 'usb_scan', lambda: [
-            {'busport': '1-1', 'vid': '1366', 'pid': '0101', 'serial': '000681295394'}])
-        self.assertEqual(farm_profile.scan_usb(), {'21-1.3': {'serial': None, 'vidpid': '0403:6010'},
-                                                   '1-1': {'serial': '000681295394', 'vidpid': '1366:0101'}})
-
 
 class Reset(unittest.TestCase):
     def test_a_reset_with_the_targets_answer_returns_its_operation(self):

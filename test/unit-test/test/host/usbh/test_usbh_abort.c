@@ -229,3 +229,18 @@ void test_close_releases_endpoint_without_transfer_to_abort(void) {
   TEST_ASSERT_EQUAL(1, hcd_close_count);
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
 }
+
+// A device being removed is closed in the HCD by its own teardown: aborting its transfer releases usbh's state only,
+// and nothing can be started on the endpoint before that close
+void test_abort_removing_device_skips_hcd(void) {
+  static uint8_t buf[8];
+  get_device(DADDR)->removing = 1;
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  TEST_ASSERT_EQUAL(0, hcd_abort_count);
+  TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
+
+  TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));
+  TEST_ASSERT_FALSE(usbh_edpt_xfer(DADDR, EP_IN, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
+}

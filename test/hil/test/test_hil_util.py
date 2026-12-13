@@ -10,7 +10,6 @@ import os
 import sys
 import tempfile
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -178,13 +177,6 @@ class SerialDev(unittest.TestCase):
             self.assertEqual(hil_util.get_serial_dev('86666369', None, None, None), self.LINKS[0])
             with self.assertRaisesRegex(RuntimeError, 'want one serial device'):
                 hil_util.get_serial_dev('86666369', None, None, 2)
-
-    def test_a_port_id_asks_the_provider_for_that_interfaces_tty(self):
-        calls = []
-        oe = types.SimpleNamespace(ftdi_tty=lambda uid, ifnum: calls.append((uid, ifnum)) or '/dev/ttyUSB3')
-        with mock.patch.object(hil_util, 'openocd_esp', lambda: oe):
-            self.assertEqual(hil_util.get_serial_dev('port:5-4.4', None, None, 1), '/dev/ttyUSB3')
-        self.assertEqual(calls, [('port:5-4.4', 1)])
 
 
 class RampGaps(unittest.TestCase):

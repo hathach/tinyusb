@@ -161,6 +161,13 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_hcd_wch_usbfs:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V20X
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - CFG_TUH_DEVICE_MAX=1 # the default endpoint table: one device, no hub
+      - CFG_TUH_HUB=0
     :test_osal_none_queue_mc:
       - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
@@ -230,6 +237,9 @@
     :test_midi2_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MIDI2=1
+    # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
+    :test_midi2_device_zlp:
+      - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
@@ -258,6 +268,10 @@
     # keys match by substring: test_audio_device above configures this one too, this adds the WCH CH32 path
     :test_audio_device_deferred:
       - TUP_USBD_XFER_ISR=0
+    # also configured by test_audio_device: a port that closes endpoints, with feedback EP support
+    :test_audio_device_close_api:
+      - TUP_DCD_EDPT_CLOSE_API
+      - CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP=1
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1

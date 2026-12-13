@@ -47,8 +47,7 @@ BOARDS = {
 
 # the provider's refusals, pending record and receipt kinds, which a fake openocd_esp keeps real
 OPENOCD_ESP_API = ('refusal', 'admit', 'is_ftdi', 'admit_read', 'pending', 'pending_refusal',
-                   'pending_entries', 'receipt_kind', 'describe', 'latch', 'PORT_ANY', 'PORT_UID', 'is_port_uid',
-                   'FTDI_VID_PIDS', 'CLEANUP_TIMEOUT')
+                   'pending_entries', 'receipt_kind', 'describe', 'latch', 'CLEANUP_TIMEOUT')
 
 
 def fake_openocd_esp(case, lock_dir, **operations):
@@ -472,7 +471,7 @@ class OpenocdEsp(unittest.TestCase):
 
     def test_convoy_safe_on_either_route(self):
         usj = self.board['flasher']
-        ftdi = {**usj, 'uid': 'port:any', 'args': '-f board/esp32s2-kaluga-1.cfg'}
+        ftdi = {**usj, 'uid': '86666369', 'args': '-f board/esp32s3-ftdi.cfg'}
         self.assertEqual((hil_flash.convoy_safe(usj), hil_flash.convoy_safe(ftdi)), (True, True))
 
 

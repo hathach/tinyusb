@@ -1548,7 +1548,7 @@ class EveryAttemptIsKept(unittest.TestCase):
             with self.subTest(entries=entries):
                 # json.dumps writes NaN and Infinity, as json.load reads them
                 self.cfg.write_text(json.dumps({'boards': [
-                    {'name': name, 'uid': str(i), 'sysview': sv, 'flasher': {'name': 'jlink', 'uid': f'f{i}'}}
+                    {'name': name, 'uid': f'U{i}', 'sysview': sv, 'flasher': {'name': 'jlink', 'uid': f'f{i}'}}
                     for i, (name, sv) in enumerate(zip(('alpha', 'beta', 'gamma'), entries))]}), encoding='utf-8')
                 r = subprocess.run([sys.executable, str(Path(HIL_DIR) / 'hil_test.py'), str(self.cfg)],
                                    capture_output=True, text=True, timeout=120,

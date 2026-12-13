@@ -50,10 +50,11 @@
 // Config
 //--------------------------------------------------------------------+
 
-// ep[0] is the default control pipe of address 0, the rest are allocated on open: control
-// plus about three endpoints for every device and hub
+// ep[0] is the default control pipe of address 0, the rest are allocated on open. Without hubs
+// the same total as max3421: control plus six data endpoints for the first device, four more
+// records for each further device. Each hub adds the two it uses: control and status IN
 #ifndef CFG_TUH_WCH_USBFS_ENDPOINT_MAX
-  #define CFG_TUH_WCH_USBFS_ENDPOINT_MAX (1 + 4 * (CFG_TUH_DEVICE_MAX + CFG_TUH_HUB))
+  #define CFG_TUH_WCH_USBFS_ENDPOINT_MAX (8 + 4 * (CFG_TUH_DEVICE_MAX - 1) + 2 * CFG_TUH_HUB)
 #endif
 TU_VERIFY_STATIC(CFG_TUH_WCH_USBFS_ENDPOINT_MAX <= 127, "ep[] index is int8_t");
 
