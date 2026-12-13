@@ -26,8 +26,11 @@
   #include "host/hub.h"
 #endif
 
+// Endpoint records, allocated on open (the control pipe of address 0 included). Same total as
+// max3421: control plus six data endpoints for the first device, four more records for each
+// further device
 #ifndef CFG_TUH_WCH_USBHS_ENDPOINT_MAX
-  #define CFG_TUH_WCH_USBHS_ENDPOINT_MAX (1 + 4 * (CFG_TUH_DEVICE_MAX + CFG_TUH_HUB))
+  #define CFG_TUH_WCH_USBHS_ENDPOINT_MAX (8 + 4 * (CFG_TUH_DEVICE_MAX - 1))
 #endif
 TU_VERIFY_STATIC(CFG_TUH_WCH_USBHS_ENDPOINT_MAX > 0 && CFG_TUH_WCH_USBHS_ENDPOINT_MAX <= 127,
                  "USBHS pipe index must fit int8_t");
