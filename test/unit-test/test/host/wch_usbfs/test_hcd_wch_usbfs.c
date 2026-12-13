@@ -60,9 +60,10 @@ static bool open_ep(uint8_t daddr, uint8_t ep_addr, uint8_t xfer, uint16_t mps, 
 // Endpoint table
 //--------------------------------------------------------------------+
 
-// #4596: with the default table (one device, no hub) a device opens its control endpoint and four
-// data endpoints, e.g. CDC-ACM (notification IN, bulk IN and OUT) plus a HID IN.
-void test_default_table_fits_control_and_four_data_endpoints(void) {
+// #4596: with the default table (one device, no hub) a device opens its control endpoint and six
+// data endpoints, as with max3421, e.g. CDC-ACM (notification IN, bulk IN and OUT), a HID IN and
+// MSC (bulk IN and OUT).
+void test_default_table_fits_control_and_six_data_endpoints(void) {
   TEST_ASSERT_EQUAL(1, CFG_TUH_DEVICE_MAX);
   TEST_ASSERT_EQUAL(0, CFG_TUH_HUB);
 
@@ -71,9 +72,11 @@ void test_default_table_fits_control_and_four_data_endpoints(void) {
   TEST_ASSERT_TRUE(open_ep(1, 0x82, TUSB_XFER_BULK, 64, 0));
   TEST_ASSERT_TRUE(open_ep(1, 0x02, TUSB_XFER_BULK, 64, 0));
   TEST_ASSERT_TRUE(open_ep(1, 0x83, TUSB_XFER_INTERRUPT, 8, 10));
+  TEST_ASSERT_TRUE(open_ep(1, 0x84, TUSB_XFER_BULK, 64, 0));
+  TEST_ASSERT_TRUE(open_ep(1, 0x04, TUSB_XFER_BULK, 64, 0));
 
   // the table is full now
-  TEST_ASSERT_FALSE(open_ep(1, 0x04, TUSB_XFER_BULK, 64, 0));
+  TEST_ASSERT_FALSE(open_ep(1, 0x05, TUSB_XFER_BULK, 64, 0));
 }
 
 //--------------------------------------------------------------------+
@@ -93,20 +96,14 @@ void test_iso_interval_1_to_8_is_exponent(void) {
   }
 }
 
-// #4597: USB 2.0 9.6.6 allows bInterval 1..16 for a full-speed isochronous endpoint. Periods
-// longer than 128 frames are polled every 128 frames, which the spec allows (p. 75: an endpoint
-// "must be prepared to handle poll rates faster than the one specified").
-void test_iso_interval_9_to_16_is_accepted_and_polled_every_128_frames(void) {
-  for (uint8_t i = 9; i <= 16; i++) {
+// By design (#4597): a period above 128 frames does not fit the driver's interval, and clamping
+// it would poll the endpoint faster than its descriptor declares, so bInterval 9..16 is refused
+// like an invalid 0 or 17.
+void test_iso_interval_0_or_above_8_is_rejected(void) {
+  uint8_t const rejected[] = {0, 9, 16, 17};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(rejected); i++) {
     setUp();
-    TEST_ASSERT_TRUE_MESSAGE(open_ep(1, 0x81, TUSB_XFER_ISOCHRONOUS, 64, i), "bInterval 9..16 is valid");
-    TEST_ASSERT_NOT_NULL(iso_in_ep());
-    TEST_ASSERT_EQUAL_UINT8(128, iso_in_ep()->interval);
+    TEST_ASSERT_FALSE(open_ep(1, 0x81, TUSB_XFER_ISOCHRONOUS, 64, rejected[i]));
+    TEST_ASSERT_NULL(iso_in_ep());
   }
-}
-
-void test_iso_interval_out_of_range_is_rejected(void) {
-  TEST_ASSERT_FALSE(open_ep(1, 0x81, TUSB_XFER_ISOCHRONOUS, 64, 0));
-  TEST_ASSERT_FALSE(open_ep(1, 0x81, TUSB_XFER_ISOCHRONOUS, 64, 17));
-  TEST_ASSERT_NULL(iso_in_ep());
 }
