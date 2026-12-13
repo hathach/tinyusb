@@ -312,6 +312,7 @@ class Board(TypedDict):
     logger: NotRequired[str]  # "rtt": console = the debug probe's RTT channel 0, not a VCOM (rtt skill)
     toolchain: NotRequired[str]  # CI build bucket override, e.g. "riscv-gcc" (consumed by hil_ci_set_matrix.py)
     uart_uid: NotRequired[str]   # console bridge serial when the flasher probe has no CDC (e.g. J-Trace)
+    uart_if: NotRequired[int]    # console interface of a multi-port bridge (ESP-Prog's UART is 1)
 
 
 class HilConfig(TypedDict):
@@ -412,7 +413,8 @@ def open_board_console(board: Board):
         assert board['flasher']['name'].lower() == 'jlink', \
             f'{board["name"]}: "logger": "rtt" needs a jlink flasher, not {board["flasher"]["name"]}'
         return rtt.JlinkRtt(board)
-    ser = open_serial_dev(hil_util.get_serial_dev(board.get('uart_uid') or board['flasher']["uid"], None, None, 0))
+    ser = open_serial_dev(hil_util.get_serial_dev(board.get('uart_uid') or board['flasher']["uid"], None, None,
+                                                  board.get('uart_if')))
     ser.timeout = 0.1
     return ser
 
@@ -867,6 +869,41 @@ def test_host_cdc_msc_hid(board):
         ser.close()
 
 
+def test_host_cdc_msc_hid_freertos(board):
+    return test_host_cdc_msc_hid(board)
+
+
+def parse_dd_report(text):
+    """(line, speed, sectors) of the msc_file_explorer `dd` report: its first KB/s line, the read speed for the
+    report cell and the sector count the firmware parsed from the typed command, each None when absent."""
+    n = re.search(r'dd: reading (\d+) sectors', text)
+    sectors = int(n.group(1)) if n else None
+    for line in text.splitlines():
+        if 'KB/s' in line:
+            m = re.search(r'([\d.]+)\s*([KMG]B/s)', line)
+            return line.strip(), f'{m.group(1)} {m.group(2)}' if m else None, sectors
+    return None, None, sectors
+
+
+def check_dd_report(speed, sectors):
+    assert speed is not None, 'MSC read produced no speed report (dd stalled or failed)'
+    # fewer sectors means the console lost a typed digit of "dd 1024"
+    assert sectors == 1024, f'MSC dd read {sectors} sectors, expected 1024'
+
+
+def msc_explorer_boot(data: bytes, rebooted: bool) -> bytes:
+    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the test
+    reset the board, else all of it, the flash's boot being the only one and its banner maybe missed.
+
+    A boot before the console opened (the flash's) can still deliver its mount lines: typing on them lands in the
+    current boot's blocking f_mount(), and a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
+    """
+    if not rebooted:
+        return data
+    i = data.rfind(b'MassStorage Explorer')
+    return data[i:] if i >= 0 else b''
+
+
 def test_host_msc_file_explorer(board):
     msc_devs = [d for d in board.get('dev_attached', []) if d.get('is_msc')]
     if not msc_devs:
@@ -876,7 +913,9 @@ def test_host_msc_file_explorer(board):
     ser = open_console_reset(board)
     try:
 
+        rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
         data = b''
+        boot = b''
         timeout = enum_timeout()
         while timeout > 0:
             # infra death is not a board failure: without this a dead JLinkExe/probe
@@ -886,12 +925,13 @@ def test_host_msc_file_explorer(board):
             new_data = ser.read(ser.in_waiting or 1)
             if new_data:
                 data += new_data
-                if b'Disk Size' in data:
+                boot = msc_explorer_boot(data, rebooted)
+                if b'Disk Size' in boot:
                     break
             time.sleep(0.1)
             timeout -= 0.1
-        assert b'Disk Size' in data, 'MSC device not mounted'
-        lines = data.decode('utf-8', errors='ignore').splitlines()
+        assert b'Disk Size' in boot, 'MSC device not mounted'
+        lines = boot.decode('utf-8', errors='ignore').splitlines()
         check_msc_info(lines, msc_devs)
 
         # Send "cat README.TXT" and check response (optional — file may not exist on all drives)
@@ -933,20 +973,14 @@ def test_host_msc_file_explorer(board):
             time.sleep(0.05)
             t -= 0.05
 
-        resp_text = resp.decode('utf-8', errors='ignore')
-        speed = None
-        for line in resp_text.splitlines():
-            if 'KB/s' in line:
-                print(f'{line.strip()} ', end='')
-                m = re.search(r'([\d.]+)\s*([KMG]B/s)', line)  # MSC read speed for the report cell
-                if m:
-                    speed = f'{m.group(1)} {m.group(2)}'
-                break
+        line, speed, dd_sectors = parse_dd_report(resp.decode('utf-8', errors='ignore'))
+        if line:
+            print(f'{line} ', end='')
 
     finally:
         ser.close()
 
-    assert speed is not None, 'MSC read produced no speed report (dd stalled or failed)'
+    check_dd_report(speed, dd_sectors)
     return speed
 
 
@@ -1749,8 +1783,27 @@ def test_device_usbtest(board):
         raise TestFail(f'usbtest did not run: {detail}',
                        metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
 
+    latch_usbtest_left(board, data.get('left_pending', {}))
     return _usbtest_verdict(board, data, out, passed, failed, recovery,
                             _rec_flasher)
+
+
+def latch_usbtest_left(board: Board, left) -> None:
+    """Keep in this run's hil_flash.left_pending what the battery's hang recovery left not proven
+    ended (usbtest.py's `left_pending`, by USJ serial), so cleanup_pending stops the board and
+    pending_evidence names it after the provider's record clears it. A field of another shape is
+    kept as one unreceipted entry under the board's USJ, as hil_flash keeps an operation's."""
+    kinds = ('receipts', 'retained', 'unrecheckable')
+    if not (isinstance(left, dict) and all(
+            isinstance(e, dict) and set(e) <= set(kinds) and all(isinstance(v, list) for v in e.values())
+            for e in left.values())):
+        serial = board['flasher'].get('uid', '')
+        left = {serial: {'unrecheckable': [
+            {'unreceipted': f'usbtest.py left_pending of another shape: {left!r:.200}', 'serial': serial}]}}
+    for serial, evidence in left.items():
+        kept = hil_flash.left_pending.setdefault(serial, {k: [] for k in kinds})
+        for kind, entries in evidence.items():
+            kept[kind] += [r for r in entries if r not in kept[kind]]
 
 
 def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: int,
@@ -2937,11 +2990,6 @@ def main() -> None:
                             if (why := hil_flash.openocd_esp_entry_problem(f)))
     if bad_esp:
         _config_abort(f'openocd_esp flasher refused: {"; ".join(bad_esp)}')
-    # the refusal is the process's (a CI job), the same for every board it names
-    esp_refused = {e['name']: why for e in config_boards
-                   if (why := hil_flash.openocd_esp_refused(e, retains_lock=True))}
-    if esp_refused:
-        _config_abort(f'openocd_esp flasher refused: {", ".join(esp_refused)}: {next(iter(esp_refused.values()))}')
     # once, here: the forked workers inherit the answer, and a broken esptool fails no board's flash
     if not skip_flash and any(e['flasher']['name'].lower() == 'esptool' for e in config_boards):
         try:

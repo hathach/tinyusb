@@ -394,6 +394,10 @@ static tuh_audio_stream_t *audioh_get_stream(audioh_interface_t *p_audio, tusb_d
 }
 
 static tuh_audio_stream_t *audioh_get_stream_by_idx(audioh_interface_t *p_audio, uint8_t stream_idx) {
+  // A stream without any usable configuration keeps TUSB_INDEX_INVALID_8
+  if (stream_idx >= p_audio->stream_count) {
+    return NULL;
+  }
   for (uint8_t i = 0; i < 2; i++) {
     tuh_audio_stream_t *s = (i == 0) ? &p_audio->out_stream : &p_audio->in_stream;
     if (s->as_count > 0 && s->stream_idx == stream_idx) {
@@ -810,7 +814,7 @@ void audioh_close(uint8_t daddr) {
     }
     audioh_playback_reset(&p_audio->playback);
 
-    // A disconnected device cannot complete its pending control request.
+    // usbh already failed its control requests, reporting them to the application, before closing the driver
     tu_memclr(&p_audio->ctrl, sizeof(p_audio->ctrl));
 
     p_audio->stream_count      = 0;
@@ -1385,6 +1389,7 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   audioh_ep_info_t fb_info         = {0};
   bool             has_data_ep     = false;
   bool             has_feedback_ep = false;
+  bool             high_bandwidth  = false;
 
   while (p_desc < desc_end) {
     TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 2), NULL);
@@ -1467,6 +1472,8 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
 
           ep_info.ep_addr     = desc_endpoint->bEndpointAddress;
           ep_info.ep_size     = tu_edpt_packet_size(desc_endpoint);
+          // wMaxPacketSize bits 12..11: additional transactions per microframe (USB 2.0 9.6.6), not supported
+          high_bandwidth = (tu_le16toh(desc_endpoint->wMaxPacketSize) & 0x1800u) != 0;
           ep_info.ep_interval = desc_endpoint->bInterval;
           // Isochronous bInterval is an exponent in the inclusive range 1..16.
           if (ep_info.ep_interval == 0 || ep_info.ep_interval > 16) {
@@ -1485,6 +1492,10 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   }
 
   if (!has_data_ep) {
+    return p_desc;
+  }
+  if (high_bandwidth) {
+    TU_LOG_DRV("  AUDIO AS itf %u alt %u: high-bandwidth ep %02x not supported\r\n", itf_num, alt, ep_info.ep_addr);
     return p_desc;
   }
 
@@ -1876,6 +1887,7 @@ static void audioh_mount_clock_next(uint8_t idx) {
 }
 
 static void audioh_mount_clock_complete(tuh_xfer_t *xfer) {
+  TU_VERIFY(tuh_connected(xfer->daddr),);
   const uint8_t        idx     = (uint8_t)xfer->user_data;
   audioh_interface_t  *p_audio = &_audioh_itf[idx];
   audioh_ctrl_state_t *ctrl    = &p_audio->ctrl;
@@ -2598,6 +2610,7 @@ static void audioh_mount_feature_unit_next(uint8_t idx) {
 }
 
 static void audioh_mount_feature_unit_complete(tuh_xfer_t *xfer) {
+  TU_VERIFY(tuh_connected(xfer->daddr),);
   const uint8_t        idx     = (uint8_t)xfer->user_data;
   audioh_interface_t  *p_audio = &_audioh_itf[idx];
   audioh_ctrl_state_t *ctrl    = &p_audio->ctrl;

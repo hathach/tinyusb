@@ -330,6 +330,10 @@ static void process_epin_isr(uint8_t rhport, musb_regs_t *musb_regs, uint8_t epn
   if (!pipe->armed) {
     return;
   }
+  // TxPktRdy set: no free FIFO slot yet; the next packet sent clears it and re-interrupts.
+  if (csrl & MUSB_TXCSRL1_TXRDY) {
+    return;
+  }
   if (pipe->remaining > 0) {
     pipe_write(musb_regs, pipe, epnum);
   } else {

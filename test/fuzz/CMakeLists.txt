@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(tinyusb_fuzz C CXX)
 
 cmake_path(SET TOP NORMALIZE ${CMAKE_CURRENT_LIST_DIR}/../..)
-set(TINYUSB_FUZZ_TARGET "" CACHE STRING "Harness to configure: cdc, msc, msc_bot, net, net_ncm, usbh_enum or msch_open; empty for all")
+set(TINYUSB_FUZZ_TARGET "" CACHE STRING "Harness to configure: cdc, msc, msc_bot, net, net_ncm, usbh_enum, msch_open or hid_parse; empty for all")
 
 if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   message(FATAL_ERROR "fuzz harnesses need clang: configure with CC=clang CXX=clang++")
@@ -162,4 +162,14 @@ if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "msch_open")
     fuzz_add_seed_test(${NAME} SEED ${DIR}/msch_open_seed_corpus.zip)
   endforeach ()
   target_compile_definitions(msch_open_none PRIVATE CFG_TUSB_VALIDATION_LEVEL=TUSB_VALIDATION_NONE)
+endif ()
+
+# Host HID report descriptor parser alone: fuzz.c #includes hid_host.c and checks the carried Usage Page against a
+# reference walk of the descriptor.
+if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "hid_parse")
+  set(DIR ${CMAKE_CURRENT_LIST_DIR}/host/hid_parse)
+  add_executable(hid_parse ${DIR}/fuzz.c)
+  target_include_directories(hid_parse PRIVATE ${DIR} ${TOP}/src)
+  fuzz_target_common(hid_parse)
+  fuzz_add_seed_test(hid_parse SEED ${DIR}/hid_parse_seed_corpus.zip)
 endif ()

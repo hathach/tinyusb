@@ -205,9 +205,8 @@ def rom_reset_esptool(board: Board, timeout=None, *, run=None) -> subprocess.Com
 
 
 # -------------------------------------------------------------
-# openocd_esp: the chip's built-in USB-Serial/JTAG through openocd-esp32 (the provider's
-# hil_openocd_esp, the `hil` skill's Flashers). Not convoy-safe, so usbtest never recovers
-# through it.
+# openocd_esp: openocd-esp32 over the chip's built-in USB-Serial/JTAG or an FTDI JTAG adapter (the
+# provider's hil_openocd_esp, the `hil` skill's Flashers).
 # -------------------------------------------------------------
 # What an operation leaves not proven ended is listed in the provider's per-USJ pending record
 # (pending(serial)), which refuses every later flash, reset and security read on that USJ. The
@@ -226,8 +225,8 @@ def openocd_esp_serial(board: dict) -> str:
 
 def openocd_esp_refused(board: dict, *, retains_lock: bool) -> str:
     """Why an entry point refuses this board's openocd_esp flasher, or '' (none, or admitted):
-    the provider's refusal, under a CI job or to a caller that does not keep the board lock
-    until its task logs a session left running (`retains_lock`). Checked before any board access."""
+    the provider's refusal to a caller that does not keep the board lock until its task logs a
+    session left running (`retains_lock`). Checked before any board access."""
     if not flashers(board, 'openocd_esp'):
         return ''
     return hil_util.openocd_esp().refusal(retains_lock=retains_lock)
@@ -243,12 +242,12 @@ def openocd_esp_entry_problem(flasher: dict) -> str:
 
 
 def _openocd_esp_session(board, operation):
-    """operation(provider), which refuses and lists what it leaves pending itself, unless the CI
-    job, the USJ's pending record or this run's latch refuses first, before any host-side esptool.
+    """operation(provider), which refuses and lists what it leaves pending itself, unless the USJ's
+    pending record or this run's latch refuses first, before any host-side esptool.
     What it leaves not proven ended, returned or on a raised `.operation` (a failed listing's
     included), goes in left_pending."""
     p, serial = hil_util.openocd_esp(), board['flasher']['uid']
-    if why := p.refusal(retains_lock=True) or p.pending_refusal(serial) or left_refusal(p, serial):
+    if why := p.pending_refusal(serial) or left_refusal(p, serial):
         raise RuntimeError(why)
     op = None
     try:
@@ -309,15 +308,17 @@ def flash_openocd_esp(board, firmware, timeout=None, *, run=None):
     the flash, which takes that read's Operation; the provider spaces its session BOOT_SETTLE from
     the security read's hard reset. `run` runs the merge-bin; the security read always takes the
     provider's own run_tracked, which lists its state dir before the child starts (write-ahead, lost
-    to a caller's runner), with this harness's REAP_GRACE and verbosity."""
+    to a caller's runner), with this harness's REAP_GRACE and verbosity. An FTDI JTAG route has no
+    ROM loader in reach: its flash session reads the eFuses itself."""
     flasher = board['flasher']
 
     def operation(p):
         chip, _ = p.admit(flasher)
         segments = p.segments_from_flash_args(Path(firmware).parent, chip, timeout=_bound(timeout),
                                               run=_runner(run))
-        read = p.read_security(flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout),
-                               retains_lock=True, reap_grace=hil_util.REAP_GRACE, verbose=hil_util.verbose)
+        read = None if p.is_ftdi(flasher) else p.read_security(
+            flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout), retains_lock=True,
+            reap_grace=hil_util.REAP_GRACE, verbose=hil_util.verbose)
         return p.flash_openocd_esp(flasher, segments, security=read, workdir=_openocd_esp_dir(),
                                    timeout=_bound(timeout), retains_lock=True)
     return _openocd_esp_session(board, operation)

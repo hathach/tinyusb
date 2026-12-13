@@ -21,13 +21,10 @@
             }
         },
         {
-            "name": "espressif_p4_function_ev",
-            "uid": "6055F9F98715",
-            "probe": "4ea4f48f6bc3ee11bbb9d00f9e1b1c54",
-            "variant": [
-                { "name": "espressif_p4_function_ev", "flags": "" },
-                { "name": "espressif_p4_function_ev-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
-            ],
+            "name": "adafruit_metro_esp32s3",
+            "uid": "3485189B54A4",
+            "probe": "86666369",
+            "uart_if": 1,
             "tests": {
                 "only": [
                     "device/cdc_msc_freertos",
@@ -36,21 +33,50 @@
                     "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
-                    "device/usbtest",
-                    "host/device_info",
-                    "host/msc_file_explorer_freertos"
+                    "device/usbtest"
                 ]
             },
-            "note": "Use TS3USB30 mux to test both device and host"
+            "variant": [
+                { "name": "adafruit_metro_esp32s3", "flags": "" },
+                { "name": "adafruit_metro_esp32s3-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
+        },
+        {
+            "name": "adafruit_metro_esp32p4",
+            "uid": "6055F9F9912C",
+            "probe": "60:55:F9:F9:91:2C",
+            "tests": {
+                "only": [
+                    "host/device_info",
+                    "host/msc_file_explorer_freertos",
+                    "host/cdc_msc_hid_freertos"
+                ]
+            },
+            "variant": [
+                { "name": "adafruit_metro_esp32p4", "flags": "" },
+                { "name": "adafruit_metro_esp32p4-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
         },
         {
             "name": "espressif_s3_devkitm",
             "uid": "84F703C084E4",
             "probe": "3ea619acd1cdeb11a0a0b806e93fd3f1",
+            "tests": {
+                "only": [
+                    "host/device_info",
+                    "host/msc_file_explorer_freertos",
+                    "host/cdc_msc_hid_freertos"
+                ]
+            },
             "variant": [
                 { "name": "espressif_s3_devkitm", "flags": "" },
                 { "name": "espressif_s3_devkitm-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
-            ],
+            ]
+        },
+        {
+            "name": "espressif_p4_function_ev",
+            "uid": "30EDA0E0C902",
+            "probe": "30:ED:A0:E0:C9:02",
             "tests": {
                 "only": [
                     "device/cdc_msc_freertos",
@@ -61,10 +87,50 @@
                     "device/mtp",
                     "device/usbtest",
                     "host/device_info",
-                    "host/msc_file_explorer_freertos"
+                    "host/msc_file_explorer_freertos",
+                    "host/cdc_msc_hid_freertos"
                 ]
             },
-            "note": "Use TS3USB30 mux to test both device and host"
+            "variant": [
+                { "name": "espressif_p4_function_ev", "flags": "" },
+                { "name": "espressif_p4_function_ev-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
+        },
+        {
+            "name": "espressif_s31_function_core",
+            "uid": "30EDA0F40A94",
+            "probe": "30:ED:A0:F4:0A:94",
+            "tests": {
+                "only": [
+                    "device/cdc_msc_freertos",
+                    "device/cdc_msc_throughput",
+                    "device/dfu_runtime",
+                    "device/hid_composite_freertos",
+                    "device/audio_test_freertos",
+                    "device/mtp",
+                    "device/usbtest"
+                ]
+            },
+            "variant": [
+                { "name": "espressif_s31_function_core", "flags": "" },
+                { "name": "espressif_s31_function_core-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
+        },
+        {
+            "name": "espressif_s31_korvo_1",
+            "uid": "30EDA0F3FE04",
+            "probe": "30:ED:A0:F3:FE:04",
+            "tests": {
+                "only": [
+                    "host/device_info",
+                    "host/msc_file_explorer_freertos",
+                    "host/cdc_msc_hid_freertos"
+                ]
+            },
+            "variant": [
+                { "name": "espressif_s31_korvo_1", "flags": "" },
+                { "name": "espressif_s31_korvo_1-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
         },
         {
             "name": "nrf52840dk",

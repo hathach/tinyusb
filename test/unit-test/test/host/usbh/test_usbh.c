@@ -102,6 +102,7 @@ void test_usbh_task_returns_stop_left_by_sync_control_xfer(void) {
   TEST_ASSERT_TRUE(tuh_task());
   TEST_ASSERT_FALSE(tuh_task());
 
+  hcd_device_close_Expect(0, 0); // dev0 is closed before the controller stops
   hcd_deinit_ExpectAndReturn(0, true);
   TEST_ASSERT_TRUE(tuh_deinit(0)); // drop the debouncing dev0; setUp() reinits the stack
 }
