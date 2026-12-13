@@ -7,8 +7,9 @@
                 "device": true, "host": false, "dual": false
             },
             "flasher": {
-                "name": "stlink",
-                "uid": "0673FF575051717867034946"
+                "name": "openocd",
+                "uid": "0673FF575051717867034946",
+                "args": "-f interface/stlink.cfg -f target/stm32l4x.cfg"
             }
         },
         {
@@ -22,8 +23,9 @@
                 "device": true, "host": false, "dual": false
             },
             "flasher": {
-                "name": "stlink",
-                "uid": "0670FF515448787067122222"
+                "name": "openocd",
+                "uid": "0670FF515448787067122222",
+                "args": "-f interface/stlink.cfg -f target/stm32f7x.cfg"
             }
         },
         {

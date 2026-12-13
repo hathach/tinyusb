@@ -6,7 +6,7 @@
 #include "tusb.h"
 #include "host/hcd.h"
 
-// Stateless time/HCD stubs shared by usbh suites; each suite defines its own hcd_setup_send().
+// Time/HCD stubs shared by usbh suites; each suite defines its own hcd_setup_send().
 uint32_t tusb_time_millis_api(void) {
   return 0;
 }
@@ -53,10 +53,13 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   (void) daddr;
 }
 
+uint8_t hcd_edpt_open_count; // reset by the suites that read it
+
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep_desc) {
   (void) rhport;
   (void) daddr;
   (void) ep_desc;
+  hcd_edpt_open_count++;
   return true;
 }
 

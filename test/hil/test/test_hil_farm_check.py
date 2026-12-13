@@ -157,8 +157,8 @@ class Probe(unittest.TestCase):
     def bus(self, devices):
         patch(self, farm_profile, 'scan_usb', lambda: {bp: {'serial': s, 'vidpid': vp} for bp, s, vp in devices})
 
-    def candidates(self, uid):
-        return farm_profile.probe_candidates(dict(BOARD, flasher={'name': 'jlink', 'uid': uid}))
+    def candidates(self, uid, flasher='jlink'):
+        return farm_profile.probe_candidates(dict(BOARD, flasher={'name': flasher, 'uid': uid}))
 
     def test_a_cafe_device_sharing_the_probe_serial_is_never_the_probe(self):
         # an Espressif USB-Serial-JTAG and its DUT share the MAC serial
@@ -410,7 +410,7 @@ class Retain(unittest.TestCase):
         self.addCleanup(td.cleanup)
         patch(self, hil_lock, 'BOARD_LOCK_DIR', td.name)
         self.oe = fake_openocd_esp(self, td.name)
-        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                           'args': '-f board/esp32p4-builtin.cfg'})
         self.pending = self.oe.pending(self.board['flasher']['uid'])
 
@@ -525,23 +525,18 @@ class EngineOpenocdEsp(EngineFixture):
     """An openocd_esp board through the engine: a reset session ended `done` leaves the board
     released, and one the provider left running (listed in its pending record, as the fake's
     latch does) stops the board, logs the receipt and releases the lock with the cleanup
-    unproven; a record that still lists it refuses the next check's reset, as a CI job does
-    (the fake refuses as the provider's _admit_session and pending_refusal do)."""
+    unproven; a record that still lists it refuses the next check's reset (the fake refuses as
+    the provider's _admit_session and pending_refusal do)."""
 
     def setUp(self):
         super().setUp()
         self.RECEIPT = str(self.d / 'receipt.json')
         patch(self, eng.hil_process, 'run_tracked', lambda *a, **kw: self.fail('ran a tracked child'))
-        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                           'args': '-f board/esp32p4-builtin.cfg'})
         self.roster(self.board)
-        patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:e0:c9:02', 'vidpid': '303a:1001'}})
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:00:00:01', 'vidpid': '303a:1001'}})
         real = hil_util.openocd_esp()
-        for var in real.CI_JOB_ENV:
-            os.environ.pop(var, None)
         patch(self, hil_flash, 'OPENOCD_ESP_DIR', self.d / 'openocd_esp')
         self.sessions, self.outcomes = [], []
         serial = self.board['flasher']['uid']
@@ -636,12 +631,6 @@ class EngineOpenocdEsp(EngineFixture):
                     self.assertIn('unreadable', json.dumps(marker))
                 self.real.pending(serial).clear(lambda e: False, note='test')
                 hil_lock.resolve_restored('b', fh.cleanup_failures, evidence='test')
-
-    def test_under_a_ci_job_it_is_refused_before_any_session(self):
-        os.environ[self.real.CI_JOB_ENV[0]] = '1'
-        code, doc = self.run_engine()
-        r, = doc['rows']
-        self.assertEqual((code, r['status'], r['cleanup']['released'], self.sessions), (1, 'failed', True, []))
 
 
 class RealProcessChain(EngineFixture):

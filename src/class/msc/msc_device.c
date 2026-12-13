@@ -1103,6 +1103,7 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
       // Application consume less than what we got including TUD_MSC_RET_BUSY (0)
       const uint32_t left_over = xferred_bytes - (uint32_t)nbytes;
       if (nbytes > 0) {
+        TU_ASSERT((uint32_t)nbytes < CFG_TUD_MSC_EP_BUFSIZE, ); // always true, bounds the memmove for GCC (LTO)
         memmove(_mscd_epbuf.buf, _mscd_epbuf.buf + nbytes, left_over);
         // the consumed prefix is written: the retry's lba/offset and the Data Stage length continue after it
         p_msc->xferred_len += (uint32_t) nbytes;

@@ -139,6 +139,10 @@ void dcd_connect(uint8_t rhport) {
 
 // Disconnect by disabling internal pull-up resistor on D+/D-
 void dcd_disconnect(uint8_t rhport) {
+  // Nothing to do if the USB controller is already disabled, its clock never becomes usable in that state
+  if (!(USB_REG->CTRL & CTRL_USBE)) {
+    return;
+  }
   const uint32_t ie = NVIC_GetEnableIRQ((IRQn_Type)ID_USBHS);
   dcd_int_disable(rhport);
   // Disable all endpoints
@@ -155,6 +159,8 @@ void dcd_disconnect(uint8_t rhport) {
   USB_REG->DEVCTRL |= DEVCTRL_DETACH;
   // Disable the device address
   USB_REG->DEVCTRL &= ~(DEVCTRL_ADDEN | DEVCTRL_UADD);
+  // Disable the USB controller, the datasheet requires this after a detach in high-speed mode
+  USB_REG->CTRL &= ~CTRL_USBE;
   if (ie) {
     dcd_int_enable(rhport);
   }
@@ -535,6 +541,8 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
     uint32_t udd_dma_ctrl = total_bytes << DEVDMACONTROL_BUFF_LENGTH_Pos;
     if (dir == TUSB_DIR_OUT) {
       udd_dma_ctrl |= DEVDMACONTROL_END_TR_IT | DEVDMACONTROL_END_TR_EN;
+      // a dirty line evicted while DMA is active would overwrite the received data
+      dcd_dcache_invalidate(xfer->buffer, total_bytes);
     } else {
       udd_dma_ctrl |= DEVDMACONTROL_END_B_EN;
       dcd_dcache_clean(xfer->buffer, total_bytes);

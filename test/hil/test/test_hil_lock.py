@@ -298,8 +298,6 @@ class FailedCleanup(LockDir):
         self.ns = SimpleNamespace
         self.log, self.flashes = [], []
         patch(self, hil_test, 'log_line', self.log.append)
-        for var in hil_util.openocd_esp().CI_JOB_ENV:
-            os.environ.pop(var, None)
         patch(self, hil_test, 'max_retry', 2)
         patch(self, hil_test, 'skip_flash', False)
         patch(self, hil_test, 'reset_dut_tt', lambda board: True)
@@ -308,7 +306,7 @@ class FailedCleanup(LockDir):
         patch(self, hil_flash, 'OPENOCD_ESP_DIR', hil_test.Path(self.dir) / 'openocd_esp')
         patch(self, hil_test, 'test_device_cdc_msc', lambda board: None)
         self.board = {'name': BOARD, 'uid': 'ABC123', 'tests': {'only': ['device/cdc_msc']},
-                      'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+                      'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                   'args': '-f board/esp32p4-builtin.cfg'}}
         self.lock = BOARD
         self.real = hil_util.openocd_esp()
