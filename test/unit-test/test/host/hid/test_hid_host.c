@@ -420,7 +420,7 @@ void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
     desc[n++] = 0xA1; desc[n++] = 0x00; // COLLECTION (Physical)
   }
   desc[n++] = 0x85; desc[n++] = 0x01;                   // REPORT_ID (1)
-  desc[n++] = 0x06; desc[n++] = 0x00; desc[n++] = 0xFF; // USAGE_PAGE (Vendor 0xFF00), nested: must be ignored
+  desc[n++] = 0x06; desc[n++] = 0x00; desc[n++] = 0xFF; // USAGE_PAGE (Vendor 0xFF00), nested: too late for this report
   for (uint16_t i = 0; i < NEST - 1; i++) {
     desc[n++] = 0xC0; // END_COLLECTION, the outermost collection stays open
   }

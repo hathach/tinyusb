@@ -803,8 +803,6 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
             // zero-extend: a shorter payload must not leave a stale high byte from a previous usage page item
             ri_usage_page = 0;
             memcpy(&ri_usage_page, desc_report, TU_MIN(size, sizeof(ri_usage_page)));
-            // only report the "usage page" before REPORT ID
-            if (ri_collection_depth == 0) info->usage_page = ri_usage_page;
             break;
 
           case RI_GLOBAL_LOGICAL_MIN: break;
