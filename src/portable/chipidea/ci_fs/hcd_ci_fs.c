@@ -8,7 +8,7 @@
 
 #include "tusb_option.h"
 
-// An MCU that also has EHCI hosts on that port instead (hcd_ci_hs.c)
+// An MCU with EHCI (MCXN9) hosts through hcd_ci_hs.c instead
 #if CFG_TUH_ENABLED && defined(TUP_USBIP_CHIPIDEA_FS) && !defined(TUP_USBIP_CHIPIDEA_FS_KINETIS) && \
     !defined(TUP_USBIP_EHCI) && !CFG_TUH_MAX3421
   #error "ChipIdea FS host is only supported on Kinetis"
