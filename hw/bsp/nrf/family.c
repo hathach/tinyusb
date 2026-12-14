@@ -227,7 +227,7 @@ void board_init(void) {
 #endif
 
   //------------- USB -------------//
-#if CFG_TUD_ENABLED
+#if (CFG_TUD_ENABLED || CFG_TUH_ENABLED)
 
 #if defined(NRF54LM20A_ENGA_XXAA)
   // Request HFXO crystal clock for PCLK24M (required by USBHS core)
@@ -240,7 +240,7 @@ void board_init(void) {
   // 2 is highest for application
   NVIC_SetPriority(USBD_IRQn, 2);
 
-#if !defined(NRF54H20_XXAA) && !defined(NRF54LM20A_ENGA_XXAA)
+#if CFG_TUD_ENABLED && !defined(NRF54H20_XXAA) && !defined(NRF54LM20A_ENGA_XXAA)
   // USB power may already be ready at this time -> no event generated
   // We need to invoke the handler based on the status initially
   uint32_t usb_reg;

@@ -38,3 +38,4 @@ mcu:STM32N6
 mcu:STM32U3
 mcu:STM32U5
 mcu:APM32F107
+board:nrf54lm20dk
