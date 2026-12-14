@@ -68,7 +68,8 @@ CLEANUP_PENDING_CELL = 'cleanup-pending'
 PREVIOUS_CLEANUP_CELL = 'previous-cleanup-failure'
 # the row's tests whose fail is a parsed per-case verdict (hil_test's TestFail.parsed: a usbtest battery that
 # ran every case), comma-separated: a retry would only re-observe it, so sequence() keeps it final. A battery
-# that never ran or stopped early is not listed and stays retryable. Provenance only, never rendered.
+# that never ran or stopped early is not listed and stays retryable. Provenance only: never a table column or a
+# counted result, though it stays in the JSON evidence like the other markers.
 FINAL_CELL = 'final-fail'
 # its value for a board hil_test.py --build did not test because check_build.py refused the
 # build: nothing ran, so the board's earlier cells stand beside it
