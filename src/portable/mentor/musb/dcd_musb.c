@@ -97,7 +97,7 @@ static dcd_data_t _dcd;
 
 // Bumped by every bus reset; each SETUP carries it so dcd_edpt0_setup_begin() drops one received before a
 // later reset. setup_served_tagid is the tag of the SETUP usbd is serving: while they differ, a reset landed
-// mid-request and that request's EP0 arms and SET_ADDRESS are dropped. uint8_t wrap (256 resets) is accepted.
+// mid-request and that request's EP0 arms, stalls and SET_ADDRESS are dropped. uint8_t wrap (256 resets) is accepted.
 static volatile uint8_t bus_reset_tagid;
 static uint8_t setup_served_tagid;
 
@@ -988,7 +988,8 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   musb_ep_csr_t* ep_csr = get_ep_csr(musb_regs, epn);
 
   if (0 == epn) {
-    if (ep_addr == TU_EP0_OUT) { /* Ignore EP0 IN */
+    // Ignore EP0 IN, and a stall of a request a bus reset superseded
+    if (ep_addr == TU_EP0_OUT && setup_served_tagid == bus_reset_tagid) {
       pipe0_state_t* pipe0 = &_dcd.pipe0;
       pipe0->state = PIPE0_STATE_IDLE;
       pipe0->buf = NULL;
