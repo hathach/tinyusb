@@ -249,6 +249,26 @@ static bool hcd_send_address_cmd(void) {
   return true;
 }
 
+static void hcd_release_slot(void) {
+  const uint32_t slotid = xhci_handle.dev_data.slot_id;
+
+  if (slotid == 0U) {
+    return;
+  }
+
+  disable_slot_command(xhci_handle.xcr_ring, slotid);
+
+  if (wait_for_command_completion_event(&xhci_handle,
+          DISABLE_SLOT_CMD) != 0) {
+    TU_LOG1("xHCI command failed\r\n");
+    return;
+  }
+
+  dealloc_usb_port(&xhci_handle);
+  device_addr = 0U;
+  usb_set_config = 0;
+}
+
 static void hcd_dwc3_update_device_address(uint8_t daddr) {
   device_addr = daddr;
 }
@@ -258,9 +278,18 @@ void hcd_port_reset_end(uint8_t rhport) {
     is_xhci_port_reset_end(rhport);
   }
 
-  hcd_enable_slot();
+  if (!hcd_enable_slot()) {
+    TU_LOG1("xHCI: Enable Slot failed\r\n");
+    return;
+  }
 
-  hcd_send_address_cmd();
+  // A device that does not complete SET_ADDRESS leaves the slot enabled: release it, since
+  // the commands and doorbells use slot 1, and the next attach must get it again.
+  // Its control transfers then fail (no slot) and usbh ends the enumeration.
+  if (!hcd_send_address_cmd()) {
+    TU_LOG1("xHCI: Address Device failed, releasing the slot\r\n");
+    hcd_release_slot();
+  }
 }
 
 tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
@@ -293,28 +322,13 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
     return;
 
   (void)dev_addr;
-  uint32_t slotid;
 
   if (rhport == SOCFPGA_USB3_SS_PORT) {
     /* Issue WR for usb3 ports only */
     xhci_warm_reset(rhport);
   }
 
-  slotid = xhci_handle.dev_data.slot_id;
-
-  if (slotid != 0U) {
-    disable_slot_command(xhci_handle.xcr_ring, slotid);
-
-    if (wait_for_command_completion_event(&xhci_handle,
-            DISABLE_SLOT_CMD) != 0) {
-      TU_LOG1("xHCI command failed\r\n");
-      return;
-    }
-
-    dealloc_usb_port(&xhci_handle);
-    device_addr = 0U;
-    usb_set_config = 0;
-  }
+  hcd_release_slot();
 }
 
 //--------------------------------------------------------------------+
@@ -322,6 +336,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
 //--------------------------------------------------------------------+
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
   (void)rhport;
+  TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
   memcpy(&ctrl_req, &setup_packet[0], sizeof(ctrl_req));
 
   // From SET_CONFIGURATION on, requests without a data stage are sent to the device
@@ -381,6 +396,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   const uint8_t ep_dci = get_ep_dci(ep_addr);
 
   (void)rhport;
+  TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
   // There is no separate data stage for xHCI controller. Hence skip the tinyusb enumeration step for data stage
   if (buffer == NULL && (buflen == 0) && (usb_set_config == 0)) {
     if (usb_set_config == 1) {

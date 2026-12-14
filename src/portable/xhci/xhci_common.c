@@ -24,6 +24,9 @@
 #define XHCI_SPEED_SS    (4)
 #define XHCI_QUEUE_SZ    (10U)
 
+/* xHCI gives commands no time bound; 5 s is the Linux xHCI driver's default command timeout */
+#define XHCI_CMD_TIMEOUT_MS  (5000U)
+
 /* tinyusb specific queue initialization method */
 OSAL_QUEUE_DEF(usbh_int_set, xhci_event_params, XHCI_QUEUE_SZ, xcc_event_t);
 
@@ -42,19 +45,30 @@ int init_hcd_params(void) {
   return 0;
 }
 
+static inline uint32_t cc_event_code(xcc_event_t const *event) {
+  return (event->status_field & 0xff000000U) >> 24;
+}
+
 int wait_for_command_completion_event(struct xhci_data *xhci_ptr, int type) {
   xcc_event_t event = {0};
-  while (true) {
-    if (osal_queue_receive(xhci_queue, &event, UINT32_MAX) == pdTRUE) {
-      TU_LOG2("CC event values are\r\n");
-      TU_LOG2("pointer   : %lx\r\n", event.cmd_trb_ptr);
-      TU_LOG2("Status field  : %x\r\n", event.status_field);
-      TU_LOG2("Control fields : %x\r\n", event.control_field);
-      break;
-    }
-  }
+  uint32_t cc;
 
-  if (((event.status_field & 0xff000000U) >> 24) != 1U) {
+  /*
+   * Some commands complete only when the device answers: Address Device (BSR clear) runs
+   * SET_ADDRESS on the wire. Bound the wait so a device that never completes the handshake
+   * cannot block the usbh task.
+   */
+  if (!osal_queue_receive(xhci_queue, &event, XHCI_CMD_TIMEOUT_MS)) {
+    TU_LOG1("xHCI: command %d timed out\r\n", type);
+    return -ETIMEDOUT;
+  }
+  TU_LOG2("CC event values are\r\n");
+  TU_LOG2("pointer   : %lx\r\n", event.cmd_trb_ptr);
+  TU_LOG2("Status field  : %x\r\n", event.status_field);
+  TU_LOG2("Control fields : %x\r\n", event.control_field);
+  cc = cc_event_code(&event);
+
+  if (cc != EVENT_SUCCESS) {
     return -1;
   }
 

@@ -55,6 +55,7 @@ int init_hcd_params(void);
  * @return
  *  - NO_ERROR, if command is executed succssfully
  *  - -1, if command completion event reports failure
+ *  - -ETIMEDOUT, if the command did not complete in time
  */
 int wait_for_command_completion_event(struct xhci_data *xhci_ptr, int type);
 
