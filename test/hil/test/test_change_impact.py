@@ -1137,21 +1137,21 @@ class TestMakeFilterFiles(unittest.TestCase):
     def test_missing_empty_and_populated_files(self):
         import build_utils, tempfile
         old = os.getcwd()
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                os.symlink(os.path.join(REPO, 'hw'), os.path.join(d, 'hw'))
-                for name, (files, _) in self.CASES.items():
-                    os.makedirs(os.path.join(d, 'examples/device', name))
-                    for f, text in files.items():
-                        with open(os.path.join(d, 'examples/device', name, f), 'w') as fh:
-                            fh.write(text)
-                os.chdir(d)
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink(os.path.join(REPO, 'hw'), os.path.join(d, 'hw'))
+            for name, (files, _) in self.CASES.items():
+                os.makedirs(os.path.join(d, 'examples/device', name))
+                for f, text in files.items():
+                    with open(os.path.join(d, 'examples/device', name, f), 'w') as fh:
+                        fh.write(text)
+            os.chdir(d)
+            try:
                 for name, (_, want) in self.CASES.items():
                     with self.subTest(name):
                         self.assertEqual(build_utils.skip_example(f'device/{name}', 'stm32f407disco',
                                                                   build_system='make'), want)
-        finally:
-            os.chdir(old)
+            finally:
+                os.chdir(old)  # before cleanup: Windows cannot remove the cwd
 
 
 class TestClassesWithNoEnablingExample(unittest.TestCase):
