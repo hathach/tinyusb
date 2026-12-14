@@ -1822,6 +1822,7 @@ static bool open_periodic(tusb_speed_t speed, uint8_t xfer_type, uint8_t binterv
 void test_edpt_open_rejects_a_periodic_interval_usb_does_not_allow(void) {
   // USB 2.0 Table 9-13: an exponent 1..16 for isochronous and high-speed interrupt, 1..255 frames for full-speed
   // interrupt. A zero full-speed interval would reach a modulo by zero in periodic_xfer_countdown() on a NAK retry.
+  // Low-speed has no isochronous transfers (USB 2.0 §5.6.4); its interval would also be taken as microframes.
   const struct {
     tusb_speed_t speed;
     uint8_t      xfer, binterval;
@@ -1833,7 +1834,8 @@ void test_edpt_open_rejects_a_periodic_interval_usb_does_not_allow(void) {
       {TUSB_SPEED_HIGH, TUSB_XFER_INTERRUPT, 17, false},   {TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 0, false},
       {TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 1, true},   {TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 17, false},
       {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 0, false},  {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 16, true},
-      {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 255, false}, {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 0, true},
+      {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 255, false}, {TUSB_SPEED_LOW, TUSB_XFER_ISOCHRONOUS, 1, false},
+      {TUSB_SPEED_LOW, TUSB_XFER_ISOCHRONOUS, 4, false},    {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 0, true},
   };
   for (unsigned i = 0; i < TU_ARRAY_SIZE(cases); i++) {
     variant_setup(i);

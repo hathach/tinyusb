@@ -1697,7 +1697,8 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t*
 #endif
 
   // USB 2.0 Table 9-13: an exponent 1..16 for isochronous and high-speed interrupt, 1..255 frames for full-speed
-  // interrupt. A short low-speed interval is raised below.
+  // interrupt. A short low-speed interval is raised below. Low-speed has no isochronous transfers (USB 2.0 §5.6.4).
+  TU_VERIFY(!(desc_ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS && bus_info.speed == TUSB_SPEED_LOW));
   if (desc_ep->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS ||
       (desc_ep->bmAttributes.xfer == TUSB_XFER_INTERRUPT && bus_info.speed == TUSB_SPEED_HIGH)) {
     TU_VERIFY(desc_ep->bInterval >= 1 && desc_ep->bInterval <= 16);
