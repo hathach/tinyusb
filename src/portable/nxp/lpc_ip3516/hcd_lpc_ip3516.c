@@ -604,7 +604,8 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t 
       // must target a different frame, so its power-of-two limit is 16 ms.
       const uint8_t max_binterval = high_speed ? 9 : 5;
       TU_VERIFY(ep_desc->bInterval > 0 && ep_desc->bInterval <= max_binterval);
-      // One transaction per microframe (Mult 1): LPC55S6x USB.7 and LPC540xx USB.6 allow no more for ISO IN
+      // Mult 1: erratum "HS host: one transaction per micro-frame for isochronous IN" (LPC55S6x USB.7,
+      // LPC55S1x/LPC55S2x/LPC540xx USB.6, LPC546xx USB.17, LPC54018JxM USB.5)
       TU_VERIFY(((tu_le16toh(ep_desc->wMaxPacketSize) >> 11) & 3u) == 0);
       const uint16_t interval = (uint16_t)(1u << (ep_desc->bInterval - 1u + (high_speed ? 0u : 3u)));
       uint8_t split_slot = 0;
