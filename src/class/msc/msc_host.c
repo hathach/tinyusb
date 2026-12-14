@@ -593,7 +593,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   TU_VERIFY(tu_desc_in_bounds((const uint8_t *) desc_itf, desc_end) &&
               tu_desc_len(desc_itf) >= sizeof(tusb_desc_interface_t), 0);
   TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
-  TU_VERIFY(2 == desc_itf->bNumEndpoints, 0);
+  TU_VERIFY(desc_itf->bNumEndpoints >= 2, 0);
 
   // the state is per device: a second Bulk-Only interface would overwrite the first one's, so leave it unclaimed
   msch_interface_t *p_msc = get_itf(dev_addr);
@@ -602,19 +602,33 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     return 0;
   }
 
-  // one bulk IN and one bulk OUT, validated before either is opened. A descriptor longer than defined is valid and
-  // its extra bytes are skipped (USB 2.0 9.5), so walk by bLength within max_len.
-  const tusb_desc_endpoint_t *ep_in  = NULL;
-  const tusb_desc_endpoint_t *ep_out = NULL;
+  // Use the first bulk IN and OUT endpoints (MSC BOT 3.1). An interface may advertise additional endpoints for other
+  // capabilities. Validate every advertised endpoint before opening either selected one. A descriptor longer than
+  // defined is valid and its extra bytes are skipped (USB 2.0 9.5), so walk by bLength within max_len.
+  const tusb_desc_endpoint_t *ep_first = NULL;
+  const tusb_desc_endpoint_t *ep_in    = NULL;
+  const tusb_desc_endpoint_t *ep_out   = NULL;
   const uint8_t              *p_desc = tu_desc_next(desc_itf);
-  for (uint32_t i = 0; i < 2; i++) {
+  for (uint32_t i = 0; i < desc_itf->bNumEndpoints; i++) {
     TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
     const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == ep->bDescriptorType && TUSB_XFER_BULK == ep->bmAttributes.xfer, 0);
-    if (TUSB_DIR_IN == tu_edpt_dir(ep->bEndpointAddress)) {
-      ep_in = ep;
-    } else {
-      ep_out = ep;
+    TU_ASSERT(TUSB_DESC_ENDPOINT == ep->bDescriptorType, 0);
+    if (TUSB_XFER_BULK == ep->bmAttributes.xfer) {
+      if (TUSB_DIR_IN == tu_edpt_dir(ep->bEndpointAddress)) {
+        if (ep_in == NULL) {
+          if (ep_first == NULL) {
+            ep_first = ep;
+          }
+          ep_in = ep;
+        }
+      } else {
+        if (ep_out == NULL) {
+          if (ep_first == NULL) {
+            ep_first = ep;
+          }
+          ep_out = ep;
+        }
+      }
     }
     p_desc = tu_desc_next(p_desc);
   }
@@ -631,7 +645,6 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
 
   // open in descriptor order: OUT-first devices opened IN first stalled their first READ10 on the
   // espressif_s3_devkitm DWC2 DMA host (#4511)
-  const tusb_desc_endpoint_t *ep_first = (const tusb_desc_endpoint_t *) tu_desc_next(desc_itf);
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_first), 0);
   TU_ASSERT(tuh_edpt_open(dev_addr, (ep_first == ep_in) ? ep_out : ep_in), 0);
 

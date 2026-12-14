@@ -347,6 +347,28 @@ void test_msc_host_open_rejects_bad_num_endpoints(void) {
   check_open(9, 3, 7, 7, 0);
 }
 
+void test_msc_host_open_accepts_additional_endpoints(void) {
+  memset(desc_buf, 0, sizeof(desc_buf));
+  const tusb_desc_interface_t itf = {9, TUSB_DESC_INTERFACE, ITF_NUM, 0, 4, TUSB_CLASS_MSC,
+                                     MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0};
+  const tusb_desc_endpoint_t endpoints[] = {
+      {7, TUSB_DESC_ENDPOINT, 0x82, {.xfer = TUSB_XFER_INTERRUPT}, 16, 1},
+      {7, TUSB_DESC_ENDPOINT, EP_OUT, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, EP_IN, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x03, {.xfer = TUSB_XFER_INTERRUPT}, 16, 1},
+  };
+  memcpy(desc_buf, &itf, sizeof(itf));
+  memcpy(desc_buf + sizeof(itf), endpoints, sizeof(endpoints));
+
+  const uint16_t len = (uint16_t) (sizeof(itf) + sizeof(endpoints));
+  msch_close(DADDR);
+  opened_count = 0;
+  TEST_ASSERT_EQUAL(len, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, opened_ep[0]);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, opened_ep[1]);
+}
+
 void test_msc_host_open_rejects_short_interface(void) {
   check_open(8, 2, 7, 7, 0);
 }
