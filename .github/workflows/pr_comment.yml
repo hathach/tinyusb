@@ -190,6 +190,19 @@ jobs:
           path: ${{ runner.temp }}/fork-firmware
           skip-decompress: true
 
+      # download-artifact only warns about an id that a re-run of the Build run superseded: never test the rest alone
+      - name: Check every sized artifact downloaded
+        env:
+          ARTIFACTS: ${{ needs.pr_number.outputs.fork_artifacts }}
+        run: |
+          IFS=, read -ra ids <<< "$ARTIFACTS"
+          # one file per artifact, counted as an x each: its name may hold a line break
+          got=$(find "$RUNNER_TEMP/fork-firmware" -type f -exec echo x \; | wc -l)
+          if [ "$got" -lt "${#ids[@]}" ]; then
+            echo "::error::Only $got of the ${#ids[@]} sized artifacts downloaded, a Build re-run superseded the others"
+            exit 1
+          fi
+
       - name: Test on actual hardware
         run: |
           rc=0

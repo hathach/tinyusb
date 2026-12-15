@@ -237,6 +237,21 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertEqual([c.startswith(call.format(s)) for c, s in zip(calls, states, strict=True)], [True] * 6, calls)
         self.assertTrue(calls[-1].endswith('did not run: too big'), calls[-1])
 
+    def test_a_download_short_of_the_sized_artifacts_fails_the_rig_job(self):
+        step = 'Check every sized artifact downloaded'
+        self.assertIn('\n          ARTIFACTS: ${{ needs.pr_number.outputs.fork_artifacts }}\n', job_step(step, 'hil-fork'))
+        got = self.d / 'runner' / 'fork-firmware'
+        # one archive lands in the path itself, several each in its own directory; a name is the fork's
+        for ids, files, rc in (('7', ['a.zip'], 0), ('7,8', ['a/a.zip', 'b/b.zip'], 0), ('7,8', ['a\nb.zip'], 1),
+                               ('7,8,9', ['a/a.zip', 'b/b.zip'], 1), ('7', [], 1)):
+            with self.subTest(ids=ids, files=files):
+                shutil.rmtree(got, ignore_errors=True)
+                for f in files:
+                    (got / f).parent.mkdir(parents=True, exist_ok=True)
+                    (got / f).write_text('zip')
+                r = self.run_step(step, 'hil-fork', rc=rc, ARTIFACTS=ids)
+                self.assertEqual('::error::' in r.stdout, rc == 1, r.stdout)
+
     def test_the_rig_step_fails_on_refused_firmware_with_a_report(self):
         (self.d / 'bin' / 'python3').write_text('#!/bin/bash\necho "$*" >> "$GH_LOG"\n'
                                                 '[ "$2" != admit ] || { echo "$BOARDS_OUT"; exit "$ADMIT_RC"; }\n')
