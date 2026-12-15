@@ -209,13 +209,9 @@ class Admit(unittest.TestCase):
                 ('file name', 'cmake-build-a/' + 'x' * 300, bytes, 'File name too long'),
                 ('directory name', 'cmake-build-a/' + 'x' * 300 + '/x', bytes, 'File name too long')):
             with self.subTest(case):
-                try:
+                with self.assertRaisesRegex(Exception, f'^a.zip: .*{why}') as raised:
                     self.unpack((name, 'x'), craft=craft)
-                except Exception as e:
-                    self.assertEqual(type(e).__name__, 'Refused', repr(e))
-                    self.assertRegex(str(e), f'^a.zip: .*{why}')
-                else:
-                    self.fail('unpacked')
+                self.assertEqual(type(raised.exception).__name__, 'Refused')
 
     def test_a_full_or_broken_disk_is_no_refusal(self):
         for code in (errno.ENOSPC, errno.EIO):
