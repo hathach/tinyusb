@@ -391,3 +391,9 @@ void test_abort_ep0_after_completion_and_dispatch_does_not_abort_next_device(voi
   TEST_ASSERT_EQUAL(DADDR2, _usbh_data.ctrl_xfer_info.daddr);
   TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
 }
+
+void test_abort_ep0_before_init_returns_false(void) {
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+  TEST_ASSERT_FALSE(tuh_edpt_abort_xfer(DADDR, 0));
+  TEST_ASSERT_EQUAL(0, hcd_abort_count);
+}

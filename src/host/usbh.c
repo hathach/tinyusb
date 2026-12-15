@@ -1364,9 +1364,21 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
   tusb_control_request_t const * request = &_usbh_epbuf.request;
   usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
 
+  tusb_control_request_t cb_req;
+  tuh_xfer_t cb_xfer;
+  bool invoke_cb = false;
+  bool abort_non_ctrl = false;
+  bool ret = true;
+
+  // Serialize ownership check, stage transition, next-stage HCD submission, and
+  // slot release under _usbh_mutex so a concurrent EP0 abort cannot resurrect
+  // a released slot or double-fire the completion callback.
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+
   // Drop stale completions: slot already released (abort/close fired its cb)
   // or now owns a different device's xfer (a pending entry was dispatched).
   if (ctrl_info->stage == CONTROL_STAGE_IDLE || ctrl_info->daddr != daddr) {
+    (void) osal_mutex_unlock(_usbh_mutex);
     return true;
   }
 
@@ -1374,56 +1386,39 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
     case XFER_RESULT_STALLED:
       TU_LOG_USBH("[%u:%u] Control STALLED, xferred_bytes = %" PRIu32 "\r\n", rhport, daddr, xferred_bytes);
       TU_LOG_BUF_USBH(request, 8);
-      control_xfer_complete(daddr, result);
-    break;
+      invoke_cb = control_xfer_complete_locked(daddr, result, &cb_xfer, &cb_req);
+      break;
 
     case XFER_RESULT_FAILED:
       if (tuh_connected(daddr) && ctrl_info->failed_count < USBH_CONTROL_RETRY_MAX) {
         TU_LOG_USBH("[%u:%u] Control FAILED %u/%u, retrying\r\n", rhport, daddr, ctrl_info->failed_count+1, USBH_CONTROL_RETRY_MAX);
-        tusb_control_request_t failed_req;
-        tuh_xfer_t failed_xfer;
-        bool active = false;
-        bool send_ok = false;
-        bool failed_completed = false;
-
-        (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-        if (ctrl_info->stage != CONTROL_STAGE_IDLE && ctrl_info->daddr == daddr) {
-          active = true;
-          ctrl_info->stage = CONTROL_STAGE_SETUP;
-          ctrl_info->failed_count++;
-          ctrl_info->actual_len = 0; // reset actual_len
-          send_ok = hcd_setup_send(rhport, daddr, (uint8_t const *) request);
-          if (!send_ok) {
-            failed_completed = control_xfer_complete_locked(daddr, XFER_RESULT_FAILED, &failed_xfer, &failed_req);
-          }
-        }
-        (void) osal_mutex_unlock(_usbh_mutex);
-
-        if (active && !send_ok) {
-          if (failed_completed && failed_xfer.complete_cb != NULL) {
-            failed_xfer.complete_cb(&failed_xfer);
-          }
-          return false;
+        ctrl_info->stage = CONTROL_STAGE_SETUP;
+        ctrl_info->failed_count++;
+        ctrl_info->actual_len = 0; // reset actual_len
+        if (!hcd_setup_send(rhport, daddr, (uint8_t const *) request)) {
+          invoke_cb = control_xfer_complete_locked(daddr, XFER_RESULT_FAILED, &cb_xfer, &cb_req);
+          ret = false;
         }
       } else {
-        TU_LOG_USBH("[%u:%u] Control FAILED, xferred_bytes = %" PRIu32 "\r\n", rhport, daddr, xferred_bytes);
+        TU_LOG_USBH("[%u:%u] Control FAILED: %s\r\n", rhport, daddr,
+                    tuh_connected(daddr) ? "max retries reached" : "device disconnected");
         TU_LOG_BUF_USBH(request, 8);
-        control_xfer_complete(daddr, result);
+        invoke_cb = control_xfer_complete_locked(daddr, result, &cb_xfer, &cb_req);
       }
-    break;
+      break;
 
     case XFER_RESULT_SUCCESS:
-      switch(ctrl_info->stage) {
+      switch (ctrl_info->stage) {
         case CONTROL_STAGE_SETUP:
-          if (request->wLength > 0) {
+          if (request->wLength) {
             // DATA stage: initial data toggle is always 1
-            control_xfer_set_stage(CONTROL_STAGE_DATA);
+            ctrl_info->stage = CONTROL_STAGE_DATA;
             const uint8_t ep_data = tu_edpt_addr(0, request->bmRequestType_bit.direction);
             if (!hcd_edpt_xfer_traced(rhport, daddr, ep_data, ctrl_info->buffer, request->wLength)) {
-              control_xfer_complete(daddr, XFER_RESULT_FAILED);
-              return false;
+              invoke_cb = control_xfer_complete_locked(daddr, XFER_RESULT_FAILED, &cb_xfer, &cb_req);
+              ret = false;
             }
-            return true;
+            break;
           }
           TU_ATTR_FALLTHROUGH;
 
@@ -1435,38 +1430,48 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
             ctrl_info->actual_len = (uint16_t) xferred_bytes;
 
             // ACK stage: toggle is always 1
-            control_xfer_set_stage(CONTROL_STAGE_ACK);
+            ctrl_info->stage = CONTROL_STAGE_ACK;
             const uint8_t ep_status = tu_edpt_addr(0, 1 - request->bmRequestType_bit.direction);
             if (!hcd_edpt_xfer_traced(rhport, daddr, ep_status, NULL, 0)) {
-              control_xfer_complete(daddr, XFER_RESULT_FAILED);
-              return false;
+              invoke_cb = control_xfer_complete_locked(daddr, XFER_RESULT_FAILED, &cb_xfer, &cb_req);
+              ret = false;
             }
             break;
           }
 
-        case CONTROL_STAGE_ACK: {
-          // Abort all pending transfers if SET_CONFIGURATION request
-          // NOTE: should we force closing all non-control endpoints in the future?
-          if (request->bRequest == TUSB_REQ_SET_CONFIGURATION && request->bmRequestType == 0x00) {
-            for(uint8_t epnum=1; epnum<CFG_TUH_ENDPOINT_MAX; epnum++) {
-              for(uint8_t dir=0; dir<2; dir++) {
-                tuh_edpt_abort_xfer(daddr, tu_edpt_addr(epnum, dir));
-              }
-            }
-          }
-
-          control_xfer_complete(daddr, result);
+        case CONTROL_STAGE_ACK:
+          abort_non_ctrl = (request->bRequest == TUSB_REQ_SET_CONFIGURATION && request->bmRequestType == 0x00);
+          invoke_cb = control_xfer_complete_locked(daddr, result, &cb_xfer, &cb_req);
           break;
-        }
 
-        default: return false; // unsupported stage
+        default:
+          ret = false; // unsupported stage
+          break;
       }
       break;
 
-    default: return false; // unsupported result
+    default:
+      ret = false; // unsupported result
+      break;
   }
 
-  return true;
+  (void) osal_mutex_unlock(_usbh_mutex);
+
+  // Abort all pending non-control transfers if SET_CONFIGURATION completed.
+  // Run outside _usbh_mutex because tuh_edpt_abort_xfer() for epnum > 0 acquires it.
+  if (abort_non_ctrl) {
+    for (uint8_t epnum = 1; epnum < CFG_TUH_ENDPOINT_MAX; epnum++) {
+      for (uint8_t dir = 0; dir < 2; dir++) {
+        tuh_edpt_abort_xfer(daddr, tu_edpt_addr(epnum, dir));
+      }
+    }
+  }
+
+  if (invoke_cb && cb_xfer.complete_cb != NULL) {
+    cb_xfer.complete_cb(&cb_xfer);
+  }
+
+  return ret;
 }
 
 //--------------------------------------------------------------------+
@@ -1500,6 +1505,7 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   const uint8_t dir   = tu_edpt_dir(ep_addr);
 
   if (epnum == 0) {
+    TU_VERIFY(tuh_inited());
     // Also include dev0 for aborting enumerating
     const uint8_t rhport = usbh_get_rhport(daddr);
     tusb_control_request_t request;
