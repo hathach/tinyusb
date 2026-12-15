@@ -3,11 +3,13 @@
 # helper/hil_fork.py: what the rig takes from a fork's Build run, and the workflow jobs around it.
 #   python3 test/hil/test/test_hil_fork.py
 import contextlib
+import errno
 import io
 import json
 import os
 import re
 import shutil
+import struct
 import sys
 import unittest
 import warnings
@@ -135,8 +137,9 @@ class Admit(unittest.TestCase):
                     z.write(p, p.relative_to(self.src))
         return got
 
-    def unpack(self, *entries, method=zipfile.ZIP_DEFLATED, **limits):
-        """unpack() one archive of `entries`, (name or ZipInfo, data) each; the files it left."""
+    def unpack(self, *entries, method=zipfile.ZIP_DEFLATED, craft=bytes, **limits):
+        """unpack() one archive of `entries`, (name or ZipInfo, data) each, its bytes passed through `craft`; the files
+        it left."""
         got, tree = self.tmp / 'got', self.tmp / 'in' / 'tree'
         for d in (got, tree.parent):
             shutil.rmtree(d, ignore_errors=True)
@@ -146,6 +149,7 @@ class Admit(unittest.TestCase):
             warnings.simplefilter('ignore')   # a duplicate name
             for name, data in entries:
                 z.writestr(name, data, compress_type=method)
+        (got / 'a.zip').write_bytes(craft((got / 'a.zip').read_bytes()))
         with mock.patch.dict(vars(hil_fork), limits):
             hil_fork.unpack(got, tree)
         return sorted(p.relative_to(tree.parent).as_posix() for p in tree.parent.rglob('*') if not p.is_dir())
@@ -172,6 +176,53 @@ class Admit(unittest.TestCase):
             self.unpack(files[0], files[0])
         with self.assertRaisesRegex(ValueError, 'there already'):
             self.unpack(files[0], (files[0][0] + '/x', 'x'))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX errnos')
+    def test_refuses_crafted_archives(self):
+        def both_names(b):
+            return b.replace('é'.encode(), b'\xffx')   # zipfile flags the name UTF-8
+
+        def local_name(b):
+            at = b.index(b'PK\1\2')
+            return both_names(b[:at]) + b[at:].replace('é'.encode(), b'xx')
+
+        def offset64(value):
+            """The local header's offset, in the central directory's zip64 field."""
+            def craft(b):
+                at = b.index(b'PK\1\2') + 42
+                return b[:at] + b'\xff' * 4 + b[at + 4:].replace(b'OFFSET64', struct.pack('<Q', value))
+            return craft
+
+        def shifted(b):
+            """The central directory said to start a byte late, which puts the local header at -1."""
+            at = b.rindex(b'PK\5\6') + 16
+            return b[:at] + struct.pack('<L', struct.unpack_from('<L', b, at)[0] + 1) + b[at + 4:]
+
+        offset = zipfile.ZipInfo('cmake-build-a/x')
+        offset.extra = struct.pack('<HH', 1, 8) + b'OFFSET64'
+        for case, name, craft, why in (
+                ('central name', 'cmake-build-a/é', both_names, "can't decode byte 0xff"),
+                ('local name', 'cmake-build-a/é', local_name, "can't decode byte 0xff"),
+                ('offset 2^64-1', offset, offset64((1 << 64) - 1), ''),
+                ('offset 2^63-1', offset, offset64((1 << 63) - 1), 'Invalid argument'),
+                ('offset -1', 'cmake-build-a/x', shifted, ''),
+                ('file name', 'cmake-build-a/' + 'x' * 300, bytes, 'File name too long'),
+                ('directory name', 'cmake-build-a/' + 'x' * 300 + '/x', bytes, 'File name too long')):
+            with self.subTest(case):
+                try:
+                    self.unpack((name, 'x'), craft=craft)
+                except Exception as e:
+                    self.assertEqual(type(e).__name__, 'Refused', repr(e))
+                    self.assertRegex(str(e), f'^a.zip: .*{why}')
+                else:
+                    self.fail('unpacked')
+
+    def test_a_full_or_broken_disk_is_no_refusal(self):
+        for code in (errno.ENOSPC, errno.EIO):
+            with self.subTest(errno.errorcode[code]), self.assertRaises(OSError) as raised, \
+                    mock.patch.object(hil_fork, 'open', side_effect=OSError(code, 'x'), create=True):
+                self.unpack(('cmake-build-a/x', 'x'))
+            self.assertEqual(raised.exception.errno, code)
 
     def test_refused_archives_run_no_board_and_the_note_says_why(self):
         self.elf()

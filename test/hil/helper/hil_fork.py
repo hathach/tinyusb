@@ -11,6 +11,7 @@ agentrc `hil` skill, Fork pull requests). What it reads from the fork is data, n
                      run; prints nothing when there is none
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -67,10 +68,17 @@ def unpack(src, tree):
                                 raise fw.Refused(f'{path.name}: the artifacts unpack past the {MAX_UNPACKED} bytes '
                                                  f'limit')
                             out.write(chunk)
-        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as e:   # RuntimeError: encrypted
+        except fw.Refused:   # a ValueError itself
+            raise
+        # RuntimeError: encrypted; ValueError: a name that is no UTF-8, an offset out of range
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError) as e:
             raise fw.Refused(f'{path.name}: {e}') from None
         except (FileExistsError, NotADirectoryError):
             raise fw.Refused(f'{path.name}: {info.filename} is there already') from None
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENAMETOOLONG):   # the archive's offset or name; else the rig's fault
+                raise
+            raise fw.Refused(f'{path.name}: {e.strerror}') from None
 
 
 def example_files(fw, src, build, example, flasher) -> list:
