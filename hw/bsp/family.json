@@ -3438,6 +3438,31 @@
     }
   },
   "socfpga": {
+    "agilex3": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "AGILEX5"
+        ],
+        "mcu": "OPT_MCU_SOCFPGA",
+        "options": {},
+        "portable": [
+          "synopsys/dwc3/hcd_dwc3.c",
+          "xhci/xhci.c",
+          "xhci/xhci_cap.c",
+          "xhci/xhci_commands.c",
+          "xhci/xhci_common.c",
+          "xhci/xhci_context.c",
+          "xhci/xhci_doorbell.c",
+          "xhci/xhci_endpoints.c",
+          "xhci/xhci_events.c",
+          "xhci/xhci_rings.c"
+        ],
+        "roles": [
+          "host"
+        ]
+      }
+    },
     "agilex5": {
       "cmake": {
         "defines": {},

@@ -1,10 +1,12 @@
-# BSP support for Altera SoC FPGA (Agilex 5)
+# BSP support for Altera SoC FPGA (Agilex 3, Agilex 5)
 
-This folder contains the files needed to run TinyUSB host examples on the Agilex 5 HPS (Cortex-A55, AArch64).
+This folder contains the files needed to run TinyUSB host examples on the Agilex 3 and Agilex 5 HPS
+(Cortex-A55, AArch64).
 
 Currently tested on:
 
-- [Agilex 5 FPGA E-Series 065B Premium Development Kit](https://www.altera.com/products/devkit/po-3284/agilex-5-fpga-e-series-065b-premium-development-kit)
+- [Agilex 5 FPGA E-Series 065B Premium Development Kit](https://www.altera.com/products/devkit/po-3284/agilex-5-fpga-e-series-065b-premium-development-kit) (`BOARD=agilex5`)
+- [Agilex 3 FPGA and SoC C-Series Development Kit](https://www.altera.com/products/devkit/po-3000/agilex-3-fpga-and-soc-c-series-development-kit) (`BOARD=agilex3`)
 
 Only USB host is supported. The example is `examples/host/msc_file_explorer_freertos`.
 
@@ -12,11 +14,15 @@ Only USB host is supported. The example is `examples/host/msc_file_explorer_free
 
 | rhport | Controller | Port |
 |--------|------------|------|
-| 0 | DWC2 | USB 2.0 OTG |
+| 0 | DWC2 | USB 2.0 OTG (Agilex 5 only) |
 | 1 | DWC3 (xHCI) | USB 3.1, High Speed root-hub port |
 | 2 | DWC3 (xHCI) | USB 3.1, SuperSpeed root-hub port |
 
-`-DSOCFPGA_HCD=dwc2|dwc3|both` (default `both`) selects which controllers are built.
+Agilex 5 has both controllers: `-DSOCFPGA_HCD=dwc2|dwc3|both` (default `both`) selects which are built.
+
+Agilex 3 has no DWC2 controller and no USB 2.0 OTG port; only the USB 3.1 controller (DWC3, rhports 1 and 2) is
+present. `agilex3` therefore builds with `SOCFPGA_HCD=dwc3`, its only choice: `dwc2` and `both` are rejected at
+configure time.
 
 ## Build
 
@@ -31,11 +37,12 @@ cmake ../ -DFAMILY=socfpga -DBOARD=agilex5
 make
 ```
 
-This generic build (`SOCFPGA_HCD` defaults to `both`) is the one to use for the USB 3.1 port.
+This generic build (`SOCFPGA_HCD` defaults to `both`) is the one to use for the USB 3.1 port. For Agilex 3, use
+`-DBOARD=agilex3` (`SOCFPGA_HCD` is `dwc3`).
 
 ### USB 2.0 OTG port
 
-To test the USB 2.0 OTG port (rhport 0), build with the DWC2 controller only:
+To test the USB 2.0 OTG port (rhport 0, Agilex 5 only), build with the DWC2 controller only:
 
 ```
 cd examples/host/msc_file_explorer_freertos

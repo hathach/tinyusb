@@ -48,8 +48,16 @@ if (NOT DEFINED RHPORT_HOST_SPEED)
   set(RHPORT_HOST_SPEED OPT_MODE_HIGH_SPEED)
 endif ()
 
-set(SOCFPGA_HCD "both" CACHE STRING "SoC FPGA host controller driver: dwc2, dwc3 or both")
-set_property(CACHE SOCFPGA_HCD PROPERTY STRINGS dwc2 dwc3 both)
+# the board lists the host controllers its SoC has (board.cmake: SOCFPGA_HCD_SUPPORTED, default all)
+if (NOT DEFINED SOCFPGA_HCD_SUPPORTED)
+  set(SOCFPGA_HCD_SUPPORTED dwc2 dwc3 both)
+endif ()
+list(GET SOCFPGA_HCD_SUPPORTED -1 SOCFPGA_HCD_DEFAULT)
+set(SOCFPGA_HCD "${SOCFPGA_HCD_DEFAULT}" CACHE STRING "SoC FPGA host controller driver: ${SOCFPGA_HCD_SUPPORTED}")
+set_property(CACHE SOCFPGA_HCD PROPERTY STRINGS ${SOCFPGA_HCD_SUPPORTED})
+if (NOT SOCFPGA_HCD IN_LIST SOCFPGA_HCD_SUPPORTED)
+  message(FATAL_ERROR "SOCFPGA_HCD=${SOCFPGA_HCD} is not supported on ${BOARD}: use one of ${SOCFPGA_HCD_SUPPORTED}")
+endif ()
 option(SOCFPGA_HCD_WERROR "Build the TinyUSB library with -Wall -Wextra -Werror" OFF)
 
 if (SOCFPGA_HCD STREQUAL "dwc2")
@@ -144,7 +152,7 @@ function(socfpga_add_sdk)
 
   if (NOT SOCFPGA_SDK_FETCHED)
     message(FATAL_ERROR
-      "The Agilex 5 TinyUSB target requires the SoCFPGA SDK build "
+      "The SoC FPGA TinyUSB target requires the SoCFPGA SDK build "
       "(socfpga_drivers target).")
   endif ()
 
@@ -152,6 +160,9 @@ function(socfpga_add_sdk)
     set(SOF_PATH "${SOCFPGA_SDK_SOURCE_DIR}/agilex5.sof")
   endif ()
   set(FREERTOS_FATFS OFF)
+
+  # the SoC the SDK is built for (AGILEX5 or AGILEX3), as the SDK top-level CMakeLists.txt defines it
+  add_compile_definitions(${SOC})
 
   add_library(freertos_socfpga STATIC
     ${SOCFPGA_SDK_SOURCE_DIR}/FreeRTOS/portable/GCC/ARM_AARCH64/portStandardLib.c)
