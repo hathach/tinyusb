@@ -805,14 +805,15 @@ class TestOpenocdVidPid(unittest.TestCase):
     builds the command (test_hil_flash.py)."""
 
     def test_roster_openocd_entries_all_pin_vid_pid(self):
-        # every openocd probe on the rig has a known VID/PID; a new entry without the
+        # every other openocd probe on the rig has a known VID/PID; a new entry without the
         # pin silently reintroduces open-everything discovery
         for path, board in roster_flashers():
             f = board['flasher']
             # tinyusb.json only: hfp.json is the hifiphile rig owner's file, and a
             # blocking repo-wide lint over someone else's roster would red every PR the
             # moment they add an openocd board (hil_flash treats the field as optional)
-            if f['name'] == 'openocd' and path.endswith('tinyusb.json'):
+            # stlink.cfg: the provider pins the probe's USB location instead
+            if f['name'] == 'openocd' and path.endswith('tinyusb.json') and 'interface/stlink.cfg' not in f['args']:
                 self.assertIn('vid_pid', f,
                               f"{path}: {board['name']} openocd flasher lacks vid_pid")
                 self.assertNotIn('vid_pid', f.get('args', ''),
@@ -1202,6 +1203,7 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/test_hil_dual_parse.py',
             'test/hil/test/test_hil_farm_check.py',
             'test/hil/test/test_hil_flash.py',
+            'test/hil/test/test_hil_fork.py',
             'test/hil/test/test_hil_lock.py',
             'test/hil/test/test_hil_msc_dd.py',
         'test/hil/test/test_hil_mtp_raw.py',

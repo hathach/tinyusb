@@ -68,12 +68,14 @@ def admit(src, config, dest) -> tuple:
         board = hil_util.hil_boards().resolve(entry)
         examples = dict.fromkeys([*change_impact.board_tests(board), PARK])
         try:
-            files = []
-            for build in (f'cmake-build-{v["name"]}' for v in hil_report.board_variants(board)):
-                found = {e: example_files(src, build, e, board['flasher']['name'].lower()) for e in examples}
-                if any(found.values()) and not found[PARK]:
-                    raise fw.Refused(f'{build}: no {PARK} to park the board with')
-                files += [f for e in examples for f in found[e]]
+            builds = [f'cmake-build-{v["name"]}' for v in hil_report.board_variants(board)]
+            found = {b: {e: example_files(src, b, e, board['flasher']['name'].lower()) for e in examples}
+                     for b in builds}
+            files = [f for b in builds for e in examples for f in found[b][e]]
+            # hil_test.py parks last with the first variant's, and may between variants with each one's own
+            unparked = [b for b in builds if not found[b][PARK] and (b == builds[0] or any(found[b].values()))]
+            if files and unparked:
+                raise fw.Refused(f'no {PARK} to park the board with in {", ".join(unparked)}')
             fw.admit_files(src, dest, dict.fromkeys(files))
         except fw.Refused as e:
             refused[board['name']] = str(e)

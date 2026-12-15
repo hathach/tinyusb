@@ -82,12 +82,14 @@ class Admit(unittest.TestCase):
         self.assertEqual(self.admit(), (['esp'], {}))
 
     def test_a_variant_it_cannot_park_refuses_the_board_alone(self):
-        self.elf()
-        self.elf('elf-DMA', ['device/cdc_msc'])
         self.esp()
-        boards, refused = self.admit()
-        self.assertEqual(boards, ['esp'])
-        self.assertEqual(refused, {'elf': 'cmake-build-elf-DMA: no device/board_test to park the board with'})
+        why = 'no device/board_test to park the board with in cmake-build-'
+        self.elf('elf-DMA')   # complete, but the final park is the first variant's
+        self.assertEqual(self.admit(), (['esp'], {'elf': why + 'elf'}))
+        self.elf()
+        self.assertEqual(self.admit(), (['elf', 'esp'], {}))
+        (self.src / 'cmake-build-elf-DMA/device/board_test/board_test.elf').unlink()
+        self.assertEqual(self.admit(), (['esp'], {'elf': why + 'elf-DMA'}))
 
     @unittest.skipIf(os.name == 'nt', 'needs symlinks')
     def test_refuses_a_link(self):
