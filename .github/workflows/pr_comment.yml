@@ -127,6 +127,15 @@ jobs:
             cancelled) state=error; text='The rig job was cancelled' ;;
             *) state=error; text="The rig job did not run${REFUSED:+: $REFUSED}" ;;
           esac
+          # another Build run or attempt on this commit has its own run of this workflow: the newest, by its id, keeps
+          # the status. An assignment, so a failed lookup fails the step
+          last=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+            --jq '.statuses[] | select(.context == "hil-fork") | .target_url // empty')
+          last=${last##*/}
+          if [[ "$last" =~ ^[0-9]+$ ]] && [ "$last" -gt "${RIG_URL##*/}" ]; then
+            echo "The status is the newer run $last's"
+            exit 0
+          fi
           gh api --silent "repos/$REPO/statuses/$HEAD_SHA" -f context=hil-fork -f state="$state" \
             -f target_url="$RIG_URL" -f description="$text"
 

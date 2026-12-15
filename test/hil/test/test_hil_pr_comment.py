@@ -201,15 +201,38 @@ class TestHilReportLayout(unittest.TestCase):
                 else:
                     self.assertEqual(out, want)
 
+    def status_env(self, *runs):
+        """The status steps' env in run 9, on a commit whose `hil-fork` status is of each of `runs`, on a page each."""
+        other = {'context': 'ci/x', 'target_url': 'https://x/runs/99'}
+        self.pages({'statuses': [other, {'context': 'ci/y', 'target_url': None}]},
+                   *({'statuses': [other, {'context': 'hil-fork', 'target_url': f'https://x/runs/{r}'}]} for r in runs))
+        return {'HEAD_SHA': 'abc', 'RIG_URL': 'https://x/runs/9', 'REFUSED': ''}
+
+    def test_the_final_status_leaves_a_newer_runs_alone(self):
+        # none: hil-fork-pending could not post
+        for runs, writes in (((), 1), ((8,), 1), ((9,), 1), ((10,), 0)):
+            with self.subTest(runs=runs):
+                (self.d / 'gh.log').unlink(missing_ok=True)
+                self.run_step('Set the final status', 'hil-fork-status', **self.status_env(*runs), RIG_RESULT='success')
+                lookup, *posts = self.gh_calls()
+                self.assertIn('gh api --paginate repos/x/y/commits/abc/status?per_page=100 ', lookup)
+                self.assertEqual(len(posts), writes, posts)
+
+    def test_an_unreadable_status_fails_the_final_one(self):
+        env = {**self.status_env(), 'RIG_RESULT': 'success'}
+        self.run_step('Set the final status', 'hil-fork-status', rc=1, **env, GH_FAIL='1')
+        (self.d / 'pages.json').write_text('{}')
+        self.run_step('Set the final status', 'hil-fork-status', rc=5, **env)   # jq's
+        self.assertEqual([c for c in self.gh_calls() if '/statuses/' in c], [])
+
     def test_every_rig_result_ends_the_pending_status(self):
-        (self.d / 'pages.json').write_text('')
-        env = {'HEAD_SHA': 'abc', 'RIG_URL': 'https://x/runs/9', 'REFUSED': ''}
+        env = self.status_env()
         call = 'gh api --silent repos/x/y/statuses/abc -f context=hil-fork -f state={} -f target_url=https://x/runs/9 '
         self.run_step('Set the pending status', 'hil-fork-pending', **env)
         for result in ('success', 'failure', 'cancelled', 'skipped'):
             self.run_step('Set the final status', 'hil-fork-status', **env, RIG_RESULT=result)
         self.run_step('Set the final status', 'hil-fork-status', **{**env, 'REFUSED': 'too big'}, RIG_RESULT='skipped')
-        calls = self.gh_calls()
+        calls = [c for c in self.gh_calls() if '/statuses/' in c]
         states = ('pending', 'success', 'failure', 'error', 'error', 'error')
         self.assertEqual([c.startswith(call.format(s)) for c, s in zip(calls, states, strict=True)], [True] * 6, calls)
         self.assertTrue(calls[-1].endswith('did not run: too big'), calls[-1])
