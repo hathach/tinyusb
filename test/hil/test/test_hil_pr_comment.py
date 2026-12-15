@@ -78,6 +78,9 @@ class TestHilReportLayout(unittest.TestCase):
         (self.d / 'pages.json').write_text(
             '\n'.join(json.dumps({'artifacts': [{'name': n} for n in page]}) for page in pages))
 
+    def pages(self, *pages):
+        (self.d / 'pages.json').write_text('\n'.join(map(json.dumps, pages)))
+
     def report(self, d, md, attempt_md=None):
         d.mkdir(parents=True)
         (d / 'hil_report.md').write_text(md)
@@ -96,7 +99,7 @@ class TestHilReportLayout(unittest.TestCase):
 
     def comment(self, **env):
         normalized = self.run_step('Normalize HIL report layout', **env)
-        self.run_step('Combine rig reports (one table per rig)')
+        self.run_step('Combine rig reports (one table per rig)', **env)
         return normalized, (self.d / 'hil_combined.md').read_text(encoding='utf-8')
 
     def gh_calls(self):
@@ -144,6 +147,22 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertEqual(self.gh_calls(), [])
         self.assertFalse(self.reports.exists())
         self.assertIn('No HIL run for this push', posted)
+
+    def test_a_forks_report_says_whose_harness_ran(self):
+        fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9'}
+        (self.d / 'test').symlink_to(REPO / 'test')
+        (self.d / 'tools').symlink_to(REPO / 'tools')
+        self.pages([{'filename': 'src/tusb.c'}, {'filename': 'test/hil/hil_test.py'}])
+        _, posted = self.comment(**fork)
+        self.assertIn('[Rig run](https://x/runs/9)', posted)
+        self.assertIn('not run on the rig:_ `test/hil/hil_test.py`\n', posted)
+        self.assertIn('the rig job left no report', posted)
+        self.assertNotIn('no affected boards', posted)
+        self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n')
+        (self.reports / 'hil-report-tinyusb.json' / 'hil_report.fork.md').write_text('_Firmware of a fork_\n')
+        _, posted = self.comment(**fork, GH_FAIL='1')
+        self.assertIn('could not be read', posted)
+        self.assertIn('### tinyusb.json\n\n_Firmware of a fork_\n\n| a | ✅ |\n', posted)
 
     def test_files_it_cannot_name_are_left_with_a_warning(self):
         cases = {'none listed': ([['sysview-x']], {}),

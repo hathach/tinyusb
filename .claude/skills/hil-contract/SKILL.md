@@ -51,6 +51,10 @@ else
 fi
 ```
 
+A fork's pull request is tested by `pr_comment.yml`'s `hil-fork` alone (agentrc's `hil` skill, Fork pull requests):
+the default branch's harness over the images `test/hil/helper/hil_fork.py admit` takes from the fork's build, on every
+`tinyusb.json` board that build covers. Its report is in that workflow's run, and a re-run repeats the whole selection.
+
 An empty selection means the diff touched nothing `change_impact.py` maps to a board or test;
 what it cannot map (an example absent from the HIL lists, a Type-C example) contributes nothing
 and is named with its reason on stderr: report that as uncovered, never as covered. Read `full`,

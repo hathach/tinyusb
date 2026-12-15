@@ -21,6 +21,7 @@ jobs:
       pull-requests: read
     outputs:
       number: ${{ steps.resolve.outputs.number }}
+      fork: ${{ github.event.workflow_run.head_repository.full_name != github.repository }}
     steps:
       - name: Checkout default branch scripts
         uses: actions/checkout@v6
@@ -44,15 +45,101 @@ jobs:
           echo "number=$num" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------
+  # build.yml's hil-tinyusb and hil-tinyusb-esp for a fork's PR: the harness, roster and agentrc pin of
+  # the default branch, the firmware of the fork's Build run (hil_fork.py), in one run over the rig.
+  # hfp.json's rig takes no fork firmware.
+  # ---------------------------------------
+  hil-fork:
+    needs: pr_number
+    if: >
+      needs.pr_number.outputs.fork == 'true' &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      needs.pr_number.outputs.number != ''
+    runs-on: [ self-hosted, X64, hathach, hardware-in-the-loop ]
+    # as hil-tinyusb: above hil_test.py's 60 min pool guard
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
+    env:
+      HIL_JSON: test/hil/tinyusb.json
+    steps:
+      # RUNNER_TEMP is emptied for every job: a re-run repeats the whole selection
+      - name: Set HIL report dir
+        run: echo "HIL_REPORT_DIR=$RUNNER_TEMP/hil-report" >> "$GITHUB_ENV"
+
+      - name: Clean workspace
+        run: |
+          rm -rf "${{ github.workspace }}"
+          mkdir -p "${{ github.workspace }}"
+
+      # the default branch, never the fork's ref
+      - name: Checkout default branch
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Get agentrc
+        run: python3 test/hil/helper/agentrc.py fetch
+
+      # outside the checkout: hil_fork.py copies in only the files the harness flashes
+      - name: Download the fork's firmware
+        uses: actions/download-artifact@v5
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: binaries-*
+          path: ${{ runner.temp }}/fork-firmware
+          merge-multiple: true
+
+      - name: Test on actual hardware
+        run: |
+          mkdir -p "$RUNNER_TEMP/fork-firmware"
+          BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON")
+          # no -b would test the whole roster
+          if [ -z "$BOARDS" ]; then
+            python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" \
+              '_No firmware of this pull request for a board on this rig._' --report-dir "$HIL_REPORT_DIR"
+            exit 0
+          fi
+          python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
+
+      - name: Prepare HIL report
+        if: always()
+        run: |
+          python3 test/hil/helper/hil_report.py prepare --report-dir "$HIL_REPORT_DIR" && exit 0
+          rm -rf "$HIL_REPORT_DIR"
+          mkdir -p "$HIL_REPORT_DIR"
+          touch "$HIL_REPORT_DIR/hil_report.unprepared"
+          exit 1
+
+      - name: Upload HIL report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hil-report-tinyusb.json
+          # the allowlist of report files, as build.yml's
+          path: |
+            ${{ runner.temp }}/hil-report/hil_report.md
+            ${{ runner.temp }}/hil-report/hil_report.json
+            ${{ runner.temp }}/hil-report/hil_report.fork.md
+            ${{ runner.temp }}/hil-report/hil_report.attempts/
+            ${{ runner.temp }}/hil-report/hil_report.unprepared
+            ${{ runner.temp }}/hil-report/audio/
+          if-no-files-found: ignore
+          overwrite: true
+
+  # ---------------------------------------
   # Combine the rigs' HIL reports into one sticky PR comment (one table per rig).
   # Runs here (workflow_run / base-repo context) rather than in build.yml so it also works on
   # forked PRs, whose build-side GITHUB_TOKEN is read-only and cannot post comments. Posts even
   # on build/HIL failure (when the report matters most); skips only on cancellation.
   # ---------------------------------------
   hil-comment:
-    needs: pr_number
+    needs: [ pr_number, hil-fork ]
+    # whatever hil-fork's outcome, or skipped
     if: >
-      github.event.workflow_run.conclusion != 'cancelled' &&
+      !cancelled() && github.event.workflow_run.conclusion != 'cancelled' &&
       needs.pr_number.outputs.number != ''
     runs-on: ubuntu-latest
     # one sticky post at a time per PR, every pending job queued in order (as code-size-comment)
@@ -67,6 +154,9 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
+      FORK: ${{ needs.pr_number.outputs.fork }}
+      # the run whose HIL reports count: a fork's Build run could upload forged ones, so for a fork only this run's
+      HIL_RUN_ID: ${{ needs.pr_number.outputs.fork == 'true' && github.run_id || github.event.workflow_run.id }}
     steps:
       # the SystemView section's scripts: the default branch's, never the PR's; its records are data
       - name: Checkout default branch scripts
@@ -82,7 +172,7 @@ jobs:
       - name: Download HIL reports
         uses: actions/download-artifact@v5
         with:
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ env.HIL_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: hil-report-*
           path: hil-reports
@@ -95,7 +185,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         env:
-          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ID: ${{ env.HIL_RUN_ID }}
         run: |
           [ -d hil-reports ] || exit 0
           if [ -z "$(find hil-reports -mindepth 1 -maxdepth 1 ! -name 'hil-report-*' -print -quit)" ]; then exit 0; fi
@@ -108,8 +198,10 @@ jobs:
           mkdir "hil-reports/$names"
           find hil-reports -mindepth 1 -maxdepth 1 ! -name "$names" -exec mv {} "hil-reports/$names/" \;
 
+      # hil-fork captures none, and a fork's own are not the rig's
       - name: Download SystemView captures
         id: sv-download
+        if: env.FORK != 'true'
         uses: actions/download-artifact@v5
         with:
           run-id: ${{ github.event.workflow_run.id }}
@@ -123,6 +215,7 @@ jobs:
       # right before its write
       - name: Check the run is still the PR's latest
         id: early-current
+        if: env.FORK != 'true'
         env:
           PR: ${{ needs.pr_number.outputs.number }}
           RUN_ID: ${{ github.event.workflow_run.id }}
@@ -222,6 +315,9 @@ jobs:
 
       - name: Combine rig reports (one table per rig)
         id: combine
+        env:
+          PR: ${{ needs.pr_number.outputs.number }}
+          RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           shopt -s nullglob
           SV="$RUNNER_TEMP/sysview"
@@ -230,7 +326,20 @@ jobs:
           {
             echo "## Hardware-in-the-loop (HIL) Test Report"
             echo
-            if [ ${#dirs[@]} -eq 0 ]; then
+            if [ "$FORK" = true ]; then
+              echo "_[Rig run]($RIG_URL)_"
+              echo
+              # a failed lookup never costs the hardware result
+              if gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/changed"; then
+                python3 test/hil/helper/hil_fork.py changed "$RUNNER_TEMP/changed"
+              else
+                echo "⚠️ _Whether this pull request changes the rig's harness could not be read._"
+              fi
+              echo
+            fi
+            if [ ${#dirs[@]} -eq 0 ] && [ "$FORK" = true ]; then
+              echo "_No HIL result for this push: the rig job left no report._"
+            elif [ ${#dirs[@]} -eq 0 ]; then
               # No rig produced a report: PR selection matched no board anywhere, or the
               # HIL jobs did not run at all. Post it rather than exiting, so a table from
               # an earlier push is replaced instead of being left to look current.
@@ -240,6 +349,7 @@ jobs:
               [ -d "$d" ] || continue
               echo "### ${d#hil-reports/hil-report-}"
               echo
+              if [ -s "$d/hil_report.fork.md" ]; then cat "$d/hil_report.fork.md"; echo; fi
               if [ -e "$d/hil_report.unprepared" ]; then
                 # the leg could not prepare its report: never show Markdown it did not vouch for
                 echo "_HIL report unavailable: the latest attempt could not prepare it (see the job log)._"
