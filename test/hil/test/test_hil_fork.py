@@ -10,6 +10,8 @@ import re
 import shutil
 import sys
 import unittest
+import warnings
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -109,14 +111,79 @@ class Admit(unittest.TestCase):
                  'app': (dict(flash_args='0x0 bootloader/bootloader.bin\n'), 'does not place mtp.bin'),
                  'size': (dict(flash_args=FLASH_ARGS + ' ' * 5000), 'limit'),
                  'missing': (dict(flash_args=FLASH_ARGS + '0x20000 gone.bin\n'), 'No such file'),
+                 **{n: (dict(flash_args=FLASH_ARGS + f'0x20000 {n}\n'), f'places {n}, no .bin image')
+                    for n in ('esptool.cfg', 'setup.cfg', 'tox.ini')},
                  'target': (dict(target='esp32s3 --no-stub'), 'IDF_TARGET'),
                  'type': (dict(target=['esp32s3']), 'IDF_TARGET')}
         for name, (kw, why) in cases.items():
             with self.subTest(name):
                 self.esp(**kw)
+                for e in ('mtp', 'board_test'):   # there to copy: refused for its name alone
+                    self.put(f'cmake-build-esp/device/{e}/{name}')
                 boards, refused = self.admit()
                 self.assertEqual(boards, [])
                 self.assertIn(why, refused['esp'])
+
+    def zips(self):
+        """The files of self.src as download-artifact leaves them: a zip per build, each in a directory of its name."""
+        got = self.tmp / 'fork-firmware'
+        for build in self.src.iterdir():
+            name = f'binaries-{build.name}'
+            (got / name).mkdir(parents=True)
+            with zipfile.ZipFile(got / name / f'{name}.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+                for p in build.rglob('*'):
+                    z.write(p, p.relative_to(self.src))
+        return got
+
+    def unpack(self, *entries, method=zipfile.ZIP_DEFLATED, **limits):
+        """unpack() one archive of `entries`, (name or ZipInfo, data) each; the files it left."""
+        got, tree = self.tmp / 'got', self.tmp / 'in' / 'tree'
+        for d in (got, tree.parent):
+            shutil.rmtree(d, ignore_errors=True)
+        got.mkdir()
+        tree.mkdir(parents=True)
+        with warnings.catch_warnings(), zipfile.ZipFile(got / 'a.zip', 'w', method) as z:
+            warnings.simplefilter('ignore')   # a duplicate name
+            for name, data in entries:
+                z.writestr(name, data, compress_type=method)
+        with mock.patch.dict(vars(hil_fork), limits):
+            hil_fork.unpack(got, tree)
+        return sorted(p.relative_to(tree.parent).as_posix() for p in tree.parent.rglob('*') if not p.is_dir())
+
+    def test_unpacks_only_build_files_inside_the_tree(self):
+        link = zipfile.ZipInfo('cmake-build-a/device/x/link')
+        link.external_attr = 0o120777 << 16
+        self.assertEqual(self.unpack(('cmake-build-a/device/x/x.elf', 'x'), ('cmake-build-a/device/../../../../x', 'x'),
+                                     ('cmake-build-a/../../x', 'x'), ('/cmake-build-a/x', 'x'), ('../x', 'x'),
+                                     ('cmake-build-a/1/2/3/4/5/6', 'x'), ('hw/mcu/x.ld', 'x'), ('cmake-build-a/d/', ''),
+                                     (link, '/etc/passwd')),
+                         ['tree/cmake-build-a/device/x/link', 'tree/cmake-build-a/device/x/x.elf'])
+        self.assertFalse((self.tmp / 'in/tree/cmake-build-a/device/x/link').is_symlink())
+
+    def test_refuses_archives_past_a_limit(self):
+        files = [(f'cmake-build-a/device/x/{i}.elf', bytes(1 << 20)) for i in range(4)]
+        self.assertEqual(len(self.unpack(*files, MAX_UNPACKED=4 << 20, MAX_ENTRIES=4)), 4)
+        for why, kw in {'unpack past': dict(MAX_UNPACKED=(4 << 20) - 1), 'files limit': dict(MAX_ENTRIES=3),
+                        'a.zip: over the 1000 bytes limit': dict(MAX_ARCHIVE=1000),
+                        'compression method 12': dict(method=zipfile.ZIP_BZIP2)}.items():
+            with self.subTest(why), self.assertRaisesRegex(ValueError, why):
+                self.unpack(*files, **kw)
+        with self.assertRaisesRegex(ValueError, 'there already'):
+            self.unpack(files[0], files[0])
+        with self.assertRaisesRegex(ValueError, 'there already'):
+            self.unpack(files[0], (files[0][0] + '/x', 'x'))
+
+    def test_refused_archives_run_no_board_and_the_note_says_why(self):
+        self.elf()
+        got = self.zips()
+        with mock.patch.object(hil_fork, 'MAX_UNPACKED', 1):
+            self.assertEqual(self.main('admit', str(got), str(self.config), rc=hil_fork.REFUSED), '\n')
+        note = (self.tmp / 'report' / hil_fork.NOTE).read_text(encoding='utf-8')
+        self.assertIn('unpack past the 1 bytes limit', note)
+        (got / 'binaries-x.zip').write_text('no zip')
+        self.main('admit', str(got), str(self.config), rc=hil_fork.REFUSED)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ['fork-firmware', 'report', 'rig.json', 'src'],
+                         'no board\'s file, no unpacked tree left')
 
     def main(self, *argv, rc=0):
         out = io.StringIO()
@@ -129,12 +196,13 @@ class Admit(unittest.TestCase):
     def test_the_command_prints_the_boards_and_writes_the_note(self):
         self.elf()
         self.esp(target='`@x`\n|')
-        self.assertEqual(self.main('admit', str(self.src), str(self.config)), '-b elf\n')
+        got = str(self.zips())
+        self.assertEqual(self.main('admit', got, str(self.config)), '-b elf\n')
         note = (self.tmp / 'report' / hil_fork.NOTE).read_text(encoding='utf-8')
         self.assertIn('harness at 012345678;', note)
         self.assertRegex(note, r'\n- \*\*esp\*\* not run, its firmware was refused: `+[^\n]+`+\n$')
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.main('admit', str(self.src), str(self.config))   # cmake-build/ is there already
+            self.main('admit', got, str(self.config))   # cmake-build/ is there already
 
     def test_nothing_built_prints_no_board(self):
         self.assertEqual(self.main('admit', str(self.src), str(self.config)), '\n')
@@ -178,9 +246,26 @@ class Workflows(unittest.TestCase):
         self.assertEqual([s['with'] for s in checkout], [{'persist-credentials': False}], 'no ref, no repository')
         download = next(s for s in job['steps'] if 'download-artifact' in s.get('uses', ''))
         self.assertTrue(download['with']['path'].startswith('${{ runner.temp }}/'), 'outside the checkout')
+        # v5 and v6 extract `a/../../../x` outside `path`; hil_fork.py unpacks within its limits
+        self.assertEqual(download['uses'], 'actions/download-artifact@v8')
+        self.assertIs(download['with']['skip-decompress'], True)
         for step in job['steps']:
             for expr in re.findall(r'\$\{\{(.*?)\}\}', step.get('run', '')):
                 self.assertEqual(expr.strip(), 'github.workspace', 'nothing of the fork in a script')
+
+    def test_hosted_jobs_alone_set_the_status_of_the_forks_commit(self):
+        jobs = self.jobs('pr_comment.yml')
+        writers = {n: j for n, j in jobs.items() if 'statuses' in (j.get('permissions') or {})}
+        self.assertEqual(sorted(writers), ['hil-fork-pending', 'hil-fork-status'])
+        for name, job in writers.items():
+            self.assertEqual((job['runs-on'], job['permissions']), ('ubuntu-latest', {'statuses': 'write'}), name)
+            step, = job['steps']
+            self.assertEqual(step['env']['HEAD_SHA'], '${{ github.event.workflow_run.head_sha }}')
+            self.assertNotIn('${{', step['run'])
+        final = jobs['hil-fork-status']
+        self.assertEqual(sorted(final['needs']), ['hil-fork', 'hil-fork-pending', 'pr_number'])
+        self.assertEqual(final['if'], "always() && needs.hil-fork-pending.result != 'skipped'")
+        self.assertEqual(final['steps'][0]['env']['RIG_RESULT'], '${{ needs.hil-fork.result }}')
 
     def test_a_forks_report_comes_from_this_run(self):
         job = self.jobs('pr_comment.yml')['hil-comment']

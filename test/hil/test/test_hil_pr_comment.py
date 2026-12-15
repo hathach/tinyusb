@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-# pr_comment.yml's HIL report steps, their real shell run on artifact layouts download-artifact leaves.
+# pr_comment.yml's HIL steps, their real shell run on artifact layouts download-artifact leaves.
 # Stdlib only, plus jq for the gh stub.
-# The step slicer stays stdlib-only, not yaml: the hil-test hook installs only pyusb and pyserial.
+# The step slicer stays stdlib-only, not yaml, so these run where PyYAML is missing.
 #   python3 test/hil/test/test_hil_pr_comment.py
 import json
 import os
@@ -28,18 +28,18 @@ cat "$GH_PAGES"
 '''
 
 
-def hil_comment_step(name):
-    """The text of the hil-comment job step `name`, up to the next step."""
+def job_step(name, job='hil-comment'):
+    """The text of the step `name` of `job`, up to the next step."""
     text = WORKFLOW.read_text(encoding='utf-8')
-    job = text[text.index('\n  hil-comment:\n') + 1:]
+    job = text[text.index(f'\n  {job}:\n') + 1:]
     job = job[:re.search(r'^  \S', job[1:], re.M).start() + 1]
     i = job.index(f'      - name: {name}\n')
     nxt = job.find('\n      - name: ', i + 1)
     return job[i:nxt if nxt >= 0 else len(job)]
 
 
-def step_script(name):
-    block = hil_comment_step(name)
+def step_script(name, job='hil-comment'):
+    block = job_step(name, job)
     body = block[block.index('        run: |\n') + len('        run: |\n'):]
     lines = []
     for line in body.splitlines():
@@ -90,10 +90,10 @@ class TestHilReportLayout(unittest.TestCase):
         (d / 'audio').mkdir()
         (d / 'audio' / 'capture.wav').write_text('pcm')
 
-    def run_step(self, name, **env):
-        r = subprocess.run(['bash', '-e', '-c', step_script(name)], cwd=self.d, capture_output=True, text=True,
+    def run_step(self, name, job='hil-comment', rc=0, **env):
+        r = subprocess.run(['bash', '-e', '-c', step_script(name, job)], cwd=self.d, capture_output=True, text=True,
                            env={**self.env, **env})
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
         return r
 
     def comment(self, **env):
@@ -166,6 +166,67 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertIn('could not be read', posted)
         self.assertIn('### tinyusb.json\n\n_Firmware of a fork_\n\n| a | ✅ |\n', posted)
 
+    def test_the_report_says_why_the_rig_took_no_firmware(self):
+        why = 'its artifacts are 9 bytes, over the 8 limit'
+        _, posted = self.comment(FORK='true', RIG_RESULT='skipped', REFUSED=why)
+        self.assertIn(f'was refused: {why}._\n', posted)
+        self.assertNotIn('no affected boards', posted)
+
+    def test_the_rig_takes_a_forks_firmware_under_the_ceiling_alone(self):
+        def sized(*sizes, name='binaries-{}'):
+            return [{'id': i, 'name': name.format(i), 'size_in_bytes': s} for i, s in enumerate(sizes)]
+
+        limit = 512 << 20
+        unread = 'refused=the sizes of its artifacts could not be read\n'
+        over = f'refused=its artifacts are {limit + 1} bytes, over the {limit} limit\n'
+        cases = {'at the limit': ([sized(limit - 1, 1)], {}, 'built=true\n'),
+                 'over it on two pages': ([sized(limit), sized(1, name='binaries-b{}')], {}, over),
+                 'a rerun\'s latest': ([sized(limit, 5, name='binaries-a')], {}, 'built=true\n'),
+                 'no firmware': ([sized(limit + 1, name='code-size-{}')], {}, ''),
+                 'no size': ([sized(None)], {}, None),
+                 'no listing': ([sized(1)], {'GH_FAIL': '1'}, unread),
+                 'no JSON': (None, {}, unread)}
+        for case, (pages, env, want) in cases.items():
+            with self.subTest(case):
+                (self.d / 'out').write_text('')
+                if pages is None:
+                    (self.d / 'pages.json').write_text('<html>')
+                else:
+                    self.pages(*({'artifacts': page} for page in pages))
+                self.run_step("Look for a fork's firmware", 'pr_number', **env)
+                out = (self.d / 'out').read_text()
+                if want is None:
+                    self.assertRegex(out, r'^refused=')
+                else:
+                    self.assertEqual(out, want)
+
+    def test_every_rig_result_ends_the_pending_status(self):
+        (self.d / 'pages.json').write_text('')
+        env = {'HEAD_SHA': 'abc', 'RIG_URL': 'https://x/runs/9', 'REFUSED': ''}
+        call = 'gh api --silent repos/x/y/statuses/abc -f context=hil-fork -f state={} -f target_url=https://x/runs/9 '
+        self.run_step('Set the pending status', 'hil-fork-pending', **env)
+        for result in ('success', 'failure', 'cancelled', 'skipped'):
+            self.run_step('Set the final status', 'hil-fork-status', **env, RIG_RESULT=result)
+        self.run_step('Set the final status', 'hil-fork-status', **{**env, 'REFUSED': 'too big'}, RIG_RESULT='skipped')
+        calls = self.gh_calls()
+        states = ('pending', 'success', 'failure', 'error', 'error', 'error')
+        self.assertEqual([c.startswith(call.format(s)) for c, s in zip(calls, states, strict=True)], [True] * 6, calls)
+        self.assertTrue(calls[-1].endswith('did not run: too big'), calls[-1])
+
+    def test_the_rig_step_fails_on_refused_firmware_with_a_report(self):
+        (self.d / 'bin' / 'python3').write_text('#!/bin/bash\necho "$*" >> "$GH_LOG"\n'
+                                                '[ "$2" != admit ] || { echo "$BOARDS_OUT"; exit "$ADMIT_RC"; }\n')
+        (self.d / 'bin' / 'python3').chmod(0o755)
+        env = {'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': 'report', 'BOARDS_OUT': ''}
+        for admit_rc, boards, last in ((0, '-b a', 'test/hil/hil_test.py --retry 1 -b a rig.json'),
+                                       (0, '', 'no-selection rig.json _No firmware of'),
+                                       (3, '', 'no-selection rig.json _The firmware of this pull request was'),
+                                       (1, '', 'hil_fork.py admit')):
+            with self.subTest(rc=admit_rc, boards=boards):
+                self.run_step('Test on actual hardware', 'hil-fork', rc=admit_rc,
+                              **{**env, 'ADMIT_RC': str(admit_rc), 'BOARDS_OUT': boards})
+                self.assertIn(last, self.gh_calls()[-1])
+
     def test_files_it_cannot_name_are_left_with_a_warning(self):
         cases = {'none listed': ([['sysview-x']], {}),
                  'two listed': ([['hil-report-a'], ['hil-report-b']], {}),
@@ -194,7 +255,7 @@ class TestHilReportLayout(unittest.TestCase):
 class TestHilReportSteps(unittest.TestCase):
     def test_the_report_download_is_bounded_and_best_effort(self):
         # a download stalled before response headers never ends on its own; the comment must still post
-        block = hil_comment_step('Download HIL reports')
+        block = job_step('Download HIL reports')
         self.assertRegex(block, r'\n        timeout-minutes: \d+\n')
         self.assertIn('\n        continue-on-error: true\n', block)
 
@@ -205,7 +266,7 @@ class TestHilReportSteps(unittest.TestCase):
         self.assertLess(i, names.index('Check the run is still the PR\'s latest'), 'sysview_ci.py unrecorded')
         self.assertLess(i, names.index('Combine rig reports (one table per rig)'))
         # a failed or cut step must not skip the combine and the post after it
-        block = hil_comment_step('Normalize HIL report layout')
+        block = job_step('Normalize HIL report layout')
         self.assertRegex(block, r'\n        timeout-minutes: \d+\n')
         self.assertIn('\n        continue-on-error: true\n', block)
         self.assertNotIn('\n        if:', block)

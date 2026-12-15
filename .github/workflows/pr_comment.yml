@@ -23,6 +23,8 @@ jobs:
     outputs:
       number: ${{ steps.resolve.outputs.number }}
       fork_firmware: ${{ steps.firmware.outputs.built }}
+      # why the rig does not take the firmware, empty when it does
+      fork_refused: ${{ steps.firmware.outputs.refused }}
       fork: ${{ github.event.workflow_run.head_repository.full_name != github.repository }}
     steps:
       - name: Checkout default branch scripts
@@ -46,7 +48,8 @@ jobs:
             --head-branch "$HEAD_BRANCH" --head-repo "$HEAD_REPO" --prs "$PRS_JSON")
           echo "number=$num" >> "$GITHUB_OUTPUT"
 
-      # a PR that built nothing for the rig must not wait for its one job slot; an unknown goes there to find out
+      # a PR that built nothing for the rig must not wait for its one job slot. The size is checked here, before the
+      # rig downloads anything, and an unknown one is refused; hil_fork.py bounds what the archives unpack to
       - name: Look for a fork's firmware
         id: firmware
         if: github.event.workflow_run.head_repository.full_name != github.repository
@@ -55,9 +58,70 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          names=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[].name') || names=binaries-unknown
-          if grep -q '^binaries-' <<< "$names"; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
+          limit=$((512 << 20))   # bytes; a full run's are about 270 MB
+          # of each name the latest, the one download-artifact takes
+          if ! { list=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100") &&
+                 size=$(jq -s '[.[].artifacts[] | select(.name | startswith("binaries-"))] | group_by(.name)
+                   | map(max_by(.id).size_in_bytes) | if length == 0 then empty else add end' <<< "$list"); }; then
+            echo "refused=the sizes of its artifacts could not be read" >> "$GITHUB_OUTPUT"
+          elif [ -z "$size" ]; then
+            echo "No binaries-* artifact"
+          elif [ "$size" -le "$limit" ]; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "refused=its artifacts are $size bytes, over the $limit limit" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------
+  # The `hil-fork` commit status on a fork's PR head: a workflow_run job's own check lands on the default
+  # branch. Set by these hosted jobs, never by hil-fork, whose token only reads.
+  # ---------------------------------------
+  hil-fork-pending:
+    needs: pr_number
+    if: >
+      needs.pr_number.outputs.fork == 'true' &&
+      (needs.pr_number.outputs.fork_firmware == 'true' || needs.pr_number.outputs.fork_refused != '') &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      needs.pr_number.outputs.number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Set the pending status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api --silent "repos/$REPO/statuses/$HEAD_SHA" -f context=hil-fork -f state=pending \
+            -f target_url="$RIG_URL" -f description='Waiting for the rig'
+
+  # needs hil-fork-pending too, so the pending status never lands last
+  hil-fork-status:
+    needs: [ pr_number, hil-fork-pending, hil-fork ]
+    if: always() && needs.hil-fork-pending.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Set the final status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RIG_RESULT: ${{ needs.hil-fork.result }}
+          REFUSED: ${{ needs.pr_number.outputs.fork_refused }}
+        run: |
+          case "$RIG_RESULT" in
+            success) state=success; text='The rig job passed' ;;
+            failure) state=failure; text='The rig job failed' ;;
+            cancelled) state=error; text='The rig job was cancelled' ;;
+            *) state=error; text="The rig job did not run${REFUSED:+: $REFUSED}" ;;
+          esac
+          gh api --silent "repos/$REPO/statuses/$HEAD_SHA" -f context=hil-fork -f state="$state" \
+            -f target_url="$RIG_URL" -f description="$text"
 
   # ---------------------------------------
   # build.yml's hil-tinyusb and hil-tinyusb-esp for a fork's PR: the harness, roster and agentrc pin of
@@ -97,24 +161,31 @@ jobs:
       - name: Get agentrc
         run: python3 test/hil/helper/agentrc.py fetch
 
-      # outside the checkout: hil_fork.py copies in only the files the harness flashes
+      # outside the checkout and left zipped: hil_fork.py unpacks within its limits, then copies in only the files the
+      # harness flashes. Not merged: each archive in its own directory, so none overwrites another
       - name: Download the fork's firmware
-        uses: actions/download-artifact@v5
+        timeout-minutes: 5
+        uses: actions/download-artifact@v8
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: binaries-*
           path: ${{ runner.temp }}/fork-firmware
-          merge-multiple: true
+          skip-decompress: true
 
       - name: Test on actual hardware
         run: |
-          BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON")
+          rc=0
+          BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON") || rc=$?
+          case $rc in
+            0) none='_No firmware of this pull request for a board on this rig._' ;;
+            3) none='_The firmware of this pull request was refused._' ;;
+            *) exit $rc ;;
+          esac
           # no -b would test the whole roster
           if [ -z "$BOARDS" ]; then
-            python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" \
-              '_No firmware of this pull request for a board on this rig._' --report-dir "$HIL_REPORT_DIR"
-            exit 0
+            python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" "$none" --report-dir "$HIL_REPORT_DIR"
+            exit $rc
           fi
           python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
 
@@ -332,6 +403,7 @@ jobs:
         env:
           PR: ${{ needs.pr_number.outputs.number }}
           RIG_RESULT: ${{ needs.hil-fork.result }}
+          REFUSED: ${{ needs.pr_number.outputs.fork_refused }}
           RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           shopt -s nullglob
@@ -354,6 +426,8 @@ jobs:
             fi
             if [ ${#dirs[@]} -eq 0 ] && [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
               echo "_No HIL result for this push: the rig job left no report._"
+            elif [ ${#dirs[@]} -eq 0 ] && [ -n "$REFUSED" ]; then
+              echo "_No HIL run for this push, the firmware of the fork was refused: $REFUSED._"
             elif [ ${#dirs[@]} -eq 0 ]; then
               # No rig produced a report: PR selection matched no board anywhere, or the
               # HIL jobs did not run at all. Post it rather than exiting, so a table from

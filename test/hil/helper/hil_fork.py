@@ -3,9 +3,10 @@
 """A fork's pull request on the rig: its firmware under the default branch's harness (pr_comment.yml's hil-fork job;
 agentrc `hil` skill, Fork pull requests). What it reads from the fork is data, never run.
 
-  admit SRC CONFIG   copy from SRC, the fork's downloaded binaries-* artifacts, into a new cmake-build/ only the files
-                     hil_test.py flashes for CONFIG's boards; write the report's note to $HIL_REPORT_DIR and print
-                     hil_test.py's `-b` arguments, empty when the fork built for none of them
+  admit SRC CONFIG   copy from SRC, the fork's downloaded binaries-* artifacts (zips), into a new cmake-build/ only the
+                     files hil_test.py flashes for CONFIG's boards; write the report's note to $HIL_REPORT_DIR and
+                     print hil_test.py's `-b` arguments, empty when the fork built for none of them. Exit 3, no board:
+                     the artifacts pass a limit or are no plain zips
   changed FILE       the note's line for the pull request's changed files, one per line in FILE, that the rig did not
                      run; prints nothing when there is none
 """
@@ -14,7 +15,10 @@ import json
 import os
 import re
 import sys
+import zipfile
+import zlib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 HIL = Path(__file__).resolve().parents[1]
 ROOT = HIL.parents[1]
@@ -27,7 +31,46 @@ NOTE = 'hil_report.fork.md'
 PARK = 'device/board_test'
 MAX_FLASH_ARGS = 4096   # bytes; a real one is a few hundred
 MAX_CONFIG_ENV = 64 << 10   # bytes; a real one is about 6 KiB
+# a full Build run has 54 artifacts of up to 20 MB, 1754 files of 0.7 GB in all
+MAX_ARCHIVE = 64 << 20   # bytes; bounds the zip directory, which zipfile holds in memory
+MAX_ENTRIES = 10000
+MAX_UNPACKED = 2 << 30   # bytes
+BUILD_FILE = re.compile(r'cmake-build-[^/]+(/[^/]+){1,5}')   # its depth bounds the directories an entry creates
+REFUSED = 3   # exit code
 HARNESS = re.compile(r'test/hil/(?!test/)|tools/change_impact\.py$|\.github/workflows/(build|pr_comment)\.yml$')
+
+
+def unpack(src, tree):
+    """Extract the zips under `src` into the dir `tree`, skipping what is no build's file; Refused past a limit."""
+    fw = agentrc.load_file('skills/hil/scripts/fork_firmware.py')
+    entries = size = 0
+    for path in sorted(p for p in Path(src).rglob('*') if p.is_file()):
+        if path.stat().st_size > MAX_ARCHIVE:
+            raise fw.Refused(f'{path.name}: over the {MAX_ARCHIVE} bytes limit')
+        try:
+            with zipfile.ZipFile(path) as z:
+                entries += len(z.infolist())
+                if entries > MAX_ENTRIES:
+                    raise fw.Refused(f'{path.name}: the artifacts pass the {MAX_ENTRIES} files limit')
+                for info in z.infolist():
+                    if not (BUILD_FILE.fullmatch(info.filename) and fw.safe_path(info.filename)):
+                        continue
+                    # zipfile bounds what one read inflates for these alone
+                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        raise fw.Refused(f'{path.name}: compression method {info.compress_type}')
+                    target = Path(tree) / info.filename
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(info) as packed, open(target, 'xb') as out:
+                        while chunk := packed.read(1 << 20):
+                            size += len(chunk)
+                            if size > MAX_UNPACKED:
+                                raise fw.Refused(f'{path.name}: the artifacts unpack past the {MAX_UNPACKED} bytes '
+                                                 f'limit')
+                            out.write(chunk)
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as e:   # RuntimeError: encrypted
+            raise fw.Refused(f'{path.name}: {e}') from None
+        except (FileExistsError, NotADirectoryError):
+            raise fw.Refused(f'{path.name}: {info.filename} is there already') from None
 
 
 def example_files(fw, src, build, example, flasher) -> list:
@@ -48,6 +91,9 @@ def example_files(fw, src, build, example, flasher) -> list:
     why = hil_util.provider().flash_args_layout_problem(text, names)
     if not why and image not in names:
         why = f'flash_args does not place {image}'
+    # esptool reads esptool.cfg, setup.cfg and tox.ini from the directory it flashes in
+    if not why and (odd := sorted(n for n in names if not n.endswith('.bin'))):
+        why = f'flash_args places {odd[0]}, no .bin image'
     if not why and not (isinstance(target, str) and re.fullmatch(r'esp32[a-z0-9]*', target)):
         why = f'config.env: IDF_TARGET {target!r}'
     if why:
@@ -115,11 +161,19 @@ def main(argv=None) -> int:
     if dest.exists():
         parser.error(f'{dest} exists: the admitted firmware must be all it holds')
     report_dir = Path(os.environ['HIL_REPORT_DIR'])
-    boards, refused = admit(args.src, args.config, dest)
+    boards, rc = [], 0
+    try:
+        # beside SRC, on the runner's disk: /tmp may be in memory
+        with TemporaryDirectory(dir=Path(args.src).parent) as tree:
+            unpack(args.src, tree)
+            boards, refused = admit(tree, args.config, dest)
+        text = note(change_impact.rev('HEAD', str(ROOT)), refused)
+    except agentrc.load_file('skills/hil/scripts/fork_firmware.py').Refused as e:
+        text, rc = f'_No board ran, the firmware of the fork was refused:_ {literal(str(e))}\n', REFUSED
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / NOTE).write_text(note(change_impact.rev('HEAD', str(ROOT)), refused), encoding='utf-8')
+    (report_dir / NOTE).write_text(text, encoding='utf-8')
     print(' '.join(f'-b {b}' for b in boards))
-    return 0
+    return rc
 
 
 if __name__ == '__main__':
