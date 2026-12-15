@@ -300,6 +300,9 @@ class Workflows(unittest.TestCase):
         # v5 and v6 extract `a/../../../x` outside `path`; hil_fork.py unpacks within its limits
         self.assertEqual(download['uses'], 'actions/download-artifact@v8')
         self.assertIs(download['with']['skip-decompress'], True)
+        # the artifacts the hosted job sized, never another listing
+        self.assertEqual(download['with']['artifact-ids'], '${{ needs.pr_number.outputs.fork_artifacts }}')
+        self.assertFalse({'name', 'pattern'} & set(download['with']))
         for step in job['steps']:
             for expr in re.findall(r'\$\{\{(.*?)\}\}', step.get('run', '')):
                 self.assertEqual(expr.strip(), 'github.workspace', 'nothing of the fork in a script')

@@ -173,15 +173,16 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertNotIn('no affected boards', posted)
 
     def test_the_rig_takes_a_forks_firmware_under_the_ceiling_alone(self):
-        def sized(*sizes, name='binaries-{}'):
-            return [{'id': i, 'name': name.format(i), 'size_in_bytes': s} for i, s in enumerate(sizes)]
+        def sized(*sizes, name='binaries-{}', first=7000000001):
+            return [{'id': i, 'name': name.format(i), 'size_in_bytes': s} for i, s in enumerate(sizes, first)]
 
         limit = 512 << 20
         unread = 'refused=the sizes of its artifacts could not be read\n'
         over = f'refused=its artifacts are {limit + 1} bytes, over the {limit} limit\n'
-        cases = {'at the limit': ([sized(limit - 1, 1)], {}, 'built=true\n'),
+        cases = {'at the limit': ([sized(limit - 2, 1), sized(1, name='binaries-b', first=3)], {},
+                                 'built=true\nartifacts=7000000001,7000000002,3\n'),
                  'over it on two pages': ([sized(limit), sized(1, name='binaries-b{}')], {}, over),
-                 'a rerun\'s latest': ([sized(limit, 5, name='binaries-a')], {}, 'built=true\n'),
+                 'a rerun\'s latest': ([sized(limit, 5, name='binaries-a')], {}, 'built=true\nartifacts=7000000002\n'),
                  'no firmware': ([sized(limit + 1, name='code-size-{}')], {}, ''),
                  'no size': ([sized(None)], {}, None),
                  'no listing': ([sized(1)], {'GH_FAIL': '1'}, unread),

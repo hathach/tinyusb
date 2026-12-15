@@ -23,6 +23,8 @@ jobs:
     outputs:
       number: ${{ steps.resolve.outputs.number }}
       fork_firmware: ${{ steps.firmware.outputs.built }}
+      # the ids of the artifacts that were sized, the only ones the rig downloads
+      fork_artifacts: ${{ steps.firmware.outputs.artifacts }}
       # why the rig does not take the firmware, empty when it does
       fork_refused: ${{ steps.firmware.outputs.refused }}
       fork: ${{ github.event.workflow_run.head_repository.full_name != github.repository }}
@@ -61,13 +63,18 @@ jobs:
           limit=$((512 << 20))   # bytes; a full run's are about 270 MB
           # of each name the latest, the one download-artifact takes
           if ! { list=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100") &&
-                 size=$(jq -s '[.[].artifacts[] | select(.name | startswith("binaries-"))] | group_by(.name)
-                   | map(max_by(.id).size_in_bytes) | if length == 0 then empty else add end' <<< "$list"); }; then
+                 sized=$(jq -rs '[.[].artifacts[] | select(.name | startswith("binaries-"))] | group_by(.name)
+                   | map(max_by(.id)) | if length == 0 then empty
+                     else "\(map(.size_in_bytes) | add) \(map(.id) | join(","))" end' <<< "$list"); }; then
             echo "refused=the sizes of its artifacts could not be read" >> "$GITHUB_OUTPUT"
-          elif [ -z "$size" ]; then
+            exit 0
+          fi
+          read -r size ids <<< "$sized"
+          if [ -z "$size" ]; then
             echo "No binaries-* artifact"
           elif [ "$size" -le "$limit" ]; then
             echo "built=true" >> "$GITHUB_OUTPUT"
+            echo "artifacts=$ids" >> "$GITHUB_OUTPUT"
           else
             echo "refused=its artifacts are $size bytes, over the $limit limit" >> "$GITHUB_OUTPUT"
           fi
@@ -162,14 +169,15 @@ jobs:
         run: python3 test/hil/helper/agentrc.py fetch
 
       # outside the checkout and left zipped: hil_fork.py unpacks within its limits, then copies in only the files the
-      # harness flashes. Not merged: each archive in its own directory, so none overwrites another
+      # harness flashes. By id: a re-run of the Build run since may have uploaded others, never sized. Not merged: each
+      # archive in its own directory, so none overwrites another
       - name: Download the fork's firmware
         timeout-minutes: 5
         uses: actions/download-artifact@v8
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          pattern: binaries-*
+          artifact-ids: ${{ needs.pr_number.outputs.fork_artifacts }}
           path: ${{ runner.temp }}/fork-firmware
           skip-decompress: true
 
