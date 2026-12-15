@@ -216,6 +216,9 @@
 #define OPT_MCU_APM32F103        2801  ///< Geehy APM32F103
 #define OPT_MCU_APM32F107        2802  ///< Geehy APM32F107
 
+// Altera
+#define OPT_MCU_SOCFPGA          2900  ///< Altera Agilex 5 SoC FPGA
+
 // Check if configured MCU is one of listed
 // Apply TU_MCU_IS_EQUAL with || as separator to list of input
 #define TU_MCU_IS_EQUAL(_m)  (CFG_TUSB_MCU == (_m))

@@ -617,6 +617,10 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
       ep_out = ep;
     }
     p_desc = tu_desc_next(p_desc);
+    // SuperSpeed: skip the endpoint companion descriptor that follows each endpoint
+    if (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) {
+      p_desc = tu_desc_next(p_desc);
+    }
   }
   TU_ASSERT(ep_in != NULL && ep_out != NULL, 0);
   const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
