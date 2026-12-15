@@ -6,7 +6,7 @@ agentrc `hil` skill, Fork pull requests). What it reads from the fork is data, n
   admit SRC CONFIG   copy from SRC, the fork's downloaded binaries-* artifacts (zips), into a new cmake-build/ only the
                      files hil_test.py flashes for CONFIG's boards; write the report's note to $HIL_REPORT_DIR and
                      print hil_test.py's `-b` arguments, empty when the fork built for none of them. Exit 3, no board:
-                     the artifacts pass a limit or are no plain zips
+                     the artifacts pass a limit or are no plain zips, or each board they have firmware for was refused
   changed FILE       the note's line for the pull request's changed files, one per line in FILE, that the rig did not
                      run; prints nothing when there is none
 """
@@ -169,13 +169,13 @@ def main(argv=None) -> int:
     if dest.exists():
         parser.error(f'{dest} exists: the admitted firmware must be all it holds')
     report_dir = Path(os.environ['HIL_REPORT_DIR'])
-    boards, rc = [], 0
+    boards = []
     try:
         # beside SRC, on the runner's disk: /tmp may be in memory
         with TemporaryDirectory(dir=Path(args.src).parent) as tree:
             unpack(args.src, tree)
             boards, refused = admit(tree, args.config, dest)
-        text = note(change_impact.rev('HEAD', str(ROOT)), refused)
+        text, rc = note(change_impact.rev('HEAD', str(ROOT)), refused), REFUSED if refused and not boards else 0
     except agentrc.load_file('skills/hil/scripts/fork_firmware.py').Refused as e:
         text, rc = f'_No board ran, the firmware of the fork was refused:_ {literal(str(e))}\n', REFUSED
     report_dir.mkdir(parents=True, exist_ok=True)

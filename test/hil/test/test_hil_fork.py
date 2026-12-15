@@ -236,6 +236,12 @@ class Admit(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ['fork-firmware', 'report', 'rig.json', 'src'],
                          'no board\'s file, no unpacked tree left')
 
+    def test_every_board_refused_is_a_refusal(self):
+        self.elf('elf-DMA', ['device/cdc_msc'])
+        self.assertEqual(self.main('admit', str(self.zips()), str(self.config), rc=hil_fork.REFUSED), '\n')
+        self.assertIn('**elf** not run, its firmware was refused',
+                      (self.tmp / 'report' / hil_fork.NOTE).read_text(encoding='utf-8'))
+
     def main(self, *argv, rc=0):
         out = io.StringIO()
         with mock.patch.object(hil_fork, 'ROOT', self.tmp / 'root'), contextlib.redirect_stdout(out), \
