@@ -186,6 +186,13 @@ static void test_bulk_ring_wrap(void) {
     assert(last_doorbell == get_ep_dci(0x02));
     assert(dcache_clean_max <= sizeof(xhci_trb_t)); // only the TRBs written, not the whole ring
 
+    if (m.pos == EP_TRB_SEG_LENGTH - 2u) {
+      // one TRB left before the link, the TD takes two: a No Op fills it
+      xhci_trb_t *noop = model_next(&m);
+      assert(TRB_TYPE(noop) == NO_OP_TRB);
+      assert(TRB_CYCLE(noop) == m.cycle);
+    }
+
     xhci_trb_t *normal = model_next(&m);
     assert(TRB_TYPE(normal) == NORMAL_TRB);
     assert(normal->buffer == (uint64_t) (uintptr_t) data_buf);
@@ -250,6 +257,44 @@ static void test_bulk_64k_boundary(void) {
 }
 
 // A zero-length transfer (ZLP) is one zero-length Normal TRB followed by the Event Data TRB
+// A TD never straddles the link TRB: one split at a 64 KB boundary can end inside a packet
+static void check_td_at_ring_end(unsigned room, bool padded) {
+  memset(&xhci, 0, sizeof(xhci));
+  usb_endpoint_descriptor_t desc = {7, 5, 0x81, 2, 1024, 0};
+  assert(xhci_parse_endpoint_descriptor(&xhci, &desc) == 0);
+  xhci_trb_t *ring = xhci.msc_eps.ep_in.ep_tr_enq_ptr;
+  const unsigned link = EP_TRB_SEG_LENGTH - 1u;
+  xhci.msc_eps.ep_in.ep_tr_enq_ptr = &ring[link - room];
+
+  // 0x3008 bytes before the boundary: the first Normal TRB ends inside a packet
+  uintptr_t base = ((uintptr_t) span_buf + 0xFFFFu) & ~(uintptr_t) 0xFFFFu;
+  assert(endpoint_transfer(&xhci, 1, 1, (uint8_t *) (base + 0x10000u - 0x3008u), 0xFC00u));
+
+  xhci_trb_t *td = padded ? &ring[0] : &ring[link - room];
+  const uint32_t cycle = padded ? 0u : 1u;
+  if (padded) {
+    for (unsigned i = link - room; i < link; i++) {
+      assert(TRB_TYPE(&ring[i]) == NO_OP_TRB);
+      assert(TRB_CYCLE(&ring[i]) == 1u);
+    }
+  }
+  assert(TRB_TYPE(&td[0]) == NORMAL_TRB);
+  assert((td[0].status & 0x1FFFFu) == 0x3008u);
+  assert(TRB_CYCLE(&td[0]) == cycle);
+  assert(TRB_TYPE(&td[1]) == NORMAL_TRB);
+  assert((td[1].status & 0x1FFFFu) == 0xFC00u - 0x3008u);
+  assert(TRB_TYPE(&td[2]) == EVENT_DATA_TRB);
+  assert(TRB_CYCLE(&td[2]) == cycle);
+  assert(TRB_CYCLE(&ring[link]) == 1u); // the link TRB was handed over with the first pass cycle
+  assert(xhci.msc_eps.ep_in.ep_tr_enq_ptr == (padded ? &ring[3] : &ring[0]));
+}
+
+static void test_bulk_td_at_ring_end(void) {
+  check_td_at_ring_end(3u, false); // fits exactly before the link
+  check_td_at_ring_end(2u, true);
+  check_td_at_ring_end(1u, true);
+}
+
 static void test_bulk_zero_length(void) {
   memset(&xhci, 0, sizeof(xhci));
   usb_endpoint_descriptor_t desc = {7, 5, 0x02, 2, 512, 0};
@@ -298,6 +343,7 @@ int main(void) {
   test_control_ring_wrap();
   test_bulk_ring_wrap();
   test_bulk_64k_boundary();
+  test_bulk_td_at_ring_end();
   test_bulk_zero_length();
   test_ep_dci();
   test_xfer_result();

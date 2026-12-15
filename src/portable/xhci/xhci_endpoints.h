@@ -23,6 +23,7 @@
 #define STATUS_STAGE_TRB        (4U) /* !< trb id of status stage*/
 #define NORMAL_TRB              (1U) /* !< trb id of normal trb*/
 #define EVENT_DATA_TRB          (7U) /* !< trb id of event data trb*/
+#define NO_OP_TRB               (8U) /* !< trb id of no op transfer trb*/
 
 #define ENT_FLAG                (1) /* !< Bit position for Evaluate Next TRB field */
 #define CH_FLAG                 (4) /* !< Bit position for CHAIN bit field */

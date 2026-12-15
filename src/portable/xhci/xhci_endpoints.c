@@ -175,6 +175,23 @@ static uint32_t get_td_size(uint16_t bytes_trasnferred,
 }
 
 /*
+ * @brief Number of TRBs a bulk TD takes: its Normal TRBs, split at 64 KB boundaries, and the Event Data TRB
+ */
+static uint32_t get_td_trb_count(uint64_t addr, uint32_t len) {
+  uint32_t count = 1U;
+  do {
+    uint32_t trb_len = MAX_TRB_LEN - (uint32_t) (addr & (MAX_TRB_LEN - 1U));
+    if (trb_len > len) {
+      trb_len = len;
+    }
+    addr += trb_len;
+    len -= trb_len;
+    count++;
+  } while (len != 0U);
+  return count;
+}
+
+/*
  * @brief Populate endpoint transfer rings for bulk transfer
  */
 static void fill_endpoint_transfer_ring(struct ep_priv *ep_ctx, void *buffer,
@@ -198,6 +215,25 @@ static void fill_endpoint_transfer_ring(struct ep_priv *ep_ctx, void *buffer,
   xhci_trb_t *ptr = ep_ctx->ep_tr_enq_ptr;
   if (ptr == NULL) {
     return;
+  }
+
+  /*
+   * A Normal TRB split at a 64 KB boundary can end inside a packet, and a Link TRB must not
+   * (xHCI 4.11.7.1, TD fragments): when the TD does not fit before the Link TRB, fill the
+   * rest of the segment with No Op TRBs and start the TD after it.
+   */
+  uint32_t room = 0U;
+  while (is_link_trb(&ptr[room]) == 0) {
+    room++;
+  }
+  if (get_td_trb_count((uint64_t) buffer, len) > room) {
+    for (; is_link_trb(ptr) == 0; ptr++) {
+      ptr->buffer = 0U;
+      ptr->status = 0U;
+      ptr->control = ((uint32_t) NO_OP_TRB << TRB_FIELD) | ep_ctx->pcs_flag;
+      hcd_dcache_clean(ptr, sizeof(xhci_trb_t));
+    }
+    ptr = get_next_trb_segment(ptr, &ep_ctx->pcs_flag);
   }
 
   trb_transfer_len = 0U;
