@@ -26,7 +26,8 @@ from helper import agentrc, hil_report, hil_util  # noqa: E402
 
 NOTE = 'hil_report.fork.md'
 PARK = 'device/board_test'
-MAX_TEXT = 4096   # bytes of a flash_args or config.env; a real one is a few hundred
+MAX_FLASH_ARGS = 4096   # bytes; a real one is a few hundred
+MAX_CONFIG_ENV = 64 << 10   # bytes; a real one is about 6 KiB
 HARNESS = re.compile(r'test/hil/(?!test/)|tools/change_impact\.py$|\.github/workflows/(build|pr_comment)\.yml$')
 
 
@@ -44,8 +45,8 @@ def example_files(src, build, example, flasher) -> list:
     if flasher not in hil_util.ESP_IDF_FLASHERS:
         return [f'{here}/{image}']
     try:
-        text = fw.read_file(src, f'{here}/flash_args', MAX_TEXT).decode('ascii')
-        target = json.loads(fw.read_file(src, f'{here}/config.env', MAX_TEXT))['IDF_TARGET']
+        text = fw.read_file(src, f'{here}/flash_args', MAX_FLASH_ARGS).decode('ascii')
+        target = json.loads(fw.read_file(src, f'{here}/config.env', MAX_CONFIG_ENV))['IDF_TARGET']
         _, pairs = hil_util.provider().flash_args_tokens(text)
     except (ValueError, KeyError, TypeError, RecursionError) as e:
         raise fw.Refused(f'{here}: {e}') from None

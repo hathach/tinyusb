@@ -54,7 +54,7 @@ class Admit(unittest.TestCase):
             for f in (f'{name}.bin', 'bootloader/bootloader.bin', 'partition_table/partition-table.bin'):
                 self.put(f'{d}/{f}')
             self.put(f'{d}/flash_args', flash_args.format(name))
-            self.put(f'{d}/config.env', json.dumps({'IDF_TARGET': target}))
+            self.put(f'{d}/config.env', json.dumps({'COMPONENT_KCONFIGS': 'k' * 12000, 'IDF_TARGET': target}))
 
     def admit(self):
         shutil.rmtree(self.dest, ignore_errors=True)
