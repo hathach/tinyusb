@@ -1,5 +1,6 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024 Ha Thach (tinyusb.org)
+ * SPDX-FileCopyrightText: Copyright (C) 2026 Altera Corporation
  * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
@@ -1938,6 +1939,9 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
     channel->hcdma = (uintptr_t) dma_buf;
 
     if (hcchar_bm->ep_dir == TUSB_DIR_IN) {
+      // Write back dirty lines covering the buffer before the DMA starts, otherwise an eviction during the transfer
+      // overwrites the received data. The stale clean lines are dropped by the invalidate on completion.
+      hcd_dcache_clean(edpt->buffer, edpt->buflen);
       periodic_frame = channel_send_in_token(dwc2, channel, is_period, split_ss);
     } else {
 #if DWC2_LS_ONE_XACT_PER_FRAME
