@@ -439,14 +439,6 @@ TU_ATTR_ALWAYS_INLINE static inline bool deadline_clamp(uint32_t at_ms, uint32_t
   return false;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline void control_xfer_set_stage(uint8_t stage) {
-  if (_usbh_data.ctrl_xfer_info.stage != stage) {
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-    _usbh_data.ctrl_xfer_info.stage = stage;
-    (void) osal_mutex_unlock(_usbh_mutex);
-  }
-}
-
 TU_ATTR_ALWAYS_INLINE static inline bool hcd_edpt_xfer_traced(uint8_t rhport, uint8_t daddr, uint8_t ep_addr,
                                                               uint8_t *buffer, uint16_t buflen) {
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_HCD_XFER);
@@ -943,8 +935,8 @@ static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
     }
 
     // Drain pending async control xfers. Slot transitions and dispatch are
-    // decoupled: completion / abort / device_close set stage = IDLE via
-    // control_xfer_set_stage() and the actual FIFO drain happens here in the
+    // decoupled: completion / abort / device_close set stage = IDLE under
+    // _usbh_mutex and the actual FIFO drain happens here in the
     // event loop. The check is a fast non-mutex sanity gate; the dispatcher
     // itself re-checks under the mutex.
     if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE &&
@@ -1119,7 +1111,9 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
         // before SETUP is placed on the wire.
         send_ok = hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request);
         if (!send_ok) {
-          ctrl_info->stage = CONTROL_STAGE_IDLE;
+          ctrl_info->stage       = CONTROL_STAGE_IDLE;
+          ctrl_info->complete_cb = NULL;
+          ctrl_info->user_data   = 0;
         }
       } else if (is_nonblocking) {
         // Async + busy: queue the transfer.
