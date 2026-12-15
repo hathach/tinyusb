@@ -93,6 +93,28 @@ class Admit(unittest.TestCase):
         self.elf()
         self.assertEqual(self.admit(), (['elf', 'esp'], {}))
 
+    def test_a_board_with_its_park_image_alone_does_not_run(self):
+        for b in ('elf', 'elf-DMA'):
+            self.elf(b, [hil_fork.PARK])
+        self.assertEqual(self.main('admit', str(self.zips()), str(self.config), rc=hil_fork.REFUSED), '\n')
+        self.assertFalse((self.tmp / 'root').exists(), 'nothing copied')
+        note = (self.tmp / 'report' / hil_fork.NOTE).read_text(encoding='utf-8')
+        self.assertIn(f'\n- **elf** not run, {hil_fork.UNTESTED}\n', note)
+        self.assertNotIn('refused', note)
+
+    def test_a_board_with_its_park_image_alone_leaves_the_others(self):
+        self.elf(examples=[hil_fork.PARK])
+        self.esp()
+        self.assertEqual(self.main('admit', str(self.zips()), str(self.config)), '-b esp\n')
+        self.assertEqual([p.name for p in (self.tmp / 'root/cmake-build').iterdir()], ['cmake-build-esp'])
+
+    def test_a_test_image_of_any_variant_is_enough(self):
+        self.elf(examples=[hil_fork.PARK])
+        self.elf('elf-DMA', ['device/cdc_msc'])
+        self.assertEqual(self.admit(), (['elf'], {}))
+        self.assertEqual(self.copied(), ['cmake-build-elf-DMA/device/cdc_msc/cdc_msc.elf',
+                                         'cmake-build-elf/device/board_test/board_test.elf'])
+
     @unittest.skipIf(os.name == 'nt', 'needs symlinks')
     def test_refuses_a_link(self):
         self.elf()
@@ -318,6 +340,11 @@ class Workflows(unittest.TestCase):
             step, = job['steps']
             self.assertEqual(step['env']['HEAD_SHA'], '${{ github.event.workflow_run.head_sha }}')
             self.assertNotIn('${{', step['run'])
+            # one group for both: no other writer between a check for a newer run and its post
+            self.assertEqual(job['concurrency'],
+                             {'group': 'hil-fork-status-${{ github.event.workflow_run.head_sha }}',
+                              'cancel-in-progress': False, 'queue': 'max'}, name)
+        self.assertNotIn('concurrency', jobs['hil-fork'])
         final = jobs['hil-fork-status']
         self.assertEqual(sorted(final['needs']), ['hil-fork', 'hil-fork-pending', 'pr_number'])
         self.assertEqual(final['if'], "always() && needs.hil-fork-pending.result != 'skipped'")

@@ -6,7 +6,8 @@ agentrc `hil` skill, Fork pull requests). What it reads from the fork is data, n
   admit SRC CONFIG   copy from SRC, the fork's downloaded binaries-* artifacts (zips), into a new cmake-build/ only the
                      files hil_test.py flashes for CONFIG's boards; write the report's note to $HIL_REPORT_DIR and
                      print hil_test.py's `-b` arguments, empty when the fork built for none of them. Exit 3, no board:
-                     the artifacts pass a limit or are no plain zips, or each board they have firmware for was refused
+                     the artifacts pass a limit or are no plain zips, or each board they have firmware for was refused,
+                     or it is for none of the board's tests
   changed FILE       the note's line for the pull request's changed files, one per line in FILE, that the rig did not
                      run; prints nothing when there is none
 """
@@ -38,6 +39,7 @@ MAX_ENTRIES = 10000
 MAX_UNPACKED = 2 << 30   # bytes
 BUILD_FILE = re.compile(r'cmake-build-[^/]+(/[^/]+){1,5}')   # its depth bounds the directories an entry creates
 REFUSED = 3   # exit code
+UNTESTED = 'it has firmware for none of its tests'
 HARNESS = re.compile(r'test/hil/(?!test/)|tools/change_impact\.py$|\.github/workflows/(build|pr_comment)\.yml$')
 
 
@@ -110,24 +112,27 @@ def example_files(fw, src, build, example, flasher) -> list:
 
 
 def admit(src, config, dest) -> tuple:
-    """(boards with firmware copied to `dest`, {board: why its firmware was refused}), in CONFIG's order."""
+    """(boards with firmware copied to `dest`, {board: UNTESTED or why its firmware was refused}), in CONFIG's order."""
     fw = agentrc.load_file('skills/hil/scripts/fork_firmware.py')
     boards, refused = [], {}
     for entry in json.loads(Path(config).read_text(encoding='utf-8'))['boards']:
         board = hil_util.hil_boards().resolve(entry)
-        examples = dict.fromkeys([*change_impact.board_tests(board), PARK])
         try:
             builds = [f'cmake-build-{v["name"]}' for v in hil_report.board_variants(board)]
             flasher = board['flasher']['name'].lower()
-            files = [f for b in builds for e in examples for f in example_files(fw, src, b, e, flasher)]
+            tests, park = ([f for b in builds for e in examples for f in example_files(fw, src, b, e, flasher)]
+                           for examples in (change_impact.board_tests(board), [PARK]))
+            if park and not tests:   # every test would skip, and the run pass
+                refused[board['name']] = UNTESTED
+                continue
             # hil_test.py's final park takes the first variant's
-            if files and not any(f.startswith(f'{builds[0]}/{PARK}/') for f in files):
+            if tests and not any(f.startswith(f'{builds[0]}/{PARK}/') for f in park):
                 raise fw.Refused(f'{builds[0]} has no {PARK} to park the board with')
-            fw.admit_files(src, dest, dict.fromkeys(files))
+            fw.admit_files(src, dest, dict.fromkeys(tests + park))
         except fw.Refused as e:
             refused[board['name']] = str(e)
         else:
-            if files:
+            if tests:
                 boards.append(board['name'])
     return boards, refused
 
@@ -139,7 +144,8 @@ def literal(text) -> str:
 def note(harness, refused) -> str:
     lines = [f'_Firmware of a fork, tested with the default branch\'s harness at {harness[:9]}; boards it has no '
              f'firmware for did not run._']
-    lines += [f'- **{board}** not run, its firmware was refused: {literal(why)}' for board, why in refused.items()]
+    lines += [f'- **{board}** not run, ' + (why if why == UNTESTED else f'its firmware was refused: {literal(why)}')
+              for board, why in refused.items()]
     return '\n'.join(lines) + '\n'
 
 

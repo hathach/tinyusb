@@ -208,21 +208,27 @@ class TestHilReportLayout(unittest.TestCase):
                    *({'statuses': [other, {'context': 'hil-fork', 'target_url': f'https://x/runs/{r}'}]} for r in runs))
         return {'HEAD_SHA': 'abc', 'RIG_URL': 'https://x/runs/9', 'REFUSED': ''}
 
-    def test_the_final_status_leaves_a_newer_runs_alone(self):
-        # none: hil-fork-pending could not post
-        for runs, writes in (((), 1), ((8,), 1), ((9,), 1), ((10,), 0)):
-            with self.subTest(runs=runs):
-                (self.d / 'gh.log').unlink(missing_ok=True)
-                self.run_step('Set the final status', 'hil-fork-status', **self.status_env(*runs), RIG_RESULT='success')
-                lookup, *posts = self.gh_calls()
-                self.assertIn('gh api --paginate repos/x/y/commits/abc/status?per_page=100 ', lookup)
-                self.assertEqual(len(posts), writes, posts)
+    STATUS_STEPS = (('Set the pending status', 'hil-fork-pending'), ('Set the final status', 'hil-fork-status'))
 
-    def test_an_unreadable_status_fails_the_final_one(self):
+    def test_a_status_leaves_a_newer_runs_alone(self):
+        # none: no run's status yet, or hil-fork-pending could not post
+        for step, job in self.STATUS_STEPS:
+            for runs, writes in (((), 1), ((8,), 1), ((9,), 1), ((10,), 0)):
+                with self.subTest(job, runs=runs):
+                    (self.d / 'gh.log').unlink(missing_ok=True)
+                    self.run_step(step, job, **self.status_env(*runs), RIG_RESULT='success')
+                    lookup, *posts = self.gh_calls()
+                    self.assertIn('gh api --paginate repos/x/y/commits/abc/status?per_page=100 ', lookup)
+                    self.assertEqual(len(posts), writes, posts)
+
+    def test_an_unreadable_status_fails_the_step(self):
         env = {**self.status_env(), 'RIG_RESULT': 'success'}
-        self.run_step('Set the final status', 'hil-fork-status', rc=1, **env, GH_FAIL='1')
-        (self.d / 'pages.json').write_text('{}')
-        self.run_step('Set the final status', 'hil-fork-status', rc=5, **env)   # jq's
+        for step, job in self.STATUS_STEPS:
+            with self.subTest(job):
+                self.status_env()
+                self.run_step(step, job, rc=1, **env, GH_FAIL='1')
+                (self.d / 'pages.json').write_text('{}')
+                self.run_step(step, job, rc=5, **env)   # jq's
         self.assertEqual([c for c in self.gh_calls() if '/statuses/' in c], [])
 
     def test_every_rig_result_ends_the_pending_status(self):
