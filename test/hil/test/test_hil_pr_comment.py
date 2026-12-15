@@ -75,8 +75,7 @@ class TestHilReportLayout(unittest.TestCase):
 
     def artifacts(self, *pages):
         """The run's artifact listing as `gh api --paginate` prints it: one object per page."""
-        (self.d / 'pages.json').write_text(
-            '\n'.join(json.dumps({'artifacts': [{'name': n} for n in page]}) for page in pages))
+        self.pages(*({'artifacts': [{'name': n} for n in page]} for page in pages))
 
     def pages(self, *pages):
         (self.d / 'pages.json').write_text('\n'.join(map(json.dumps, pages)))
@@ -149,7 +148,7 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertIn('No HIL run for this push', posted)
 
     def test_a_forks_report_says_whose_harness_ran(self):
-        fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9'}
+        fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9', 'RIG_RESULT': 'failure'}
         (self.d / 'test').symlink_to(REPO / 'test')
         (self.d / 'tools').symlink_to(REPO / 'tools')
         self.pages([{'filename': 'src/tusb.c'}, {'filename': 'test/hil/hil_test.py'}])
@@ -158,6 +157,9 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertIn('not run on the rig:_ `test/hil/hil_test.py`\n', posted)
         self.assertIn('the rig job left no report', posted)
         self.assertNotIn('no affected boards', posted)
+        _, posted = self.comment(**{**fork, 'RIG_RESULT': 'skipped'})
+        self.assertIn('no affected boards', posted)
+        self.assertNotIn('Rig run', posted)
         self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n')
         (self.reports / 'hil-report-tinyusb.json' / 'hil_report.fork.md').write_text('_Firmware of a fork_\n')
         _, posted = self.comment(**fork, GH_FAIL='1')

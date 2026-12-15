@@ -17,10 +17,12 @@ jobs:
     if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
       number: ${{ steps.resolve.outputs.number }}
+      fork_firmware: ${{ steps.firmware.outputs.built }}
       fork: ${{ github.event.workflow_run.head_repository.full_name != github.repository }}
     steps:
       - name: Checkout default branch scripts
@@ -44,6 +46,19 @@ jobs:
             --head-branch "$HEAD_BRANCH" --head-repo "$HEAD_REPO" --prs "$PRS_JSON")
           echo "number=$num" >> "$GITHUB_OUTPUT"
 
+      # a PR that built nothing for the rig must not wait for its one job slot; an unknown goes there to find out
+      - name: Look for a fork's firmware
+        id: firmware
+        if: github.event.workflow_run.head_repository.full_name != github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          names=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name') || names=binaries-unknown
+          if grep -q '^binaries-' <<< "$names"; then echo "built=true" >> "$GITHUB_OUTPUT"; fi
+
   # ---------------------------------------
   # build.yml's hil-tinyusb and hil-tinyusb-esp for a fork's PR: the harness, roster and agentrc pin of
   # the default branch, the firmware of the fork's Build run (hil_fork.py), in one run over the rig.
@@ -52,7 +67,7 @@ jobs:
   hil-fork:
     needs: pr_number
     if: >
-      needs.pr_number.outputs.fork == 'true' &&
+      needs.pr_number.outputs.fork == 'true' && needs.pr_number.outputs.fork_firmware == 'true' &&
       github.event.workflow_run.conclusion != 'cancelled' &&
       needs.pr_number.outputs.number != ''
     runs-on: [ self-hosted, X64, hathach, hardware-in-the-loop ]
@@ -94,7 +109,6 @@ jobs:
 
       - name: Test on actual hardware
         run: |
-          mkdir -p "$RUNNER_TEMP/fork-firmware"
           BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON")
           # no -b would test the whole roster
           if [ -z "$BOARDS" ]; then
@@ -317,6 +331,7 @@ jobs:
         id: combine
         env:
           PR: ${{ needs.pr_number.outputs.number }}
+          RIG_RESULT: ${{ needs.hil-fork.result }}
           RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           shopt -s nullglob
@@ -326,7 +341,7 @@ jobs:
           {
             echo "## Hardware-in-the-loop (HIL) Test Report"
             echo
-            if [ "$FORK" = true ]; then
+            if [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
               echo "_[Rig run]($RIG_URL)_"
               echo
               # a failed lookup never costs the hardware result
@@ -337,7 +352,7 @@ jobs:
               fi
               echo
             fi
-            if [ ${#dirs[@]} -eq 0 ] && [ "$FORK" = true ]; then
+            if [ ${#dirs[@]} -eq 0 ] && [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
               echo "_No HIL result for this push: the rig job left no report._"
             elif [ ${#dirs[@]} -eq 0 ]; then
               # No rig produced a report: PR selection matched no board anywhere, or the

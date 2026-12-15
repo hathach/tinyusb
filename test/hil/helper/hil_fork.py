@@ -13,7 +13,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -31,13 +30,8 @@ MAX_CONFIG_ENV = 64 << 10   # bytes; a real one is about 6 KiB
 HARNESS = re.compile(r'test/hil/(?!test/)|tools/change_impact\.py$|\.github/workflows/(build|pr_comment)\.yml$')
 
 
-def fork_firmware():
-    return agentrc.load_file('skills/hil/scripts/fork_firmware.py')
-
-
-def example_files(src, build, example, flasher) -> list:
+def example_files(fw, src, build, example, flasher) -> list:
     """The files of SRC that flashing `example` from `build` takes, [] when the fork did not build it."""
-    fw = fork_firmware()
     here = f'{build}/{example}'
     image = Path(example).name + hil_flash.FLASHER_SUFFIX[flasher]
     if not os.path.lexists(Path(src) / here / image):
@@ -50,7 +44,7 @@ def example_files(src, build, example, flasher) -> list:
         _, pairs = hil_util.provider().flash_args_tokens(text)
     except (ValueError, KeyError, TypeError, RecursionError) as e:
         raise fw.Refused(f'{here}: {e}') from None
-    names = {name for _, name in pairs or ()}
+    names = {name for _, name in pairs or ()}   # admit_files checks each is a plain path under `here`
     why = hil_util.provider().flash_args_layout_problem(text, names)
     if not why and image not in names:
         why = f'flash_args does not place {image}'
@@ -63,20 +57,18 @@ def example_files(src, build, example, flasher) -> list:
 
 def admit(src, config, dest) -> tuple:
     """(boards with firmware copied to `dest`, {board: why its firmware was refused}), in CONFIG's order."""
-    fw = fork_firmware()
+    fw = agentrc.load_file('skills/hil/scripts/fork_firmware.py')
     boards, refused = [], {}
     for entry in json.loads(Path(config).read_text(encoding='utf-8'))['boards']:
         board = hil_util.hil_boards().resolve(entry)
         examples = dict.fromkeys([*change_impact.board_tests(board), PARK])
         try:
             builds = [f'cmake-build-{v["name"]}' for v in hil_report.board_variants(board)]
-            found = {b: {e: example_files(src, b, e, board['flasher']['name'].lower()) for e in examples}
-                     for b in builds}
-            files = [f for b in builds for e in examples for f in found[b][e]]
-            # hil_test.py parks last with the first variant's, and may between variants with each one's own
-            unparked = [b for b in builds if not found[b][PARK] and (b == builds[0] or any(found[b].values()))]
-            if files and unparked:
-                raise fw.Refused(f'no {PARK} to park the board with in {", ".join(unparked)}')
+            flasher = board['flasher']['name'].lower()
+            files = [f for b in builds for e in examples for f in example_files(fw, src, b, e, flasher)]
+            # hil_test.py's final park takes the first variant's
+            if files and not any(f.startswith(f'{builds[0]}/{PARK}/') for f in files):
+                raise fw.Refused(f'{builds[0]} has no {PARK} to park the board with')
             fw.admit_files(src, dest, dict.fromkeys(files))
         except fw.Refused as e:
             refused[board['name']] = str(e)
@@ -87,8 +79,7 @@ def admit(src, config, dest) -> tuple:
 
 
 def literal(text) -> str:
-    """`text` as inline code of one short line, whatever a fork put in it."""
-    return '`' + re.sub(r'[^ -_a-~]', '?', str(text))[:200] + '`'
+    return agentrc.load_file('skills/hil/scripts/gh_pr_comment.py').literal(text)
 
 
 def note(harness, refused) -> str:
@@ -125,10 +116,8 @@ def main(argv=None) -> int:
         parser.error(f'{dest} exists: the admitted firmware must be all it holds')
     report_dir = Path(os.environ['HIL_REPORT_DIR'])
     boards, refused = admit(args.src, args.config, dest)
-    harness = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], check=True, capture_output=True,
-                             text=True).stdout.strip()
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / NOTE).write_text(note(harness, refused), encoding='utf-8')
+    (report_dir / NOTE).write_text(note(change_impact.rev('HEAD', str(ROOT)), refused), encoding='utf-8')
     print(' '.join(f'-b {b}' for b in boards))
     return 0
 

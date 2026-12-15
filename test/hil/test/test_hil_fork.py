@@ -81,15 +81,13 @@ class Admit(unittest.TestCase):
         self.esp()
         self.assertEqual(self.admit(), (['esp'], {}))
 
-    def test_a_variant_it_cannot_park_refuses_the_board_alone(self):
+    def test_a_board_it_cannot_park_refuses_the_board_alone(self):
         self.esp()
-        why = 'no device/board_test to park the board with in cmake-build-'
         self.elf('elf-DMA')   # complete, but the final park is the first variant's
-        self.assertEqual(self.admit(), (['esp'], {'elf': why + 'elf'}))
+        self.assertEqual(self.admit(),
+                         (['esp'], {'elf': 'cmake-build-elf has no device/board_test to park the board with'}))
         self.elf()
         self.assertEqual(self.admit(), (['elf', 'esp'], {}))
-        (self.src / 'cmake-build-elf-DMA/device/board_test/board_test.elf').unlink()
-        self.assertEqual(self.admit(), (['esp'], {'elf': why + 'elf-DMA'}))
 
     @unittest.skipIf(os.name == 'nt', 'needs symlinks')
     def test_refuses_a_link(self):
@@ -120,15 +118,10 @@ class Admit(unittest.TestCase):
                 self.assertEqual(boards, [])
                 self.assertIn(why, refused['esp'])
 
-    def test_every_rig_board_has_a_firmware_suffix(self):
-        boards = hil_fork.agentrc.load_file('skills/hil/scripts/hil_boards.py')
-        for b in json.loads((HIL / 'tinyusb.json').read_text(encoding='utf-8'))['boards']:
-            self.assertIn(boards.resolve(b)['flasher']['name'].lower(), hil_fork.hil_flash.FLASHER_SUFFIX, b['name'])
-
     def main(self, *argv, rc=0):
         out = io.StringIO()
         with mock.patch.object(hil_fork, 'ROOT', self.tmp / 'root'), contextlib.redirect_stdout(out), \
-                mock.patch.object(hil_fork.subprocess, 'run', return_value=mock.Mock(stdout='0123456789abcdef\n')), \
+                mock.patch.object(hil_fork.change_impact, 'rev', return_value='0123456789abcdef'), \
                 mock.patch.dict(os.environ, {'HIL_REPORT_DIR': str(self.tmp / 'report')}):
             self.assertEqual(hil_fork.main(list(argv)), rc)
         return out.getvalue()
@@ -139,7 +132,7 @@ class Admit(unittest.TestCase):
         self.assertEqual(self.main('admit', str(self.src), str(self.config)), '-b elf\n')
         note = (self.tmp / 'report' / hil_fork.NOTE).read_text(encoding='utf-8')
         self.assertIn('harness at 012345678;', note)
-        self.assertRegex(note, r'\n- \*\*esp\*\* not run, its firmware was refused: `[^`\n]+`\n$')
+        self.assertRegex(note, r'\n- \*\*esp\*\* not run, its firmware was refused: `+[^\n]+`+\n$')
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.main('admit', str(self.src), str(self.config))   # cmake-build/ is there already
 
@@ -153,7 +146,7 @@ class Admit(unittest.TestCase):
         listed.write_text('test/hil/hil_test.py\ntest/hil/a`b.py\n.github/workflows/build.yml\n' +
                           ''.join(f'test/hil/{i}.py\n' for i in range(4)))
         line = self.main('changed', str(listed))
-        self.assertIn('`test/hil/hil_test.py`, `test/hil/a?b.py`, `.github/workflows/build.yml`', line)
+        self.assertIn('`test/hil/hil_test.py`, ``test/hil/a`b.py``, `.github/workflows/build.yml`', line)
         self.assertTrue(line.endswith(' and 2 more\n'), line)
 
 

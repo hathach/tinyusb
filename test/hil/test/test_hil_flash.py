@@ -758,12 +758,12 @@ class Rosters(unittest.TestCase):
 
     def test_roster_recover_entries_are_demonstrated_openocd_ones(self):
         """Every `flasher_recover` in a HIL config is openocd over the SAME probe as its jlink
-        or lm4flash primary and dispatches. ek_tm4c123gxl's reset 3/3 and reflashed on ci.lan 2026-10-06, only with its reset-assert-post sleep: without it hla's
-        DEMCR write ~3 ms after SYSRESETREQ fails (0x7) and openocd returns rc 1 though the DUT
-        reset. The 100 ms is empirical; the datasheet's software reset is ~2 us nominal and the
-        debug registers stay reachable in reset, so the ICDI/hla path is the likely party
-        (unverified). The
-        jlink set is the boards whose reset over
+        or lm4flash primary and dispatches. ek_tm4c123gxl's reset 3/3 and reflashed on ci.lan
+        2026-10-06, only with its reset-assert-post sleep: without it hla's DEMCR write ~3 ms after
+        SYSRESETREQ fails (0x7) and openocd returns rc 1 though the DUT reset. The 100 ms is
+        empirical; the datasheet's software reset is ~2 us nominal and the debug registers stay
+        reachable in reset, so the ICDI/hla path is the likely party (unverified). The jlink set is
+        the boards whose reset over
         openocd+jlink was demonstrated on their roster's rig, and flash too wherever openocd can
         flash the part (ci.lan 2026-08-17, 2026-09-21, 2026-09-22 and 2026-10-02, tusb 2026-09-21 for
         lpcxpresso43s67). A new one is added only
