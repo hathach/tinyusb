@@ -44,6 +44,11 @@ bool tuh_edpt_open(uint8_t daddr, tusb_desc_endpoint_t const *desc_ep) {
   return true;
 }
 
+bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
+  (void) daddr; (void) ep_addr;
+  return true;
+}
+
 bool usbh_edpt_xfer_with_callback(uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes,
                                   tuh_xfer_cb_t complete_cb, uintptr_t user_data) {
   (void) daddr; (void) ep_addr; (void) buffer; (void) total_bytes; (void) complete_cb; (void) user_data;
@@ -123,19 +128,34 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     CHECK(ret <= max_len);
     CHECK(open_count == 2);
 
-    // the claimed length is the interface plus both endpoints, each by its own bLength
-    const uint8_t *ep1 = desc + desc[0];
-    const uint8_t *ep2 = ep1 + ep1[0];
-    CHECK(ret == (uint16_t) (desc[0] + ep1[0] + ep2[0]));
+    // The claimed length includes every advertised endpoint, while only the first bulk pair is opened.
+    const tusb_desc_interface_t *itf = (const tusb_desc_interface_t *) desc;
+    const tusb_desc_endpoint_t *bulk_in = NULL;
+    const tusb_desc_endpoint_t *bulk_out = NULL;
+    const tusb_desc_endpoint_t *bulk_first = NULL;
+    const uint8_t *p_desc = desc + desc[0];
+    for (uint32_t i = 0; i < itf->bNumEndpoints; i++) {
+      const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p_desc;
+      if (ep->bmAttributes.xfer == TUSB_XFER_BULK) {
+        tusb_desc_endpoint_t const **selected =
+            tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN ? &bulk_in : &bulk_out;
+        if (*selected == NULL) {
+          *selected = ep;
+          if (bulk_first == NULL) {
+            bulk_first = ep;
+          }
+        }
+      }
+      p_desc = tu_desc_next(p_desc);
+    }
+    CHECK(ret == (uint16_t) (p_desc - desc));
+    CHECK(bulk_in != NULL && bulk_out != NULL && bulk_first != NULL);
 
     const msch_interface_t *p_msc = get_itf(TEST_DADDR);
-    CHECK(tu_edpt_dir(p_msc->ep_in) == TUSB_DIR_IN);
-    CHECK(tu_edpt_dir(p_msc->ep_out) == TUSB_DIR_OUT);
-    // opened in descriptor order, and they are the endpoints the interface records
-    const uint8_t addr1 = ((const tusb_desc_endpoint_t *) ep1)->bEndpointAddress;
-    const uint8_t addr2 = ((const tusb_desc_endpoint_t *) ep2)->bEndpointAddress;
-    CHECK(opened_addr[0] == addr1 && opened_addr[1] == addr2);
-    CHECK((addr1 == p_msc->ep_in && addr2 == p_msc->ep_out) || (addr1 == p_msc->ep_out && addr2 == p_msc->ep_in));
+    CHECK(p_msc->ep_in == bulk_in->bEndpointAddress);
+    CHECK(p_msc->ep_out == bulk_out->bEndpointAddress);
+    CHECK(opened_addr[0] == bulk_first->bEndpointAddress);
+    CHECK(opened_addr[1] == (bulk_first == bulk_in ? bulk_out->bEndpointAddress : bulk_in->bEndpointAddress));
     CHECK(p_msc->itf_num == ((const tusb_desc_interface_t *) desc)->bInterfaceNumber);
   }
 

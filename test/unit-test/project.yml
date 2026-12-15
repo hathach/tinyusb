@@ -200,6 +200,7 @@
     :test_msc_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_MSC=1
+      - CFG_TUH_ENDPOINT_MAX=8 # exercise rejection before usbh binds an out-of-range extra endpoint
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_MAX_SPEED=OPT_MODE_HIGH_SPEED # the test's bulk endpoints are 512 bytes
       - CFG_TUH_DEVICE_MAX=2 # a second MSC device

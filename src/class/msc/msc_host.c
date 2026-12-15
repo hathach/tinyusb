@@ -9,6 +9,7 @@
 
 #if CFG_TUH_ENABLED && CFG_TUH_MSC
 
+#include "host/hcd.h"
 #include "host/usbh.h"
 #include "host/usbh_pvt.h"
 
@@ -613,6 +614,8 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
     const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p_desc;
     TU_ASSERT(TUSB_DESC_ENDPOINT == ep->bDescriptorType, 0);
+    // usbh binds every endpoint in the claimed span, including endpoints this class does not open.
+    TU_ASSERT(tu_edpt_number(ep->bEndpointAddress) < CFG_TUH_ENDPOINT_MAX, 0);
     if (TUSB_XFER_BULK == ep->bmAttributes.xfer) {
       if (TUSB_DIR_IN == tu_edpt_dir(ep->bEndpointAddress)) {
         if (ep_in == NULL) {
@@ -646,7 +649,11 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   // open in descriptor order: OUT-first devices opened IN first stalled their first READ10 on the
   // espressif_s3_devkitm DWC2 DMA host (#4511)
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_first), 0);
-  TU_ASSERT(tuh_edpt_open(dev_addr, (ep_first == ep_in) ? ep_out : ep_in), 0);
+  const tusb_desc_endpoint_t *ep_second = (ep_first == ep_in) ? ep_out : ep_in;
+  if (!tuh_edpt_open(dev_addr, ep_second)) {
+    (void) tuh_edpt_close(dev_addr, ep_first->bEndpointAddress);
+    return 0;
+  }
 
   p_msc->ep_in            = ep_in->bEndpointAddress;
   p_msc->ep_out           = ep_out->bEndpointAddress;
