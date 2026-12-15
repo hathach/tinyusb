@@ -389,6 +389,8 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
 static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size);
 static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
 static void control_xfer_dispatch_pending(void);
+static bool control_xfer_complete_locked(uint8_t daddr, xfer_result_t result,
+                                         tuh_xfer_t* xfer_out, tusb_control_request_t* req_out);
 static void control_xfer_complete(uint8_t daddr, xfer_result_t result);
 static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending);
 static void control_xfer_cancel_device(uint8_t daddr);
@@ -1080,9 +1082,11 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   const bool is_nonblocking = (xfer->complete_cb != NULL);
   // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
   TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
+  volatile control_xfer_sync_param_t sync_state;
   while (true) {
     TU_VERIFY(tuh_connected(daddr)); // before the lock: tuh_deinit() removes every device, then deletes the mutex
     bool claimed = false;
+    bool send_ok = false;
     bool is_queued = false;
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     // under the mutex usbh_device_close() takes, so nothing is queued for a device after its drain
@@ -1097,10 +1101,26 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
         ctrl_info->failed_count = 0;
 
         ctrl_info->buffer       = xfer->buffer;
-        ctrl_info->complete_cb  = xfer->complete_cb;
-        ctrl_info->user_data    = xfer->user_data;
+        if (!is_nonblocking) {
+          // Sync: wire control_xfer_sync_complete under the lock before submit so a fast
+          // completion or concurrent abort always unblocks this caller.
+          sync_state.result      = XFER_RESULT_INVALID;
+          sync_state.actual_len  = 0;
+          ctrl_info->user_data   = (uintptr_t) &sync_state;
+          ctrl_info->complete_cb = control_xfer_sync_complete;
+        } else {
+          ctrl_info->complete_cb = xfer->complete_cb;
+          ctrl_info->user_data   = xfer->user_data;
+        }
         _usbh_epbuf.request     = (*xfer->setup);
         claimed = true;
+
+        // Submit under _usbh_mutex so a concurrent EP0 abort cannot free the slot
+        // before SETUP is placed on the wire.
+        send_ok = hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request);
+        if (!send_ok) {
+          ctrl_info->stage = CONTROL_STAGE_IDLE;
+        }
       } else if (is_nonblocking) {
         // Async + busy: queue the transfer.
         const usbh_pending_ctrl_t entry = {
@@ -1118,6 +1138,9 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     TU_VERIFY(connected);
 
     if (claimed) {
+      if (!send_ok) {
+        return false;
+      }
       break;
     }
 
@@ -1137,22 +1160,6 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
               (xfer->setup->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && xfer->setup->bRequest <= TUSB_REQ_SYNCH_FRAME) ?
                   tu_str_std_request[xfer->setup->bRequest] : "Class Request");
   TU_LOG_BUF_USBH(xfer->setup, 8);
-
-  // Sync: wire control_xfer_sync_complete BEFORE submit so a fast completion
-  // event has the cb in place. control_xfer_complete() captures both result
-  // and actual_len through this cb before release_slot overwrites ctrl_info.
-  volatile control_xfer_sync_param_t sync_state;
-  if (!is_nonblocking) {
-    sync_state.result = XFER_RESULT_INVALID;
-    sync_state.actual_len = 0;
-    ctrl_info->user_data   = (uintptr_t) &sync_state;
-    ctrl_info->complete_cb = control_xfer_sync_complete;
-  }
-
-  if (!hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request)) {
-    control_xfer_set_stage(CONTROL_STAGE_IDLE);
-    return false;
-  }
 
 #if CFG_TUSB_OS_HAS_SCHEDULER
   if (osal_task_get_current_handle() != _usbh_data.task_hdl) {
@@ -1189,8 +1196,12 @@ static void control_xfer_dispatch_pending(void) {
 
   while (true) {
     usbh_pending_ctrl_t xfer;
+    tusb_control_request_t failed_req;
+    tuh_xfer_t failed_xfer;
     bool has_xfer = false;
     bool is_stale = false;
+    bool send_ok = false;
+    bool failed_completed = false;
 
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     if (ctrl_info->stage == CONTROL_STAGE_IDLE &&
@@ -1209,6 +1220,11 @@ static void control_xfer_dispatch_pending(void) {
         ctrl_info->complete_cb  = xfer.complete_cb;
         ctrl_info->user_data    = xfer.user_data;
         _usbh_epbuf.request     = xfer.setup;
+
+        send_ok = hcd_setup_send(usbh_get_rhport(xfer.daddr), xfer.daddr, (uint8_t const *) &_usbh_epbuf.request);
+        if (!send_ok) {
+          failed_completed = control_xfer_complete_locked(xfer.daddr, XFER_RESULT_FAILED, &failed_xfer, &failed_req);
+        }
       }
     }
     (void) osal_mutex_unlock(_usbh_mutex);
@@ -1229,12 +1245,14 @@ static void control_xfer_dispatch_pending(void) {
                 (xfer.setup.bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && xfer.setup.bRequest <= TUSB_REQ_SYNCH_FRAME) ?
                     tu_str_std_request[xfer.setup.bRequest] : "Class Request");
     TU_LOG_BUF_USBH(&xfer.setup, 8);
-    if (hcd_setup_send(usbh_get_rhport(xfer.daddr), xfer.daddr, (uint8_t const *) &_usbh_epbuf.request)) {
+    if (send_ok) {
       return; // transfer kicked-off, we are done
     }
 
     // complete callback as FAILED and continue with next pending xfer
-    control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
+    if (failed_completed && failed_xfer.complete_cb != NULL) {
+      failed_xfer.complete_cb(&failed_xfer);
+    }
   }
 }
 
@@ -1279,18 +1297,21 @@ static void control_xfer_cancel_device(uint8_t daddr) {
   _usbh_data.ctrl_cancelling = was_cancelling;
 }
 
-// Complete the transfer in the control slot and release the slot
-static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
-  TU_LOG_USBH("\r\n");
-  const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+// Capture and release the control slot while _usbh_mutex is held.
+static bool control_xfer_complete_locked(uint8_t daddr, xfer_result_t result,
+                                         tuh_xfer_t* xfer_out, tusb_control_request_t* req_out) {
+  usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  if (ctrl_info->stage == CONTROL_STAGE_IDLE || ctrl_info->daddr != daddr) {
+    return false;
+  }
 
   // duplicate xfer since user can execute control transfer within callback
-  tusb_control_request_t const request = _usbh_epbuf.request;
-  tuh_xfer_t xfer_temp = {
+  *req_out = _usbh_epbuf.request;
+  *xfer_out = (tuh_xfer_t) {
     .daddr       = daddr,
     .ep_addr     = 0,
     .result      = result,
-    .setup       = &request,
+    .setup       = req_out,
     .actual_len  = (uint32_t) ctrl_info->actual_len,
     .buffer      = ctrl_info->buffer,
     .complete_cb = ctrl_info->complete_cb,
@@ -1298,9 +1319,21 @@ static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
   };
 
   // set to IDLE before callback since cb can invoke another transfer
-  control_xfer_set_stage(CONTROL_STAGE_IDLE);
+  ctrl_info->stage = CONTROL_STAGE_IDLE;
+  return true;
+}
 
-  if (xfer_temp.complete_cb != NULL) {
+// Complete the transfer in the control slot and release the slot
+static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
+  TU_LOG_USBH("\r\n");
+  tusb_control_request_t request;
+  tuh_xfer_t xfer_temp;
+
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  const bool completed = control_xfer_complete_locked(daddr, result, &xfer_temp, &request);
+  (void) osal_mutex_unlock(_usbh_mutex);
+
+  if (completed && xfer_temp.complete_cb != NULL) {
     xfer_temp.complete_cb(&xfer_temp);
   }
 }
@@ -1347,14 +1380,29 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
     case XFER_RESULT_FAILED:
       if (tuh_connected(daddr) && ctrl_info->failed_count < USBH_CONTROL_RETRY_MAX) {
         TU_LOG_USBH("[%u:%u] Control FAILED %u/%u, retrying\r\n", rhport, daddr, ctrl_info->failed_count+1, USBH_CONTROL_RETRY_MAX);
+        tusb_control_request_t failed_req;
+        tuh_xfer_t failed_xfer;
+        bool active = false;
+        bool send_ok = false;
+        bool failed_completed = false;
+
         (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-        ctrl_info->stage = CONTROL_STAGE_SETUP;
-        ctrl_info->failed_count++;
-        ctrl_info->actual_len = 0; // reset actual_len
+        if (ctrl_info->stage != CONTROL_STAGE_IDLE && ctrl_info->daddr == daddr) {
+          active = true;
+          ctrl_info->stage = CONTROL_STAGE_SETUP;
+          ctrl_info->failed_count++;
+          ctrl_info->actual_len = 0; // reset actual_len
+          send_ok = hcd_setup_send(rhport, daddr, (uint8_t const *) request);
+          if (!send_ok) {
+            failed_completed = control_xfer_complete_locked(daddr, XFER_RESULT_FAILED, &failed_xfer, &failed_req);
+          }
+        }
         (void) osal_mutex_unlock(_usbh_mutex);
 
-        if (!hcd_setup_send(rhport, daddr, (uint8_t const *) request)) {
-          control_xfer_complete(daddr, XFER_RESULT_FAILED);
+        if (active && !send_ok) {
+          if (failed_completed && failed_xfer.complete_cb != NULL) {
+            failed_xfer.complete_cb(&failed_xfer);
+          }
           return false;
         }
       } else {
@@ -1454,12 +1502,24 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   if (epnum == 0) {
     // Also include dev0 for aborting enumerating
     const uint8_t rhport = usbh_get_rhport(daddr);
+    tusb_control_request_t request;
+    tuh_xfer_t xfer_temp;
 
-    // control transfer: only 1 control at a time, check if we are aborting the current one
+    // control transfer: only 1 control at a time; check, HCD abort, and slot release
+    // run under _usbh_mutex so abort cannot race with completion or dispatch
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-    TU_VERIFY(daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE);
+    if (daddr != ctrl_info->daddr || ctrl_info->stage == CONTROL_STAGE_IDLE) {
+      (void) osal_mutex_unlock(_usbh_mutex);
+      return false;
+    }
     hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
-    control_xfer_complete(daddr, XFER_RESULT_ABORTED);
+    const bool completed = control_xfer_complete_locked(daddr, XFER_RESULT_ABORTED, &xfer_temp, &request);
+    (void) osal_mutex_unlock(_usbh_mutex);
+
+    if (completed && xfer_temp.complete_cb != NULL) {
+      xfer_temp.complete_cb(&xfer_temp);
+    }
   } else {
     usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev);
