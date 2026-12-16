@@ -172,9 +172,10 @@ static void disable_xhci_interrupts(void) {
   xhci->usbcmd.inte = 0U;
 }
 
+// The SS and HS rhports share the controller interrupt: either one enables it
 void hcd_int_enable(uint8_t rhport) {
-  if (rhport  == 1)
-    enable_xhci_interrupts();
+  (void) rhport;
+  enable_xhci_interrupts();
 }
 
 void hcd_int_disable(uint8_t rhport) {

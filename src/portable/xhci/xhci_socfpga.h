@@ -24,9 +24,11 @@ extern "C" {
   #include "xhci_endpoints.h"
   #include "xhci_doorbell.h"
 
+  // One interrupt for the controller shared by the SS and HS rhports: call the xHCI handler directly, whichever
+  // rhports are initialized. Events carry their own rhport (attach/detach) or device address (transfers).
   static void usb3_isr(void *arg) {
     (void) arg;
-    tusb_int_handler(1, true);
+    hcd_int_handler(SOCFPGA_USB3_SS_PORT, true);
   }
 
   TU_ATTR_ALWAYS_INLINE static inline bool register_usb3_isr(void) {
