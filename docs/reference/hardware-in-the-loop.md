@@ -172,7 +172,7 @@ written is expected — it busy-waits over PCI config space for ~30 s.
 | Build                       | `cmake`, `ninja-build`, and a toolchain per family: `gcc-arm-none-eabi`, a RISC-V GCC, ESP-IDF                                            |
 | Flashing                    | One tool per `Flasher` value — see below                                                                                                  |
 | Test harness                | `pip install -r test/hil/requirements.txt` — hidapi, pyserial, esptool, pyusb (the raw MTP cases)                                         |
-| Host-side test tools        | `dfu-util`, `mtools`, `libmtp9`, `libmtp-runtime`, `alsa-utils` (apt) — the DFU, MSC, MTP and audio tests shell out to these              |
+| Host-side test tools        | `dfu-util`, `libmtp9`, `libmtp-runtime`, `alsa-utils` (apt) — the DFU, MTP and audio tests shell out to these                             |
 | USB inspection and recovery | `pciutils` (the Renesas firmware read), `uhubctl` (apt), `tshark` for usbmon capture, `testusb` from the kernel's `tools/usb/testusb.c` |
 
 The `Flasher` column in Attached boards names a tool from the table below; only the ones your own
@@ -356,11 +356,11 @@ Host-side prerequisites, beyond a cross toolchain:
 python3 tools/get_deps.py <family>            # MCU SDKs for your boards
 pip install -r test/hil/requirements.txt      # hidapi, pyserial, esptool, pyusb
 sudo apt install cmake ninja-build uhubctl \
-                 dfu-util mtools libmtp9 libmtp-runtime alsa-utils
+                 dfu-util libmtp9 libmtp-runtime alsa-utils
 ```
 
 `cmake` and `ninja-build` are needed by any run and `uhubctl` by recovery; the rest only
-by the tests that shell out to them, so dropping one just fails the DFU, MSC, MTP or audio
+by the tests that shell out to them, so dropping one just fails the DFU, MTP or audio
 cells on an otherwise healthy rig. `test/hil/requirements.txt` names those at the top,
 along with `iperf` for the `device/net_lwip_*` tests, which are off in the default matrix.
 

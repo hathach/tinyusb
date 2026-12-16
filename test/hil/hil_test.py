@@ -23,8 +23,7 @@
 # THE SOFTWARE.
 
 # Host setup (required: a missing tool fails its test rather than skipping it):
-#   - System packages: sudo apt install mtools libmtp9 libmtp-runtime alsa-utils iproute2 iperf udev util-linux
-#       mtools      read_disk_file (device/cdc_msc, device/msc_dual_lun)
+#   - System packages: sudo apt install libmtp9 libmtp-runtime alsa-utils iproute2 iperf udev util-linux
 #       libmtp9     pymtp ctypes load (device/mtp); Debian 13 uses libmtp9t64
 #       libmtp-runtime  mtp-probe and the completed-device /dev/libmtp-* marker
 #       alsa-utils  arecord (device/audio_test_freertos)
@@ -562,16 +561,42 @@ LP_WRITER = (
     '        w += os.write(fd, buf[w:])\n'
     '    off += n\n'
 )
-MTYPE_TIMEOUT = 30  # a README-sized read is <1 s; bounds a D-state hang on a wedged device
+DISK_READ_TIMEOUT = 30  # an 8 KB read is <1 s; bounds a D-state hang on a wedged device
+DISK_SECTOR, DISK_SECTORS = 512, 16   # the disks of device/cdc_msc and device/msc_dual_lun
+
+
+def fat12_file(image: bytes, fname: str) -> bytes:
+    """A root-directory file of at most one cluster, the examples' README. ValueError on any other image: the firmware
+    serves every byte, so nothing here follows a chain or reads past the image."""
+    if len(image) != DISK_SECTOR * DISK_SECTORS or image[510:512] != b'\x55\xaa':
+        raise ValueError(f'{len(image)} bytes that are no disk of the MSC examples')
+    sector, per_cluster, reserved, fats, root_entries = struct.unpack_from('<HBHBH', image, 11)
+    fat_sectors, = struct.unpack_from('<H', image, 22)
+    root = (reserved + fats * fat_sectors) * DISK_SECTOR
+    data = root + root_entries * 32
+    if (sector, per_cluster) != (DISK_SECTOR, 1) or data > len(image):
+        raise ValueError('its layout is not that of the MSC examples')
+    stem, ext = fname.split('.')
+    name = f'{stem:8}{ext:3}'.encode()
+    for at in range(root, data, 32):
+        entry_name, attr, cluster, size = struct.unpack_from('<11sB14xHI', image, at)
+        if entry_name == name and not attr & 0x18:   # not a volume label, long-name entry or directory
+            start = data + (cluster - 2) * DISK_SECTOR
+            if size > DISK_SECTOR or not data <= start <= len(image) - DISK_SECTOR:
+                raise ValueError(f'{fname} is outside the disk or over one cluster')
+            return image[start:start + size]
+    raise ValueError(f'no {fname}')
 
 
 def read_disk_file(uid: str, lun: int, fname: str) -> bytes:
-    # Reads a file from an unmounted FAT volume; needs mtools. run_cmd everywhere in this
+    # Reads a file from an unmounted FAT volume. Parsed here, not by mtools: a fork's firmware
+    # serves the disk, and mtools 4.0.48 writes outside its buffer on a crafted one
+    # (CVE-2026-118384). run_cmd everywhere in this
     # file rather than subprocess.run/check_output: its post-timeout reap is an unbounded
     # communicate() with no killpg (CPython 3.13.5 subprocess.py:558-565 -- kill(), then
     # communicate() with NO timeout), which never returns on a device wedged in D state,
     # where the kill is queued and never delivered. binary
-    # keeps the bytes exact, split_stderr keeps mtype warnings out of them.
+    # keeps the bytes exact, split_stderr keeps dd's errors out of them.
     dev = get_disk_dev(uid, 'TinyUSB', lun)
     last_err = None
 
@@ -579,16 +604,23 @@ def read_disk_file(uid: str, lun: int, fname: str) -> bytes:
         nonlocal last_err
         if not os.path.exists(dev):
             return None
-        r = hil_util.run_cmd(f"mtype -i {shlex.quote(dev)} ::/{shlex.quote(fname)}",
-                             timeout=MTYPE_TIMEOUT, binary=True, split_stderr=True, quiet=True)
-        if r.returncode == 0:
-            if r.stdout:
-                return r.stdout
-            # rc 0 with no data is an answer (empty file, zeroed sectors), not "not
-            # ready" — fail now instead of spinning the budget
-            raise AssertionError(f'Cannot read file {fname} from {dev}: mtype returned no data')
-        last_err = (r.stderr or b'').decode(errors='replace').strip() or f'mtype rc {r.returncode}'
-        return None
+        r = hil_util.run_cmd(['dd', f'if={dev}', f'bs={DISK_SECTOR}', f'count={DISK_SECTORS}', 'iflag=fullblock',
+                              'status=none'], timeout=DISK_READ_TIMEOUT, binary=True, split_stderr=True,
+                             quiet=True)
+        if r.returncode == 124:
+            raise AssertionError(f'Cannot read file {fname} from {dev}: no answer in {DISK_READ_TIMEOUT}s')
+        if r.returncode:
+            last_err = (r.stderr or b'').decode(errors='replace').strip() or f'dd rc {r.returncode}'
+            return None
+        try:
+            data = fat12_file(r.stdout, fname)
+        except ValueError as e:
+            # retried: right after a flash the node can still be the previous example's disk
+            last_err = str(e)
+            return None
+        if not data:
+            raise AssertionError(f'Cannot read file {fname} from {dev}: it is empty')
+        return data
 
     data = wait_until(try_read)
     if data is None:
@@ -1060,7 +1092,7 @@ def test_device_cdc_msc(board):
 
     # MSC Block test
     data = read_disk_file(uid, 0, 'README.TXT')
-    assert data == MSC_README_TXT, f'MSC wrong data in README.TXT\n expected: {MSC_README_TXT.decode()}\n received: {data.decode()}'
+    assert data == MSC_README_TXT, f'MSC wrong data in README.TXT\n expected: {MSC_README_TXT}\n received: {data}'
 
 
 def test_device_cdc_msc_freertos(board):
