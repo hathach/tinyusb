@@ -114,7 +114,7 @@ bool xhc_event_pending(struct xhci_data *xhci_ptr) {
   volatile xhci_runtime_regs_t *runtime = (volatile xhci_runtime_regs_t *)(uintptr_t)
           xhci_ptr->op_regs.xhci_runtime_base;
   uint64_t erdp_addr = (((uint64_t) runtime->erdp_hi.value << 32) |
-          runtime->erdp_lo.value) & 0xfffffff0UL;
+          runtime->erdp_lo.value) & ~UINT64_C(0xf);
   xhci_trb_t *event_trb = (xhci_trb_t *)(uint64_t)erdp_addr;
 
   hcd_dcache_invalidate(event_trb, sizeof(xhci_trb_t));
@@ -134,7 +134,7 @@ xhci_event_trb_t get_xhc_event(struct xhci_data *xhci_ptr) {
           xhci_ptr->op_regs.xhci_runtime_base;
   erdp_addr = ((uint64_t) runtime->erdp_hi.value << 32) |
           runtime->erdp_lo.value;
-  erdp_addr &= 0xfffffff0UL;
+  erdp_addr &= ~UINT64_C(0xf);
 
   hcd_dcache_invalidate((void *) erdp_addr, sizeof(xhci_trb_t));
 

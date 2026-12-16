@@ -425,9 +425,9 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
     if (dir == TUSB_DIR_IN) {
       // write back first: a plain invalidate would discard dirty data sharing a cache line
       // with an unaligned buffer (e.g. FatFs fields next to fs->win)
-      (void) hcd_dcache_clean_invalidate(buffer, buflen);
+      TU_ASSERT(hcd_dcache_clean_invalidate(buffer, buflen));
     } else {
-      (void) hcd_dcache_clean(buffer, buflen);
+      TU_ASSERT(hcd_dcache_clean(buffer, buflen));
     }
   }
 
@@ -436,7 +436,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
     configure_setup_stage(&xhci_handle, buffer, (usb_control_request_t *)&ctrl_req);
     ring_xhci_ep0_db(&xhci_handle.op_regs);
   } else {
-    endpoint_transfer(&xhci_handle, (int) ep_num, (uint8_t) dir, buffer, buflen);
+    TU_ASSERT(endpoint_transfer(&xhci_handle, (int) ep_num, (uint8_t) dir, buffer, buflen));
   }
 
   return true;
