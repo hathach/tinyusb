@@ -70,7 +70,8 @@ class TestHilReportLayout(unittest.TestCase):
         self.reports = self.d / 'hil-reports'
         self.env = {**os.environ, 'PATH': f'{stubs}{os.pathsep}{os.environ["PATH"]}', 'REPO': 'x/y', 'RUN_ID': '42',
                     'RUNNER_TEMP': str(self.d / 'runner'), 'GITHUB_OUTPUT': str(self.d / 'out'),
-                    'GH_LOG': str(self.d / 'gh.log'), 'GH_PAGES': str(self.d / 'pages.json')}
+                    'GH_LOG': str(self.d / 'gh.log'), 'GH_PAGES': str(self.d / 'pages.json'),
+                    'GITHUB_RUN_ATTEMPT': '2'}
         self.env.pop('GH_FAIL', None)
 
     def artifacts(self, *pages):
@@ -80,8 +81,10 @@ class TestHilReportLayout(unittest.TestCase):
     def pages(self, *pages):
         (self.d / 'pages.json').write_text('\n'.join(map(json.dumps, pages)))
 
-    def report(self, d, md, attempt_md=None):
+    def report(self, d, md, attempt_md=None, run_attempt=None):
         d.mkdir(parents=True)
+        if run_attempt is not None:   # the workflow run's, which hil-fork writes
+            (d / 'hil_report.run_attempt').write_text(f'{run_attempt}\n')
         (d / 'hil_report.md').write_text(md)
         (d / 'hil_report.json').write_text('{"rows": []}\n')
         if attempt_md is not None:   # an earlier attempt's table, archived beside the current one
@@ -160,11 +163,47 @@ class TestHilReportLayout(unittest.TestCase):
         _, posted = self.comment(**{**fork, 'RIG_RESULT': 'skipped'})
         self.assertIn('no affected boards', posted)
         self.assertNotIn('Rig run', posted)
-        self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n')
+        self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n', run_attempt='2')
         (self.reports / 'hil-report-tinyusb.json' / 'hil_report.fork.md').write_text('_Firmware of a fork_\n')
         _, posted = self.comment(**fork, GH_FAIL='1')
         self.assertIn('could not be read', posted)
         self.assertIn('### tinyusb.json\n\n_Firmware of a fork_\n\n| a | ✅ |\n', posted)
+
+    def test_a_fork_table_this_attempt_did_not_make_says_so(self):
+        fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9', 'RIG_RESULT': 'failure', 'GH_FAIL': '1'}
+        earlier = '⚠️ _From an earlier attempt: the latest did not re-run this rig, or got no report from it._\n\n'
+        d = self.reports / 'hil-report-hfp.json'
+        self.report(d, '| b | ✅ |\n')
+        self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n', run_attempt='2')
+        for attempt, label in (('2\n', ''), ('1\n', earlier), (None, earlier)):
+            with self.subTest(attempt):
+                (d / 'hil_report.run_attempt').unlink(missing_ok=True)
+                if attempt:
+                    (d / 'hil_report.run_attempt').write_text(attempt)
+                _, posted = self.comment(**fork)
+                self.assertIn(f'### hfp.json\n\n{label}| b | ✅ |\n', posted)
+                self.assertIn('### tinyusb.json\n\n| a | ✅ |\n', posted)
+        _, posted = self.comment(FORK='false')
+        self.assertNotIn('earlier attempt', posted, "build.yml's reports carry no attempt")
+
+    def test_a_rig_report_carries_its_attempt(self):
+        """Prepared or not, what the rig uploads is this attempt's to the comment."""
+        (self.d / 'bin' / 'python3').write_text('#!/bin/bash\nexit "$PREPARE_RC"\n')
+        (self.d / 'bin' / 'python3').chmod(0o755)
+        d = self.reports / 'hil-report-hfp.json'
+        upload = job_step('Upload HIL report', 'hil-fork')
+        for rc in (0, 1):
+            with self.subTest(rc=rc):
+                shutil.rmtree(self.reports, ignore_errors=True)
+                self.report(d, '| b | ✅ |\n')
+                self.run_step('Prepare HIL report', 'hil-fork', rc=rc, HIL_REPORT_DIR=str(d), PREPARE_RC=str(rc))
+                if rc:
+                    self.assertEqual(sorted(p.name for p in d.iterdir()),
+                                     ['hil_report.run_attempt', 'hil_report.unprepared'])
+                for p in d.glob('hil_report.*'):
+                    self.assertIn(f'/hil-report/{p.name}\n', upload)
+                _, posted = self.comment(FORK='true', RIG_RESULT='failure', GH_FAIL='1')
+                self.assertIn('### hfp.json\n\n' + ('_HIL report unavailable' if rc else '| b | ✅ |\n'), posted)
 
     def test_the_report_says_why_the_rig_took_no_firmware(self):
         why = 'its artifacts are 9 bytes, over the 8 limit'

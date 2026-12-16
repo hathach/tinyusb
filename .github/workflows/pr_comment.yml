@@ -258,11 +258,16 @@ jobs:
       - name: Prepare HIL report
         if: always()
         run: |
-          python3 test/hil/helper/hil_report.py prepare --report-dir "$HIL_REPORT_DIR" && exit 0
-          rm -rf "$HIL_REPORT_DIR"
-          mkdir -p "$HIL_REPORT_DIR"
-          touch "$HIL_REPORT_DIR/hil_report.unprepared"
-          exit 1
+          rc=0
+          if ! python3 test/hil/helper/hil_report.py prepare --report-dir "$HIL_REPORT_DIR"; then
+            rc=1
+            rm -rf "$HIL_REPORT_DIR"
+            mkdir -p "$HIL_REPORT_DIR"
+            touch "$HIL_REPORT_DIR/hil_report.unprepared"
+          fi
+          # the artifact outlives this attempt: hil-comment tells by it a report that a later one did not replace
+          echo "$GITHUB_RUN_ATTEMPT" > "$HIL_REPORT_DIR/hil_report.run_attempt"
+          exit $rc
 
       - name: Upload HIL report
         if: always()
@@ -276,6 +281,7 @@ jobs:
             ${{ runner.temp }}/hil-report/hil_report.fork.md
             ${{ runner.temp }}/hil-report/hil_report.attempts/
             ${{ runner.temp }}/hil-report/hil_report.unprepared
+            ${{ runner.temp }}/hil-report/hil_report.run_attempt
             ${{ runner.temp }}/hil-report/audio/
           if-no-files-found: ignore
           overwrite: true
@@ -504,6 +510,11 @@ jobs:
               [ -d "$d" ] || continue
               echo "### ${d#hil-reports/hil-report-}"
               echo
+              if [ "$FORK" = true ] &&
+                 [ "$(cat "$d/hil_report.run_attempt" 2>/dev/null)" != "$GITHUB_RUN_ATTEMPT" ]; then
+                echo "⚠️ _From an earlier attempt: the latest did not re-run this rig, or got no report from it._"
+                echo
+              fi
               if [ -s "$d/hil_report.fork.md" ]; then cat "$d/hil_report.fork.md"; echo; fi
               if [ -e "$d/hil_report.unprepared" ]; then
                 # the leg could not prepare its report: never show Markdown it did not vouch for
