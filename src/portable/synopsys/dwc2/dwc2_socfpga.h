@@ -215,6 +215,11 @@ static inline int usb2_gpio_reset() {
 
   osal_task_delay(10);
 
+  // release the handle so a later init can open the pin again; the pin keeps its direction and level
+  if (gpio_close(led) != 0) {
+    return -1;
+  }
+
   return 0;
 }
 #endif
