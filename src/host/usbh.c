@@ -441,10 +441,11 @@ TU_ATTR_ALWAYS_INLINE static inline bool usbh_in_task(void) {
 #endif
 }
 
-// Wake the usbh task, from another task, for work it finds in _usbh_data, not in the event: a full queue drops the wake,
-// but then the task has events to run and checks that work on every pass
+// Wake the usbh task, from another task, for work it finds in _usbh_data, not in the event. A queue holding events needs
+// no wake, the task checks that work on every pass; sending only to an empty one also keeps a blocking RTOS send from
+// waiting on a full queue, unless interrupts fill it in between
 static void usbh_wake_task(void) {
-  if (usbh_in_task()) {
+  if (usbh_in_task() || !osal_queue_empty(_usbh_q)) {
     return;
   }
   const hcd_event_t event = {.event_id = USBH_EVENT_FUNC_CALL};

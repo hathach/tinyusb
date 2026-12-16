@@ -400,6 +400,19 @@ void test_async_control_from_app_task_is_queued_and_wakes(void) {
   TEST_ASSERT_FALSE(tuh_task_event_ready());
 }
 
+// a queue already holding an event gets no wake: the usbh task starts the request on its next pass all the same
+void test_async_control_from_app_task_with_queued_event_sends_no_wake(void) {
+  const hcd_event_t pending = {.event_id = USBH_EVENT_FUNC_CALL};
+  TEST_ASSERT_TRUE(osal_queue_send(_usbh_q, &pending, false));
+
+  submit_async();
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(1, drain_wakes()); // the event queued before
+
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(1, setup_send_count);
+}
+
 //--------------------------------------------------------------------+
 // The next request starts after the finished one's callback, from the usbh task's dispatch
 //--------------------------------------------------------------------+
@@ -698,8 +711,8 @@ void test_deinit_starts_no_queued_request(void) {
 //--------------------------------------------------------------------+
 void test_ep0_abort_from_app_task_completes_in_usbh_task(void) {
   submit_async();
-  submit_async(); // queued behind the first
-  TEST_ASSERT_EQUAL(2, drain_wakes());
+  submit_async(); // queued behind the first, no second wake
+  TEST_ASSERT_EQUAL(1, drain_wakes());
   run_usbh_task(); // starts the first
   TEST_ASSERT_EQUAL(1, setup_send_count);
 
@@ -1131,7 +1144,7 @@ void test_ep0_abort_from_app_task_in_status_stage_of_in_request_targets_out(void
   TEST_ASSERT_EQUAL_HEX8(0x00, abort_ep_addr);
 }
 
-// a full queue drops the wake without asserting; the task still serves the abort on its next pass
+// a full queue gets no wake, so a blocking RTOS send cannot wait on it; the task still serves the abort on its next pass
 void test_ep0_abort_from_app_task_with_full_queue(void) {
   submit_async_started();
   const hcd_event_t filler = {.event_id = USBH_EVENT_FUNC_CALL};
@@ -1203,7 +1216,7 @@ void test_ep0_abort_from_usbh_task_completes_inside_the_call(void) {
 void test_ep0_abort_of_queued_request_ends_unsent(void) {
   submit_async();
   TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, 0));
-  TEST_ASSERT_EQUAL(2, drain_wakes()); // the submit's and the abort's
+  TEST_ASSERT_EQUAL(1, drain_wakes()); // the submit's: the abort found it still queued
 
   run_usbh_task();
 
