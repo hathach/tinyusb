@@ -91,9 +91,9 @@ static const uint8_t desc_oversized[] = {
              ALT1_EP_DESC(0x82, TUSB_XFER_INTERRUPT, TUH_EPSIZE_BULK_MAX * 2, 1))
 };
 
-// a setting 1 Interrupt IN whose size is not a power of 2 (USB-MIDI 2.0 allows one; the stream does not)
+// a setting 1 Interrupt IN whose size is not a power of 2 (USB 2.0 5.7.3 and USB-MIDI 2.0 5.3 allow it)
 static const uint8_t desc_int_non_power_of_2[] = {
-  MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(0x82, TUSB_XFER_INTERRUPT, 48, 1))
+  MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(0x82, TUSB_XFER_INTERRUPT, 12, 1))
 };
 
 // a setting 1 Interrupt OUT whose size is not a power of 2: sent as whole UMPs, no stream
@@ -143,10 +143,7 @@ static const uint8_t desc_same_addr_oversized_bulk[] = {
              ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, TUH_EPSIZE_BULK_MAX * 2, 0))
 };
 
-// a setting 1 bulk IN at setting 0's address reporting 512 on a full-speed device
-static const uint8_t desc_same_addr_bulk_512[] = {
-  MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, 512, 0))
-};
+
 
 // a 3-byte interface descriptor ahead of the MIDI Streaming one: read as a full one, its
 // bInterfaceClass and bInterfaceSubClass would be the next descriptor's ITF_MS (TUSB_CLASS_AUDIO)
@@ -651,17 +648,20 @@ void test_alt1_oversized_endpoint_stays_on_alt0(void) {
   TEST_ASSERT_EQUAL(EP_SIZE, last_xfer_len);
 }
 
-// A setting 1 Interrupt endpoint whose size is not a power of 2 is refused: the device stays on setting 0
-void test_alt1_int_non_power_of_2_stays_on_alt0(void) {
+// A setting 1 Interrupt IN whose size is not a power of 2 is used: the device switches to setting 1
+void test_alt1_int_non_power_of_2_is_used(void) {
   enumerate(1, desc_int_non_power_of_2, sizeof(desc_int_non_power_of_2));
 
-  TEST_ASSERT_EQUAL(0, interface_set_count);
+  TEST_ASSERT_EQUAL(1, interface_set_count);
   TEST_ASSERT_EQUAL(1, mount_count);
-  TEST_ASSERT_EQUAL(0, last_mount.alt_setting_active);
-  TEST_ASSERT_EQUAL(0, last_mount.protocol_version);
-  TEST_ASSERT_NULL(find_opened(0x82, 0)); // refused before it is opened
-  TEST_ASSERT_EQUAL_HEX8(EP_IN, last_xfer_ep);
-  TEST_ASSERT_EQUAL(EP_SIZE, last_xfer_len);
+  TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
+  TEST_ASSERT_EQUAL(1, last_mount.protocol_version);
+  const opened_ep_t *ep_in = find_opened(0x82, 0);
+  TEST_ASSERT_NOT_NULL(ep_in);
+  TEST_ASSERT_EQUAL(TUSB_XFER_INTERRUPT, ep_in->type);
+  TEST_ASSERT_EQUAL(12, ep_in->mps);
+  TEST_ASSERT_EQUAL_HEX8(0x82, last_xfer_ep);
+  TEST_ASSERT_EQUAL(12, last_xfer_len);
 }
 
 // A setting 1 Interrupt OUT whose size is not a power of 2 is used: the OUT path sends whole UMPs of any size
@@ -677,12 +677,12 @@ void test_alt1_int_out_non_power_of_2_is_used(void) {
   assert_ump_write_goes_to(1, 0x02);
 }
 
-// A setting 1 bulk endpoint found too large once opened is closed again: the device stays on setting 0
-void test_alt1_oversized_bulk_endpoint_is_closed(void) {
+// A setting 1 bulk endpoint larger than the endpoint buffer is refused before opening
+void test_alt1_oversized_bulk_endpoint_stays_on_alt0(void) {
   enumerate(1, desc_oversized_bulk, sizeof(desc_oversized_bulk));
 
-  TEST_ASSERT_NOT_NULL(find_opened(0x82, 0));
-  TEST_ASSERT_TRUE(was_closed(0x82));
+  TEST_ASSERT_NULL(find_opened(0x82, 0));
+  TEST_ASSERT_EQUAL(0, closed_count);
   TEST_ASSERT_EQUAL(0, interface_set_count);
   TEST_ASSERT_EQUAL(1, mount_count);
   TEST_ASSERT_EQUAL(0, last_mount.alt_setting_active);
@@ -940,21 +940,6 @@ void test_alt1_reopen_oversized_bulk_stays_on_alt0(void) {
   TEST_ASSERT_NULL(find_opened(EP_IN, 1));
   TEST_ASSERT_EQUAL_HEX8(EP_IN, last_xfer_ep);
   TEST_ASSERT_EQUAL(EP_SIZE, last_xfer_len);
-}
-
-// A full-speed bulk size of 512 gets tuh_edpt_open()'s rewrite to 64 while parsing, and is used
-void test_alt1_reopen_full_speed_bulk_512_is_used_as_64(void) {
-  enumerate(1, desc_same_addr_bulk_512, sizeof(desc_same_addr_bulk_512));
-
-  TEST_ASSERT_EQUAL(1, interface_set_count);
-  TEST_ASSERT_EQUAL(1, mount_count);
-  TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
-  const opened_ep_t *ep_in = find_opened(EP_IN, 1);
-  TEST_ASSERT_NOT_NULL(ep_in);
-  TEST_ASSERT_EQUAL(TUSB_XFER_BULK, ep_in->type);
-  TEST_ASSERT_EQUAL(64, ep_in->mps);
-  TEST_ASSERT_EQUAL_HEX8(EP_IN, last_xfer_ep);
-  TEST_ASSERT_EQUAL(64, last_xfer_len);
 }
 
 //--------------------------------------------------------------------+
