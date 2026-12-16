@@ -448,7 +448,7 @@ static void usbh_wake_task(void) {
   if (usbh_in_task() || !osal_queue_empty(_usbh_q)) {
     return;
   }
-  const hcd_event_t event = {.event_id = USBH_EVENT_FUNC_CALL};
+  const hcd_event_t event = {.rhport = _usbh_controller_id, .event_id = USBH_EVENT_FUNC_CALL};
   if (usbh_queue_send(_usbh_q, &event, false)) {
     tuh_event_hook_cb(event.rhport, event.event_id, false);
   }
