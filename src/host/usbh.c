@@ -1213,6 +1213,9 @@ TU_ATTR_ALWAYS_INLINE static inline bool control_xfer_startable(void) {
 // entry: a retry queued from a failure's callback waits for a later pass, so the usbh task still reaches its events.
 static void control_xfer_start_next(void) {
   usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  if (ctrl_info->stage != CONTROL_STAGE_IDLE) {
+    return; // only the usbh task changes stage, so a busy slot needs no lock to see
+  }
 
   for (uint16_t count = control_xfer_pending_count(); count > 0; count--) {
     usbh_pending_ctrl_t head;
@@ -1397,8 +1400,7 @@ static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending, xfer
 // keep their order
 static bool control_xfer_find_queued(uint8_t daddr, usbh_pending_ctrl_t* out) {
   bool found = false;
-  for (uint16_t left = tu_fifo_count(&_usbh_pending_ctrl_q); left >= sizeof(usbh_pending_ctrl_t);
-       left -= sizeof(usbh_pending_ctrl_t)) {
+  for (uint16_t count = control_xfer_pending_count(); count > 0; count--) {
     usbh_pending_ctrl_t entry;
     (void) tu_fifo_read_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry));
     if (!found && entry.daddr == daddr) {
@@ -2179,6 +2181,11 @@ TU_ATTR_ALWAYS_INLINE static inline uintptr_t enum_ud(uintptr_t state) {
   return state | ((uintptr_t) _usbh_data.enum_gen << 8);
 }
 
+// true if the request was sent by an earlier attempt, see enum_ud()
+TU_ATTR_ALWAYS_INLINE static inline bool enum_ud_stale(const tuh_xfer_t *xfer) {
+  return (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen;
+}
+
 enum {
   ENUM_AFTER_DEBOUNCING_DELAY,
   ENUM_AFTER_RESET_ROOT_DELAY,
@@ -2331,7 +2338,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   // Nor one completing while the device is marked for removal, e.g. from a sibling's tuh_umount_cb() driving tuh_task():
   // its usbh_device_close() follows in the same removal.
   if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 || !tuh_connected(_usbh_data.enumerating_daddr) ||
-      (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen) {
+      enum_ud_stale(xfer)) {
     TU_LOG_USBH("Drop a request of an ended enumeration attempt\r\n");
     return;
   }
@@ -2862,7 +2869,7 @@ static void enum_hub_port_disable_send(void) {
 // A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task.
 // A held address is freed once the port is disabled, and kept when a timeout or abort ends the stage
 static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
-  if (_usbh_data.enumerating_daddr != 0 || (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen) {
+  if (_usbh_data.enumerating_daddr != 0 || enum_ud_stale(xfer)) {
     return;
   }
   if (xfer->result == XFER_RESULT_FAILED || xfer->result == XFER_RESULT_STALLED) {

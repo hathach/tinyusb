@@ -456,7 +456,7 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
   // If new status event is processed: next status pool is queued by usbh.c after handled this request
   // Otherwise re-queue the status poll here
   if (processed) {
-    get_hub_itf(daddr)->status_seq_active = true; // false while the poll was armed
+    p_hub->status_seq_active = true; // false while the poll was armed
   } else {
     TU_ASSERT(hub_edpt_status_xfer(daddr));
   }
