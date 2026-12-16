@@ -3,9 +3,9 @@
 # Unit tests proving hil_test's storage and MTP helpers cannot hang the worker: a
 # wedged device blocks the call in D state forever (child process or in-process ioctl),
 # so these paths go through a bounded runner. Fakes stand in for the wedge (a real one
-# cannot be manufactured on demand): a PATH-injected `mtype` script and a
+# cannot be manufactured on demand): a PATH-injected `dd` script and a
 # PYTHONPATH-injected `pymtp` module, each with a mode that blocks forever.
-# Scope: mtype, the gio unmount, the libmtp session, the arecord/iperf reaps, and the
+# Scope: the disk read, the gio unmount, the libmtp session, the arecord/iperf reaps, and the
 # printer read (a process now, via run_alongside, so a killed reader takes its fd with
 # it -- usblp allows ONE opener, and a blocked thread kept the node for the worker's life).
 # Known residue (unbounded, backstopped only by the pool guard): hid open/write and
@@ -78,6 +78,64 @@ def run_bounded(fn, timeout: float):
     return not t.is_alive(), exc[0] if exc else None
 
 
+def example_disk(files: dict) -> bytes:
+    """The disk of device/cdc_msc and device/msc_dual_lun (their msc_disk*.c): a boot sector, one FAT12 sector, one
+    root directory sector after its volume label, then one cluster per file."""
+    disk = bytearray(16 * 512)
+    disk[11:24] = bytes.fromhex('00020101000110001000f80100')
+    disk[510:512] = b'\x55\xaa'
+    disk[512:517] = b'\xf8\xff\xff\xff\x0f'
+    disk[1024:1036] = b'TinyUSB MSC\x08'
+    for i, (name, data) in enumerate(files.items()):
+        entry = name + b'\x20' + bytes(14) + (i + 2).to_bytes(2, 'little') + len(data).to_bytes(4, 'little')
+        disk[1056 + 32 * i:1088 + 32 * i] = entry
+        disk[1536 + 512 * i:1536 + 512 * i + len(data)] = data
+    return bytes(disk)
+
+
+README = b'README  TXT'
+
+
+class Fat12File(unittest.TestCase):
+    def patched(self, at, data):
+        disk = bytearray(example_disk({README: b'hello'}))
+        disk[at:at + len(data)] = data
+        return bytes(disk)
+
+    def test_reads_each_example_name(self):
+        disk = example_disk({README: b'R\xffEADME', b'README1 TXT': b'one'})
+        self.assertEqual(hil_test.fat12_file(disk, 'README.TXT'), b'R\xffEADME')
+        self.assertEqual(hil_test.fat12_file(disk, 'README1.TXT'), b'one')
+
+    def test_skips_the_long_name_entry_that_mtools_writes_out_of_bounds_on(self):
+        disk = self.patched(1024, b'\x40' + b'A' * 10 + b'\x0f\0\0' + b'A' * 12 + b'\0\0' + b'A' * 4)
+        self.assertEqual(hil_test.fat12_file(disk, 'README.TXT'), b'hello')
+        with self.assertRaisesRegex(ValueError, 'no README.TXT'):   # nor is one a file by its name
+            hil_test.fat12_file(self.patched(1056 + 11, b'\x0f'), 'README.TXT')
+
+    def test_a_zero_entry_ends_the_directory_and_a_deleted_one_does_not(self):
+        with self.assertRaisesRegex(ValueError, 'no README.TXT'):
+            hil_test.fat12_file(self.patched(1024, b'\0'), 'README.TXT')
+        self.assertEqual(hil_test.fat12_file(self.patched(1024, b'\xe5'), 'README.TXT'), b'hello')
+
+    def test_any_other_image_is_a_value_error(self):
+        entry = 1056
+        for what, disk in {
+            'nothing': b'', 'truncated': example_disk({README: b'hello'})[:-1], 'zeros': bytes(8192),
+            'ones': b'\xff' * 8192, 'no signature': self.patched(510, b'\0\0'),
+            'sector size': self.patched(11, b'\0\0'), 'cluster size': self.patched(13, b'\x80'),
+            'FATs past the end': self.patched(16, b'\xff'), 'FAT size': self.patched(22, b'\xff\xff'),
+            'root entries': self.patched(17, b'\xff\xff'), 'reserved': self.patched(14, b'\xff\xff'),
+            'cluster 0': self.patched(entry + 26, b'\0\0'), 'cluster 1': self.patched(entry + 26, b'\1\0'),
+            'cluster past the end': self.patched(entry + 26, b'\x0f\0'),
+            'last cluster': self.patched(entry + 26, b'\xff\xff'),
+            'size': self.patched(entry + 28, b'\xff\xff\xff\xff'), 'over a cluster': self.patched(entry + 28, b'\1\2'),
+            'directory': self.patched(entry + 11, b'\x10'), 'label': self.patched(entry + 11, b'\x08'),
+        }.items():
+            with self.subTest(what), self.assertRaises(ValueError):
+                hil_test.fat12_file(disk, 'README.TXT')
+
+
 class ReadDiskFile(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -85,10 +143,10 @@ class ReadDiskFile(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         # fake block device node: get_disk_dev is patched to this existing path
         self.dev = tmp / 'fakedev'
-        self.dev.write_bytes(b'')
+        self.dev.write_bytes(example_disk({README: b'R\xffEADME-DATA'}))
         # addCleanup, not tearDown: tearDown does NOT run when setUp raises, and a leaked
         # PATH entry points at a temp bin dir this class already deleted.
-        for name in ('get_disk_dev', '_enum_timeout', 'MTYPE_TIMEOUT'):
+        for name in ('get_disk_dev', '_enum_timeout', 'DISK_READ_TIMEOUT'):
             self.addCleanup(setattr, hil_test, name, getattr(hil_test, name))
         hil_test.get_disk_dev = lambda uid, vendor, lun: str(self.dev)
         hil_test._enum_timeout = 1   # the wait these tests must outlast; keep it small
@@ -96,33 +154,47 @@ class ReadDiskFile(unittest.TestCase):
         self.bin.mkdir()
         self.addCleanup(os.environ.__setitem__, 'PATH', os.environ['PATH'])
         os.environ['PATH'] = f'{self.bin}:{os.environ["PATH"]}'
-        self.pidfile = tmp / 'mtype.pid'
-        self.addCleanup(self._reap_mtype)
+        self.pidfile = tmp / 'dd.pid'
+        self.addCleanup(self._reap_dd)
 
-    def _reap_mtype(self):
-        if self.pidfile.exists():  # reap a leaked hang-mode mtype
+    def _reap_dd(self):
+        if self.pidfile.exists():  # reap a leaked hang-mode dd
             try:
                 os.kill(int(self.pidfile.read_text()), 9)
             except (OSError, ValueError):
                 pass
 
-    def test_returns_exact_bytes_despite_stderr_noise(self):
-        # \377 is invalid UTF-8 and stderr noise must not leak into the data
-        write_script(self.bin / 'mtype', r"printf 'R\377EADME-DATA'; printf 'vfat warning' >&2")
-        data = hil_test.read_disk_file('uid0', 0, 'README.TXT')
-        self.assertEqual(data, b'R\xffEADME-DATA')
+    def test_returns_exact_bytes(self):
+        self.assertEqual(hil_test.read_disk_file('uid0', 0, 'README.TXT'), b'R\xffEADME-DATA')
 
-    def test_failure_message_carries_mtype_stderr_and_fname(self):
-        write_script(self.bin / 'mtype', "printf 'mtype: cannot read' >&2; exit 1")
+    def test_stderr_noise_stays_out_of_the_data(self):
+        write_script(self.bin / 'dd', f"printf noise >&2; cat '{self.dev}'")
+        self.assertEqual(hil_test.read_disk_file('uid0', 0, 'README.TXT'), b'R\xffEADME-DATA')
+
+    def test_failure_message_carries_dd_stderr_and_fname(self):
+        hil_test._enum_timeout = 0   # one attempt
+        write_script(self.bin / 'dd', f"cat '{self.dev}'; printf 'dd: cannot read' >&2; exit 1")
         with self.assertRaises(AssertionError) as cm:
             hil_test.read_disk_file('uid0', 0, 'README.TXT')
         self.assertIn('cannot read', str(cm.exception))
         self.assertIn('README.TXT', str(cm.exception))
 
-    def test_empty_read_fails_immediately_with_fname(self):
-        # rc 0 with no data is a real answer (bad sectors, empty file), not "not ready":
-        # fail at once like the old assert did, naming the file — don't spin the budget
-        write_script(self.bin / 'mtype', 'exit 0')
+    def test_the_previous_examples_disk_is_waited_out(self):
+        hil_test._enum_timeout = 10
+        new, seen = self.dev.with_name('new'), self.dev.with_name('seen')
+        new.write_bytes(example_disk({b'README0 TXT': b'LUN0'}))
+        write_script(self.bin / 'dd', f"if [ -e '{seen}' ]; then cat '{new}'; else touch '{seen}'; cat '{self.dev}'; fi")
+        self.assertEqual(hil_test.read_disk_file('uid0', 0, 'README0.TXT'), b'LUN0')
+
+    def test_an_unsupported_disk_fails_with_why(self):
+        hil_test._enum_timeout = 0   # one attempt
+        self.dev.write_bytes(bytes(8192))
+        with self.assertRaisesRegex(AssertionError, 'README.TXT.*no disk of the MSC examples'):
+            hil_test.read_disk_file('uid0', 0, 'README.TXT')
+
+    def test_empty_file_fails_immediately_with_fname(self):
+        # an empty file is a real answer, not "not ready": fail at once, don't spin the budget
+        self.dev.write_bytes(example_disk({README: b''}))
         t0 = time.monotonic()
         with self.assertRaises(AssertionError) as cm:
             hil_test.read_disk_file('uid0', 0, 'README.TXT')
@@ -133,12 +205,13 @@ class ReadDiskFile(unittest.TestCase):
                         'read_disk_file spun the enumeration budget on a real answer')
         self.assertIn('README.TXT', str(cm.exception))
 
-    def test_hung_mtype_cannot_hang_the_worker(self):
-        # a D-state child never exits; the bounded runner must give up without it
-        write_script(self.bin / 'mtype', f'echo $$ > {self.pidfile}; exec sleep 1000')
-        hil_test.MTYPE_TIMEOUT = 2
+    def test_hung_dd_cannot_hang_the_worker(self):
+        # a D-state child never exits; the bounded runner must give up without it and start no other
+        hil_test._enum_timeout = 60
+        write_script(self.bin / 'dd', f'echo $$ > {self.pidfile}; exec sleep 1000')
+        hil_test.DISK_READ_TIMEOUT = 2
         finished, exc = run_bounded(lambda: hil_test.read_disk_file('uid0', 0, 'README.TXT'), 20)
-        self.assertTrue(finished, 'read_disk_file hung on a stuck mtype')
+        self.assertTrue(finished, 'read_disk_file hung on a stuck dd')
         self.assertIsInstance(exc, AssertionError)
 
 
