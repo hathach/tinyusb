@@ -319,8 +319,14 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 }
 
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  if (dev_addr == 0)
+  // Address 0 is closed after SET_ADDRESS (device_addr set), for the handoff to the new address: keep the
+  // slot. Closed before it, the enumeration failed: release the slot.
+  if (dev_addr == 0) {
+    if (device_addr == 0U) {
+      hcd_release_slot();
+    }
     return;
+  }
 
   (void)dev_addr;
 
