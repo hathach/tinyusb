@@ -49,21 +49,26 @@ static void dwc2_int_handler_wrap() {
 TU_ATTR_ALWAYS_INLINE static inline void dwc2_int_set(uint8_t rhport, tusb_role_t role, bool enabled) {
   (void) role;
   (void) rhport;
-  (void) enabled;
   int intr_ret;
 
+  // mask USB0IRQ in the GIC: hcd_int_disable() must keep the ISR out while the task changes channel state
+  if (!enabled) {
+    if (interrupt_disable(USB0IRQ) != 0) {
+      ERROR("Failed to disable interrupt");
+    }
+    return;
+  }
+
   intr_ret = interrupt_register_isr(USB0IRQ, dwc2_int_handler_wrap, NULL);
-  if (intr_ret != 0)
-  {
-      ERROR("Failed to enable interrupt");
-      return;
+  if (intr_ret != 0) {
+    ERROR("Failed to enable interrupt");
+    return;
   }
 
   intr_ret = interrupt_enable(USB0IRQ, GIC_INTERRUPT_PRIORITY_USB2);
-  if (intr_ret != 0)
-  {
-      ERROR("Failed to enable interrupt");
-      return;
+  if (intr_ret != 0) {
+    ERROR("Failed to enable interrupt");
+    return;
   }
 
   INFO("Interrupt handler registered successfully");
@@ -180,8 +185,7 @@ static inline bool is_pin_gpio(uint8_t pin) {
  */
 static inline void config_pinmux(uint8_t pin) {
   uint32_t reg_val;
-  if (is_pin_gpio(pin) == false)
-  {
+  if (is_pin_gpio(pin) == false) {
     /* Change pin functionality to gpio */
     reg_val = RD_REG32(PINMUX_REG(pin));
     reg_val = (reg_val & ~PINMUX_MASK) | PINMUX_GPIO;
@@ -202,8 +206,7 @@ static inline int usb2_gpio_reset() {
 
   ret = gpio_ioctl(led, SET_GPIO_DIR, &led_config);
 
-  if( ret != 0 )
-  {
+  if (ret != 0) {
     gpio_close(led);
     return -1;
   }
