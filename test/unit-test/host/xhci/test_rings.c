@@ -56,7 +56,7 @@ void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t db_target) {
 
 static struct xhci_data xhci;
 static xhci_trb_t ep0_ring[EP_TRB_SEG_LENGTH];
-static uint8_t data_buf[512];
+static uint8_t data_buf[512] TU_ATTR_ALIGNED(512); // aligned: it cannot cross a 64 KB boundary and split
 
 static void ep0_reset(void) {
   memset(&xhci, 0, sizeof(xhci));
