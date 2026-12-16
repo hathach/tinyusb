@@ -105,9 +105,9 @@ TU_ATTR_ALWAYS_INLINE static inline bool tu_edpt_rx_buf_fits(const tusb_desc_end
   return tu_is_power_of_two(mps) ? ((bufsize & (mps - 1u)) == 0) : ((bufsize % mps) == 0);
 }
 
-// Open an endpoint stream. Its packet size must be a power of 2, since whole packets are counted by masking: a Bulk
-// one is when compliant (tu_edpt_validate accepts a non-compliant one, with no guaranteed result), and a class opening a
-// stream on an Interrupt endpoint checks it first (e.g. midi_host, midi2_host, midi2_device)
+// Open an endpoint stream. RX streams support non-power-of-2 packet sizes (rounded by modulo in
+// tu_edpt_stream_read_xfer); TX ZLP checks (tu_edpt_stream_write_zlp_if_needed) still mask with mps - 1 and require a
+// power-of-2 packet size
 TU_ATTR_ALWAYS_INLINE static inline void tu_edpt_stream_open(tu_edpt_stream_t *s, uint8_t hwid,
                                                              const tusb_desc_endpoint_t *desc_ep, uint16_t xfer_len) {
   s->hwid    = hwid;
