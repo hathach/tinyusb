@@ -138,9 +138,7 @@ bool tuh_ccid_is_command_sync(uint8_t itf, uint8_t card, uint8_t command_index);
 // Request slot parameters and status on each card attached to the reader
 // (combines tuh_ccid_request_get_slot_status() and
 // tuh_ccid_request_get_parameters())
-//
-// TODO: handle cases where the command queue is already filled
-void tuh_ccid_request_init_reader(uint8_t itf);
+uint8_t tuh_ccid_request_init_reader(uint8_t itf);
 #endif
 
 uint8_t tuh_ccid_request_icc_power_on(uint8_t idx, uint8_t card, uint8_t bPowerSelect);

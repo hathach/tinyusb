@@ -499,13 +499,18 @@ bool tuh_ccid_is_command_sync(uint8_t itf, uint8_t card, uint8_t command_index) 
 #if CFG_TUH_CCID_MAX_PENDING_COMMANDS >= 2
 // request slot parameters and status on each card attached to the reader (
 // combines tuh_ccid_request_get_slot_status() and tuh_ccid_request_get_parameters())
-// TODO: handle cases where the command queue is already filled
-void tuh_ccid_request_init_reader(uint8_t itf) {
+uint8_t tuh_ccid_request_init_reader(uint8_t itf) {
+  uint8_t last_command_index;
   ccidh_reader_descriptor_t* reader = tuh_ccid_get_reader_descriptor(itf);
   for (size_t slot = 0; slot <= reader->bMaxSlotIndex && slot < CFG_TUH_CCID_MAX_CARDS_PER_READER; slot++) {
-    tuh_ccid_request_get_slot_status(itf, slot);
-    tuh_ccid_request_get_parameters(itf, slot);
+    last_command_index = tuh_ccid_request_get_slot_status(itf, slot);
+    if (last_command_index == TUSB_INDEX_INVALID_8)
+      return TUSB_INDEX_INVALID_8;
+    last_command_index = tuh_ccid_request_get_parameters(itf, slot);
+    if (last_command_index == TUSB_INDEX_INVALID_8)
+      return TUSB_INDEX_INVALID_8;
   }
+  return last_command_index;
 }
 #endif
 
