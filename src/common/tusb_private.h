@@ -98,11 +98,17 @@ TU_ATTR_ALWAYS_INLINE static inline void tu_edpt_stream_deinit(tu_edpt_stream_t 
 
 // Whether a stream's receive buffer of bufsize fits an endpoint armed as one packet, or as the whole buffer
 // (whole_buf): a controller (e.g. dwc2) accepts a full packet whatever the transfer has left, so what is armed must be
-// whole packets. A stream's packet size is a power of 2 (see tu_edpt_stream_open)
+// whole packets
 TU_ATTR_ALWAYS_INLINE static inline bool tu_edpt_rx_buf_fits(const tusb_desc_endpoint_t *desc_ep, uint16_t bufsize,
                                                              bool whole_buf) {
   const uint16_t mps = tu_edpt_packet_size(desc_ep);
-  return mps > 0 && mps <= bufsize && (!whole_buf || (bufsize & (mps - 1)) == 0);
+  if (mps == 0 || mps > bufsize) {
+    return false;
+  }
+  if (!whole_buf) {
+    return true;
+  }
+  return tu_is_power_of_two(mps) ? ((bufsize & (mps - 1u)) == 0) : ((bufsize % mps) == 0);
 }
 
 // Open an endpoint stream. Its packet size must be a power of 2, since whole packets are counted by masking: a Bulk
