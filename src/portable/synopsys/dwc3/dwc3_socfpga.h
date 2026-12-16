@@ -56,8 +56,10 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc3_dcache_aligned_range(void const* a
     return false;
   }
 
+  // The SDK cache_force_*() loops also process the line at addr + size (inclusive end): pass one byte
+  // less, so only the lines intersecting the buffer are processed, not the line after it
   *aligned_addr = (uint32_t*) aligned_start;
-  *aligned_size = (int32_t) range_size;
+  *aligned_size = (int32_t) (range_size - 1U);
   return true;
 }
 
