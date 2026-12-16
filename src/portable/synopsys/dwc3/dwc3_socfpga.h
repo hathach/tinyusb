@@ -33,6 +33,12 @@ static const dwc3_controller_t _dwc3_controller[] = {
 //------------- DCache -------------//
 #if CFG_TUH_MEM_DCACHE_ENABLE
 
+// The SDK cache_force_*() routines issue no barrier: complete the write-back before the controller is told to
+// start its DMA (doorbell write)
+TU_ATTR_ALWAYS_INLINE static inline void dwc3_dsb(void) {
+  __asm volatile ("dsb sy" ::: "memory");
+}
+
 TU_ATTR_ALWAYS_INLINE static inline bool dwc3_dcache_aligned_range(void const* addr, uint32_t data_size,
                                                                   uint32_t** aligned_addr, int32_t* aligned_size) {
   const uintptr_t line_size = CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT;
@@ -75,6 +81,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc3_dcache_clean(void const* addr, uin
   }
 
   cache_force_write_back(aligned_addr, aligned_size);
+  dwc3_dsb();
   return true;
 }
 
@@ -106,6 +113,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc3_dcache_clean_invalidate(void const
 
   cache_force_write_back(aligned_addr, aligned_size);
   cache_force_invalidate(aligned_addr, aligned_size);
+  dwc3_dsb();
   return true;
 }
 #endif
