@@ -143,6 +143,9 @@ static volatile uint8_t _usbd_setup_seq;
 // set by an unplug, cleared by the next bus reset (written only by dcd_event_handler()): a SETUP reported in
 // between was received before the unplug, since a new connection always starts with a bus reset
 static volatile bool _usbd_unplugged;
+// set while a user SOF event is queued: later frames are merged into it rather than queued, so SOFs cannot fill
+// the queue while the task is not run and make it drop other events
+static volatile bool _usbd_sof_queued;
 
 CFG_TUD_MEM_SECTION static struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_ENDPOINT0_BUFSIZE);
@@ -582,6 +585,7 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   tu_varclr(&_usbd_dev);
   _usbd_unplugged = false;
+  _usbd_sof_queued = false;
 
   osal_spin_init(&_usbd_spin);
 
@@ -647,6 +651,7 @@ bool tud_deinit(uint8_t rhport) {
   _usbd_q = NULL;
   tu_varclr(&_usbd_after_queue);
   _usbd_task_stop = false;
+  _usbd_sof_queued = false;
 
 #if OSAL_MUTEX_REQUIRED
   // TODO make sure there is no task waiting on this mutex
@@ -822,6 +827,7 @@ static void usbd_process_event(dcd_event_t* event) {
       break;
 
     case DCD_EVENT_SOF:
+      _usbd_sof_queued = false;
       if (tu_bit_test(_usbd_dev.sof_consumer, SOF_CONSUMER_USER)) {
         TU_LOG_USBD("\r\n");
         tud_sof_cb(event->sof.frame_count);
@@ -1559,9 +1565,13 @@ TU_ATTR_FAST_FUNC TU_ATTR_NOINLINE static void sof_event_handler(dcd_event_t con
     queue_event(&event_resume, in_isr);
   }
 
-  if (tu_bit_test(_usbd_dev.sof_consumer, SOF_CONSUMER_USER)) {
+  if (tu_bit_test(_usbd_dev.sof_consumer, SOF_CONSUMER_USER) && !_usbd_sof_queued) {
     dcd_event_t const event_sof = {.rhport = event->rhport, .event_id = DCD_EVENT_SOF, .sof.frame_count = event->sof.frame_count};
-    queue_event(&event_sof, in_isr);
+    // set before the send: the task may take the event and clear the flag before queue_event() returns
+    _usbd_sof_queued = true;
+    if (!queue_event(&event_sof, in_isr)) {
+      _usbd_sof_queued = false;
+    }
   }
 }
 

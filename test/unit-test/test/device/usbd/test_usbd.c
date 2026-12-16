@@ -1226,13 +1226,13 @@ static void set_configuration(uint8_t cfg_num, bool was_configured) {
   tud_task();
 }
 
-// SOF callbacks for n SOF interrupts
+// SOF callbacks for n SOF interrupts, the task run after each one
 static unsigned sof_cb_after(unsigned n) {
   const unsigned before = sof_cb_count;
   for (unsigned i = 0; i < n; i++) {
     dcd_event_sof(rhport, i, false);
+    drain_events();
   }
-  drain_events();
   return sof_cb_count - before;
 }
 
@@ -1274,6 +1274,44 @@ void test_usbd_sof_cb_enabled_from_mount_cb_after_leaving_configuration(void) {
   sof_on_mount = false;
   dcd_sof_enable_Expect(rhport, false);
   tud_sof_cb_enable(false);
+}
+
+// Frames that start while the task is not run are merged into the SOF event already queued, rather than filling
+// the queue: one callback for them all, and the next frame after it queues again
+void test_usbd_sof_cb_merges_frames_while_task_not_run(void) {
+  bus_reset();
+  dcd_sof_enable_Expect(rhport, true);
+  tud_sof_cb_enable(true);
+
+  const unsigned before = sof_cb_count;
+  for (unsigned i = 0; i < 2 * CFG_TUD_TASK_QUEUE_SZ; i++) {
+    dcd_event_sof(rhport, i, false);
+  }
+  drain_events();
+  TEST_ASSERT_EQUAL(1, sof_cb_count - before);
+  TEST_ASSERT_EQUAL(1, sof_cb_after(1));
+
+  dcd_sof_enable_Expect(rhport, false);
+  tud_sof_cb_enable(false);
+}
+
+// SOFs while the task is not run must not fill the queue and make it drop an endpoint's completion
+void test_usbd_xfer_complete_not_dropped_by_sof_flood(void) {
+  msc_out_armed();
+  dcd_sof_enable_Expect(rhport, true);
+  tud_sof_cb_enable(true);
+
+  for (unsigned i = 0; i < 2 * CFG_TUD_TASK_QUEUE_SZ; i++) {
+    dcd_event_sof(rhport, i, false);
+  }
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, sizeof(msc_out_buf), XFER_RESULT_SUCCESS, false);
+
+  mscd_xfer_cb_ExpectAndReturn(rhport, EDPT_MSC_OUT, XFER_RESULT_SUCCESS, sizeof(msc_out_buf), true);
+  drain_events();
+
+  dcd_sof_enable_Expect(rhport, false);
+  tud_sof_cb_enable(false);
+  replug();
 }
 
 //--------------------------------------------------------------------+
