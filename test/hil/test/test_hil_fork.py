@@ -371,6 +371,13 @@ class Workflows(unittest.TestCase):
         for name in ('Download SystemView captures', "Check the run is still the PR's latest"):
             self.assertEqual(steps[name]['if'], "env.FORK != 'true'")
 
+    def test_the_comment_expects_every_fork_rig(self):
+        jobs = self.jobs('pr_comment.yml')
+        combine, = (s for s in jobs['hil-comment']['steps'] if s.get('id') == 'combine')
+        expected, = re.findall(r'for rig in (.+); do', combine['run'])
+        self.assertEqual(expected.split(),
+                         [leg['display'] for leg in jobs['hil-fork']['strategy']['matrix']['include']])
+
 
 if __name__ == '__main__':
     unittest.main()

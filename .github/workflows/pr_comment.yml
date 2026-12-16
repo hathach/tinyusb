@@ -524,6 +524,16 @@ jobs:
               fi
               echo
             done
+            if [ ${#dirs[@]} -gt 0 ] && [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
+              # hil-fork's legs: one that no attempt got a report from
+              for rig in tinyusb.json hfp.json; do
+                [ -d "hil-reports/hil-report-$rig" ] && continue
+                echo "### $rig"
+                echo
+                echo "_HIL report unavailable: this rig left no report (see the job log)._"
+                echo
+              done
+            fi
             # the SystemView section, or why it is missing
             for f in "$SV/report.md" "$SV/notice.md"; do
               if [ -s "$f" ]; then echo; cat "$f"; break; fi

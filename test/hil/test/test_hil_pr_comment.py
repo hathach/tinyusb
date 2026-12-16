@@ -169,6 +169,26 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertIn('could not be read', posted)
         self.assertIn('### tinyusb.json\n\n_Firmware of a fork_\n\n| a | ✅ |\n', posted)
 
+    def test_a_fork_rig_without_a_report_is_named(self):
+        (self.d / 'test').symlink_to(REPO / 'test')
+        (self.d / 'tools').symlink_to(REPO / 'tools')
+        self.pages([{'filename': 'src/tusb.c'}])
+        fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9', 'RIG_RESULT': 'failure'}
+        missing = '### {}\n\n_HIL report unavailable: this rig left no report (see the job log)._\n'
+        self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n', run_attempt='2')
+        _, posted = self.comment(**fork)
+        self.assertIn('### tinyusb.json\n\n| a | ✅ |\n', posted)
+        self.assertIn(missing.format('hfp.json'), posted)
+        self.assertEqual(posted.count('left no report'), 1, posted)
+        _, posted = self.comment(FORK='false')
+        self.assertNotIn('hfp.json', posted, "build.yml's rigs are a selection")
+        self.report(self.reports / 'hil-report-hfp.json', '| b | ✅ |\n')
+        _, posted = self.comment(**fork)
+        self.assertNotIn('left no report', posted)
+        shutil.rmtree(self.reports / 'hil-report-tinyusb.json')
+        _, posted = self.comment(**fork)
+        self.assertIn(missing.format('tinyusb.json'), posted)
+
     def test_a_fork_table_this_attempt_did_not_make_says_so(self):
         fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9', 'RIG_RESULT': 'failure', 'GH_FAIL': '1'}
         earlier = '⚠️ _From an earlier attempt: the latest did not re-run this rig, or got no report from it._\n\n'
