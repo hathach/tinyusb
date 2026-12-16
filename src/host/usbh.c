@@ -231,6 +231,8 @@ TU_FIFO_DEF(_usbh_pending_ctrl_q, (CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1) * sizeo
 
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
+  uint8_t enum_failed_child_daddr; // a failed hub child's address, kept taken until its port is disabled or it is
+                                   // unplugged: the child still answers at it while the port is enabled
   uint8_t enum_attempt;       // enumeration attempts used for the current attach
   uint8_t enum_xfer_retry;    // resends used for the current enumeration request, see enum_xfer_retry()
   uint8_t enum_gen;           // bumped when an enumeration attempt starts, carried by its requests, see enum_ud()
@@ -498,9 +500,13 @@ static void usbh_device_close(uint8_t rhport, uint8_t daddr) {
   if (dev != NULL) {
     dev->removing = 1; // every caller clears an addressed device after closing it
   }
-  const bool is_enumerating = (daddr == _usbh_data.enumerating_daddr);
+  // a failed hub child's port-disable stage runs at enumerating_daddr 0 while the child keeps its own address: closing
+  // that address ends the stage too
+  const bool is_enumerating = ((daddr == _usbh_data.enumerating_daddr) ||
+                               (daddr != 0 && daddr == _usbh_data.enum_failed_child_daddr));
   if (is_enumerating) {
-    _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
+    _usbh_data.enumerating_daddr       = TUSB_INDEX_INVALID_8;
+    _usbh_data.enum_failed_child_daddr = 0;
   }
   (void) osal_mutex_unlock(_usbh_mutex);
 
@@ -1986,7 +1992,9 @@ bool tuh_interface_set(uint8_t daddr, uint8_t itf_num, uint8_t itf_alt,
 // process detach event from rhport:hub_addr:hub_port
 static void process_remove_event(hcd_event_t *event) {
   const tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
-  const bool dev0_enumerating = (_usbh_data.enumerating_daddr == 0) && (event->rhport == dev0_bus->rhport);
+  // a failed hub child held at its address is not dev0: remove_device_tree() closes it, which ends its enumeration
+  const bool dev0_enumerating = (_usbh_data.enumerating_daddr == 0) && (_usbh_data.enum_failed_child_daddr == 0) &&
+                                (event->rhport == dev0_bus->rhport);
 
   if (dev0_enumerating &&
       event->connection.hub_addr == dev0_bus->hub_addr &&
@@ -2799,13 +2807,15 @@ void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   }
 }
 
-// End the current enumeration; on failure also close the half-enumerated device.
+// End the current enumeration; on failure also close the half-enumerated device, unless enum_failed() already did
 static void enum_teardown(bool success) {
-  const uint8_t daddr = _usbh_data.enumerating_daddr;
-  _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8; // end this enumeration attempt
+  const uint8_t daddr      = _usbh_data.enumerating_daddr;
+  const bool    child_held = (_usbh_data.enum_failed_child_daddr != 0);
+  _usbh_data.enumerating_daddr       = TUSB_INDEX_INVALID_8; // end this enumeration attempt
+  _usbh_data.enum_failed_child_daddr = 0;
   _usbh_data.call_after.func = NULL;
 
-  if (!success && daddr <= TOTAL_DEVICES) {
+  if (!success && !child_held && daddr <= TOTAL_DEVICES) {
     usbh_device_close(_usbh_data.dev0_bus.rhport, daddr);
     if (daddr > 0) {
       clear_device(get_device(daddr));
@@ -2814,15 +2824,16 @@ static void enum_teardown(bool success) {
 }
 
 #if CFG_TUH_HUB
-// A failed hub child at address 0 has its port disabled before the enumeration ends, see enum_hub_port_disable_send()
+// A failed hub child's port is disabled before the enumeration ends, see enum_hub_port_disable_send()
 static bool enum_hub_can_disable_port(void) {
   const uint8_t hub_addr = _usbh_data.dev0_bus.hub_addr;
-  return hub_addr != 0 && _usbh_data.enumerating_daddr == 0 && !_usbh_data.attach_teardown &&
+  return hub_addr != 0 && _usbh_data.enumerating_daddr <= TOTAL_DEVICES && !_usbh_data.attach_teardown &&
          tuh_connected(hub_addr);
 }
 
-// A hub keeps a failed child's port enabled after usbh gave up on it, so the child still answers at address 0
-// together with the next child the hub resets. Its enumeration stays open, holding every attach, until the hub
+// A hub keeps a failed child's port enabled after usbh gave up on it, so the child still answers on the bus: at
+// address 0 together with the next child the hub resets, or at its own address together with the next device
+// enum_get_new_address() gives that address to. Its enumeration stays open, holding every attach, until the hub
 // disabled its port (USB 2.0 11.5, 11.24.2.2: a compliant hub accepts it, even for a port already disabled, as
 // corrected by the 2000-12 errata; no C_PORT_ENABLE follows, 11.24.2.7.2.2). Given up once the hub is gone or after
 // ENUM_XFER_ATTEMPT_MAX requests, failed or refused, ENUM_XFER_RETRY_DELAY_MS apart
@@ -2840,7 +2851,8 @@ static void enum_hub_port_disable_send(void) {
   }
 }
 
-// A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task
+// A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task.
+// A held address is freed once the port is disabled, and kept when a timeout or abort ends the stage
 static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
   if (_usbh_data.enumerating_daddr != 0 || (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen) {
     return;
@@ -2848,6 +2860,11 @@ static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
   if (xfer->result == XFER_RESULT_FAILED || xfer->result == XFER_RESULT_STALLED) {
     (void) usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_PORT_DISABLE_RETRY_DELAY);
     return;
+  }
+  // every close of the failed child zeroes enum_failed_child_daddr, so a child found here is as enum_failed() left it
+  usbh_device_t *child = get_device(_usbh_data.enum_failed_child_daddr);
+  if (xfer->result == XFER_RESULT_SUCCESS && child != NULL) {
+    clear_device(child);
   }
   enum_full_complete(false);
 }
@@ -2860,6 +2877,26 @@ static void enum_failed(void) {
     _usbh_data.call_after.func = NULL;
     _usbh_data.enum_xfer_retry = 0;
     _usbh_data.enum_gen++; // drops a request of the failed attempt still in flight
+    const uint8_t daddr = _usbh_data.enumerating_daddr;
+    // the child already has an address: close it as an unplug does, but keep the address from being given to the
+    // next device until its port is disabled
+    if (daddr != 0) {
+      // enter the port-disable stage, as a failed child at address 0 does; usbh_device_close() then closes daddr as a
+      // device outside the enumeration, which stays open
+      _usbh_data.enumerating_daddr = 0;
+      usbh_device_close(_usbh_data.dev0_bus.rhport, daddr);
+      _usbh_data.enum_failed_child_daddr = daddr; // only now, so a later close of daddr is a removal
+      close_class_drivers(daddr);
+      usbh_device_t *dev = get_device(daddr);
+      if (dev != NULL) { // always: daddr is the enumerating device's address
+        clear_device(dev);
+        // removing keeps it out of tuh_connected(), and connected out of enum_get_new_address() until the port is
+        // disabled or remove_device_tree() sees it unplugged
+        dev->bus_info  = _usbh_data.dev0_bus;
+        dev->removing  = 1;
+        dev->connected = 1;
+      }
+    }
     enum_hub_port_disable_send();
     return;
   }

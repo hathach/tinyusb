@@ -248,6 +248,31 @@ static bool child_addr_free(void) {
   return enum_get_new_address(false) == CHILD_ADDR;
 }
 
+// a failed addressed child left enabled answers with the next child given its address: closed and cleared, its address
+// held, its port disable the only request sent, its enumeration left open at address 0, holding every attach
+static void assert_child_port_disable_sent(void) {
+  TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.enum_failed_child_daddr);
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->addressed);
+  TEST_ASSERT_FALSE(tuh_connected(CHILD_ADDR));
+  TEST_ASSERT_FALSE(child_addr_free());
+  assert_dev0_port_disable_sent();
+}
+
+// the failed child's address is free again, no cleanup holds it
+static void assert_child_addr_freed(void) {
+  TEST_ASSERT_EQUAL(0, _usbh_data.enum_failed_child_daddr);
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->connected);
+  TEST_ASSERT_TRUE(child_addr_free());
+}
+
+// the stage ended without the port disabled: the failed child's address stays out of use until it is removed
+static void assert_child_addr_kept(void) {
+  TEST_ASSERT_EQUAL(0, _usbh_data.enum_failed_child_daddr);
+  TEST_ASSERT_TRUE(get_device(CHILD_ADDR)->connected);
+  TEST_ASSERT_FALSE(tuh_connected(CHILD_ADDR));
+  TEST_ASSERT_FALSE(child_addr_free());
+}
+
 // the hub reports a child connected on hub_port, as hub.c posts it
 static void child_attached(uint8_t hub_port) {
   hcd_event_t attach = {
@@ -460,6 +485,13 @@ static void count_func_call(void *param) {
   retry_cb_count_at_func_call = retry_cb_count;
 }
 
+// a request to the failed child still in flight when it fails: its cancel callback, run by the child's close, attaches
+// the next child. Production cannot, usbh_task_run() skips while ctrl_cancelling
+static void in_flight_cb_attaches_next_child(tuh_xfer_t *xfer) {
+  (void) xfer;
+  child_attached(HUB_PORT + 1);
+}
+
 // a second child on another port of the hub reaches SET_ADDRESS
 static void second_child_set_address(uint8_t hub_port) {
   static const uint8_t desc_dev8[8] = {18, TUSB_DESC_DEVICE, U16_TO_U8S_LE(0x0200), 0, 0, 0, 64};
@@ -489,9 +521,54 @@ static void log_event(uint8_t event) {
   event_log[event_count++] = event;
 }
 
+static void log_child_xfer_cb(tuh_xfer_t *xfer) {
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, xfer->result);
+  log_event(EV_CHILD_XFER);
+}
+
 // two class drivers, each opening the vendor interfaces of its subclass (1 or 2): their closes of the child are counted
 // and logged
 static uint8_t drv_close_count[2];
+
+static uint16_t drv_open(uint8_t subclass, const tusb_desc_interface_t *desc_itf) {
+  return (desc_itf->bInterfaceClass == TUSB_CLASS_VENDOR_SPECIFIC && desc_itf->bInterfaceSubClass == subclass)
+           ? sizeof(tusb_desc_interface_t) : 0;
+}
+
+static void drv_close(uint8_t drv, uint8_t daddr) {
+  if (daddr != CHILD_ADDR) {
+    return;
+  }
+  drv_close_count[drv]++;
+  log_event((uint8_t) (EV_DRV_A_CLOSE + drv));
+}
+
+static uint16_t drv_a_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
+  (void) rhport;
+  (void) daddr;
+  (void) max_len;
+  return drv_open(1, desc_itf);
+}
+
+static uint16_t drv_b_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
+  (void) rhport;
+  (void) daddr;
+  (void) max_len;
+  return drv_open(2, desc_itf);
+}
+
+static void drv_a_close(uint8_t daddr) {
+  drv_close(0, daddr);
+}
+
+static void drv_b_close(uint8_t daddr) {
+  drv_close(1, daddr);
+}
+
+static const usbh_class_driver_t two_drivers[] = {
+  {.name = "A", .open = drv_a_open, .close = drv_a_close},
+  {.name = "B", .open = drv_b_open, .close = drv_b_close},
+};
 
 //--------------------------------------------------------------------+
 // Setup
@@ -992,6 +1069,20 @@ void test_hub_removed_child_fails_without_request(void) {
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
 }
 
+// a failed child left enabled at its address answers alongside the next child given that address: its port is disabled,
+// and the address held until it is
+void test_hub_addressed_child_failure_disables_port(void) {
+  fail_addressed_child();
+  assert_child_port_disable_sent();
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  assert_dev0_stage_ended();
+  assert_child_addr_freed();
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(1, child_close_count); // closed once, before the port disable; dev0 was closed at SET_ADDRESS
+  TEST_ASSERT_EQUAL(0, dev0_close_count);
+}
+
 // the hub reports a status change on port, as usbh delivers its interrupt transfer
 static void hub_poll_reports_port(uint8_t port) {
   get_hub_itf(HUB_ADDR)->bNbrPorts          = HUB_PORT + 1;
@@ -999,6 +1090,72 @@ static void hub_poll_reports_port(uint8_t port) {
   get_device(HUB_ADDR)->ep_status[tu_edpt_number(HUB_EP_IN)][tu_edpt_dir(HUB_EP_IN)] = 0;
   TEST_ASSERT_TRUE(hub_xfer_cb(HUB_ADDR, HUB_EP_IN, XFER_RESULT_SUCCESS, 1));
   control_xfer_start_next();
+}
+
+// SET_CONFIGURATION aborted in flight: the child is neither configured nor mounted, its port disabled
+void test_hub_addressed_child_set_config_aborted_fails(void) {
+  address_child();
+  TEST_ASSERT_TRUE(tuh_configuration_set(CHILD_ADDR, 1, process_enumeration, enum_ud(ENUM_CONFIG_DRIVER)));
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.ctrl_xfer_info.daddr);
+  setup_count = 0;
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(CHILD_ADDR, 0));
+  control_xfer_process_abort();
+  control_xfer_start_next();
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->configured);
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->mounted);
+  assert_child_port_disable_sent();
+}
+
+// the hub never disables the failed child's port: the disable is sent again after each retry delay, the address and
+// the next child held meanwhile; after ENUM_XFER_ATTEMPT_MAX requests the stage gives up, polling the hub again and
+// releasing the next child, and the address stays held until the hub reports the failed child unplugged
+void test_hub_addressed_child_port_not_disabled_keeps_address(void) {
+  const xfer_result_t results[] = {XFER_RESULT_STALLED, XFER_RESULT_FAILED};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(results); i++) {
+    setUp();
+    fail_addressed_child();
+    assert_child_port_disable_sent();
+    assert_next_child_held();
+    for (uint8_t sent = 2; sent <= ENUM_XFER_ATTEMPT_MAX; sent++) {
+      control_xfer_complete(results[i]);
+      TEST_ASSERT_FALSE(child_addr_free());
+      run_port_disable_retry();
+      assert_port_disable_sent(sent);
+    }
+
+    control_xfer_complete(results[i]);
+    run_port_disable_retry();
+    TEST_ASSERT_EQUAL(ENUM_XFER_ATTEMPT_MAX, setup_count);
+    TEST_ASSERT_TRUE(hub_status_polled());
+    assert_attach_ran(RHPORT, HUB_ADDR, HUB_PORT + 1);
+    assert_child_addr_kept();
+
+    port_removed(RHPORT, HUB_ADDR, HUB_PORT);
+    assert_child_addr_freed();
+    assert_attach_ran(RHPORT, HUB_ADDR, HUB_PORT + 1); // the next child's enumeration goes on
+    TEST_ASSERT_EQUAL(0, breakpoint_count);
+  }
+}
+
+// the HCD refuses every port disable: each refusal spends an attempt and is sent again after the retry delay, the last
+// one gives up, polling the hub again, the failed child's address still held
+void test_hub_addressed_child_port_disable_not_sent_keeps_address(void) {
+  setup_send_fails = true;
+  fail_addressed_child();
+  TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.enum_failed_child_daddr);
+  assert_port_disable_sent(1);
+  for (uint8_t sent = 2; sent <= ENUM_XFER_ATTEMPT_MAX; sent++) {
+    run_port_disable_retry();
+    assert_port_disable_sent(sent);
+  }
+
+  run_port_disable_retry();
+  TEST_ASSERT_EQUAL(ENUM_XFER_ATTEMPT_MAX, setup_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_TRUE(hub_status_polled());
+  assert_child_addr_kept();
 }
 
 // the hub was removed: its failed child is gone with it, so nothing is sent and the address is free
@@ -1311,12 +1468,324 @@ void test_hub_child_port_disabled_next_attach_enumerates(void) {
   assert_next_child_enumerates();
 }
 
+// should the failed child's close attach the next child on another port (defensive, see
+// in_flight_cb_attaches_next_child()): that attach is held, the port disabled and the address held are still the failed
+// child's
+void test_hub_addressed_child_teardown_attach_keeps_its_port(void) {
+  usbh_ctrl_xfer_info_t *ctrl_info = &_usbh_data.ctrl_xfer_info;
+  ctrl_info->daddr            = CHILD_ADDR;
+  ctrl_info->stage            = CONTROL_STAGE_DATA;
+  ctrl_info->data.complete_cb = in_flight_cb_attaches_next_child;
+  fail_addressed_child();
+
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(HUB_PORT, _usbh_data.dev0_bus.hub_port);
+  TEST_ASSERT_FALSE(osal_queue_empty(_usbh_daq));
+  TEST_ASSERT_EQUAL(HUB_ADDR, last_setup_daddr);
+  TEST_ASSERT_EQUAL(HUB_FEATURE_PORT_ENABLE, tu_le16toh(last_setup.wValue));
+  TEST_ASSERT_EQUAL(HUB_PORT, tu_le16toh(last_setup.wIndex));
+  TEST_ASSERT_EQUAL(HUB_PORT, get_device(CHILD_ADDR)->bus_info.hub_port);
+  TEST_ASSERT_FALSE(child_addr_free());
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  assert_child_addr_freed();
+  run_deferred_attach();
+}
+
 // the child on HUB_PORT failed at CHILD_ADDR, its port disable in flight (0), queued behind another request to the hub
 // (1), or waiting for its retry delay after a STALL (2)
 enum { DISABLE_IN_FLIGHT, DISABLE_QUEUED, DISABLE_WAITING_RETRY, DISABLE_STATE_COUNT };
 
+static void fail_addressed_child_in(uint8_t state) {
+  if (state == DISABLE_QUEUED) {
+    hold_control_slot(NULL);
+    control_xfer_start_next();
+  }
+  fail_addressed_child();
+  if (state == DISABLE_QUEUED) {
+    TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+  } else if (state == DISABLE_WAITING_RETRY) {
+    control_xfer_complete(XFER_RESULT_STALLED);
+    assert_port_disable_retry_armed();
+  }
+  TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.enum_failed_child_daddr);
+}
+
 // what goes upstream of the failed child: its hub, the hub's parent, or the whole root port
 enum { REMOVE_HUB, REMOVE_ANCESTOR, REMOVE_ROOT_PORT, REMOVE_KIND_COUNT };
+static uint8_t removal_kind;
+
+static void prepare_removal(uint8_t kind) {
+  removal_kind = kind;
+  if (kind == REMOVE_ANCESTOR) {
+    parent_hub_connected();
+  }
+}
+
+static void remove_upstream(void) {
+  if (removal_kind == REMOVE_HUB) {
+    hub_unplugged();
+  } else if (removal_kind == REMOVE_ANCESTOR) {
+    port_removed(RHPORT, GRANDPARENT_HUB_ADDR, GRANDPARENT_HUB_PORT);
+  } else {
+    port_removed(RHPORT, 0, 0);
+  }
+  TEST_ASSERT_FALSE(tuh_connected(HUB_ADDR));
+}
+
+static void unplug_child_port(void) {
+  port_removed(RHPORT, HUB_ADDR, HUB_PORT);
+}
+
+// a removal reached the failed child: the stage ended at once, its address freed, no retry left armed and nothing left
+// queued; once the retry delay would have run out, nothing more was sent and the attach held on RHPORT + 1 enumerates
+static void assert_child_removal_ends_stage(uint8_t sent) {
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_NULL(_usbh_data.call_after.func);
+  assert_child_addr_freed();
+
+  now_ms += ENUM_XFER_RETRY_DELAY_MS + 1;
+  TEST_ASSERT_TRUE(tuh_task_event_ready());
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(sent, setup_count);
+  assert_attach_ran(RHPORT + 1, 0, 0);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// the hub STALLs or fails the first port disable: it is sent again after the retry delay, the address and the next
+// child held meanwhile, and the address freed once the hub disabled the port
+void test_hub_addressed_child_port_disable_resent_until_disabled(void) {
+  const xfer_result_t results[] = {XFER_RESULT_STALLED, XFER_RESULT_FAILED};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(results); i++) {
+    setUp();
+    fail_addressed_child();
+    control_xfer_complete(results[i]);
+    assert_port_disable_retry_armed();
+    TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.enum_failed_child_daddr);
+    TEST_ASSERT_FALSE(child_addr_free());
+    assert_next_child_held();
+
+    run_port_disable_retry();
+    assert_port_disable_sent(2);
+    TEST_ASSERT_FALSE(child_addr_free());
+
+    control_xfer_complete(XFER_RESULT_SUCCESS);
+    assert_dev0_stage_ended();
+    assert_child_addr_freed();
+    run_deferred_attach();
+    TEST_ASSERT_EQUAL(0, breakpoint_count);
+  }
+}
+
+// a timeout or an abort ended the port disable without the hub's answer: the stage ends at once, nothing is resent, and
+// the failed child's address stays held
+void test_hub_addressed_child_port_disable_timeout_or_abort_keeps_address(void) {
+  const xfer_result_t results[] = {XFER_RESULT_TIMEOUT, XFER_RESULT_ABORTED};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(results); i++) {
+    setUp();
+    fail_addressed_child();
+    assert_next_child_held();
+
+    control_xfer_complete(results[i]);
+    assert_dev0_stage_ended();
+    TEST_ASSERT_EQUAL(1, setup_count);
+    assert_child_addr_kept();
+    run_deferred_attach();
+    assert_child_addr_kept();
+    TEST_ASSERT_EQUAL(0, breakpoint_count);
+  }
+}
+
+// the failed child's stage holds every attach through the retry delay: a device on another root port and a hub child on
+// another root port alike, until the hub disabled the port
+void test_hub_addressed_child_port_disable_holds_every_rhport(void) {
+  setup_send_fails = true;
+  fail_addressed_child();
+  setup_send_fails = false;
+  assert_port_disable_retry_armed();
+  other_rhport_attached_held();
+  second_hub_child_attached();
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(RHPORT, _usbh_data.dev0_bus.rhport);
+  TEST_ASSERT_FALSE(tuh_task_event_ready());
+
+  run_port_disable_retry();
+  assert_port_disable_sent(2);
+  TEST_ASSERT_FALSE(tuh_task_event_ready());
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  assert_dev0_stage_ended();
+  assert_child_addr_freed();
+  TEST_ASSERT_TRUE(tuh_task_event_ready());
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(RHPORT + 1, _usbh_data.dev0_bus.rhport);
+  TEST_ASSERT_EQUAL(0, _usbh_data.dev0_bus.hub_addr);
+  TEST_ASSERT_FALSE(osal_queue_empty(_usbh_daq)); // the hub child waits for this one
+}
+
+// the hub, its parent or the whole root port is unplugged during the retries, the port disable in flight, queued or
+// waiting for its retry delay: the failed child goes with it, which ends the stage at once and frees its address
+void test_hub_addressed_child_upstream_removed_frees_address(void) {
+  for (uint8_t kind = 0; kind < REMOVE_KIND_COUNT; kind++) {
+    for (uint8_t state = 0; state < DISABLE_STATE_COUNT; state++) {
+      setUp();
+      prepare_removal(kind);
+      fail_addressed_child_in(state);
+      other_rhport_attached_held();
+      const uint8_t sent = setup_count;
+
+      remove_upstream();
+      TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+      TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+      TEST_ASSERT_FALSE(hub_status_polled());
+      assert_child_removal_ends_stage(sent);
+    }
+  }
+}
+
+// tuh_deinit() during the retries: the failed child goes with the port, its address freed, and nothing more is sent
+void test_hub_addressed_child_deinit_frees_address(void) {
+  for (uint8_t state = 0; state < DISABLE_STATE_COUNT; state++) {
+    setUp();
+    fail_addressed_child_in(state);
+    const uint8_t sent = setup_count;
+
+    TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+    TEST_ASSERT_FALSE(tuh_inited());
+    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+    TEST_ASSERT_NULL(_usbh_data.call_after.func);
+    TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+    TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+    assert_child_addr_freed();
+
+    now_ms += ENUM_XFER_RETRY_DELAY_MS + 1;
+    (void) tuh_task_ext(0, false);
+    TEST_ASSERT_EQUAL(sent, setup_count);
+    TEST_ASSERT_EQUAL(0, breakpoint_count);
+  }
+}
+
+// the hub reports the failed child's own port unplugged during the retries: the stage ends at once and
+// remove_device_tree() frees the held address, the hub staying
+void test_hub_addressed_child_port_unplugged_frees_address(void) {
+  for (uint8_t state = 0; state < DISABLE_STATE_COUNT; state++) {
+    setUp();
+    fail_addressed_child_in(state);
+    other_rhport_attached_held();
+    const uint8_t sent = setup_count;
+
+    unplug_child_port();
+    TEST_ASSERT_TRUE(tuh_connected(HUB_ADDR));
+    assert_child_removal_ends_stage(sent);
+  }
+}
+
+// the port disable in flight when the child's port was unplugged completes late: neither the next attempt on that port,
+// still at address 0, nor one that has since taken the freed address is touched
+void test_hub_addressed_child_late_port_disable_after_unplug_ignored(void) {
+  for (uint8_t reused = 0; reused < 2; reused++) {
+    setUp();
+    fail_addressed_child();
+    unplug_child_port();
+    assert_child_addr_freed();
+    child_attached(HUB_PORT);
+    assert_attach_ran(RHPORT, HUB_ADDR, HUB_PORT);
+    if (reused) {
+      address_child();
+    }
+    const uint8_t enum_gen = _usbh_data.enum_gen;
+
+    control_xfer_complete(XFER_RESULT_SUCCESS);
+    TEST_ASSERT_EQUAL(enum_gen, _usbh_data.enum_gen);
+    TEST_ASSERT_FALSE(hub_status_polled()); // the new attempt goes on
+    if (reused) {
+      TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.enumerating_daddr);
+      TEST_ASSERT_TRUE(tuh_connected(CHILD_ADDR));
+      TEST_ASSERT_TRUE(get_device(CHILD_ADDR)->addressed);
+    } else {
+      TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+      TEST_ASSERT_TRUE(_usbh_data.call_after.func == enum_delay_async);
+      TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
+    }
+    TEST_ASSERT_EQUAL(1, setup_count);
+    TEST_ASSERT_EQUAL(0, breakpoint_count);
+  }
+}
+
+// the failed child's control transfers, in flight and queued, are failed by its close while its class drivers still
+// hold their state: before any driver is closed
+void test_hub_addressed_child_xfers_failed_before_driver_close(void) {
+  static uint8_t desc_buf[8];
+  _app_driver       = two_drivers;
+  _app_driver_count = TU_ARRAY_SIZE(two_drivers);
+  address_child();
+  TEST_ASSERT_TRUE(tuh_descriptor_get_device(CHILD_ADDR, desc_buf, sizeof(desc_buf), log_child_xfer_cb, 0));
+  TEST_ASSERT_TRUE(tuh_descriptor_get_device(CHILD_ADDR, desc_buf, sizeof(desc_buf), log_child_xfer_cb, 0));
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+  setup_count = 0;
+
+  fail_enumerating_child();
+  TEST_ASSERT_EQUAL(4, event_count);
+  TEST_ASSERT_EQUAL(EV_CHILD_XFER, event_log[0]);
+  TEST_ASSERT_EQUAL(EV_CHILD_XFER, event_log[1]);
+  TEST_ASSERT_EQUAL(EV_DRV_A_CLOSE, event_log[2]);
+  TEST_ASSERT_EQUAL(EV_DRV_B_CLOSE, event_log[3]);
+  assert_child_port_disable_sent();
+}
+
+// the hub's status poll is active as the child fails, as once ENUM_CONFIG_DRIVER armed it: the cleanup and the retries
+// leave it alone, and the end of the stage arms no second one
+void test_hub_addressed_child_cleanup_keeps_active_status_poll(void) {
+  TEST_ASSERT_TRUE(hub_edpt_status_xfer(HUB_ADDR));
+  edpt_xfer_count = 0;
+  fail_addressed_child();
+  TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.enum_failed_child_daddr);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_TRUE(port_disable_last_sent());
+  TEST_ASSERT_TRUE(hub_status_polled());
+
+  control_xfer_complete(XFER_RESULT_STALLED);
+  now_ms += ENUM_XFER_RETRY_DELAY_MS + 1;
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(2, setup_count);
+  TEST_ASSERT_TRUE(port_disable_last_sent());
+  TEST_ASSERT_TRUE(hub_status_polled());
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  assert_child_addr_freed();
+  TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_EQUAL(0, edpt_xfer_count);
+}
+
+// child A gives up with its port never disabled, keeping its address; child B, attached next, finds no free address and
+// fails at address 0, and its port is disabled: A's address stays held until A is removed
+void test_hub_failed_children_first_gives_up_second_disables(void) {
+  fail_addressed_child();
+  for (uint8_t sent = 2; sent <= ENUM_XFER_ATTEMPT_MAX + 1; sent++) {
+    control_xfer_complete(XFER_RESULT_STALLED);
+    run_port_disable_retry();
+  }
+  TEST_ASSERT_EQUAL(ENUM_XFER_ATTEMPT_MAX, setup_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  assert_child_addr_kept();
+
+  second_child_set_address(HUB_PORT + 1);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_TRUE(port_disable_last_sent());
+  TEST_ASSERT_EQUAL(HUB_PORT + 1, tu_le16toh(last_setup.wIndex));
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(0, _usbh_data.enum_failed_child_daddr);
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  assert_child_addr_kept();
+
+  unplug_child_port();
+  assert_child_addr_freed();
+}
 
 // a device straight on the root port enumerates at address 0 with a request in flight: the unplug of the whole root
 // port matches dev0 both as its own port and as the root port, and closes it once, failing its request once
@@ -1345,12 +1814,76 @@ void test_root_dev0_removed_closes_dev0_once(void) {
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
 }
 
+// an abort of the child's enumeration request from the application, carried out inside the call: the attempt fails
+// and the child's close cancels its queued request, whose callback cannot deinit the host under the abort. The cleanup
+// goes on as without it.
+static bool deinit_in_cb_ok;
+
+static void deinit_from_child_xfer_cb(tuh_xfer_t *xfer) {
+  log_child_xfer_cb(xfer);
+  deinit_in_cb_ok = tuh_deinit(RHPORT);
+}
+
+void test_hub_addressed_child_abort_cancel_deinit_is_refused(void) {
+  static uint8_t desc_buf[8];
+  _app_driver       = two_drivers;
+  _app_driver_count = TU_ARRAY_SIZE(two_drivers);
+  address_child();
+  TEST_ASSERT_TRUE(tuh_descriptor_get_device(CHILD_ADDR, desc_buf, sizeof(desc_buf), process_enumeration,
+                                             enum_ud(ENUM_GET_STRING_LANGUAGE_ID_LEN)));
+  TEST_ASSERT_TRUE(tuh_descriptor_get_device(CHILD_ADDR, desc_buf, sizeof(desc_buf), deinit_from_child_xfer_cb, 0));
+  control_xfer_start_next();
+  setup_count     = 0;
+  deinit_in_cb_ok = true;
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(CHILD_ADDR, 0));
+
+  TEST_ASSERT_FALSE(deinit_in_cb_ok);
+  TEST_ASSERT_TRUE(tuh_inited());
+  TEST_ASSERT_EQUAL(0, _usbh_data.task_depth);
+  TEST_ASSERT_EQUAL(3, event_count);
+  TEST_ASSERT_EQUAL(EV_CHILD_XFER, event_log[0]);
+  TEST_ASSERT_EQUAL(EV_DRV_A_CLOSE, event_log[1]);
+  TEST_ASSERT_EQUAL(EV_DRV_B_CLOSE, event_log[2]);
+
+  (void) tuh_task_ext(0, false);
+  assert_child_port_disable_sent(); // queued by the failed attempt, started by the next pass
+}
+
 // the GET_STATUS of the hub's status sequence completes with no change left: the sequence ends and re-arms the poll
 static void complete_hub_status_sequence(void) {
   TEST_ASSERT_EQUAL(HUB_REQUEST_GET_STATUS, last_setup.bRequest);
   tu_memclr(get_hub_epbuf(HUB_ADDR)->ctrl_buf, sizeof(hub_port_status_response_t));
   _usbh_data.ctrl_xfer_info.actual_len = sizeof(hub_port_status_response_t);
   control_xfer_complete(XFER_RESULT_SUCCESS);
+}
+
+// the armed poll reports a sibling's change during the failed child's cleanup: the hub's status sequence queues behind
+// the port disable, is started by the next dispatch after it completes, and keeps the hub's poll: the end of the stage
+// arms none, the sequence re-arms it once when done
+void test_hub_addressed_child_stage_end_leaves_poll_to_status_sequence(void) {
+  TEST_ASSERT_TRUE(hub_edpt_status_xfer(HUB_ADDR));
+  edpt_xfer_count = 0;
+  fail_addressed_child();
+  TEST_ASSERT_EQUAL(1, setup_count);
+
+  hub_poll_reports_port(HUB_PORT + 1);
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count()); // the GET_STATUS, behind the port disable
+  TEST_ASSERT_FALSE(hub_status_polled());
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(2, setup_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  assert_child_addr_freed();
+  TEST_ASSERT_FALSE(hub_status_polled());
+  TEST_ASSERT_EQUAL(0, edpt_xfer_count);
+
+  complete_hub_status_sequence();
+  TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_EQUAL(1, edpt_xfer_count);
+  TEST_ASSERT_EQUAL(2, setup_count);
 }
 
 // the same for the poll ENUM_CONFIG_DRIVER arms as a child configures while the hub's status sequence runs

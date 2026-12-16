@@ -501,6 +501,36 @@ void test_deinit_in_finished_callback_is_refused(void) {
   TEST_ASSERT_TRUE(tuh_connected(DEV_A));
 }
 
+// dev0's request is failed by the removal of the whole root port, run by tuh_task(): its callback cannot deinit the
+// host, and the removal goes on to the port's addressed devices
+void test_deinit_in_dev0_cancel_callback_is_refused(void) {
+  _usbh_controller_id = RHPORT;
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  _usbh_daq           = osal_queue_create(&_usbh_daqdef);
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus = (tuh_bus_info_t) { .rhport = RHPORT, .hub_addr = HUB_1, .hub_port = 2 };
+  submit_in_flight(0, 0x01);
+  xfer_hook       = deinit_from_cb;
+  deinit_in_cb_ok = true;
+  hcd_event_device_remove(RHPORT, false);
+
+  TEST_ASSERT_FALSE(tuh_task_ext(0, false));
+
+  TEST_ASSERT_FALSE(deinit_in_cb_ok);
+  TEST_ASSERT_TRUE(tuh_inited());
+  TEST_ASSERT_EQUAL(2, event_count);
+  assert_event(0, EV_XFER, 0x01);
+  assert_event(1, EV_UMOUNT, DEV_A);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[0]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[DEV_A]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[HUB_1]);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  assert_removed(DEV_A);
+  assert_removed(HUB_1);
+}
+
 // tuh_deinit() ends the request in flight without starting the next one: the queued request fails unsent
 void test_deinit_starts_no_queued_request(void) {
   _usbh_controller_id = RHPORT;

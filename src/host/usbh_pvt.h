@@ -33,6 +33,8 @@ typedef struct {
    // Return value is ignored: completion, success or failure, is reported only by usbh_driver_set_config_complete()
    bool (*const set_config)(uint8_t dev_addr, uint8_t itf_num);
    bool (*const xfer_cb)(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
+   // During the cleanup of a failed enumeration attempt, close() and the callbacks it invokes must not run the usbh
+   // task, directly by tuh_task()/tuh_task_ext() or indirectly by a blocking request
    void (*const close)(uint8_t dev_addr);
  } usbh_class_driver_t;
 
