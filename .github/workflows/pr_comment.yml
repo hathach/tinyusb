@@ -138,9 +138,13 @@ jobs:
           RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RIG_RESULT: ${{ needs.hil-fork.result }}
           REFUSED: ${{ needs.pr_number.outputs.fork_refused }}
+          TESTED: ${{ needs.hil-fork.outputs.tinyusb || needs.hil-fork.outputs.hfp }}
         run: |
           case "$RIG_RESULT" in
-            success) state=success; text='The rig jobs passed' ;;
+            success)
+              # a leg without a board passes: no pass when that is all of them
+              if [ -n "$TESTED" ]; then state=success; text='The rig jobs passed'
+              else state=error; text='No rig had a board to test'; fi ;;
             failure) state=failure; text='A rig job failed' ;;
             cancelled) state=error; text='A rig job was cancelled' ;;
             *) state=error; text="The rig jobs did not run${REFUSED:+: $REFUSED}" ;;
@@ -182,6 +186,10 @@ jobs:
     permissions:
       contents: read
       actions: read
+    # `true` from a rig that had a board to test; a name per rig, as the legs would overwrite a shared one
+    outputs:
+      tinyusb: ${{ steps.test.outputs.tinyusb }}
+      hfp: ${{ steps.test.outputs.hfp }}
     env:
       HIL_JSON: test/hil/${{ matrix.display }}
     steps:
@@ -230,6 +238,7 @@ jobs:
           fi
 
       - name: Test on actual hardware
+        id: test
         run: |
           rc=0
           BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON") || rc=$?
@@ -243,6 +252,7 @@ jobs:
             python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" "$none" --report-dir "$HIL_REPORT_DIR"
             exit $rc
           fi
+          echo "$(basename "$HIL_JSON" .json)=true" >> "$GITHUB_OUTPUT"
           python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
 
       - name: Prepare HIL report

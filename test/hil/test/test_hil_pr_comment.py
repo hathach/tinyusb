@@ -236,12 +236,21 @@ class TestHilReportLayout(unittest.TestCase):
         call = 'gh api --silent repos/x/y/statuses/abc -f context=hil-fork -f state={} -f target_url=https://x/runs/9 '
         self.run_step('Set the pending status', 'hil-fork-pending', **env)
         for result in ('success', 'failure', 'cancelled', 'skipped'):
-            self.run_step('Set the final status', 'hil-fork-status', **env, RIG_RESULT=result)
+            self.run_step('Set the final status', 'hil-fork-status', **env, RIG_RESULT=result, TESTED='true')
         self.run_step('Set the final status', 'hil-fork-status', **{**env, 'REFUSED': 'too big'}, RIG_RESULT='skipped')
         calls = [c for c in self.gh_calls() if '/statuses/' in c]
         states = ('pending', 'success', 'failure', 'error', 'error', 'error')
         self.assertEqual([c.startswith(call.format(s)) for c, s in zip(calls, states, strict=True)], [True] * 6, calls)
         self.assertTrue(calls[-1].endswith('did not run: too big'), calls[-1])
+
+    def test_legs_that_tested_nothing_are_no_pass(self):
+        for result, state, text in (('success', 'error', 'No rig had a board to test'),
+                                    ('failure', 'failure', 'A rig job failed')):
+            with self.subTest(result):
+                self.run_step('Set the final status', 'hil-fork-status', **self.status_env(), RIG_RESULT=result,
+                              TESTED='')
+                self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
+                self.assertTrue(self.gh_calls()[-1].endswith(f'description={text}'), self.gh_calls()[-1])
 
     def test_a_download_short_of_the_sized_artifacts_fails_the_rig_job(self):
         step = 'Check every sized artifact downloaded'
@@ -268,9 +277,11 @@ class TestHilReportLayout(unittest.TestCase):
                                        (3, '', 'no-selection rig.json _The firmware of this pull request was'),
                                        (1, '', 'hil_fork.py admit')):
             with self.subTest(rc=admit_rc, boards=boards):
+                (self.d / 'out').write_text('')
                 self.run_step('Test on actual hardware', 'hil-fork', rc=admit_rc,
                               **{**env, 'ADMIT_RC': str(admit_rc), 'BOARDS_OUT': boards})
                 self.assertIn(last, self.gh_calls()[-1])
+                self.assertEqual((self.d / 'out').read_text(), 'rig=true\n' if boards else '')
 
     def test_files_it_cannot_name_are_left_with_a_warning(self):
         cases = {'none listed': ([['sysview-x']], {}),

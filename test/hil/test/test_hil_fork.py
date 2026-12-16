@@ -354,6 +354,13 @@ class Workflows(unittest.TestCase):
         self.assertEqual(sorted(final['needs']), ['hil-fork', 'hil-fork-pending', 'pr_number'])
         self.assertEqual(final['if'], "always() && needs.hil-fork-pending.result != 'skipped'")
         self.assertEqual(final['steps'][0]['env']['RIG_RESULT'], '${{ needs.hil-fork.result }}')
+        # an output per rig, named as its leg's test step writes it, and every one read
+        rigs = [Path(leg['display']).stem for leg in jobs['hil-fork']['strategy']['matrix']['include']]
+        self.assertEqual(jobs['hil-fork']['outputs'], {r: f'${{{{ steps.test.outputs.{r} }}}}' for r in rigs})
+        self.assertEqual(final['steps'][0]['env']['TESTED'],
+                         '${{ ' + ' || '.join(f'needs.hil-fork.outputs.{r}' for r in rigs) + ' }}')
+        test, = (s for s in jobs['hil-fork']['steps'] if s.get('id') == 'test')
+        self.assertIn('hil_test.py', test['run'])
 
     def test_a_forks_report_comes_from_this_run(self):
         job = self.jobs('pr_comment.yml')['hil-comment']
