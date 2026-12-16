@@ -13,7 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "tusb_compiler.h"
+#include "common/tusb_compiler.h"
 
 #ifdef __cplusplus
 extern "C" {
