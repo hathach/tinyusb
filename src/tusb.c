@@ -496,6 +496,14 @@ uint32_t tu_edpt_stream_write_available(tu_edpt_stream_t *s) {
 //--------------------------------------------------------------------+
 // Stream Read
 //--------------------------------------------------------------------+
+TU_ATTR_ALWAYS_INLINE static inline uint16_t stream_round_down_mps(uint16_t val, uint16_t mps) {
+  if (tu_is_power_of_two(mps)) {
+    return (uint16_t) (val & ~(mps - 1u));
+  } else {
+    return (uint16_t) (val - (val % mps));
+  }
+}
+
 uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
   uint16_t available = tu_fifo_remaining(&s->ff);
 
@@ -509,10 +517,9 @@ uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
 
   if (available >= s->mps) {
     // multiple of packet size limit by ep bufsize, itself in whole packets (at least one): a controller accepts a full
-    // packet whatever the transfer has left, so a transfer that is not whole packets cuts the last one short. The
-    // packet size is a power of 2 (tu_edpt_stream_open)
-    const uint16_t xfer_max = tu_max16(s->mps, (uint16_t) (s->xfer_len & ~(s->mps - 1u)));
-    uint16_t count = (uint16_t) (available & ~(s->mps - 1u));
+    // packet whatever the transfer has left, so a transfer that is not whole packets cuts the last one short
+    const uint16_t xfer_max = tu_max16(s->mps, stream_round_down_mps(s->xfer_len, s->mps));
+    uint16_t count = stream_round_down_mps(available, s->mps);
     count = tu_min16(count, xfer_max);
     TU_ASSERT(stream_xfer(s, count), 0);
     return count;
