@@ -552,9 +552,10 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
     switch (trb_id) {
       case TRANSFER_EVENT:
         tr_event = event_data.tr_event;
-        // Short Packet: the device sent less than requested, e.g. a 13-byte MSC CSW read with a
-        // full-packet buffer. The transfer ends with an Event Data TRB, so transfer_len is the
-        // number of bytes received.
+        // Bulk: the transfer ends with an Event Data TRB, so transfer_len is the number of bytes received, also on a
+        // Short Packet (the device sent less than requested, e.g. a 13-byte MSC CSW read with a full-packet buffer).
+        // Control (EP0): there is no Event Data TRB. transfer_len of the Status Stage event is not the data length:
+        // the data stage length is kept in ctrl_xferred and reported when the Status Stage completes, see below.
         // Stalls and transfer errors are reported too, so the pending request does not wait forever.
         xfer_result = xhci_xfer_result(tr_event.tc_status_params.compl_code);
         ep_dci = (int) event_data.tr_event.tc_ctrl_params.ep_dci;
