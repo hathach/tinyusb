@@ -135,6 +135,7 @@ struct ep_priv {
   uint8_t pcs_flag;                   /* !< pcs flag for EP TR */
   uint8_t ep_addr;                    /* !< endpoint address */
   uint8_t ep_index;                   /* !< endpoint index */
+  uint8_t max_burst;                  /* !< SuperSpeed companion bMaxBurst (packets per burst - 1), 0 otherwise */
   xhci_ep_type_t ep_type;             /* !< endpoint type */
 } TU_ATTR_PACKED;
 

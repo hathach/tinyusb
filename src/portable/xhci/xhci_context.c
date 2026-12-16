@@ -275,6 +275,11 @@ void init_xhc_endpoint_context(struct xhci_data *xhci, xhci_ep_type_t ep_type) {
   xhci->ip_ctx->xe_context[ep_index].xec_info |=
           ((uint64_t)ep_desc->wMaxPacketSize << EP_CTX_MAX_PKT_SIZE_POS);
 
+  /* Max Burst Size: the SuperSpeed endpoint companion bMaxBurst, 0 for other speeds */
+  xhci->ip_ctx->xe_context[ep_index].xec_info |= ((uint64_t)
+          ((ep_type == BULK_OUT) ? xhci->msc_eps.ep_out.max_burst : xhci->msc_eps.ep_in.max_burst) <<
+          EP_CTX_MAX_BURST_POS);
+
   /* Cerr = 3 */
   xhci->ip_ctx->xe_context[ep_index].xec_info |= ((uint64_t)3U << 33);
 }

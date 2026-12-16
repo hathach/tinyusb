@@ -397,6 +397,15 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
     return false;
   }
 
+  // one bulk IN and one bulk OUT endpoint, each with its own state and ring (msc_eps): refuse a second endpoint in
+  // the same direction before it overwrites the open one
+  const struct ep_priv *ep = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? &xhci_handle.msc_eps.ep_in
+                                                                    : &xhci_handle.msc_eps.ep_out;
+  if ((ep->ep_tr_enq_ptr != NULL) && (ep->ep_addr != ep_addr)) {
+    TU_LOG1("xHCI: endpoint 0x%02x: only one bulk endpoint per direction is supported\r\n", ep_addr);
+    return false;
+  }
+
   xhci_ep_desc.bLength = ep_desc->bLength;
   xhci_ep_desc.bDescriptorType = ep_desc->bDescriptorType;
   xhci_ep_desc.bEndpointAddress = ep_addr;
@@ -406,6 +415,17 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
 
   // set up the endpoint state and its transfer ring
   TU_VERIFY(xhci_parse_endpoint_descriptor(&xhci_handle, &xhci_ep_desc) == 0);
+
+  // SuperSpeed: the endpoint companion descriptor that follows the endpoint gives the Max Burst Size
+  struct ep_priv *ep_state = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? &xhci_handle.msc_eps.ep_in
+                                                                    : &xhci_handle.msc_eps.ep_out;
+  ep_state->max_burst = 0U;
+  if (xhci_handle.dev_data.dev_speed == 4U) {
+    const uint8_t *comp = tu_desc_next(ep_desc);
+    if ((tu_desc_type(comp) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) && (tu_desc_len(comp) >= 6U)) {
+      ep_state->max_burst = (uint8_t) (comp[2] & 0x0FU); // bMaxBurst: 0..15
+    }
+  }
 
   update_xhc_slot_context(&xhci_handle, get_ep_dci(ep_addr));
   init_xhc_endpoint_context(&xhci_handle, (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? BULK_IN : BULK_OUT);
@@ -433,6 +453,8 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   ep_data[ep_dci].buffer = buffer;
   ep_data[ep_dci].buflen = buflen;
 
+#if CFG_TUH_MEM_DCACHE_ENABLE
+  // without the data cache, the weak hcd_dcache_*() defaults do nothing and return false
   if (buflen != 0) {
     if (dir == TUSB_DIR_IN) {
       // write back first: a plain invalidate would discard dirty data sharing a cache line
@@ -442,6 +464,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
       TU_ASSERT(hcd_dcache_clean(buffer, buflen));
     }
   }
+#endif
 
   if (ep_num == 0) {
     ctrl_xferred = buflen; // the whole data stage, unless a Short Packet event reports less
@@ -455,6 +478,16 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
 }
 
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
+  (void) rhport;
+  (void) dev_addr;
+  (void) ep_addr;
+
+  return false;
+}
+
+// Halt recovery (Reset Endpoint and Set TR Dequeue Pointer commands) is not supported yet: a stalled endpoint
+// stays halted
+bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   (void) rhport;
   (void) dev_addr;
   (void) ep_addr;

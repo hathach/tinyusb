@@ -26,6 +26,7 @@
  * endpoint context bit mask and position
  */
 #define EP_CTX_MAX_PKT_SIZE_POS     (48) /* !< Endpoint 0 packet size configuration location in endpoint context structure */
+#define EP_CTX_MAX_BURST_POS        (40) /* !< Max Burst Size location in endpoint context structure (dword 1, bits 15:8) */
 #define EP_CTX_MAX_PKT_SIZE_MSK     (0x0000ffffffffffffUL) /* !< Endpoint 0 packet size configuration bitmask in endpoint context structure */
 
 /*
