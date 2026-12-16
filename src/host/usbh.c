@@ -2153,7 +2153,12 @@ enum {
 
 static uint8_t enum_get_new_address(bool is_hub);
 static bool    enum_parse_configuration_desc(uint8_t dev_addr, const tusb_desc_configuration_t *desc_cfg);
+static void    enum_failed(void);
 static void    enum_full_complete(bool success);
+#if CFG_TUH_HUB
+static void    enum_hub_port_disable_send(void);
+static void    enum_hub_port_disabled(tuh_xfer_t *xfer);
+#endif
 static bool    enum_retry(void);
 static bool    enum_xfer_retry(const tuh_xfer_t *xfer);
 static void    process_enumeration(tuh_xfer_t *xfer);
@@ -2174,6 +2179,7 @@ enum {
   ENUM_AFTER_RESET_RECOVERY_DELAY,
   ENUM_AFTER_SET_ADDRESS_RECOVERY_DELAY,
   ENUM_AFTER_XFER_RETRY_DELAY,
+  ENUM_AFTER_PORT_DISABLE_RETRY_DELAY,
 };
 
 // process async delay in enumeration
@@ -2187,7 +2193,7 @@ static void enum_delay_async(uintptr_t state) {
         TU_VERIFY(dev0_bus->hub_port != 0, );
         if (!hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL, process_enumeration,
                                  enum_ud(ENUM_HUB_RERSET))) {
-          enum_full_complete(false);
+          enum_failed();
         }
       } else
   #endif
@@ -2196,7 +2202,7 @@ static void enum_delay_async(uintptr_t state) {
         _usbh_data.attach_debouncing_bm &= (uint8_t)~TU_BIT(dev0_bus->rhport); // clear roothub debouncing delay
         if (!hcd_port_connect_status(dev0_bus->rhport)) {
           TU_LOG_USBH("Device unplugged while debouncing\r\n");
-          enum_full_complete(false);
+          enum_failed();
           return;
         }
         hcd_port_reset(dev0_bus->rhport); // reset port
@@ -2212,7 +2218,7 @@ static void enum_delay_async(uintptr_t state) {
     case ENUM_AFTER_RESET_ROOT_POST_DELAY:
       if (!hcd_port_connect_status(dev0_bus->rhport)) {
         // device unplugged while delaying
-        enum_full_complete(false);
+        enum_failed();
         return;
       }
 
@@ -2234,7 +2240,7 @@ static void enum_delay_async(uintptr_t state) {
       if (!hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL, process_enumeration,
                                enum_ud(state == ENUM_AFTER_RESET_HUB_DELAY ? ENUM_HUB_CLEAR_RESET
                                                                            : ENUM_HUB_CLEAR_RESET_RETRY))) {
-        enum_full_complete(false);
+        enum_failed();
       }
       break;
   #endif
@@ -2243,13 +2249,13 @@ static void enum_delay_async(uintptr_t state) {
       // TODO probably doesn't need to open/close each enumeration
       if (!usbh_edpt_control_open(0, 8)) {
         TU_LOG_USBH("Failed to open dev0's control endpoint\r\n");
-        enum_full_complete(false); // Stop enumeration gracefully
+        enum_failed(); // Stop enumeration gracefully
         return;
       }
       // Get first 8 bytes of device descriptor for control endpoint size
       TU_LOG_USBH("Get 8 byte of Device Descriptor\r\n");
       if (!tuh_descriptor_get_device(0, _usbh_epbuf.ctrl, 8, process_enumeration, enum_ud(ENUM_SET_ADDR))) {
-        enum_full_complete(false);
+        enum_failed();
       }
       break;
 
@@ -2259,13 +2265,13 @@ static void enum_delay_async(uintptr_t state) {
       TU_ASSERT(new_dev, );
       if (!usbh_edpt_control_open(new_addr, new_dev->desc_device.bMaxPacketSize0)) {
         TU_LOG_USBH("Failed to open new device's control endpoint\r\n");
-        enum_full_complete(false);
+        enum_failed();
         return;
       }
       TU_LOG_USBH("Get Device Descriptor\r\n");
       if (!tuh_descriptor_get_device(new_addr, _usbh_epbuf.ctrl, sizeof(tusb_desc_device_t), process_enumeration,
                                      enum_ud(ENUM_GET_STRING_LANGUAGE_ID_LEN))) {
-        enum_full_complete(false);
+        enum_failed();
       }
       break;
     }
@@ -2281,10 +2287,16 @@ static void enum_delay_async(uintptr_t state) {
         .user_data   = saved->data.user_data,
       };
       if (!tuh_control_xfer(&retry_xfer) && !enum_retry()) {
-        enum_full_complete(false);
+        enum_failed();
       }
       break;
     }
+
+  #if CFG_TUH_HUB
+    case ENUM_AFTER_PORT_DISABLE_RETRY_DELAY:
+      enum_hub_port_disable_send();
+      break;
+  #endif
 
     default:
       break;
@@ -2318,13 +2330,13 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   // tuh_edpt_abort_xfer() ended the request: no stage goes on from it and it is not resent;
   // a root port still re-enumerates from enum_full_complete() like any failed attach
   if (XFER_RESULT_ABORTED == xfer->result) {
-    enum_full_complete(false);
+    enum_failed();
     return;
   }
 
   if (XFER_RESULT_FAILED == xfer->result || XFER_RESULT_TIMEOUT == xfer->result) {
     if (!enum_xfer_retry(xfer) && !enum_retry()) {
-      enum_full_complete(false);
+      enum_failed();
     }
     return;
   }
@@ -2343,7 +2355,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   if (XFER_RESULT_STALLED == xfer->result && ENUM_CONFIG_DRIVER == state) {
     TU_LOG_USBH("[%u] SET_CONFIGURATION STALLed\r\n", daddr);
     if (!enum_retry()) {
-      enum_full_complete(false);
+      enum_failed();
     }
     return;
   }
@@ -2646,7 +2658,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   }
 
   if (is_enum_failed) {
-    enum_full_complete(false);
+    enum_failed();
   }
 }
 
@@ -2801,24 +2813,82 @@ static void enum_teardown(bool success) {
   }
 }
 
+#if CFG_TUH_HUB
+// A failed hub child at address 0 has its port disabled before the enumeration ends, see enum_hub_port_disable_send()
+static bool enum_hub_can_disable_port(void) {
+  const uint8_t hub_addr = _usbh_data.dev0_bus.hub_addr;
+  return hub_addr != 0 && _usbh_data.enumerating_daddr == 0 && !_usbh_data.attach_teardown &&
+         tuh_connected(hub_addr);
+}
+
+// A hub keeps a failed child's port enabled after usbh gave up on it, so the child still answers at address 0
+// together with the next child the hub resets. Its enumeration stays open, holding every attach, until the hub
+// disabled its port (USB 2.0 11.5, 11.24.2.2: a compliant hub accepts it, even for a port already disabled, as
+// corrected by the 2000-12 errata; no C_PORT_ENABLE follows, 11.24.2.7.2.2). Given up once the hub is gone or after
+// ENUM_XFER_ATTEMPT_MAX requests, failed or refused, ENUM_XFER_RETRY_DELAY_MS apart
+static void enum_hub_port_disable_send(void) {
+  const tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
+  if (!tuh_connected(dev0_bus->hub_addr) || _usbh_data.enum_xfer_retry >= ENUM_XFER_ATTEMPT_MAX) {
+    TU_LOG_USBH("Hub %u port %u not disabled, giving up\r\n", dev0_bus->hub_addr, dev0_bus->hub_port);
+    enum_full_complete(false);
+    return;
+  }
+  _usbh_data.enum_xfer_retry++;
+  if (!hub_port_clear_feature(dev0_bus->hub_addr, dev0_bus->hub_port, HUB_FEATURE_PORT_ENABLE, enum_hub_port_disabled,
+                              enum_ud(0))) {
+    (void) usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_PORT_DISABLE_RETRY_DELAY);
+  }
+}
+
+// A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task
+static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
+  if (_usbh_data.enumerating_daddr != 0 || (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen) {
+    return;
+  }
+  if (xfer->result == XFER_RESULT_FAILED || xfer->result == XFER_RESULT_STALLED) {
+    (void) usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_PORT_DISABLE_RETRY_DELAY);
+    return;
+  }
+  enum_full_complete(false);
+}
+#endif
+
+// End a failed enumeration; a hub child's port is disabled first, see enum_hub_port_disable_send()
+static void enum_failed(void) {
+  #if CFG_TUH_HUB
+  if (enum_hub_can_disable_port()) {
+    _usbh_data.call_after.func = NULL;
+    _usbh_data.enum_xfer_retry = 0;
+    _usbh_data.enum_gen++; // drops a request of the failed attempt still in flight
+    enum_hub_port_disable_send();
+    return;
+  }
+  #endif
+  enum_full_complete(false);
+}
+
 static void enum_full_complete(bool success) {
   TU_LOG_USBH("Enumeration complete: success = %u\r\n", success);
+  // defensive: the next enumeration would rewrite dev0_bus, but the teardown's cancel callbacks cannot start one, as
+  // usbh_task_run() skips while ctrl_cancelling
+  const tuh_bus_info_t dev0_bus = _usbh_data.dev0_bus;
   enum_teardown(success);
 
   #if CFG_TUH_HUB
   // Hub status is already requested in case of successful enumeration
-  if (!success && _usbh_data.dev0_bus.hub_addr != 0) {
-    hub_edpt_status_xfer(_usbh_data.dev0_bus.hub_addr);
+  // a removed hub took the child with it, and is neither polled nor sent a request
+  if (!success && dev0_bus.hub_addr != 0 && tuh_connected(dev0_bus.hub_addr)) {
+    hub_edpt_status_xfer(dev0_bus.hub_addr);
   }
   #endif
 
-  const uint8_t rhport = _usbh_data.dev0_bus.rhport;
+  const uint8_t rhport = dev0_bus.rhport;
   if (rhport != _usbh_data.root_retry_rhport) {
     _usbh_data.root_retry_rhport = rhport; // the budget is per port, and only one port enumerates at a time
     _usbh_data.root_retry_count = 0;
   }
 
-  if (success || _usbh_data.attach_teardown || _usbh_data.dev0_bus.hub_addr != 0 ||
+  if (success || _usbh_data.attach_teardown || dev0_bus.hub_addr != 0 ||
       !hcd_port_connect_status(rhport)) {
     // The budget covers one attachment, so it has to be given back when that attachment ends,
     // whether it succeeded or the device was unplugged part-way through. Carrying a spent count
