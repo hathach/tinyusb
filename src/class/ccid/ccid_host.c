@@ -404,7 +404,7 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // and return with PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION (driver will not
   // notify the application and wait for a new Bulk-In).
   if (status & CCID_SLOT_STATUS_COMMAND_REQUESTS_TIME_EXTENSION) {
-    TU_LOG_CCID_INLINE(p_ccid, "PROCESS: (request for time extension)\n");
+    TU_LOG_CCID_INLINE(p_ccid, " (request for time extension)\n");
     info.process_status = PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION;
     tu_fifo_discard_n(&p_ccid->stream.rx.ff, tot_response_size);
     return info;
@@ -415,10 +415,10 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // response buffer (driver will hand over to application via callback;
   // error code will be available to application within the response header).
   if (status & (CCID_SLOT_STATUS_COMMAND_FAILED | CCID_SLOT_STATUS_ICC_NOT_PRESENT | CCID_SLOT_STATUS_ICC_PRESENT_INACTIVE)) {
-    TU_LOG_CCID_INLINE(p_ccid, "PROCESS: (error)\n");
+    TU_LOG_CCID_INLINE(p_ccid, " (error)\n");
     info.process_status = PROCESS_RX_RESPONSE_CCID_ERROR;
   } else {
-    TU_LOG_CCID_INLINE(p_ccid, "PROCESS: (ok)\n");
+    TU_LOG_CCID_INLINE(p_ccid, " (ok)\n");
     info.process_status = PROCESS_RX_RESPONSE_COMPLETE;
   }
   TU_LOG_CCID(p_ccid, "PROCESS: response is consistent with driver state", status);
@@ -487,12 +487,12 @@ bool tuh_ccid_is_command_sync(uint8_t itf, uint8_t card, uint8_t command_index) 
   TU_VERIFY(p_ccid);
   uint8_t command_type = (&p_ccid->smartcards[card].command_queue[command_index])->command_buf[0];
   uint8_t response_size = (&p_ccid->smartcards[card].command_queue[command_index])->response_size;
-  TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] checking previous command at %u/%u : command_type 0x%02x with response size %u", card, command_index, CFG_TUH_CCID_MAX_PENDING_COMMANDS - 1, command_type, response_size);
+  // TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] checking previous command at %u/%u : command_type 0x%02x with response size %u", card, command_index, CFG_TUH_CCID_MAX_PENDING_COMMANDS - 1, command_type, response_size);
   if (command_type != 0 && response_size == 0) {
-    TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] (pending or busy)", card);
+    // TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] (pending or busy)", card);
     return false;
   }
-  TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] (free or synced)", card);
+  // TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] (free or synced)", card);
   return true;
 }
 
