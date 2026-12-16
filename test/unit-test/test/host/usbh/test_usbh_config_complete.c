@@ -5,12 +5,16 @@
 
 #include "unity.h"
 
+// count TU_ASSERT() hits in usbh.c and tusb.c, both built into this unit
+#define CFG_TUSB_DEBUG_BREAKPOINT config_complete_breakpoint_hook
+
 // Include the production implementation to set enumeration state directly.
 #include "host/usbh.c"
+#include "tusb.c"
 
-TEST_SOURCE_FILE("tusb.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
 TEST_SOURCE_FILE("usbh_config_complete_callbacks.c")
+TEST_SOURCE_FILE("usbh_test_hcd_stubs.c")
 
 enum {
   RHPORT     = 0,
@@ -22,86 +26,23 @@ enum {
 uint8_t mount_cb_count;
 uint8_t umount_cb_count;
 
+static uint8_t breakpoint_count;
+
+void config_complete_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
 static uint8_t set_config_count;
 static uint8_t close_count;
 static void (*set_config_hook)(void);
 
 //--------------------------------------------------------------------+
-// HCD stubs
+// HCD stubs: the stateless ones are shared, setup submission and clear-stall observation are this suite's
 //--------------------------------------------------------------------+
-uint32_t tusb_time_millis_api(void) {
-  return 0;
-}
-
-bool hcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
-  (void) rhport;
-  (void) rh_init;
-  return true;
-}
-
-void hcd_int_handler(uint8_t rhport, bool in_isr) {
-  (void) rhport;
-  (void) in_isr;
-}
-
-void hcd_int_enable(uint8_t rhport) {
-  (void) rhport;
-}
-
-void hcd_int_disable(uint8_t rhport) {
-  (void) rhport;
-}
-
-bool hcd_port_connect_status(uint8_t rhport) {
-  (void) rhport;
-  return true;
-}
-
-void hcd_port_reset(uint8_t rhport) {
-  (void) rhport;
-}
-
-void hcd_port_reset_end(uint8_t rhport) {
-  (void) rhport;
-}
-
-tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
-  (void) rhport;
-  return TUSB_SPEED_FULL;
-}
-
-void hcd_device_close(uint8_t rhport, uint8_t daddr) {
-  (void) rhport;
-  (void) daddr;
-}
-
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]) {
   (void) rhport;
   (void) daddr;
   (void) setup_packet;
-  return true;
-}
-
-bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep_desc) {
-  (void) rhport;
-  (void) daddr;
-  (void) ep_desc;
-  return true;
-}
-
-bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen) {
-  (void) rhport;
-  (void) daddr;
-  (void) ep_addr;
-  (void) buffer;
-  (void) buflen;
-  return true;
-}
-
-bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
-  (void) rhport;
-  (void) daddr;
-  (void) ep_addr;
   return true;
 }
 
@@ -176,6 +117,7 @@ static void remove_device(void) {
 // a second device attached meanwhile: it waits at address 0 for its debounce delay
 static void remove_device_and_attach_another(void) {
   remove_device();
+  _usbh_data.enum_gen++; // as enum_new_device() does
   _usbh_data.enumerating_daddr = 0;
   _usbh_data.root_retry_count  = 2;
   usbh_defer_func_ms_async(ENUM_DEBOUNCING_DELAY_MS, enum_delay_async, ENUM_AFTER_DEBOUNCING_DELAY);
@@ -186,9 +128,12 @@ static void remove_device_and_attach_another(void) {
 //--------------------------------------------------------------------+
 void setUp(void) {
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8; // no EP0 abort recorded
+  _usbh_controller_id        = RHPORT; // tuh_inited(): enumeration runs on an inited stack
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
     clear_device(&_usbh_devices[i]);
   }
+  tu_fifo_clear(&_usbh_pending_ctrl_q);
   _app_driver                  = &fake_driver;
   _app_driver_count            = 1;
 
@@ -205,6 +150,7 @@ void setUp(void) {
   clear_stall_result = true;
   open_ep_count      = 0;
   tu_memclr(open_ep_size, sizeof(open_ep_size));
+  breakpoint_count   = 0;
 
   // DADDR is being enumerated and has reached the SET_CONFIGURATION stage
   usbh_device_t *dev    = get_device(DADDR);
@@ -219,6 +165,7 @@ void setUp(void) {
 }
 
 void tearDown(void) {
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 //--------------------------------------------------------------------+
@@ -370,19 +317,23 @@ void test_control_xfer_checks_alignment_only_with_data_stage(void) {
   };
   tuh_xfer_t xfer = {.daddr = DADDR, .ep_addr = 0, .setup = &request, .buffer = xfer_buf + 1, .complete_cb = control_xfer_cb};
   TEST_ASSERT_FALSE(tuh_control_xfer(&xfer));
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(1, breakpoint_count); // the misaligned buffer asserts
+  breakpoint_count = 0;
 
   request = (tusb_control_request_t) {
     .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1, .wIndex = 0, .wLength = 0
   };
   TEST_ASSERT_TRUE(tuh_control_xfer(&xfer));
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
 }
 
 // A zero-length packet moves no data: its buffer is not checked
 void test_edpt_xfer_checks_alignment_only_with_data(void) {
   TEST_ASSERT_FALSE(usbh_edpt_xfer(DADDR, EP_BULK_IN, xfer_buf + 1, 8));
   TEST_ASSERT_FALSE(usbh_edpt_busy(DADDR, EP_BULK_IN));
+  TEST_ASSERT_EQUAL(1, breakpoint_count); // the misaligned buffer asserts
+  breakpoint_count = 0;
 
   TEST_ASSERT_TRUE(usbh_edpt_xfer(DADDR, EP_BULK_IN, xfer_buf + 1, 0));
   TEST_ASSERT_TRUE(usbh_edpt_busy(DADDR, EP_BULK_IN));

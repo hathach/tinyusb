@@ -294,9 +294,9 @@ typedef enum {
 
 enum {
   CONTROL_STAGE_IDLE = 0,
-  CONTROL_STAGE_SETUP, // 1
-  CONTROL_STAGE_DATA,  // 2
-  CONTROL_STAGE_ACK    // 3
+  CONTROL_STAGE_SETUP,   // 1
+  CONTROL_STAGE_DATA,    // 2
+  CONTROL_STAGE_ACK,     // 3
 };
 
 enum {

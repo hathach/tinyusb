@@ -82,7 +82,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
       .role = TUSB_ROLE_HOST,
       .speed = TUH_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL
     };
-    TU_ASSERT( tuh_rhport_init(TUH_OPT_RHPORT, &host_init) );
+    TU_VERIFY(tuh_rhport_init(TUH_OPT_RHPORT, &host_init)); // asserts on its own failures, refused from a teardown
     _tusb_rhport_role[TUH_OPT_RHPORT] = TUSB_ROLE_HOST;
     #endif
 
@@ -102,7 +102,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   #if CFG_TUH_ENABLED
   if (rh_init->role == TUSB_ROLE_HOST) {
-    TU_ASSERT(tuh_rhport_init(rhport, rh_init));
+    TU_VERIFY(tuh_rhport_init(rhport, rh_init)); // asserts on its own failures, refused from a teardown
   }
   #endif
 
@@ -162,7 +162,7 @@ bool tusb_deinit(uint8_t rhport) {
 
   #if CFG_TUH_ENABLED
   if (_tusb_rhport_role[rhport] == TUSB_ROLE_HOST) {
-    TU_ASSERT(tuh_deinit(rhport));
+    TU_VERIFY(tuh_deinit(rhport)); // refused from a callback of the stack, see tuh_deinit()
     _tusb_rhport_role[rhport] = TUSB_ROLE_INVALID;
     ret = true;
   }

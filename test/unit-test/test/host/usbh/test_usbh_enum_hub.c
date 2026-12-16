@@ -5,31 +5,117 @@
 
 #include "unity.h"
 
+// count TU_ASSERT() hits in usbh.c and hub.c, both built into this unit
+#define CFG_TUSB_DEBUG_BREAKPOINT enum_hub_breakpoint_hook
+
+// osal_none ignores the wait, so record what an RTOS build would block for
+#include "tusb.h"
+static uint32_t queue_wait_ms;
+static bool queue_receive_recorded(osal_queue_t qhdl, void *data, uint32_t msec) {
+  queue_wait_ms = msec;
+  return osal_queue_receive(qhdl, data, msec);
+}
+#define osal_queue_receive queue_receive_recorded
+
+// the shared stub's clock stands still: let a test move it
+static uint32_t now_ms;
+static uint32_t time_millis_now(void) {
+  return now_ms;
+}
+#define tusb_time_millis_api time_millis_now
+
+// count the closes of address 0 and of the child's address 1, and the HCD transfers usbh starts, the hub's status poll
+// among them
+static uint8_t dev0_close_count;
+static uint8_t child_close_count;
+static uint8_t edpt_xfer_count;
+void hcd_device_close_counted(uint8_t rhport, uint8_t daddr) {
+  (void) rhport;
+  if (daddr == 0) {
+    dev0_close_count++;
+  } else if (daddr == 1) {
+    child_close_count++;
+  }
+}
+#define hcd_device_close hcd_device_close_counted
+
+bool hcd_edpt_xfer_counted(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen) {
+  (void) rhport;
+  (void) daddr;
+  (void) ep_addr;
+  (void) buffer;
+  (void) buflen;
+  edpt_xfer_count++;
+  return true;
+}
+#define hcd_edpt_xfer hcd_edpt_xfer_counted
+
 // Include the production implementation to drive process_enumeration() directly.
 #include "host/usbh.c"
+#include "host/hub.c"
 
 TEST_SOURCE_FILE("tusb.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
-TEST_SOURCE_FILE("hub.c")
 TEST_SOURCE_FILE("usbh_test_hcd_stubs.c")
+TEST_SOURCE_FILE("usbh_remove_tree_callbacks.c") // a hcd_deinit() that succeeds, for tuh_deinit()
 
 enum {
-  RHPORT   = 0,
-  HUB_ADDR = CFG_TUH_DEVICE_MAX + 1,
-  HUB_PORT = 1,
+  RHPORT    = 0,
+  HUB_ADDR  = CFG_TUH_DEVICE_MAX + 1,
+  HUB_PORT  = 1,
+  HUB_EP_IN = 0x81,
+  HUB2_ADDR = HUB_ADDR + 1, // a second hub, on another root port
 };
 
 static uint8_t                setup_count;
+static uint8_t                last_setup_daddr;
 static tusb_control_request_t last_setup;
+static bool                   setup_send_fails;
+static uint8_t                breakpoint_count;
+
+// the hub STALLs every request sent, its completion posted as the HCD would. Capped: past it every submit is refused,
+// so a usbh task resending without end still returns
+enum { HUB_STALL_MAX = 60 };
+static bool    hub_stalls;
+static uint8_t hub_stall_count;
+static uint8_t port_disable_stalled;
+
+void enum_hub_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
+// observers usbh_remove_tree_callbacks.c calls
+void remove_tree_umount_observer(uint8_t daddr) {
+  (void) daddr;
+}
+
+void remove_tree_hcd_deinit_observer(void) {}
 
 //--------------------------------------------------------------------+
 // HCD stubs
 //--------------------------------------------------------------------+
+static bool port_disable_last_sent(void) {
+  return last_setup.bRequest == HUB_REQUEST_CLEAR_FEATURE && tu_le16toh(last_setup.wValue) == HUB_FEATURE_PORT_ENABLE;
+}
+
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]) {
   (void) rhport;
-  (void) daddr;
+  last_setup_daddr = daddr;
   memcpy(&last_setup, setup_packet, sizeof(last_setup));
   setup_count++;
+  if (setup_send_fails) {
+    return false;
+  }
+  if (hub_stalls) {
+    if (hub_stall_count >= HUB_STALL_MAX) {
+      return false;
+    }
+    hub_stall_count++;
+    if (port_disable_last_sent()) {
+      port_disable_stalled++;
+    }
+    hcd_event_xfer_complete(daddr, 0x00, 0, XFER_RESULT_STALLED, false);
+  }
   return true;
 }
 
@@ -40,10 +126,15 @@ static void noop_cb(tuh_xfer_t *xfer) {
   (void) xfer;
 }
 
+static bool hub_status_polled(void) {
+  return usbh_edpt_busy(HUB_ADDR, HUB_EP_IN);
+}
+
 // Leave a port status in the hub's ctrl_buf as an earlier GET_STATUS would, then free the control slot
 static void stage_port_status_speed(bool connected, bool reset_changed, bool high_speed) {
   TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, HUB_PORT, NULL, noop_cb, 0));
-  hub_port_status_response_t *status = (hub_port_status_response_t *) _usbh_data.ctrl_xfer_info.buffer;
+  control_xfer_start_next();
+  hub_port_status_response_t *status = (hub_port_status_response_t *) _usbh_data.ctrl_xfer_info.data.buffer;
   TEST_ASSERT_NOT_NULL(status);
   tu_memclr(status, sizeof(*status));
   status->status.connection = connected ? 1 : 0;
@@ -58,7 +149,8 @@ static void stage_port_status(bool connected, bool reset_changed) {
   stage_port_status_speed(connected, reset_changed, false);
 }
 
-// the hub's GET_STATUS reply for the port being enumerated completes with actual_len bytes
+// the hub's GET_STATUS reply for the port being enumerated completes with actual_len bytes; the request it leads to
+// starts on the usbh task's next pass
 static void complete_port_status(uintptr_t state, uint32_t actual_len) {
   tuh_xfer_t xfer = {
     .daddr      = 0,
@@ -68,18 +160,97 @@ static void complete_port_status(uintptr_t state, uint32_t actual_len) {
     .user_data  = state,
   };
   process_enumeration(&xfer);
+  control_xfer_start_next();
 }
+
+enum {
+  CHILD_ADDR = 1, // the only device address (CFG_TUH_DEVICE_MAX = 1)
+};
+
+// the child on HUB_PORT took CHILD_ADDR and enumerates there
+static void address_child(void) {
+  usbh_device_t *child = get_device(CHILD_ADDR);
+  child->bus_info      = _usbh_data.dev0_bus;
+  child->connected     = 1;
+  child->addressed     = 1;
+
+  _usbh_data.enumerating_daddr = CHILD_ADDR;
+}
+
+// another driver's control transfers, each submitted from the previous one's callback: the control slot never idles
+static uint8_t chain_buf[4];
+
+// the same chain, ending once a transfer is refused
+static uint8_t chain_refused;
+
+// the hub reports rhport:hub_addr:hub_port unplugged; hub_addr 0 is the whole root port
+static void port_removed(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port) {
+  hcd_event_t remove = {
+    .rhport = rhport, .event_id = HCD_EVENT_DEVICE_REMOVE, .connection = {.hub_addr = hub_addr, .hub_port = hub_port}
+  };
+  TEST_ASSERT_TRUE(usbh_process_event(&remove, false));
+}
+
+// the hub, behind a parent hub, is unplugged: the parent reports its port, which leaves the failed child to the stage
+enum {
+  PARENT_HUB_ADDR = HUB2_ADDR,
+  PARENT_HUB_PORT = 2,
+};
+
+// a driver resubmitting a failed transfer until it is refused. Capped: a usbh task that never returns ends the test
+enum { RETRY_CB_MAX = 32 };
+static uint8_t retry_cb_count;
+
+static void retry_on_failure_cb(tuh_xfer_t *xfer) {
+  retry_cb_count++;
+  if (xfer->result != XFER_RESULT_SUCCESS && retry_cb_count < RETRY_CB_MAX) {
+    (void) hub_port_get_status(HUB_ADDR, 0, chain_buf, retry_on_failure_cb, 0);
+  }
+}
+
+static uint8_t func_call_count;
+static uint8_t retry_cb_count_at_func_call;
+
+static void count_func_call(void *param) {
+  (void) param;
+  func_call_count++;
+  retry_cb_count_at_func_call = retry_cb_count;
+}
+
+// what the failed child's cleanup ran, in order
+enum {
+  EV_CHILD_XFER = 1, // a control transfer to the child completed
+  EV_DRV_A_CLOSE,
+  EV_DRV_B_CLOSE,
+};
+static uint8_t event_log[8];
+static uint8_t event_count;
+
+static void log_event(uint8_t event) {
+  TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(event_log), event_count);
+  event_log[event_count++] = event;
+}
+
+// two class drivers, each opening the vendor interfaces of its subclass (1 or 2): their closes of the child are counted
+// and logged
+static uint8_t drv_close_count[2];
 
 //--------------------------------------------------------------------+
 // Setup
 //--------------------------------------------------------------------+
 void setUp(void) {
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8; // no EP0 abort recorded
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
     clear_device(&_usbh_devices[i]);
   }
   _app_driver       = NULL;
   _app_driver_count = 0;
+
+  _usbh_q   = osal_queue_create(&_usbh_qdef);
+  _usbh_daq = osal_queue_create(&_usbh_daqdef);
+  tu_fifo_clear(&_usbh_pending_ctrl_q);
+  _usbh_controller_id = RHPORT; // tuh_inited(), for tuh_task_event_ready()
 
   usbh_device_t *hub   = get_device(HUB_ADDR);
   hub->bus_info.rhport = RHPORT;
@@ -88,6 +259,11 @@ void setUp(void) {
   hub->configured      = 1;
   hub->mounted         = 1;
 
+  // the hub's status endpoint is open and idle, as while it waits for this child's enumeration
+  tu_memclr(hub_itfs, sizeof(hub_itfs));
+  get_hub_itf(HUB_ADDR)->ep_in     = HUB_EP_IN;
+  get_hub_itf(HUB_ADDR)->ep_in_mps = 1;
+
   // a device on the hub's port is being enumerated at address 0
   _usbh_data.enumerating_daddr = 0;
   _usbh_data.dev0_bus.rhport   = RHPORT;
@@ -95,11 +271,30 @@ void setUp(void) {
   _usbh_data.dev0_bus.hub_port = HUB_PORT;
   _usbh_data.dev0_bus.speed    = TUSB_SPEED_FULL;
 
-  setup_count = 0;
+  setup_count      = 0;
+  last_setup_daddr = 0;
   tu_memclr(&last_setup, sizeof(last_setup));
+  setup_send_fails = false;
+  breakpoint_count = 0;
+  queue_wait_ms    = 0;
+  now_ms           = 0;
+  chain_refused    = 0;
+  retry_cb_count   = 0;
+  func_call_count  = 0;
+  retry_cb_count_at_func_call = 0;
+  hub_stalls           = false;
+  hub_stall_count      = 0;
+  port_disable_stalled = 0;
+  dev0_close_count     = 0;
+  child_close_count    = 0;
+  edpt_xfer_count      = 0;
+  event_count          = 0;
+  tu_memclr(drv_close_count, sizeof(drv_close_count));
 }
 
 void tearDown(void) {
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+  TEST_ASSERT_EQUAL(0, breakpoint_count); // a test that calls setUp() again asserts before it
 }
 
 //--------------------------------------------------------------------+
@@ -174,4 +369,224 @@ void test_hub_highspeed_child_on_highspeed_hub_enumerates(void) {
 
   TEST_ASSERT_EQUAL(TUSB_SPEED_HIGH, _usbh_data.dev0_bus.speed);
   TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+}
+
+// a completion callback submitting two requests while the pending queue is full: the first takes the place kept for the
+// idle slot, the second is refused
+static bool submit_twice_results[2];
+
+static void submit_twice_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  submit_twice_results[0] = hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0);
+  submit_twice_results[1] = hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0);
+}
+
+void test_control_xfer_full_queue_chain_takes_reserved_place(void) {
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, submit_twice_cb, 0));
+  control_xfer_start_next();
+  while (hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0)) {}
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+
+  setup_count = 0;
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(submit_twice_results[0]);
+  TEST_ASSERT_FALSE(submit_twice_results[1]);
+  TEST_ASSERT_EQUAL(0, setup_count);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
+
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+}
+
+static xfer_result_t recorded_result;
+
+static void record_result_cb(tuh_xfer_t *xfer) {
+  recorded_result = xfer->result;
+}
+
+// a stale head stays queued through the finished callback, whose first chain takes the place kept for the idle slot; the
+// next dispatch fails the stale head unsent before starting the next
+void test_control_xfer_full_queue_stale_head_failed_by_next_dispatch(void) {
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, submit_twice_cb, 0));
+  control_xfer_start_next();
+  recorded_result = XFER_RESULT_INVALID;
+  TEST_ASSERT_TRUE(hub_port_get_status(0, 0, chain_buf, record_result_cb, 0)); // the head, to dev0
+  while (hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0)) {}
+  _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8; // dev0 gone: its request is stale
+
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+
+  setup_count = 0;
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(submit_twice_results[0]);
+  TEST_ASSERT_FALSE(submit_twice_results[1]);
+  TEST_ASSERT_EQUAL(0, setup_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_INVALID, recorded_result);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
+
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, recorded_result); // failed unsent
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(HUB_ADDR, last_setup_daddr);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ - 1, control_xfer_pending_count());
+}
+
+// requests the HCD refuses fail in turn, each pass bounded by the requests queued on entry: a retry from such a
+// failure's callback waits for the next pass, so the usbh task reaches its event queue (e.g. dwc2 refuses until the
+// queued remove event is processed), and never blocks there with retries left queued
+void test_refused_dispatch_retries_leave_task(void) {
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0));
+  control_xfer_start_next();
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, retry_on_failure_cb, 0));
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 0, chain_buf, retry_on_failure_cb, 0));
+  TEST_ASSERT_EQUAL(2, control_xfer_pending_count());
+  usbh_defer_func(count_func_call, NULL, false);
+
+  setup_send_fails = true;
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(0, retry_cb_count); // nothing starts before the next dispatch
+
+  (void) tuh_task_ext(UINT32_MAX, false);
+  TEST_ASSERT_EQUAL(2, retry_cb_count_at_func_call); // one pass, each request failed once, before the event
+  TEST_ASSERT_EQUAL(1, func_call_count);
+  TEST_ASSERT_EQUAL(4, retry_cb_count); // one more pass after the event, then the empty queue ends the run
+  TEST_ASSERT_EQUAL(0, queue_wait_ms);
+  TEST_ASSERT_EQUAL(2, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+
+  setup_send_fails = false;
+  setup_count      = 0;
+  (void) tuh_task_ext(0, false);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+}
+
+// logs callbacks by user_data; 3 is the blocking request returning
+static void log_order_cb(tuh_xfer_t *xfer) {
+  log_event((uint8_t) xfer->user_data);
+}
+
+static void sync_wait_from_cb(tuh_xfer_t *xfer) {
+  log_order_cb(xfer);
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 3, chain_buf, NULL, (uintptr_t) &result));
+  TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, result);
+  log_event(3);
+}
+
+// a finished callback waiting on a blocking request, as a bare-metal driver may, runs the usbh task nested: the next
+// request, queued before the blocking one, completes first, then the blocking one
+void test_sync_wait_in_finished_callback_keeps_order(void) {
+  hub_stalls = true;
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 1, chain_buf, sync_wait_from_cb, 1));
+  TEST_ASSERT_TRUE(hub_port_get_status(HUB_ADDR, 2, chain_buf, log_order_cb, 2));
+
+  (void) tuh_task_ext(0, false);
+
+  TEST_ASSERT_EQUAL(3, event_count);
+  TEST_ASSERT_EQUAL(1, event_log[0]);
+  TEST_ASSERT_EQUAL(2, event_log[1]);
+  TEST_ASSERT_EQUAL(3, event_log[2]);
+  TEST_ASSERT_EQUAL(3, setup_count);
+  TEST_ASSERT_EQUAL(3, tu_le16toh(last_setup.wIndex));
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+}
+
+// the hub was unplugged (and closed) while its child debounced: the child fails with no request to the gone hub and no
+// assert
+void test_hub_removed_child_fails_without_request(void) {
+  usbh_device_t *hub = get_device(HUB_ADDR);
+  hub->connected     = 0;
+  hub->configured    = 0;
+  hub->mounted       = 0;
+  hub_close(HUB_ADDR);
+
+  enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(0, setup_count);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+}
+
+// the hub reports a status change on port, as usbh delivers its interrupt transfer
+static void hub_poll_reports_port(uint8_t port) {
+  get_hub_itf(HUB_ADDR)->bNbrPorts          = HUB_PORT + 1;
+  get_hub_epbuf(HUB_ADDR)->status_change[0] = (uint8_t) TU_BIT(port);
+  get_device(HUB_ADDR)->ep_status[tu_edpt_number(HUB_EP_IN)][tu_edpt_dir(HUB_EP_IN)] = 0;
+  TEST_ASSERT_TRUE(hub_xfer_cb(HUB_ADDR, HUB_EP_IN, XFER_RESULT_SUCCESS, 1));
+  control_xfer_start_next();
+}
+
+// the parent hub is enumerated, on RHPORT behind a grandparent hub that lies beyond this build's two hub addresses and
+// is only named in the parent's bus info
+enum {
+  GRANDPARENT_HUB_ADDR = TOTAL_DEVICES + 1,
+  GRANDPARENT_HUB_PORT = 1,
+};
+
+// the child on HUB_PORT failed at CHILD_ADDR, its port disable in flight (0), queued behind another request to the hub
+// (1), or waiting for its retry delay after a STALL (2)
+enum { DISABLE_IN_FLIGHT, DISABLE_QUEUED, DISABLE_WAITING_RETRY, DISABLE_STATE_COUNT };
+
+// what goes upstream of the failed child: its hub, the hub's parent, or the whole root port
+enum { REMOVE_HUB, REMOVE_ANCESTOR, REMOVE_ROOT_PORT, REMOVE_KIND_COUNT };
+
+// a device straight on the root port enumerates at address 0 with a request in flight: the unplug of the whole root
+// port matches dev0 both as its own port and as the root port, and closes it once, failing its request once
+static uint8_t dev0_xfer_failed;
+
+static void count_dev0_failure_cb(tuh_xfer_t *xfer) {
+  if (xfer->result == XFER_RESULT_FAILED) {
+    dev0_xfer_failed++;
+  }
+}
+
+void test_root_dev0_removed_closes_dev0_once(void) {
+  static uint8_t desc_buf[8];
+  get_device(HUB_ADDR)->bus_info.rhport = RHPORT + 1; // the hub elsewhere
+  _usbh_data.dev0_bus.hub_addr = 0;
+  _usbh_data.dev0_bus.hub_port = 0;
+  dev0_xfer_failed = 0;
+  TEST_ASSERT_TRUE(tuh_descriptor_get_device(0, desc_buf, sizeof(desc_buf), count_dev0_failure_cb, 0));
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(1, setup_count);
+
+  port_removed(RHPORT, 0, 0);
+  TEST_ASSERT_EQUAL(1, dev0_close_count);
+  TEST_ASSERT_EQUAL(1, dev0_xfer_failed);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+}
+
+// the GET_STATUS of the hub's status sequence completes with no change left: the sequence ends and re-arms the poll
+static void complete_hub_status_sequence(void) {
+  TEST_ASSERT_EQUAL(HUB_REQUEST_GET_STATUS, last_setup.bRequest);
+  tu_memclr(get_hub_epbuf(HUB_ADDR)->ctrl_buf, sizeof(hub_port_status_response_t));
+  _usbh_data.ctrl_xfer_info.actual_len = sizeof(hub_port_status_response_t);
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+}
+
+// the same for the poll ENUM_CONFIG_DRIVER arms as a child configures while the hub's status sequence runs
+void test_hub_child_config_leaves_poll_to_status_sequence(void) {
+  static const uint8_t desc_cfg[] = {9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9), 0, 1, 0, 0x80, 50};
+  TEST_ASSERT_TRUE(hub_edpt_status_xfer(HUB_ADDR));
+  hub_poll_reports_port(HUB_PORT + 1);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  edpt_xfer_count = 0;
+
+  address_child();
+  memcpy(_usbh_epbuf.ctrl, desc_cfg, sizeof(desc_cfg));
+  tuh_xfer_t xfer = {.daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = enum_ud(ENUM_CONFIG_DRIVER)};
+  process_enumeration(&xfer);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr); // configured, no interface
+  TEST_ASSERT_TRUE(tuh_mounted(CHILD_ADDR));
+  TEST_ASSERT_FALSE(hub_status_polled());
+  TEST_ASSERT_EQUAL(0, edpt_xfer_count);
+
+  complete_hub_status_sequence();
+  TEST_ASSERT_TRUE(hub_status_polled());
+  TEST_ASSERT_EQUAL(1, edpt_xfer_count);
 }

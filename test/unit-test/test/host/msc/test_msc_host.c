@@ -620,6 +620,16 @@ void test_msc_host_max_lun_count(void) {
   }
 }
 
+// GET_MAX_LUN FAILED, as usbh now reports one the HCD refused to start: one LUN, and Test Unit Ready follows
+void test_msc_host_max_lun_failed_falls_back_to_one_lun(void) {
+  xfer_count = 0;
+  complete_get_maxlun(0x05, XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(1, tuh_msc_get_maxlun(DADDR));
+  TEST_ASSERT_EQUAL(1, xfer_count);
+  TEST_ASSERT_EQUAL(EP_OUT, xfer_ep[0]);
+  TEST_ASSERT_EQUAL(0, set_config_count);
+}
+
 // A device reporting more LUNs than CFG_TUH_MSC_MAXLUN is clamped, and LUNs past it are refused
 void test_msc_host_max_lun_clamped(void) {
   complete_get_maxlun(255, XFER_RESULT_SUCCESS); // 256 LUNs, wraps to 0 in a uint8_t count

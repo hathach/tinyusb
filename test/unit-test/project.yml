@@ -311,8 +311,18 @@
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0
       - CFG_TUSB_DEBUG=0
+    # this file only: count TU_ASSERT() hits in tusb.c and usbh.c
+    :test_usbh.c:
+      - CFG_TUSB_DEBUG_BREAKPOINT=usbh_breakpoint_hook
     :test_usbh_task_ready:
       - CFG_TUH_HUB=1
+    # tasks and mutex hooked in the test: the paths a preemptive RTOS reaches, on osal_none
+    :test_usbh_scheduler:
+      - CFG_TUSB_OS_HAS_SCHEDULER=1
+      - CFG_TUH_DEVICE_MAX=2 # a second device, for EP0 aborts across devices
+    # osal_none's real mutex, for _usbh_mutex's lifetime
+    :test_usbh_mutex:
+      - TUP_MCU_MULTIPLE_CORE=1
   :release: []
 
   # Enable to inject name of a test as a unique compilation symbol into its respective executable build.
