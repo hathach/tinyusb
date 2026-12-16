@@ -110,6 +110,7 @@ static void test_control_in(void) {
   assert(ep0_ring[1].buffer == (uint64_t) (uintptr_t) data_buf);
   assert(ep0_ring[1].status == 18u);
   assert((TRB_DIR(&ep0_ring[1]) & 1u) == DATA_STAGE_DIR_IN);
+  assert(((ep0_ring[1].control >> ISP_FLAG) & 1u) == 1u); // a short reply reports its length
   assert(TRB_CYCLE(&ep0_ring[1]) == 1u);
   check_status_trb(&ep0_ring[2], STATUS_STAGE_DIR_OUT);
 }
@@ -124,6 +125,7 @@ static void test_control_out(void) {
   assert(TRB_TYPE(&ep0_ring[1]) == DATA_STAGE_TRB);
   assert(ep0_ring[1].status == 7u);
   assert((TRB_DIR(&ep0_ring[1]) & 1u) == 0u);
+  assert(((ep0_ring[1].control >> ISP_FLAG) & 1u) == 0u);
   check_status_trb(&ep0_ring[2], STATUS_STAGE_DIR_IN);
 }
 

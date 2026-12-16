@@ -27,6 +27,7 @@ hcd_dwc3_endpoint_t ep_data[XHCI_DCI_MAX + 1]; // indexed by DCI (1..31)
 static struct xhci_data xhci_handle TU_ATTR_ALIGNED(64);
 static tusb_control_request_t ctrl_req;
 static int usb_set_config = 0;
+static uint16_t ctrl_xferred = 0; // bytes of the control data stage, reported when the status stage completes
 uint8_t device_addr = 0;
 
 static int configure_xhci_max_slots(void) {
@@ -271,6 +272,10 @@ void hcd_port_reset_end(uint8_t rhport) {
     return;
   }
 
+  // An enumeration that ended at address 0 (hcd_device_close() keeps the slot for the address 0 handoff) leaves
+  // its slot enabled: release it, the commands and doorbells use one slot
+  hcd_release_slot();
+
   // a failed attempt releases the slot and clears rh_port; a retry has no new attach event to set it
   xhci_handle.dev_data.rh_port = rhport;
 
@@ -344,7 +349,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
   if ((tusb_request_code_t) setup_packet[1] == TUSB_REQ_SET_ADDRESS) {
     hcd_dwc3_update_device_address(ctrl_req.wValue);
   }
-  hcd_event_xfer_complete(daddr, 0, 8, XFER_RESULT_SUCCESS, true);
+  hcd_event_xfer_complete(daddr, 0, 8, XFER_RESULT_SUCCESS, false);
 
   return true;
 }
@@ -358,9 +363,20 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
   const uint8_t ep_addr = ep_desc->bEndpointAddress;
   usb_endpoint_descriptor_t xhci_ep_desc;
 
-  // EP0 is set up by the Address Device command
+  // EP0 is set up by the Address Device command with the default size of the device speed. Only a full-speed
+  // device can advertise another size (8, 16, 32 or 64): update it with an Evaluate Context command.
   if (tu_edpt_number(ep_addr) == 0) {
-    return true;
+    xhci_ip_device_context_t *ip_ctx = xhci_handle.ip_ctx;
+    const uint64_t mps = tu_edpt_packet_size(ep_desc);
+    if ((xhci_handle.dev_data.slot_id == 0U) || (xhci_handle.dev_data.dev_speed != 1U) ||
+        (((ip_ctx->xe_context[0].xec_info >> EP_CTX_MAX_PKT_SIZE_POS) & 0xFFFFU) == mps)) {
+      return true;
+    }
+    ip_ctx->xi_context.xic_context_flags = ((uint64_t) (EP0_DCI << EP0_DCI_POS) << 32);
+    ip_ctx->xe_context[0].xec_info &= ~((uint64_t) 0xFFFFU << EP_CTX_MAX_PKT_SIZE_POS);
+    ip_ctx->xe_context[0].xec_info |= (mps << EP_CTX_MAX_PKT_SIZE_POS);
+    evaluate_endpoint(&xhci_handle);
+    return wait_for_command_completion_event(&xhci_handle, EVALUATE_CONTEXT_CMD) == 0;
   }
 
   // only bulk endpoints (mass storage) are supported
@@ -398,7 +414,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   // only completes, it must not send the request again.
   if (buffer == NULL && (buflen == 0) &&
       ((usb_set_config == 0) || ((ep_num == 0) && (ctrl_req.wLength != 0)))) {
-    hcd_event_xfer_complete(daddr, ep_num, 8, XFER_RESULT_SUCCESS, true);
+    hcd_event_xfer_complete(daddr, ep_num, 8, XFER_RESULT_SUCCESS, false);
     return true;
   }
 
@@ -416,6 +432,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   }
 
   if (ep_num == 0) {
+    ctrl_xferred = buflen; // the whole data stage, unless a Short Packet event reports less
     configure_setup_stage(&xhci_handle, buffer, (usb_control_request_t *)&ctrl_req);
     ring_xhci_ep0_db(&xhci_handle.op_regs);
   } else {
@@ -452,8 +469,14 @@ static void handle_endpoint_transfer(uint8_t ep_dci, uint8_t ep_addr) {
 // HCD Event Handler
 //--------------------------------------------------------------------
 
+// controller error recovery, deferred from hcd_int_handler() to the usbh task
+static void xhci_error_reset(void* param) {
+  (void) param;
+  (void) xhci_reset();
+  start_xhci_controller();
+}
+
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
-  (void) rhport;
   /*
    * array to convert XHCI DCI to corresponding endpoint address for the
    * tinyusb stack
@@ -481,8 +504,12 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   volatile xhci_runtime_regs_t *runtime = (volatile xhci_runtime_regs_t *)(uintptr_t) op_regs.xhci_runtime_base;
 
   if ((xhci->usbsts.hse != 0U) || (xhci->usbsts.hce != 0U)) {
-    (void) xhci_reset();
-    start_xhci_controller();
+    // the reset waits with osal_task_delay(): run it in the usbh task, not here
+    disable_xhci_interrupts();
+    hcd_event_t event = {.rhport = rhport, .event_id = USBH_EVENT_FUNC_CALL};
+    event.func_call.func = xhci_error_reset;
+    event.func_call.param = NULL;
+    hcd_event_handler(&event, in_isr);
     return;
   }
 
@@ -508,6 +535,15 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         xfer_result = xhci_xfer_result(tr_event.tc_status_params.compl_code);
         ep_dci = (int) event_data.tr_event.tc_ctrl_params.ep_dci;
         ep_num = DCI2EP[ep_dci - 1];
+        if (ep_num == 0) {
+          // A control transfer completes on its status stage TRB, whose event length is not the data length.
+          // A short IN data stage reports the bytes not received first, then the status stage completes.
+          if (tr_event.tc_status_params.compl_code == EVENT_SHORT_PACKET) {
+            ctrl_xferred = (uint16_t) (ctrl_req.wLength - tr_event.tc_status_params.transfer_len);
+            break;
+          }
+          tr_event.tc_status_params.transfer_len = ctrl_xferred;
+        }
         if (xfer_result == XFER_RESULT_SUCCESS) {
           handle_endpoint_transfer(ep_dci, ep_num);
         }

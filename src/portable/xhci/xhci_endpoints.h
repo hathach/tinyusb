@@ -27,6 +27,7 @@
 
 #define ENT_FLAG                (1) /* !< Bit position for Evaluate Next TRB field */
 #define CH_FLAG                 (4) /* !< Bit position for CHAIN bit field */
+#define ISP_FLAG                (2) /* !< Bit position for ISP field */
 #define IOC_FLAG                (5) /* !< Bit position for IOC field */
 #define IDT_FLAG                (6) /* !< Bit position for IDT field */
 

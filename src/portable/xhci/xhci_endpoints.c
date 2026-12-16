@@ -89,6 +89,8 @@ void configure_setup_stage(struct xhci_data *xhci, void *buffer,
     end_ctrl_flags |= ((uint32_t)  DATA_STAGE_TRB << 10);
     if ((setup_req->bmRequestType & TUSB_DIR_IN_MASK) != 0U) {
       end_ctrl_flags |= ((uint32_t) DATA_STAGE_DIR_IN << 16);
+      // a short reply reports its length in a Short Packet event, then the status stage runs
+      end_ctrl_flags |= (1U << ISP_FLAG);
     }
     end_ctrl_flags |= xhci->ep0.pcs_flag;
 
