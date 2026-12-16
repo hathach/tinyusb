@@ -300,6 +300,9 @@
     :test_usbd:
       - TUP_DCD_MEM_ALIGN=4 # a device controller that needs aligned buffers, for the alignment check tests
       - CFG_TUD_EDPT_XFER_FIFO=1
+    :test_usbd_mutex:
+      # real osal_none mutex so deinit/reinit lifetime and concurrent-take races are exercised
+      - TUP_MCU_MULTIPLE_CORE=1
     :test_usbh:
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0

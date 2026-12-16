@@ -586,10 +586,12 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   osal_spin_init(&_usbd_spin);
 
 #if OSAL_MUTEX_REQUIRED
-  // Init device mutex
-  _usbd_mutex = osal_mutex_create(&_ubsd_mutexdef);
+  // Init device mutex once; kept across deinit/reinit so tasks racing with tud_deinit() never use a deleted handle
+  if (_usbd_mutex == NULL) {
+    _usbd_mutex = osal_mutex_create(&_ubsd_mutexdef);
+    TU_ASSERT(_usbd_mutex);
+  }
   tu_sysview_name_resource(_usbd_mutex, "usbd_mutex");
-  TU_ASSERT(_usbd_mutex);
 #endif
 
   // Init device queue & task
@@ -649,9 +651,7 @@ bool tud_deinit(uint8_t rhport) {
   _usbd_task_stop = false;
 
 #if OSAL_MUTEX_REQUIRED
-  // TODO make sure there is no task waiting on this mutex
-  osal_mutex_delete(_usbd_mutex);
-  _usbd_mutex = NULL;
+  // Keep _usbd_mutex alive across deinit/reinit: app tasks may take it after pre-checking state before tud_deinit()
 #endif
 
   osal_spin_deinit(&_usbd_spin);
