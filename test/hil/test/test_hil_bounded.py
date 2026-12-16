@@ -113,6 +113,11 @@ class Fat12File(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no README.TXT'):   # nor is one a file by its name
             hil_test.fat12_file(self.patched(1056 + 11, b'\x0f'), 'README.TXT')
 
+    def test_a_zero_entry_ends_the_directory_and_a_deleted_one_does_not(self):
+        with self.assertRaisesRegex(ValueError, 'no README.TXT'):
+            hil_test.fat12_file(self.patched(1024, b'\0'), 'README.TXT')
+        self.assertEqual(hil_test.fat12_file(self.patched(1024, b'\xe5'), 'README.TXT'), b'hello')
+
     def test_any_other_image_is_a_value_error(self):
         entry = 1056
         for what, disk in {

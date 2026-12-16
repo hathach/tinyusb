@@ -579,6 +579,8 @@ def fat12_file(image: bytes, fname: str) -> bytes:
     stem, ext = fname.split('.')
     name = f'{stem:8}{ext:3}'.encode()
     for at in range(root, data, 32):
+        if image[at] == 0:   # ends the directory, where a deleted entry (0xE5) does not
+            break
         entry_name, attr, cluster, size = struct.unpack_from('<11sB14xHI', image, at)
         if entry_name == name and not attr & 0x18:   # not a volume label, long-name entry or directory
             start = data + (cluster - 2) * DISK_SECTOR
