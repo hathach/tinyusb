@@ -1083,6 +1083,24 @@ void test_hub_addressed_child_failure_disables_port(void) {
   TEST_ASSERT_EQUAL(0, dev0_close_count);
 }
 
+// the child, configured, opens both drivers and fails to bind a third interface, numbered beyond itf2drv
+static void bind_fail_addressed_child(void) {
+  static const uint8_t desc_cfg[] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 3 * 9), 3, 1, 0, 0x80, 50,
+    9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 1, 0, 0,
+    9, TUSB_DESC_INTERFACE, 1, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 2, 0, 0,
+    9, TUSB_DESC_INTERFACE, CFG_TUH_INTERFACE_MAX, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 1, 0, 0,
+  };
+  _app_driver       = two_drivers;
+  _app_driver_count = TU_ARRAY_SIZE(two_drivers);
+  address_child();
+  memcpy(_usbh_epbuf.ctrl, desc_cfg, sizeof(desc_cfg));
+
+  tuh_xfer_t xfer = {.daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = enum_ud(ENUM_CONFIG_DRIVER)};
+  process_enumeration(&xfer);
+  control_xfer_start_next();
+}
+
 // the hub reports a status change on port, as usbh delivers its interrupt transfer
 static void hub_poll_reports_port(uint8_t port) {
   get_hub_itf(HUB_ADDR)->bNbrPorts          = HUB_PORT + 1;
@@ -1090,6 +1108,23 @@ static void hub_poll_reports_port(uint8_t port) {
   get_device(HUB_ADDR)->ep_status[tu_edpt_number(HUB_EP_IN)][tu_edpt_dir(HUB_EP_IN)] = 0;
   TEST_ASSERT_TRUE(hub_xfer_cb(HUB_ADDR, HUB_EP_IN, XFER_RESULT_SUCCESS, 1));
   control_xfer_start_next();
+}
+
+// the child's drivers failed to bind: the hub stays unpolled until its port is disabled, then resumes once, so a
+// sibling's port change starts a single status sequence, not a second one into the same ctrl_buf
+void test_hub_addressed_child_bind_failure_resumes_poll_once(void) {
+  bind_fail_addressed_child();
+  assert_child_port_disable_sent();
+  TEST_ASSERT_FALSE(get_device(CHILD_ADDR)->mounted);
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_TRUE(hub_status_polled());
+
+  hub_poll_reports_port(HUB_PORT + 1);
+  TEST_ASSERT_EQUAL(2, setup_count);
+  TEST_ASSERT_EQUAL(HUB_REQUEST_GET_STATUS, last_setup.bRequest);
+  TEST_ASSERT_EQUAL(HUB_PORT + 1, tu_le16toh(last_setup.wIndex));
+  TEST_ASSERT_FALSE(hub_status_polled()); // the sequence resumes it once done
 }
 
 // SET_CONFIGURATION aborted in flight: the child is neither configured nor mounted, its port disabled
@@ -1732,6 +1767,14 @@ void test_hub_addressed_child_xfers_failed_before_driver_close(void) {
   TEST_ASSERT_EQUAL(EV_CHILD_XFER, event_log[1]);
   TEST_ASSERT_EQUAL(EV_DRV_A_CLOSE, event_log[2]);
   TEST_ASSERT_EQUAL(EV_DRV_B_CLOSE, event_log[3]);
+  assert_child_port_disable_sent();
+}
+
+// the binding failed: the drivers are closed once each, by the port disable's cleanup after the child's close
+void test_hub_addressed_child_bind_failure_closes_each_driver_once(void) {
+  bind_fail_addressed_child();
+  TEST_ASSERT_EQUAL(1, drv_close_count[0]);
+  TEST_ASSERT_EQUAL(1, drv_close_count[1]);
   assert_child_port_disable_sent();
 }
 

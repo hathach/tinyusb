@@ -2641,16 +2641,21 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       TU_LOG_USBH("Device configured\r\n");
       dev->configured = 1;
 
+      // Parse configuration & set up drivers
+      // driver_open() must not make any usb transfer
+      if (!enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl)) {
+        TU_LOG1("Failed to bind class drivers\r\n");
+        is_enum_failed = true;
+        break;
+      }
+
   #if CFG_TUH_HUB
-      // get next hub status now since device can be unplugged before set_configure() is complete
+      // get next hub status now since device can be unplugged before set_configure() is complete. Not before the bind:
+      // on its failure enum_full_complete() resumes polling, a second arm could start a second port status sequence
       if (_usbh_data.dev0_bus.hub_addr != 0) {
         hub_edpt_status_xfer(_usbh_data.dev0_bus.hub_addr);
       }
   #endif
-
-      // Parse configuration & set up drivers
-      // driver_open() must not make any usb transfer
-      TU_ASSERT(enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl),);
 
       // Start the Set Configuration process for interfaces (itf = TUSB_INDEX_INVALID_8)
       // Since driver can perform control transfer within its set_config, this is done asynchronously.
@@ -2746,7 +2751,7 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
           TU_LOG_USBH("  %s opened\r\n", driver->name);
 
           // bind found driver to all interfaces and endpoint within drv_len
-          TU_ASSERT(tu_bind_driver_to_ep_itf(drv_id, dev->ep2drv, dev->itf2drv, CFG_TUH_INTERFACE_MAX,
+          TU_VERIFY(tu_bind_driver_to_ep_itf(drv_id, dev->ep2drv, dev->itf2drv, CFG_TUH_INTERFACE_MAX,
                                              CFG_TUH_ENDPOINT_MAX, p_desc, drv_len));
 
           p_desc += drv_len; // next Interface
@@ -2807,7 +2812,8 @@ void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   }
 }
 
-// End the current enumeration; on failure also close the half-enumerated device, unless enum_failed() already did
+// End the current enumeration; on failure also close the half-enumerated device and its class drivers, unless
+// enum_failed() already did
 static void enum_teardown(bool success) {
   const uint8_t daddr      = _usbh_data.enumerating_daddr;
   const bool    child_held = (_usbh_data.enum_failed_child_daddr != 0);
@@ -2818,6 +2824,7 @@ static void enum_teardown(bool success) {
   if (!success && !child_held && daddr <= TOTAL_DEVICES) {
     usbh_device_close(_usbh_data.dev0_bus.rhport, daddr);
     if (daddr > 0) {
+      close_class_drivers(daddr); // a bind failure can leave drivers open
       clear_device(get_device(daddr));
     }
   }

@@ -401,3 +401,59 @@ void test_enum_config_larger_than_buffer_ends_enumeration(void) {
   assert_enumeration_ended();
   TEST_ASSERT_FALSE(get_device(DADDR)->connected);
 }
+
+// a vendor interface whose endpoint is beyond ep_status: the driver opens it but the binding is refused
+static const uint8_t desc_cfg_refused_binding[] = {
+  9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 9 + 7), 1, 1, 0, 0x80, 50,
+  9, TUSB_DESC_INTERFACE, 0, 0, 1, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+  7, TUSB_DESC_ENDPOINT, 0x80 | CFG_TUH_ENDPOINT_MAX, TUSB_XFER_BULK, U16_TO_U8S_LE(64), 0,
+};
+
+// the driver opened, but its endpoint cannot be bound: the driver is closed and the device fails
+void test_enum_refused_binding_closes_driver_and_ends_enumeration(void) {
+  run_enumeration(DADDR, ENUM_CONFIG_DRIVER, desc_cfg_refused_binding, sizeof(desc_cfg_refused_binding));
+
+  assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(1, close_count);
+  TEST_ASSERT_EQUAL(0, set_config_count);
+  TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+}
+
+// a request still queued for the device fails before its drivers close, as on an unplug
+static uint8_t close_count_at_cancel;
+
+static void record_close_count_cb(tuh_xfer_t *xfer) {
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, xfer->result);
+  close_count_at_cancel = close_count;
+}
+
+void test_enum_refused_binding_fails_queued_request_before_closing_driver(void) {
+  static const tusb_control_request_t request = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1, .wIndex = 0, .wLength = 0
+  };
+  tuh_xfer_t xfer = {.daddr = DADDR, .ep_addr = 0, .setup = &request, .complete_cb = record_close_count_cb};
+  TEST_ASSERT_TRUE(tuh_control_xfer(&xfer));
+  close_count_at_cancel = 0xff;
+
+  run_enumeration(DADDR, ENUM_CONFIG_DRIVER, desc_cfg_refused_binding, sizeof(desc_cfg_refused_binding));
+
+  assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(0, close_count_at_cancel);
+  TEST_ASSERT_EQUAL(1, close_count);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+}
+
+// an interface numbered beyond itf2drv: its binding is refused the same way
+void test_enum_refused_interface_binding_closes_driver_and_ends_enumeration(void) {
+  static const uint8_t desc_cfg[] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 9), 1, 1, 0, 0x80, 50,
+    9, TUSB_DESC_INTERFACE, CFG_TUH_INTERFACE_MAX, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+  };
+
+  run_enumeration(DADDR, ENUM_CONFIG_DRIVER, desc_cfg, sizeof(desc_cfg));
+
+  assert_enumeration_ended();
+  TEST_ASSERT_EQUAL(1, close_count);
+  TEST_ASSERT_EQUAL(0, set_config_count);
+  TEST_ASSERT_FALSE(get_device(DADDR)->connected);
+}
