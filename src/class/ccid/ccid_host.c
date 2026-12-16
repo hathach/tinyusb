@@ -336,7 +336,7 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // Check available bytes in USB RX buffer. Should be at least long enough to
   // contain a CCID response header. If not, return with PROCESS_RX_MESSAGE_INCOMPLETE
   // (and wait for a following Bulk-In to fill up the USB RX buffer).
-  uint8_t available = tu_edpt_stream_read_available(&p_ccid->stream.rx);
+  size_t available = tu_edpt_stream_read_available(&p_ccid->stream.rx);
   TU_LOG_CCID(p_ccid, "PROCESS: %u bytes available in FIFO", available);
   if (available < 10) {
     TU_LOG_CCID(p_ccid, "PROCESS: incomplete response header (%u/%u bytes)", available, sizeof(ccid_response_header_t));
