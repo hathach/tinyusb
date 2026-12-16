@@ -155,7 +155,7 @@ class TestHilReportLayout(unittest.TestCase):
         _, posted = self.comment(**fork)
         self.assertIn('[Rig run](https://x/runs/9)', posted)
         self.assertIn('not run on the rig:_ `test/hil/hil_test.py`\n', posted)
-        self.assertIn('the rig job left no report', posted)
+        self.assertIn('the rig jobs left no report', posted)
         self.assertNotIn('no affected boards', posted)
         _, posted = self.comment(**{**fork, 'RIG_RESULT': 'skipped'})
         self.assertIn('no affected boards', posted)

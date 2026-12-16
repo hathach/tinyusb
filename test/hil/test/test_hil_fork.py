@@ -317,6 +317,11 @@ class Workflows(unittest.TestCase):
         job = self.jobs('pr_comment.yml')['hil-fork']
         self.assertIn("needs.pr_number.outputs.fork == 'true'", job['if'])
         self.assertEqual(job['permissions'], {'contents': 'read', 'actions': 'read'})
+        # a leg per rig of build.yml's hil-tinyusb, on that rig's runner
+        rigs, legs = ({leg['display']: leg['runner'] for leg in j['strategy']['matrix']['include']}
+                      for j in (self.jobs('build.yml')['hil-tinyusb'], job))
+        self.assertEqual(legs, rigs)
+        self.assertIs(job['strategy']['fail-fast'], False)
         checkout = [s for s in job['steps'] if 'checkout' in s.get('uses', '')]
         self.assertEqual([s['with'] for s in checkout], [{'persist-credentials': False}], 'no ref, no repository')
         download = next(s for s in job['steps'] if 'download-artifact' in s.get('uses', ''))
