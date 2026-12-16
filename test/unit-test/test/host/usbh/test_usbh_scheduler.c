@@ -1152,6 +1152,29 @@ void test_ep0_abort_from_app_task_with_full_queue(void) {
   TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, async_result);
 }
 
+// the enumeration ends in the usbh task, not in the aborting task: its root port retry and the next attempt's debounce
+// timer are the usbh task's
+void test_ep0_abort_of_enumeration_request_from_app_task(void) {
+  _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus.rhport   = RHPORT;
+  tuh_xfer_t xfer = {.daddr = 0, .ep_addr = 0, .setup = &request, .complete_cb = process_enumeration,
+                     .user_data = enum_ud(ENUM_ADDR0_DEVICE_DESC)};
+  TEST_ASSERT_TRUE(tuh_control_xfer(&xfer));
+  run_usbh_task();
+
+  const uint8_t gen = _usbh_data.enum_gen;
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(0, 0));
+  TEST_ASSERT_EQUAL(0, _usbh_data.root_retry_count); // untouched by the aborting task
+  TEST_ASSERT_NULL(_usbh_data.call_after.func);
+
+  run_usbh_task();
+
+  TEST_ASSERT_EQUAL(1, _usbh_data.root_retry_count); // ended, then the root port re-attached
+  TEST_ASSERT_NOT_EQUAL(gen, _usbh_data.enum_gen);
+  TEST_ASSERT_EQUAL_PTR(enum_delay_async, _usbh_data.call_after.func);
+}
+
 // an abort from the usbh task's own context is carried out inside the call, posting nothing: its callback has run on
 // return. The task's next pass starts the next request.
 void test_ep0_abort_from_usbh_task_completes_inside_the_call(void) {
