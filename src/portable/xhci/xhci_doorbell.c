@@ -22,17 +22,15 @@ void ring_xhci_host_db(void) {
   doorbells = (volatile xhci_db_t *)(uintptr_t) op_regs.xhci_db_base;
   doorbells[0].value = XHCI_COMMAND_DOORBELL;
 }
-void ring_xhci_ep0_db(xhci_oper_reg_params_t *op_regs) {
+void ring_xhci_ep0_db(xhci_oper_reg_params_t *op_regs, uint8_t slot_id) {
   volatile xhci_db_t *doorbells;
-  uint32_t slot_id = 1U;
 
   doorbells = (volatile xhci_db_t *)(uintptr_t) op_regs->xhci_db_base;
   doorbells[slot_id].value = XHCI_DB_EP0_TARGET;
 }
 
-void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t db_target) {
+void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t slot_id, uint8_t db_target) {
   volatile xhci_db_t *doorbells;
-  uint32_t slot_id = 1U;
 
   doorbells = (volatile xhci_db_t *)(uintptr_t) op_regs->xhci_db_base;
   doorbells[slot_id].value = db_target;

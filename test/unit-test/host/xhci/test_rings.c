@@ -45,12 +45,14 @@ bool hcd_dcache_clean_invalidate(void const *addr, uint32_t data_size) {
 
 void ring_xhci_host_db(void) {}
 
-void ring_xhci_ep0_db(xhci_oper_reg_params_t *op_regs) {
+void ring_xhci_ep0_db(xhci_oper_reg_params_t *op_regs, uint8_t slot_id) {
   (void) op_regs;
+  (void) slot_id;
 }
 
-void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t db_target) {
+void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t slot_id, uint8_t db_target) {
   (void) op_regs;
+  (void) slot_id;
   last_doorbell = db_target;
 }
 

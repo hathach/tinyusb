@@ -25,14 +25,16 @@ void ring_xhci_host_db(void);
 /*
  * @brief ring the XHCI host controller Endpoint 0 doorbell
  * @param[in] op_regs reference to operation register structure
+ * @param[in] slot_id device slot, as returned by Enable Slot
  */
-void ring_xhci_ep0_db(xhci_oper_reg_params_t *op_regs);
+void ring_xhci_ep0_db(xhci_oper_reg_params_t *op_regs, uint8_t slot_id);
 
 /*
  * @brief ring the XHCI host controller doorbell
  * @param[in] op_regs reference to operation register structure
+ * @param[in] slot_id device slot, as returned by Enable Slot
  * @param[in] db_target  doorbell target to ring
  */
-void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t db_target);
+void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t slot_id, uint8_t db_target);
 
 #endif  /* TUSB_XHCI_DOORBELL_H_ */

@@ -50,7 +50,7 @@ void set_device_address(struct xhci_data *xhci_ptr) {
 
   enq_ptr->buffer = (uint64_t)xhci_ptr->ip_ctx;
 
-  cmd_ctrl_flags = (1 << SLOT_ID_FIELD);
+  cmd_ctrl_flags = ((uint32_t) xhci_ptr->dev_data.slot_id << SLOT_ID_FIELD);
   cmd_ctrl_flags |= (ADDRESS_DEVICE_CMD << TRB_FIELD);
   cmd_ctrl_flags |= xhci_ptr->xcr_ring->xcr_ccs_flag;
   enq_ptr->control = cmd_ctrl_flags;
@@ -135,7 +135,7 @@ void configure_endpoint(struct xhci_data *xhci_ptr) {
   enq_ptr->status = 0U;
 
   cmd_ctrl_flags = 0;
-  cmd_ctrl_flags |= ((uint32_t) 1 << SLOT_ID_FIELD);
+  cmd_ctrl_flags |= ((uint32_t) xhci_ptr->dev_data.slot_id << SLOT_ID_FIELD);
   cmd_ctrl_flags |= ((uint32_t) CONFIGURE_ENDPOINT_CMD << TRB_FIELD);
   cmd_ctrl_flags |= xhci_ptr->xcr_ring->xcr_ccs_flag;
 
@@ -150,7 +150,7 @@ void configure_endpoint(struct xhci_data *xhci_ptr) {
   ring_xhci_host_db();
 }
 
-static void stop_endpoint_command(xcr_command_ring_t *xcr_ring) {
+static void stop_endpoint_command(xcr_command_ring_t *xcr_ring, uint8_t slot_id) {
   uint32_t cmd_ctrl_flags;
   xhci_trb_t *enq_ptr;
 
@@ -163,7 +163,7 @@ static void stop_endpoint_command(xcr_command_ring_t *xcr_ring) {
   enq_ptr->status = 0U;
 
   cmd_ctrl_flags = 0;
-  cmd_ctrl_flags |= ((uint32_t) 1U << SLOT_ID_FIELD);
+  cmd_ctrl_flags |= ((uint32_t) slot_id << SLOT_ID_FIELD);
   cmd_ctrl_flags |= ((uint32_t) 1U << SP_BIT_FIELD);
   cmd_ctrl_flags |= ((uint32_t) 1U << ENDPOINT_ID_FIELD);
   cmd_ctrl_flags |= ((uint32_t) STOP_ENDPOINT_CMD << TRB_FIELD);
@@ -177,7 +177,7 @@ static void stop_endpoint_command(xcr_command_ring_t *xcr_ring) {
   ring_xhci_host_db();
 }
 
-void update_ep_transfer_ring(xcr_command_ring_t *xcr_ring, xhci_trb_t *xtr_ring) {
+void update_ep_transfer_ring(xcr_command_ring_t *xcr_ring, uint8_t slot_id, xhci_trb_t *xtr_ring) {
   uint32_t cmd_ctrl_flags;
   xhci_trb_t *enq_ptr;
   if (xtr_ring == NULL) {
@@ -187,7 +187,7 @@ void update_ep_transfer_ring(xcr_command_ring_t *xcr_ring, xhci_trb_t *xtr_ring)
    * first stop the endpoint using stop endpoint command xhci_trb_t
    * Then update the TR pointer
    */
-  stop_endpoint_command(xcr_ring);
+  stop_endpoint_command(xcr_ring, slot_id);
 
   enq_ptr = get_cmdring_enq_ptr(xcr_ring);
 
@@ -195,7 +195,7 @@ void update_ep_transfer_ring(xcr_command_ring_t *xcr_ring, xhci_trb_t *xtr_ring)
   enq_ptr->status = 0U;
 
   cmd_ctrl_flags = 0;
-  cmd_ctrl_flags |= ((uint32_t) 1U << SLOT_ID_FIELD);
+  cmd_ctrl_flags |= ((uint32_t) slot_id << SLOT_ID_FIELD);
   cmd_ctrl_flags |= ((uint32_t) 1U << ENDPOINT_ID_FIELD);
   cmd_ctrl_flags |= ((uint32_t) SET_TR_DEQUEUE_PTR_CMD << TRB_FIELD);
   cmd_ctrl_flags |= xcr_ring->xcr_ccs_flag;

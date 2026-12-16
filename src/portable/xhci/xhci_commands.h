@@ -106,9 +106,10 @@ void evaluate_endpoint(struct xhci_data *xhci_ptr);
  * @func  : update_ep_transfer_ring
  * @brief : Update the endpoint transfer ring
  * @param[in] xhci reference to xhci structure
+ * @param[in] slot_id  device slot, as returned by Enable Slot
  * @param[in] xtr_ring  updated endpoint transfer ring
  */
-void update_ep_transfer_ring(xcr_command_ring_t *xcr_ring,
+void update_ep_transfer_ring(xcr_command_ring_t *xcr_ring, uint8_t slot_id,
         xhci_trb_t *xtr_ring);
 
 /*

@@ -285,7 +285,7 @@ void hcd_port_reset_end(uint8_t rhport) {
   }
 
   // A device that does not complete SET_ADDRESS leaves the slot enabled: release it, since
-  // the commands and doorbells use slot 1, and the next attach must get it again.
+  // the driver keeps one device slot, and the next attach must get a free one.
   // Its control transfers then fail (no slot) and usbh ends the enumeration.
   if (!hcd_send_address_cmd()) {
     TU_LOG1("xHCI: Address Device failed, releasing the slot\r\n");
@@ -440,7 +440,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   if (ep_num == 0) {
     ctrl_xferred = buflen; // the whole data stage, unless a Short Packet event reports less
     configure_setup_stage(&xhci_handle, buffer, (usb_control_request_t *)&ctrl_req);
-    ring_xhci_ep0_db(&xhci_handle.op_regs);
+    ring_xhci_ep0_db(&xhci_handle.op_regs, xhci_handle.dev_data.slot_id);
   } else {
     TU_ASSERT(endpoint_transfer(&xhci_handle, (int) ep_num, (uint8_t) dir, buffer, buflen));
   }
