@@ -112,11 +112,8 @@ static int xhci_reset(void) {
   return 0;
 }
 
-bool xhci_init(void) {
-  TU_ASSERT((register_usb3_isr() == true));
-
-  TU_ASSERT((init_hcd_params() == 0));
-
+// Reset the controller and set up its rings and contexts: at init, and again to recover from a controller error
+static bool xhci_controller_setup(void) {
   //clear xHCI data structure members
   tu_memclr(&xhci_handle, sizeof(xhci_handle));
 
@@ -135,6 +132,14 @@ bool xhci_init(void) {
   start_xhci_controller();
 
   return true;
+}
+
+bool xhci_init(void) {
+  TU_ASSERT((register_usb3_isr() == true));
+
+  TU_ASSERT((init_hcd_params() == 0));
+
+  return xhci_controller_setup();
 }
 
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
@@ -476,11 +481,23 @@ static void handle_endpoint_transfer(uint8_t ep_dci, uint8_t ep_addr) {
 // HCD Event Handler
 //--------------------------------------------------------------------
 
-// controller error recovery, deferred from hcd_int_handler() to the usbh task
+// Controller error recovery, deferred from hcd_int_handler() to the usbh task. The reset loses the rings, the
+// contexts and the device slot: report the device removed, so usbh closes it and enumerates it again once the
+// restarted controller reports it attached, then set the controller up again and re-enable its interrupt.
 static void xhci_error_reset(void* param) {
   (void) param;
-  (void) xhci_reset();
-  start_xhci_controller();
+  const uint8_t rh_port = xhci_handle.dev_data.rh_port;
+  if (rh_port != 0U) {
+    hcd_event_device_remove(rh_port, false);
+  }
+  device_addr = 0U;
+  usb_set_config = 0;
+
+  if (!xhci_controller_setup()) {
+    TU_LOG1("xHCI: recovery after a controller error failed\r\n");
+    return;
+  }
+  enable_xhci_interrupts();
 }
 
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
