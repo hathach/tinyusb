@@ -391,7 +391,8 @@ jobs:
 
   # ---------------------------------------
   # Hardware in the loop (HIL)
-  # Run on PR only (hil-tinyusb), hil-hfp-iar only run on non-forked PR
+  # A fork's PR only builds here: its code never gets a self-hosted runner. pr_comment.yml's hil-fork
+  # tests its firmware with the default branch's harness
   # ---------------------------------------
   hil-build:
     needs: [ check-paths, set-matrix ]
@@ -497,6 +498,7 @@ jobs:
   # ---------------------------------------
   hil-tinyusb:
     needs: [ hil-build, set-matrix ]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: hil-tinyusb (${{ matrix.display }})
     # Above hil_test.py's pool guard (HIL_POOL_TIMEOUT, 60 min) so the guard fires first
     # and still gets to write its report. The ~15 min on top is what the job pays OUTSIDE
@@ -666,6 +668,7 @@ jobs:
   # ---------------------------------------
   hil-tinyusb-esp:
     needs: [ hil-build-esp, set-matrix ]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: hil-tinyusb (tinyusb-esp.json)
     runs-on: [ self-hosted, X64, hathach, hardware-in-the-loop ]
     # above hil_test.py's pool guard (60 min) with ~15 min for the pre-pool checkout

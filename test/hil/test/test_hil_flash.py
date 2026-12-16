@@ -757,15 +757,13 @@ class Rosters(unittest.TestCase):
             self.assertFalse(hil_flash.unfiltered_pyocd(board), f"{path}: {board['name']}")
 
     def test_roster_recover_entries_are_demonstrated_openocd_ones(self):
-        """Every `flasher_recover` in a HIL config is openocd over the SAME probe as its jlink,
-        stlink or lm4flash primary and dispatches. The stlink ones (stm32h743nucleo,
-        stm32g0b1nucleo, stm32u083nucleo) reset 3/3 and reflashed on ci.lan 2026-10-06.
-        ek_tm4c123gxl's too (2026-10-06), only with its reset-assert-post sleep: without it hla's
-        DEMCR write ~3 ms after SYSRESETREQ fails (0x7) and openocd returns rc 1 though the DUT
-        reset. The 100 ms is empirical; the datasheet's software reset is ~2 us nominal and the
-        debug registers stay reachable in reset, so the ICDI/hla path is the likely party
-        (unverified). The
-        jlink set is the boards whose reset over
+        """Every `flasher_recover` in a HIL config is openocd over the SAME probe as its jlink
+        or lm4flash primary and dispatches. ek_tm4c123gxl's reset 3/3 and reflashed on ci.lan
+        2026-10-06, only with its reset-assert-post sleep: without it hla's DEMCR write ~3 ms after
+        SYSRESETREQ fails (0x7) and openocd returns rc 1 though the DUT reset. The 100 ms is
+        empirical; the datasheet's software reset is ~2 us nominal and the debug registers stay
+        reachable in reset, so the ICDI/hla path is the likely party (unverified). The jlink set is
+        the boards whose reset over
         openocd+jlink was demonstrated on their roster's rig, and flash too wherever openocd can
         flash the part (ci.lan 2026-08-17, 2026-09-21, 2026-09-22 and 2026-10-02, tusb 2026-09-21 for
         lpcxpresso43s67). A new one is added only
@@ -802,7 +800,7 @@ class Rosters(unittest.TestCase):
                         'stm32f407disco', 'stm32f723disco', 'stm32l476disco', 'lpcxpresso11u37',
                         'ea4088_quickstart', 'nrf54lm20dk', 'nrf5340dk', 'frdm_k64f', 'mimxrt1064_evk',
                         'lpcxpresso43s67', 'ra4m2_ek',   # hfp.json, demonstrated on tusb
-                        'stm32h743nucleo', 'stm32g0b1nucleo', 'stm32u083nucleo', 'ek_tm4c123gxl',
+                        'ek_tm4c123gxl',
                         'ra4m1_ek', 'ra6m5_ek', 'lpcxpresso55s69', 'max32666fthr'}
         reset_only = {'mimxrt1064_evk': ('-f interface/jlink.cfg -c "transport select swd" -c "adapter speed 1000" '
                                          '-c "swd newdap rt1064 cpu -expected-id 0" '
@@ -829,8 +827,6 @@ class Rosters(unittest.TestCase):
                                           '-c "dap create lpc55s69.dap -chain-position lpc55s69.cpu" '
                                           '-c "target create lpc55s69.cpu cortex_m -dap lpc55s69.dap -ap-num 0" '
                                           '-c "cortex_m reset_config sysresetreq"')}
-        stlink_targets = {'stm32h743nucleo': 'stm32h7x', 'stm32g0b1nucleo': 'stm32g0x',
-                          'stm32u083nucleo': 'stm32u0x'}
         tm4c_args = ('-f interface/ti-icdi.cfg -c "transport select jtag" -c "set WORKAREASIZE 0x8000" '
                      '-c "set CHIPNAME tm4c123gh6pm" -f target/ti/stellaris.cfg -c "reset_config none" '
                      '-c "tm4c123gh6pm.cpu configure -event reset-assert-post {sleep 100}"')
@@ -845,9 +841,7 @@ class Rosters(unittest.TestCase):
             self.assertEqual(rec['name'], 'openocd', name)
             self.assertEqual(rec['uid'], prim['uid'], name)
             self.assertTrue(hil_flash.convoy_safe(rec), name)
-            if prim['name'] == 'stlink':
-                self.assertEqual(rec['args'], f'-f interface/stlink.cfg -f target/{stlink_targets[name]}.cfg')
-            elif prim['name'] == 'lm4flash':
+            if prim['name'] == 'lm4flash':
                 self.assertEqual(rec['args'], tm4c_args)
             else:
                 self.assertEqual(prim['name'], 'jlink', name)

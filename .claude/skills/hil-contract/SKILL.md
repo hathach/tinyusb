@@ -22,7 +22,7 @@ Default to **local**. Use **remote** only when on a dev PC and the request or ta
 htpc, a dev PC, also carries TinyUF2's rig, `test/hil/local.json` in that checkout (its contract's Hosts/rosters): a rig-wide operation there holds that roster's lock names too (Reservation).
 
 `tusb` (ssh alias `hifiphile`) is an external rig (hosted by maintainer hifiphile), exercised by the
-GitHub CI `hil-tinyusb (hfp.json)` matrix job — **never run HIL against it unless the user explicitly asks.**
+GitHub CI `hil-tinyusb (hfp.json)` and `hil-fork (hfp.json)` matrix jobs — **never run HIL against it unless the user explicitly asks.**
 
 A roster lists `boards` and parked `boards-skip`. Common entry fields: `name` (the board's lock name unless the entry has `probe`: then the lock is agentrc's registry `name` for that probe, `hil_util.lock_name`), `uid` (the serial TinyUSB firmware reports), `probe`, `tests`, and optional `variant`, `logger`, `toolchain`, `uart_uid`, `note`; `test/hil/hil_test.py`'s `Board` type is the full shape. A board's `flasher {name, uid, args, vid_pid, verify}` and optional `flasher_recover` are agentrc's, from its board registry (`skills/hil/boards.json` of the agentrc `test/hil/helper/agentrc.py` selects, `hil` Board registry) by `probe`, the serial of the debug probe the board is wired to, never the roster's: a rig board's wiring changes by an agentrc commit, installed where the harness runs and bumped in CI's pin `test/hil/agentrc.json`. The registry holds only the `ci` farm's boards: `hfp.json`, the contributor rig, keeps each board's own `flasher` (and `flasher_recover`) in the roster, without `probe`. Every reader of a flasher resolves the entry through `hil_util.hil_boards()`. A review may add or enable a `local.json` entry on a dev PC: name, board uid, tests, a flashable example to run on it, and `probe` when the registry holds the board's probe, else the board's own `flasher`.
 
@@ -50,6 +50,11 @@ else
   echo "diff affects nothing on this rig - skip HIL"
 fi
 ```
+
+A fork's pull request is tested by `pr_comment.yml`'s `hil-fork` alone (agentrc's `hil` skill, Fork pull requests):
+the default branch's harness over the images `test/hil/helper/hil_fork.py admit` takes from the fork's build, on every
+`tinyusb.json` and `hfp.json` board that build covers. Its report is in that workflow's run, and a re-run repeats the
+whole selection.
 
 An empty selection means the diff touched nothing `change_impact.py` maps to a board or test;
 what it cannot map (an example absent from the HIL lists, a Type-C example) contributes nothing

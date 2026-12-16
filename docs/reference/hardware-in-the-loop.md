@@ -306,6 +306,11 @@ Both files are the source of truth — this table is generated from them.
    failures whose own cleanup evidence is proven ended.
 5. Each rig job uploads its report as an artifact; `pr_comment.yml` downloads them and
    posts the combined tables onto the pull request.
+6. A pull request from a fork only builds in its own run: none of its code runs on a rig.
+   After that run, `pr_comment.yml`'s `hil-fork` tests the firmware it built on both
+   rigs with the default branch's harness and rosters, so a change to `test/hil/` or to a
+   new example's test is not exercised until it is on a branch of this repository.
+   `hil-hfp-iar` does not run for it, as it builds the source on the rig.
 
 From a development PC, the same run can be driven remotely. `REMOTE` and `CONFIG`
 default to `ci`, so point them at your own:
