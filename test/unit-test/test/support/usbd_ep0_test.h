@@ -19,7 +19,7 @@ enum { RHPORT = 0, EP_CTRL_OUT = 0x00, EP_CTRL_IN = 0x80 };
 typedef struct {
   uint8_t ep;
   uint16_t len;
-  uint8_t data[CFG_TUD_ENDPOINT0_SIZE];
+  uint8_t data[CFG_TUD_ENDPOINT0_BUFSIZE];
 } ep0_xfer_t;
 static ep0_xfer_t ep0_log[32];
 static unsigned ep0_count;
