@@ -21,14 +21,30 @@
 static unsigned dcache_clean_calls;
 static uint32_t dcache_clean_max; // largest single write-back
 static int last_doorbell = -1;
+static unsigned doorbell_clean_calls; // write-backs done when the endpoint doorbell was rung
+
+#define CLEANED_MAX 8u
+static void const *cleaned[CLEANED_MAX]; // addresses written back since the last reset, in order
 
 bool hcd_dcache_clean(void const *addr, uint32_t data_size) {
-  (void) addr;
+  if (dcache_clean_calls < CLEANED_MAX) {
+    cleaned[dcache_clean_calls] = addr;
+  }
   dcache_clean_calls++;
   if (data_size > dcache_clean_max) {
     dcache_clean_max = data_size;
   }
   return true;
+}
+
+// true if the TRB was written back before the doorbell was rung
+static bool cleaned_before_doorbell(void const *trb) {
+  for (unsigned i = 0; (i < doorbell_clean_calls) && (i < CLEANED_MAX); i++) {
+    if (cleaned[i] == trb) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool hcd_dcache_invalidate(void const *addr, uint32_t data_size) {
@@ -54,6 +70,7 @@ void ring_xhci_ep_doorbell(xhci_oper_reg_params_t *op_regs, uint8_t slot_id, uin
   (void) op_regs;
   (void) slot_id;
   last_doorbell = db_target;
+  doorbell_clean_calls = dcache_clean_calls;
 }
 
 static struct xhci_data xhci;
@@ -190,8 +207,11 @@ static void test_bulk_ring_wrap(void) {
     const uint32_t len = 1u + (i % 512u);
     last_doorbell = -1;
     dcache_clean_max = 0;
+    dcache_clean_calls = 0;
+    doorbell_clean_calls = 0;
     assert(endpoint_transfer(&xhci, 2, 0, data_buf, len));
     assert(last_doorbell == get_ep_dci(0x02));
+    assert(doorbell_clean_calls >= 2u);              // the Normal and Event Data TRBs, before the doorbell
     assert(dcache_clean_max <= sizeof(xhci_trb_t)); // only the TRBs written, not the whole ring
 
     if (m.pos == EP_TRB_SEG_LENGTH - 2u) {
@@ -203,6 +223,7 @@ static void test_bulk_ring_wrap(void) {
 
     xhci_trb_t *normal = model_next(&m);
     assert(TRB_TYPE(normal) == NORMAL_TRB);
+    assert(cleaned_before_doorbell(normal));
     assert(normal->buffer == (uint64_t) (uintptr_t) data_buf);
     assert((normal->status & 0x1FFFFu) == len);
     assert((normal->status >> 17) == 0u); // TD size 0 on the last TRB
@@ -211,6 +232,7 @@ static void test_bulk_ring_wrap(void) {
 
     xhci_trb_t *event = model_next(&m);
     assert(TRB_TYPE(event) == EVENT_DATA_TRB);
+    assert(cleaned_before_doorbell(event));
     assert(TRB_BIT(event, IOC_FLAG) == 1u);
     assert(TRB_CYCLE(event) == m.cycle);
     assert(xhci.msc_eps.ep_out.ep_tr_enq_ptr == &m.ring[m.pos == EP_TRB_SEG_LENGTH - 1u ? 0u : m.pos]);
