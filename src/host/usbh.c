@@ -2344,7 +2344,8 @@ static void enum_new_device(hcd_event_t *event) {
   usbh_defer_func_ms_async(ENUM_DEBOUNCING_DELAY_MS, enum_delay_async, ENUM_AFTER_DEBOUNCING_DELAY);
 }
 
-// Whether an enumeration is in progress, and on which hub port (hub_addr 0: the root port).
+// Whether an enumeration is in progress, and on which hub port (hub_addr 0: the root port). Host task only: the attach
+// handler sets enumerating_daddr before enum_new_device() records the new port in dev0_bus.
 bool tuh_enum_busy(uint8_t *hub_addr, uint8_t *hub_port) {
   // before the host is started _usbh_data is all zero, which would read as address 0 being enumerated
   if (!tuh_inited() || _usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8) {
