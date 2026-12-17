@@ -21,6 +21,10 @@ extern "C" {
   //toggle gpio for usb2 reset
   #define USB_GPIO_TOGGLE 1
   #define USBOTG_BASE_ADDR (0x10B00000U)
+  // the USB controllers' DMA is not coherent with the Cortex-A55 data cache: cache maintenance is required
+  #if CFG_TUH_ENABLED && !CFG_TUH_MEM_DCACHE_ENABLE
+    #error "SoC FPGA: CFG_TUH_MEM_DCACHE_ENABLE must be 1, the USB DMA is not cache coherent"
+  #endif
 #else
   #error "Unsupported MCUs"
 #endif

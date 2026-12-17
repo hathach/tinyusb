@@ -21,6 +21,10 @@ extern "C" {
   #define SOCFPGA_DWC3_IRQn         126 // USB1 (USB3.1) interrupt
   #include "socfpga_rst_mngr.h"
   #include "socfpga_cache.h"
+  // the USB controllers' DMA is not coherent with the Cortex-A55 data cache: cache maintenance is required
+  #if CFG_TUH_ENABLED && !CFG_TUH_MEM_DCACHE_ENABLE
+    #error "SoC FPGA: CFG_TUH_MEM_DCACHE_ENABLE must be 1, the USB DMA is not cache coherent"
+  #endif
 #else
   #error "Unsupported MCUs"
 #endif
