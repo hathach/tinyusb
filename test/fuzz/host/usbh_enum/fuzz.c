@@ -364,6 +364,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
   _usbh_controller_id = TEST_RHPORT;
   _usbh_data.enumerating_daddr = TEST_DEVICE_ADDRESS;
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
   _usbh_data.root_retry_rhport = TEST_RHPORT;
 
   // Reject-all should terminate this attempt. Exhaust the retry budget so the
@@ -384,6 +385,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     .user_data = ENUM_GET_9BYTE_CONFIG_DESC
   };
   process_enumeration(&start);
+  tuh_task(); // a request is only queued: the usbh task starts it
 
   // Drive real control-transfer completion handling. Bound the number of
   // completions so an enumeration loop becomes a test failure.
@@ -396,6 +398,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     pending = false;
     CHECK(usbh_control_xfer_cb(TEST_DEVICE_ADDRESS, ep,
                               XFER_RESULT_SUCCESS, length));
+    tuh_task();
   }
 
   const bool accepted = accept_index < TEST_CONFIG_COUNT;
