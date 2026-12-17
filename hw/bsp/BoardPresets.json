@@ -39,6 +39,14 @@
       "inherits": "default"
     },
     {
+      "name": "agilex3",
+      "inherits": "default"
+    },
+    {
+      "name": "agilex5",
+      "inherits": "default"
+    },
+    {
       "name": "apard32690",
       "inherits": "default"
     },
@@ -1067,6 +1075,16 @@
       "name": "adafruit_metro_rp2350",
       "description": "Build preset for the adafruit_metro_rp2350 board",
       "configurePreset": "adafruit_metro_rp2350"
+    },
+    {
+      "name": "agilex3",
+      "description": "Build preset for the agilex3 board",
+      "configurePreset": "agilex3"
+    },
+    {
+      "name": "agilex5",
+      "description": "Build preset for the agilex5 board",
+      "configurePreset": "agilex5"
     },
     {
       "name": "apard32690",
@@ -2393,6 +2411,32 @@
         {
           "type": "build",
           "name": "adafruit_metro_rp2350"
+        }
+      ]
+    },
+    {
+      "name": "agilex3",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "agilex3"
+        },
+        {
+          "type": "build",
+          "name": "agilex3"
+        }
+      ]
+    },
+    {
+      "name": "agilex5",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "agilex5"
+        },
+        {
+          "type": "build",
+          "name": "agilex5"
         }
       ]
     },

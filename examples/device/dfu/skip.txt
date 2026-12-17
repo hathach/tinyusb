@@ -1,2 +1,3 @@
 mcu:BCM2835
 family:espressif
+mcu:AGILEX5

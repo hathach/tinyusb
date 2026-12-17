@@ -53,7 +53,7 @@
 //--------------------------------------------------------------------+
 
 //------------- embedded-cli -------------//
-#define CLI_BUFFER_SIZE     512
+#define CLI_BUFFER_SIZE     (512 * (sizeof(void*) / 4)) // 64-bit (pointers, CLI_UINT) needs 640 bytes
 #define CLI_RX_BUFFER_SIZE  16
 #define CLI_CMD_BUFFER_SIZE 64
 #define CLI_HISTORY_SIZE    32
