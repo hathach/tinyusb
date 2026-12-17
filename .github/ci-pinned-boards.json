@@ -11,6 +11,7 @@
     { "board": "feather_nrf52840_express", "note": "nrf5x FS" },
     { "board": "fomu", "note": "eptri FS" },
     { "board": "frdm_k64f", "note": "ci_fs FS, host" },
+    { "board": "hydrausb3_v1", "note": "ch56x usb30 SS + usbhs HS fallback" },
     { "board": "lpcxpresso11u68", "note": "ip3511 FS" },
     { "board": "lpcxpresso55s69", "note": "ip3511 HS, ohci host" },
     { "board": "max32666fthr", "note": "musb HS" },

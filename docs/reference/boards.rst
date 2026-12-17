@@ -395,6 +395,7 @@ ch32v307v_r1_1v0           CH32V307V-R1-1v0               ch32v30x  https://gith
 nanoch32v305               nanoCH32V305                   ch32v30x  https://github.com/wuxx/nanoCH32V305
 ch32v407_r0                CH32V407VET6-EVT-R0            ch32v4x7  https://www.wch-ic.com/products/CH32V407.html
 weact_ch32x035_core_board  WeAct CH32X035 Core Board      ch32x035  https://github.com/WeActStudio/WeActStudio.CH32X035CoreBoard
+hydrausb3_v1               HydraUSB3 v1                   ch569     https://github.com/hydrausb3/hydrausb3_hw
 ch582m_evt                 CH582M-EVT evaluation board    ch583     https://www.wch-ic.com/products/CH582.html
 yd-ch582m                  yd-ch582m from vcc-gnd studio  ch583     http://vcc-gnd.com/
 =========================  =============================  ========  =====================================================================  ======

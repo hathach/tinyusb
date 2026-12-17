@@ -602,6 +602,28 @@
       }
     }
   },
+  "ch569": {
+    "hydrausb3_v1": {
+      "cmake": {
+        "defines": {
+          "CFG_TUD_WCH_USB30_FALLBACK": "1",
+          "CFG_TUD_WCH_USBIP_USB30": "1"
+        },
+        "family_mcus": [
+          "CH569"
+        ],
+        "mcu": "OPT_MCU_CH569",
+        "options": {},
+        "portable": [
+          "wch/ch56x_usbhs/dcd_ch56x_usbhs.c",
+          "wch/wch_ss1/dcd_wch_ss1.c"
+        ],
+        "roles": [
+          "device"
+        ]
+      }
+    }
+  },
   "ch583": {
     "ch582m_evt": {
       "cmake": {
