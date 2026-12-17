@@ -934,7 +934,8 @@ void test_usbd_open_edpt_pair_short_blength(void) {
   uint8_t ep_out = 0;
   uint8_t ep_in  = 0;
 
-  TEST_ASSERT_FALSE(usbd_open_edpt_pair(rhport, desc_ep, 1, TUSB_XFER_BULK, &ep_out, &ep_in));
+  TEST_ASSERT_FALSE(
+    usbd_open_edpt_pair(rhport, desc_ep, desc_ep + sizeof(desc_ep), 1, TUSB_XFER_BULK, &ep_out, &ep_in));
   TEST_ASSERT_EQUAL_HEX8(0, ep_out);
 }
 
@@ -1331,6 +1332,50 @@ static void switch_to_superspeed(void) {
   mscd_reset_Expect(0);
   dcd_event_bus_reset(rhport, TUSB_SPEED_SUPER, false);
   tud_task();
+}
+
+// SuperSpeed configuration interleaves an endpoint companion descriptor after each
+// endpoint descriptor; usbd_open_edpt_pair must skip them
+void test_usbd_open_edpt_pair_ss_companion(void)
+{
+  switch_to_superspeed();
+
+  uint8_t const desc_ep_pair[] = {
+    // EP Out (bulk 1024) + companion
+    7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
+    TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0),
+    // EP In (bulk 1024) + companion
+    7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
+    TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0),
+  };
+
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[0], true);
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[13], true);
+
+  uint8_t ep_out = 0, ep_in = 0;
+  TEST_ASSERT_TRUE(usbd_open_edpt_pair(rhport, desc_ep_pair, desc_ep_pair + sizeof(desc_ep_pair), 2, TUSB_XFER_BULK, &ep_out, &ep_in));
+  TEST_ASSERT_EQUAL_HEX8(0x02, ep_out);
+  TEST_ASSERT_EQUAL_HEX8(0x82, ep_in);
+}
+
+// A second endpoint whose bLength is shorter than an endpoint descriptor must be rejected, not
+// read past desc_end: the bytes after it look like a valid bulk IN endpoint
+void test_usbd_open_edpt_pair_short_endpoint(void)
+{
+  switch_to_superspeed();
+
+  uint8_t const desc_ep_pair[] = {
+    7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
+    TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0),
+    4, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
+  };
+  uint8_t const* desc_end = desc_ep_pair + 13 + 4;
+
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[0], true);
+
+  uint8_t ep_out = 0, ep_in = 0;
+  TEST_ASSERT_FALSE(usbd_open_edpt_pair(rhport, desc_ep_pair, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in));
+  TEST_ASSERT_EQUAL_HEX8(0, ep_in);
 }
 
 // SET_SEL (0x30): 6-byte OUT data stage, received and discarded

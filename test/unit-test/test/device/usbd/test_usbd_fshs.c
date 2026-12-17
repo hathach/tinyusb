@@ -149,3 +149,26 @@ void test_usbd_control_in_zlp(void)
 
   tud_task();
 }
+
+//--------------------------------------------------------------------+
+// Endpoint pair
+//--------------------------------------------------------------------+
+
+// Without SuperSpeed there are no endpoint companion descriptors: usbd_skip_ss_ep_companion()
+// must return the descriptor it was handed, so consecutive endpoint descriptors open as a pair.
+void test_usbd_open_edpt_pair_no_companion(void)
+{
+  uint8_t const desc_ep_pair[] = {
+    // EP Out (bulk 64), EP In (bulk 64)
+    7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(64), 0,
+    7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(64), 0,
+  };
+
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[0], true);
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[7], true);
+
+  uint8_t ep_out = 0, ep_in = 0;
+  TEST_ASSERT_TRUE(usbd_open_edpt_pair(rhport, desc_ep_pair, desc_ep_pair + sizeof(desc_ep_pair), 2, TUSB_XFER_BULK, &ep_out, &ep_in));
+  TEST_ASSERT_EQUAL_HEX8(0x02, ep_out);
+  TEST_ASSERT_EQUAL_HEX8(0x82, ep_in);
+}

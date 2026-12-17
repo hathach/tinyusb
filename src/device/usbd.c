@@ -1998,9 +1998,12 @@ void usbd_spin_unlock(bool in_isr) {
 }
 
 // Parse consecutive endpoint descriptors (IN & OUT)
-bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, uint8_t ep_count, uint8_t xfer_type, uint8_t *ep_out,
-                         uint8_t *ep_in) {
+bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                         uint8_t xfer_type, uint8_t *ep_out, uint8_t *ep_in) {
   for (int i = 0; i < ep_count; i++) {
+    // SuperSpeed: skip endpoint companion descriptor(s) between endpoint descriptors
+    p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
+    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end));
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
 
     // bLength must cover the whole endpoint descriptor: usbd_edpt_open() reads wMaxPacketSize and bInterval, and a
