@@ -29,7 +29,8 @@
   #endif
 #endif
 
-// the queue's extra entry is the usbh task's alone, see _usbh_pending_ctrl_q: with none, other tasks could queue nothing
+// the queue's extra entry is the usbh task's alone, see _usbh_pending_ctrl_q:
+// with none, other tasks could queue nothing
 TU_VERIFY_STATIC(CFG_TUH_CONTROL_PENDING_QUEUE_SZ >= 1, "CFG_TUH_CONTROL_PENDING_QUEUE_SZ must be at least 1");
 
 #ifndef CFG_TUH_INTERFACE_MAX
