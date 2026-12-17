@@ -49,6 +49,8 @@
   #include "dwc2_apm32.h"
 #elif defined(TUP_USBIP_DWC2_IFX)
   #include "dwc2_ifx.h"
+#elif defined(TUP_USBIP_DWC2_SOCFPGA)
+  #include "dwc2_socfpga.h"
 #else
   #error "Unsupported MCUs"
 #endif
