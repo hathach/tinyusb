@@ -355,10 +355,21 @@ TU_ATTR_ALWAYS_INLINE static inline uint8_t tu_desc_subtype(void const* desc) {
   return ((uint8_t const*) desc)[DESC_OFFSET_SUBTYPE];
 }
 
-// true if the descriptor at p_desc can be read and walked: it starts before desc_end, its bLength covers at least
-// bLength and bDescriptorType (so tu_desc_type() stays inside it and tu_desc_next() advances) and it ends within desc_end
+// true if the descriptor at p_desc fits before desc_end with bLength >= min_len; min_len >= 2 keeps tu_desc_type()
+// inside it and tu_desc_next() advancing. A descriptor longer than min_len is valid (USB 2.0 9.5).
+TU_ATTR_ALWAYS_INLINE static inline bool tu_desc_len_valid(const uint8_t *p_desc, const uint8_t *desc_end,
+                                                           size_t min_len) {
+  const ptrdiff_t remaining = desc_end - p_desc;
+  if (remaining <= 0) {
+    return false;
+  }
+  const size_t desc_len = tu_desc_len(p_desc);
+  return (desc_len >= min_len) && (desc_len <= (size_t)remaining);
+}
+
+// true if the descriptor at p_desc can be read and walked, see tu_desc_len_valid()
 TU_ATTR_ALWAYS_INLINE static inline bool tu_desc_in_bounds(const uint8_t *p_desc, const uint8_t *desc_end) {
-  return (p_desc < desc_end) && (tu_desc_len(p_desc) >= 2u) && (tu_desc_len(p_desc) <= (size_t)(desc_end - p_desc));
+  return tu_desc_len_valid(p_desc, desc_end, 2u);
 }
 
 // find descriptor that match byte1 (type)
