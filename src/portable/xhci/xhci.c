@@ -90,6 +90,17 @@ static int xhci_reset(void) {
           (volatile xhci_regs_t *)(uintptr_t) USBBASE;
   volatile uint32_t err_flag = 0U, loop = 1000U;
 
+  /* HCRST must only be set while the controller is halted (xHCI 5.4.1): stop it, and wait up to 16 ms for HCH */
+  xhci->usbcmd.r_s = 0U;
+  uint32_t halt_ms = 0U;
+  while (xhci->usbsts.hch == 0U) {
+    if (halt_ms++ >= 16U) {
+      TU_LOG1("xHCI: controller did not halt\r\n");
+      return -1;
+    }
+    osal_task_delay(1);
+  }
+
   /* Reset the Host Controller */
   xhci->usbcmd.hcrst = 1U;
 
@@ -123,6 +134,9 @@ static bool xhci_controller_setup(void) {
   TU_ASSERT((wait_for_controller_ready() == 0));
 
   TU_ASSERT((xhci_reset() == 0));
+
+  // no Operational or Runtime register may be written until the reset has completed and CNR is clear again
+  TU_ASSERT((wait_for_controller_ready() == 0));
 
   TU_ASSERT((configure_xhci_max_slots() == 0));
 
@@ -253,11 +267,12 @@ static bool hcd_send_address_cmd(void) {
   return true;
 }
 
-static void hcd_release_slot(void) {
+// false if the slot is still enabled: Disable Slot failed, and the slot state is kept
+static bool hcd_release_slot(void) {
   const uint32_t slotid = xhci_handle.dev_data.slot_id;
 
   if (slotid == 0U) {
-    return;
+    return true;
   }
 
   disable_slot_command(xhci_handle.xcr_ring, slotid);
@@ -265,12 +280,13 @@ static void hcd_release_slot(void) {
   if (wait_for_command_completion_event(&xhci_handle,
           DISABLE_SLOT_CMD) != 0) {
     TU_LOG1("xHCI command failed\r\n");
-    return;
+    return false;
   }
 
   dealloc_usb_port(&xhci_handle);
   device_addr = 0U;
   usb_set_config = 0;
+  return true;
 }
 
 static void hcd_dwc3_update_device_address(uint8_t daddr) {
@@ -283,8 +299,12 @@ void hcd_port_reset_end(uint8_t rhport) {
   }
 
   // An enumeration that ended at address 0 (hcd_device_close() keeps the slot for the address 0 handoff) leaves
-  // its slot enabled: release it, the commands and doorbells use one slot
-  hcd_release_slot();
+  // its slot enabled: release it, the commands and doorbells use one slot. If it cannot be released, no replacement
+  // is enabled: the two slots would share the one device context.
+  if (!hcd_release_slot()) {
+    TU_LOG1("xHCI: the previous slot could not be released\r\n");
+    return;
+  }
 
   if (!hcd_enable_slot()) {
     TU_LOG1("xHCI: Enable Slot failed\r\n");

@@ -222,14 +222,10 @@ xhci_psceg_params_t handle_psceg_event(xpsc_event_t psc_event) {
       port_params.dev_attach_flag = -1;
     }
   }
-  if ((portsc->value & USB3_PORTSC_20_PRC_MASK) != 0U) {
-    /*Port Reset Event */
-    temp |= USB3_PORTSC_20_PRC_MASK;
-  }
-  if ((portsc->value & USB3_PORTSC_30_WRC_MASK) != 0U) {
-    /*Warm PR Event */
-    temp |= USB3_PORTSC_30_WRC_MASK;
-  }
+  // acknowledge every change bit that is set (CSC, PEC, WRC, OCC, PRC, PLC, CEC): the port reports a new status
+  // change only when a change bit is set with none left set, so one left set (e.g. PLC after a link state change)
+  // would hide the later attach and removal events
+  temp |= (portsc->value & PORTSC_CHANGE_FLAGS);
 
   portsc->value = (portsc->value & ~PORTSC_CLEAR_FLAGS) | temp;
 

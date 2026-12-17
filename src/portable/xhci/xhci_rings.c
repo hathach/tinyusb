@@ -105,17 +105,18 @@ int init_xhc_event_ring(struct xhci_data *xhci_ptr) {
   hcd_dcache_clean(_erst, sizeof(_erst));
   hcd_dcache_clean(_event_ring_seg, sizeof(_event_ring_seg));
 
-  ring_addr = (uint64_t)xer_ring->erst_ptr;
-  runtime->erstba_lo.value =
-          (uint32_t) (ring_addr & ~(0x3fUL));
-  runtime->erstba_hi.value = (uint32_t) (ring_addr >> 32);
-
+  /* ERDP first, to the first TRB of the segment, then ERSTBA (xHCI 4.9.4 initialization order) */
   ring_addr = (uint64_t) (xer_ring->xer_enqueue_ptr);
   erdp_reg_val = runtime->erdp_lo.value &
           ~(uint64_t) USB3_ERDP_LO_ERD_PNTR_MASK;
   erdp_reg_val |= ring_addr;
   runtime->erdp_lo.value = (uint32_t) erdp_reg_val;
   runtime->erdp_hi.value = (uint32_t) (ring_addr >> 32);
+
+  ring_addr = (uint64_t)xer_ring->erst_ptr;
+  runtime->erstba_lo.value =
+          (uint32_t) (ring_addr & ~(0x3fUL));
+  runtime->erstba_hi.value = (uint32_t) (ring_addr >> 32);
 
   TU_LOG3("Event Ring configured successfully\r\n");
   return 0;

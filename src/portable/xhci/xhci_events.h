@@ -22,6 +22,7 @@
 #define PORTSC_REG_OFFSET     (0x00000400UL)    /*!< XHCI PORTSC register offset */
 
 #define PORTSC_CLEAR_FLAGS    (0x80FF01FFU)     /*!< flag used to reset any of the PORTSC register status flags */
+#define PORTSC_CHANGE_FLAGS   (0x00FE0000U)     /*!< PORTSC change bits (RW1C): CSC, PEC, WRC, OCC, PRC, PLC, CEC */
 
 typedef enum {
   DATA_BUFFER_ERROR = 2,              /* !< HC is unable to keep up with reception of data*/
