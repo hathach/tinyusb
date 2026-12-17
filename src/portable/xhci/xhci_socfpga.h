@@ -31,20 +31,15 @@ extern "C" {
     hcd_int_handler(SOCFPGA_USB3_SS_PORT, true);
   }
 
+  // Registers the handler only: the interrupt stays masked until usb3_irq_enable(), once the controller and the
+  // driver state are set up
   TU_ATTR_ALWAYS_INLINE static inline bool register_usb3_isr(void) {
-    int err;
+    return interrupt_register_isr(USB3_IRQn, usb3_isr, NULL) == 0;
+  }
 
-    err = interrupt_register_isr(USB3_IRQn, usb3_isr, NULL);
-    if (err != 0) {
-      return false;
-    }
-
-    err = interrupt_enable(USB3_IRQn, GIC_INTERRUPT_PRIORITY_USB3);
-    if (err != 0) {
-      return false;
-    }
-
-    return true;
+  // Unmasks the controller interrupt, after a successful xhci_init()
+  TU_ATTR_ALWAYS_INLINE static inline bool usb3_irq_enable(void) {
+    return interrupt_enable(USB3_IRQn, GIC_INTERRUPT_PRIORITY_USB3) == 0;
   }
 #endif // CFG_TUSB_MCU == OPT_MCU_SOCFPGA
 

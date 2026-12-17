@@ -50,6 +50,11 @@ void reset_usb_port(uint8_t rhport);
 int init_hcd_params(void);
 
 /*
+ * @brief release the command completion queue created by init_hcd_params()
+ */
+void deinit_hcd_params(void);
+
+/*
  * @brief wait for the command completio event
  * @param[in] xhci_ptr reference to xhci context data structure
  * @param[in[ type to specify the type of command completed by xHCI

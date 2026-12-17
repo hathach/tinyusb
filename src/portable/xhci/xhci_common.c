@@ -43,6 +43,14 @@ int init_hcd_params(void) {
   return 0;
 }
 
+// Releases the command completion queue created by init_hcd_params(), so a later init creates it again
+void deinit_hcd_params(void) {
+  if (xhci_queue != NULL) {
+    (void) osal_queue_delete(xhci_queue);
+    xhci_queue = NULL;
+  }
+}
+
 static inline uint32_t cc_event_code(xcc_event_t const *event) {
   return (event->status_field & 0xff000000U) >> 24;
 }

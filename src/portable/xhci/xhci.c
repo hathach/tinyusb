@@ -163,7 +163,12 @@ bool xhci_init(void) {
 
   TU_ASSERT((init_hcd_params() == 0));
 
-  return xhci_controller_setup();
+  // the interrupt is unmasked only once the controller and the driver state are set up: a failed init leaves it masked
+  if (!xhci_controller_setup() || !usb3_irq_enable()) {
+    deinit_hcd_params(); // release the command queue, so a later init creates it again
+    return false;
+  }
+  return true;
 }
 
 // Closing a single endpoint (Stop Endpoint and Configure Endpoint with Drop) is not supported yet: report it, so
@@ -418,6 +423,13 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
   const uint8_t ep_addr = ep_desc->bEndpointAddress;
   usb_endpoint_descriptor_t xhci_ep_desc;
 
+  // Endpoint number 0 is the control endpoint: a descriptor that gives it another transfer type (e.g. a bulk endpoint
+  // at 0x00 or 0x80 from a misbehaving device) is refused, as its transfers would otherwise take the EP0 path
+  if ((tu_edpt_number(ep_addr) == 0) && (ep_desc->bmAttributes.xfer != TUSB_XFER_CONTROL)) {
+    TU_LOG1("xHCI: endpoint 0x%02x: endpoint 0 must be a control endpoint\r\n", ep_addr);
+    return false;
+  }
+
   // EP0 is set up by the Address Device command with the default size of the device speed. Only a full-speed
   // device can advertise another size (8, 16, 32 or 64): update it with an Evaluate Context command.
   if (tu_edpt_number(ep_addr) == 0) {
@@ -426,6 +438,11 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
     if ((xhci_handle.dev_data.slot_id == 0U) || (xhci_handle.dev_data.dev_speed != 1U) ||
         (((ip_ctx->xe_context[0].xec_info >> EP_CTX_MAX_PKT_SIZE_POS) & 0xFFFFU) == mps)) {
       return true;
+    }
+    // bMaxPacketSize0 comes from the device: a full-speed EP0 is 8, 16, 32 or 64 bytes
+    if ((mps != 8U) && (mps != 16U) && (mps != 32U) && (mps != 64U)) {
+      TU_LOG1("xHCI: invalid full-speed EP0 size %u\r\n", (unsigned) mps);
+      return false;
     }
     // the input context keeps the size the controller applied: restored if Evaluate Context fails, so a later open
     // with the same new size is not taken as already applied
@@ -525,6 +542,17 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   if ((ep_num == 0) && (buffer == NULL) && (buflen == 0) && ((ctrl_req.wLength != 0) || std_set_address)) {
     hcd_event_xfer_complete(daddr, ep_num, 8, XFER_RESULT_SUCCESS, false);
     return true;
+  }
+
+  // Refuse a transfer the controller cannot carry out, before the buffer is recorded or its cache maintained
+  if (ep_num == 0) {
+    // the data stage TRB is sized by the SETUP wLength: the buffer must be exactly that long
+    TU_VERIFY((buffer == NULL) ? (buflen == 0U) : (buflen == ctrl_req.wLength));
+  } else {
+    // only the open bulk endpoint of that direction has a ring: another address would ring the doorbell of an
+    // endpoint the controller does not have, and the transfer would never complete
+    const struct ep_priv *ep = (dir == TUSB_DIR_IN) ? &xhci_handle.msc_eps.ep_in : &xhci_handle.msc_eps.ep_out;
+    TU_VERIFY((ep->ep_tr_enq_ptr != NULL) && (ep->ep_addr == ep_addr));
   }
 
   ep_data[ep_dci].buffer = buffer;
