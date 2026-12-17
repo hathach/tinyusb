@@ -90,11 +90,13 @@ static int xhci_reset(void) {
           (volatile xhci_regs_t *)(uintptr_t) USBBASE;
   volatile uint32_t err_flag = 0U, loop = 1000U;
 
-  /* HCRST must only be set while the controller is halted (xHCI 5.4.1): stop it, and wait up to 16 ms for HCH */
+  /* HCRST must only be set while the controller is halted (xHCI 5.4.1): stop it, and wait for HCH. The controller
+   * halts within 16 ms; the time is measured, not counted in polls, as a 1 ms delay can be 0 ticks (it then only
+   * yields), and a tick of margin is allowed for the tick-based clock */
   xhci->usbcmd.r_s = 0U;
-  uint32_t halt_ms = 0U;
+  const uint32_t halt_start = osal_time_millis();
   while (xhci->usbsts.hch == 0U) {
-    if (halt_ms++ >= 16U) {
+    if ((osal_time_millis() - halt_start) > 20U) {
       TU_LOG1("xHCI: controller did not halt\r\n");
       return -1;
     }

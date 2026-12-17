@@ -56,11 +56,12 @@ static inline uint32_t cc_event_code(xcc_event_t const *event) {
 static void abort_command(struct xhci_data *xhci_ptr) {
   volatile xhci_regs_t *xhci = (volatile xhci_regs_t *)(uintptr_t) USBBASE;
   xcc_event_t event;
-  uint32_t ms = 0;
 
+  // the time is measured, not counted in polls: a 1 ms delay can be 0 ticks, and then only yields
   xhci->crcr_lo.ca = 1U;
+  const uint32_t abort_start = osal_time_millis();
   while (xhci->crcr_lo.crr != 0U) {
-    if (ms++ >= XHCI_CMD_TIMEOUT_MS) {
+    if ((osal_time_millis() - abort_start) > XHCI_CMD_TIMEOUT_MS) {
       TU_LOG1("xHCI: command ring did not stop\r\n");
       return;
     }
