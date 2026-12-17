@@ -29,6 +29,8 @@
 OSAL_QUEUE_DEF(usbh_int_set, xhci_event_params, XHCI_QUEUE_SZ, xcc_event_t);
 
 static osal_queue_t xhci_queue;
+// The controller is halted for a reset (xhci_controller_recover()): no command or transfer is accepted until then
+static bool cmd_ring_lost = false;
 
 void dealloc_usb_port(struct xhci_data *xhci_handle) {
   deallocate_xhci_context(xhci_handle);
@@ -60,8 +62,11 @@ static inline uint32_t cc_event_code(xcc_event_t const *event) {
  * and interfere with the next command. The controller completes it as Command Aborted, stops the
  * ring at the next TRB and posts Command Ring Stopped; both completions are consumed here. The
  * next command restarts the ring with its doorbell.
+ * Returns true only if the command is confirmed not to have taken effect: its own completion reported a failure
+ * (Command Aborted or a rejection) before the ring stopped. A command that succeeded meanwhile, was never started (the
+ * ring would run it on the next doorbell) or whose completion did not arrive leaves the controller state unknown.
  */
-static void abort_command(struct xhci_data *xhci_ptr) {
+static bool abort_command(struct xhci_data *xhci_ptr, uint64_t cmd_trb) {
   volatile xhci_regs_t *xhci = (volatile xhci_regs_t *)(uintptr_t) USBBASE;
   xcc_event_t event;
 
@@ -71,18 +76,32 @@ static void abort_command(struct xhci_data *xhci_ptr) {
   while (xhci->crcr_lo.crr != 0U) {
     if ((osal_time_millis() - abort_start) > XHCI_CMD_TIMEOUT_MS) {
       TU_LOG1("xHCI: command ring did not stop\r\n");
-      return;
+      return false;
     }
     osal_task_delay(1);
   }
 
+  bool rejected = false;
   while (osal_queue_receive(xhci_queue, &event, XHCI_CMD_STOP_TIMEOUT_MS)) {
-    if (cc_event_code(&event) == (uint32_t) COMMAND_RING_STOPPED) {
+    if (event.cmd_trb_ptr == cmd_trb) {
+      rejected = (cc_event_code(&event) != (uint32_t) EVENT_SUCCESS);
+    } else if (cc_event_code(&event) == (uint32_t) COMMAND_RING_STOPPED) {
       xhci_ptr->xcr_ring->xcr_dequeue_ptr = (xhci_trb_t*) (event.cmd_trb_ptr);
-      return;
+      return rejected;
+    } else {
+      /* a stale completion of an earlier command: skip it */
     }
   }
   TU_LOG1("xHCI: no Command Ring Stopped completion\r\n");
+  return false;
+}
+
+void xhci_commands_hold(bool hold) {
+  cmd_ring_lost = hold;
+}
+
+bool xhci_commands_held(void) {
+  return cmd_ring_lost;
 }
 
 int wait_for_command_completion_event(struct xhci_data *xhci_ptr, int type) {
@@ -98,11 +117,22 @@ int wait_for_command_completion_event(struct xhci_data *xhci_ptr, int type) {
    * A command that timed out can still complete later. Its completion must not be taken for
    * this command's: skip completions of any other command TRB.
    */
+  /*
+   * A timed-out command whose abort is confirmed failed without effect: its caller rolls its state back. Otherwise the
+   * controller may still carry it out: it is halted and reset (xhci_controller_recover()), so neither the ring nor the
+   * contexts are used again before they are rebuilt, and every command fails until then.
+   */
+  if (cmd_ring_lost) {
+    return -1;
+  }
   const uint64_t cmd_trb = (uint64_t) (uintptr_t) xhci_ptr->xcr_ring->xcr_cmd_trb;
   do {
     if (!osal_queue_receive(xhci_queue, &event, XHCI_CMD_TIMEOUT_MS)) {
       TU_LOG1("xHCI: command %d timed out, aborting it\r\n", type);
-      abort_command(xhci_ptr);
+      if (!abort_command(xhci_ptr, cmd_trb)) {
+        TU_LOG1("xHCI: the command may still take effect, resetting the controller\r\n");
+        xhci_controller_recover();
+      }
       return -1;
     }
     if (event.cmd_trb_ptr != cmd_trb) {

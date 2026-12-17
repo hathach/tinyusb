@@ -55,6 +55,18 @@ int init_hcd_params(void);
 void deinit_hcd_params(void);
 
 /*
+ * @brief halt the controller and reset it from the usbh task, when a command or a control transfer could not be
+ * stopped (defined in xhci.c)
+ */
+void xhci_controller_recover(void);
+
+/*
+ * @brief refuse (hold true) or accept again (hold false) commands and transfers, around a controller recovery
+ */
+void xhci_commands_hold(bool hold);
+bool xhci_commands_held(void);
+
+/*
  * @brief wait for the command completio event
  * @param[in] xhci_ptr reference to xhci context data structure
  * @param[in[ type to specify the type of command completed by xHCI

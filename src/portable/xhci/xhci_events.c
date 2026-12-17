@@ -224,6 +224,13 @@ xhci_psceg_params_t handle_psceg_event(xpsc_event_t psc_event) {
     portsc->value = (portsc_val & ~PORTSC_CLEAR_FLAGS) | changes;
   }
 
+  // A connect change between a snapshot and its acknowledgement sets CSC again just before the acknowledgement clears
+  // it: the change is then only visible in CCS. Report the connect status read after the acknowledgements, so a
+  // removal (or attach) in that window is not lost.
+  if (port_params.dev_attach_flag != 0) {
+    port_params.dev_attach_flag = ((portsc->value & USB3_PORTSC_20_CCS_MASK) != 0U) ? 1 : -1;
+  }
+
   // a change bit still set would keep the port from reporting new changes: the caller handles the port again
   if ((portsc->value & PORTSC_CHANGE_FLAGS) != 0U) {
     port_params.rhport = rhport;

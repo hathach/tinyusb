@@ -35,6 +35,8 @@ static bool slot_release_failed = false; // Disable Slot failed: the slot is kep
 static uint32_t port_rescan_bm[256U / 32U];
 uint8_t device_addr = 0;
 
+static void xhci_error_reset(void* param);
+
 static int configure_xhci_max_slots(void) {
   volatile xhci_regs_t *xhci =
           (volatile xhci_regs_t *)(uintptr_t) USBBASE;
@@ -391,6 +393,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
 //--------------------------------------------------------------------+
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
   (void)rhport;
+  TU_VERIFY(!xhci_commands_held()); // the controller is halted for a reset
   TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
   TU_VERIFY(!slot_release_failed); // the slot could not be released: it belongs to no device
   memcpy(&ctrl_req, &setup_packet[0], sizeof(ctrl_req));
@@ -532,6 +535,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   const uint8_t ep_dci = get_ep_dci(ep_addr);
 
   (void)rhport;
+  TU_VERIFY(!xhci_commands_held()); // the controller is halted for a reset
   TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
   TU_VERIFY(!slot_release_failed); // the slot could not be released: it belongs to no device
   // There is no separate data stage for xHCI controller. Hence skip the tinyusb enumeration step for data stage.
@@ -582,11 +586,18 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   return true;
 }
 
+// EP0: usbh aborts a control transfer that timed out and then completes it, so the next request reuses EP0 and the
+// control buffer. Stopping EP0 alone (Stop Endpoint, Set TR Dequeue Pointer) is not supported yet: the controller is
+// halted, which ends the DMA, and reset (xhci_controller_recover()), so the device is enumerated again. Aborting a
+// bulk transfer is not supported yet.
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   (void) rhport;
   (void) dev_addr;
-  (void) ep_addr;
 
+  if (tu_edpt_number(ep_addr) == 0) {
+    xhci_controller_recover();
+    return true;
+  }
   return false;
 }
 
@@ -632,12 +643,36 @@ static void xhci_error_reset(void* param) {
   usb_set_config = 0;
   slot_release_failed = false; // the reset releases every slot
   tu_memclr(port_rescan_bm, sizeof(port_rescan_bm)); // and clears the port change bits
+  xhci_commands_hold(false); // and rebuilds the command ring
 
   if (!xhci_controller_setup()) {
     TU_LOG1("xHCI: recovery after a controller error failed\r\n");
     return;
   }
   enable_xhci_interrupts();
+}
+
+// A command or a control transfer the controller may still carry out (a command abort that was not confirmed, an EP0
+// transfer that timed out): halt the controller, so it stops its DMA and neither the rings nor the contexts are used
+// again, then reset it from the usbh task as after a controller error. No command or transfer is accepted until then,
+// and no late event of the old transfer can arrive: the reset rebuilds the event ring. Called in the usbh task.
+void xhci_controller_recover(void) {
+  volatile xhci_regs_t *xhci = (volatile xhci_regs_t *)(uintptr_t) USBBASE;
+  if (xhci_commands_held()) {
+    return; // already recovering
+  }
+  xhci_commands_hold(true);
+  disable_xhci_interrupts();
+  xhci->usbcmd.r_s = 0U;
+  // the controller halts within 16 ms (xHCI 5.4.1); a tick of margin for the tick-based clock
+  const uint32_t halt_start = osal_time_millis();
+  while ((xhci->usbsts.hch == 0U) && ((osal_time_millis() - halt_start) <= 20U)) {
+    osal_task_delay(1);
+  }
+  hcd_event_t event = {.rhport = SOCFPGA_USB3_SS_PORT, .event_id = USBH_EVENT_FUNC_CALL};
+  event.func_call.func = xhci_error_reset;
+  event.func_call.param = NULL;
+  hcd_event_handler(&event, false);
 }
 
 // Report a port's attach or removal to usbh. A port left with change bits set would not report another change: it is
