@@ -289,6 +289,12 @@ function(family_configure_host_example TARGET RTOS)
     target_compile_options(${TARGET} PRIVATE ${DEFAULT_C_FLAGS_RELEASE} ${TINYUSB_WARNS})
   endif ()
 
+  # compile flags from the command line (tools/build.py --cflag), as family_configure_common() applies them
+  if (DEFINED CFLAGS_CLI)
+    separate_arguments(CFLAGS_CLI)
+    target_compile_options(${TARGET} PUBLIC ${CFLAGS_CLI})
+  endif ()
+
   family_add_tinyusb(${TARGET} OPT_MCU_SOCFPGA)
   socfpga_add_hcd_sources(${TARGET})
   target_link_libraries(${TARGET} PUBLIC

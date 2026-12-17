@@ -128,14 +128,15 @@ int board_getchar(void) {
     _uart_cb_set = true;
   }
 
+  if (!_uart_rx_done && !_uart_rx_pending && uart_read_async(hconsole_uart, &_uart_rx_char, 1) == 0) {
+    _uart_rx_pending = true;
+  }
+
+  // a read can complete as soon as it is armed (a byte already received): return it now
   if (_uart_rx_done) {
     _uart_rx_done    = false;
     _uart_rx_pending = false;
     return _uart_rx_char;
-  }
-
-  if (!_uart_rx_pending && uart_read_async(hconsole_uart, &_uart_rx_char, 1) == 0) {
-    _uart_rx_pending = true;
   }
 
   return -1;
