@@ -1202,7 +1202,7 @@ void test_ep0_abort_of_enumeration_request_from_app_task(void) {
   _usbh_data.enumerating_daddr = 0;
   _usbh_data.dev0_bus.rhport   = RHPORT;
   tuh_xfer_t xfer = {.daddr = 0, .ep_addr = 0, .setup = &request, .complete_cb = process_enumeration,
-                     .user_data = enum_ud(ENUM_ADDR0_DEVICE_DESC)};
+                     .user_data = enum_user_data(ENUM_ADDR0_DEVICE_DESC)};
   TEST_ASSERT_TRUE(tuh_control_xfer(&xfer));
   run_usbh_task();
 

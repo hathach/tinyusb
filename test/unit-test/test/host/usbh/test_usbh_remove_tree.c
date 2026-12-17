@@ -699,7 +699,7 @@ void test_remove_cancel_callback_abort_of_sibling_is_refused(void) {
   ctrl_info->daddr            = DEV_B;
   ctrl_info->stage            = CONTROL_STAGE_SETUP;
   ctrl_info->data.complete_cb = process_enumeration;
-  ctrl_info->data.user_data   = enum_ud(ENUM_GET_DEVICE_DESC);
+  ctrl_info->data.user_data   = enum_user_data(ENUM_GET_DEVICE_DESC);
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA1));
   TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
@@ -780,7 +780,7 @@ void test_remove_hub_cancel_nests_dev0_cancel(void) {
   ctrl_info->daddr            = HUB_2;
   ctrl_info->stage            = CONTROL_STAGE_SETUP;
   ctrl_info->data.complete_cb = process_enumeration;
-  ctrl_info->data.user_data   = enum_ud(ENUM_HUB_RESET_COMPLETE);
+  ctrl_info->data.user_data   = enum_user_data(ENUM_HUB_RESET_COMPLETE);
   TEST_ASSERT_TRUE(submit(0, 0x01));
   TEST_ASSERT_TRUE(submit(HUB_2, 0x21));
   xfer_hook = drive_task_from_hub_cb;
@@ -981,7 +981,7 @@ void test_remove_enumerating_device_set_config_ack_from_umount_task(void) {
   ctrl_info->daddr            = DEV_B;
   ctrl_info->stage            = CONTROL_STAGE_ACK;
   ctrl_info->data.complete_cb = process_enumeration;
-  ctrl_info->data.user_data   = enum_ud(ENUM_CONFIG_DRIVER);
+  ctrl_info->data.user_data   = enum_user_data(ENUM_CONFIG_DRIVER);
   hcd_event_xfer_complete(DEV_B, 0x80, 0, XFER_RESULT_SUCCESS, false);
   umount_task_tried = true;
 

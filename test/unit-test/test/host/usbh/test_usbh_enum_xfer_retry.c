@@ -313,7 +313,7 @@ static void set_config_stalled(void) {
     .daddr     = 1,
     .ep_addr   = 0,
     .result    = XFER_RESULT_STALLED,
-    .user_data = enum_ud(ENUM_CONFIG_DRIVER),
+    .user_data = enum_user_data(ENUM_CONFIG_DRIVER),
   };
   process_enumeration(&xfer);
 }

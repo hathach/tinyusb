@@ -239,7 +239,7 @@ typedef struct {
                                    // unplugged: the child still answers at it while the port is enabled
   uint8_t enum_attempt;       // enumeration attempts used for the current attach
   uint8_t enum_xfer_retry;    // resends used for the current enumeration request, see enum_xfer_retry()
-  uint8_t enum_gen;           // bumped when an enumeration attempt starts, carried by its requests, see enum_ud()
+  uint8_t enum_gen;           // bumped when an enumeration attempt starts, carried by its requests: enum_user_data()
   uint8_t attach_debouncing_bm;  // bitmask for roothub port attach debouncing
   uint8_t attach_teardown;    // an attach event is tearing down what was on its port
   uint8_t root_retry_count;   // root port re-enumerations used for the current attachment
@@ -2181,12 +2181,12 @@ static void    process_enumeration(tuh_xfer_t *xfer);
 // user_data of an enumeration request: the state that handles its completion, tagged with the attempt that sent it.
 // A request queued behind another device's control transfer outlives an unplug; the pending queue then completes it
 // as FAILED, and that must not count against the attempt enumerating the next device.
-TU_ATTR_ALWAYS_INLINE static inline uintptr_t enum_ud(uintptr_t state) {
+TU_ATTR_ALWAYS_INLINE static inline uintptr_t enum_user_data(uintptr_t state) {
   return state | ((uintptr_t) _usbh_data.enum_gen << 8);
 }
 
-// true if the request was sent by an earlier attempt, see enum_ud()
-TU_ATTR_ALWAYS_INLINE static inline bool enum_ud_stale(const tuh_xfer_t *xfer) {
+// true if the request was sent by an earlier attempt, see enum_user_data()
+TU_ATTR_ALWAYS_INLINE static inline bool enum_gen_is_stale(const tuh_xfer_t *xfer) {
   return (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen;
 }
 
@@ -2212,7 +2212,7 @@ static void enum_delay_async(uintptr_t state) {
         // connected via hub
         TU_VERIFY(dev0_bus->hub_port != 0, );
         if (!hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL, process_enumeration,
-                                 enum_ud(ENUM_HUB_RERSET))) {
+                                 enum_user_data(ENUM_HUB_RERSET))) {
           enum_failed();
         }
       } else
@@ -2249,7 +2249,7 @@ static void enum_delay_async(uintptr_t state) {
       tuh_xfer_t xfer;
       xfer.daddr     = 0;
       xfer.result    = XFER_RESULT_SUCCESS;
-      xfer.user_data = enum_ud(ENUM_ADDR0_DEVICE_DESC);
+      xfer.user_data = enum_user_data(ENUM_ADDR0_DEVICE_DESC);
       process_enumeration(&xfer);
       break;
 
@@ -2258,8 +2258,8 @@ static void enum_delay_async(uintptr_t state) {
     case ENUM_AFTER_RESET_HUB_DELAY_RETRY:
       // get status after reset complete to check for reset change
       if (!hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL, process_enumeration,
-                               enum_ud(state == ENUM_AFTER_RESET_HUB_DELAY ? ENUM_HUB_CLEAR_RESET
-                                                                           : ENUM_HUB_CLEAR_RESET_RETRY))) {
+                               enum_user_data(state == ENUM_AFTER_RESET_HUB_DELAY ? ENUM_HUB_CLEAR_RESET
+                                                                                  : ENUM_HUB_CLEAR_RESET_RETRY))) {
         enum_failed();
       }
       break;
@@ -2274,7 +2274,7 @@ static void enum_delay_async(uintptr_t state) {
       }
       // Get first 8 bytes of device descriptor for control endpoint size
       TU_LOG_USBH("Get 8 byte of Device Descriptor\r\n");
-      if (!tuh_descriptor_get_device(0, _usbh_epbuf.ctrl, 8, process_enumeration, enum_ud(ENUM_SET_ADDR))) {
+      if (!tuh_descriptor_get_device(0, _usbh_epbuf.ctrl, 8, process_enumeration, enum_user_data(ENUM_SET_ADDR))) {
         enum_failed();
       }
       break;
@@ -2290,7 +2290,7 @@ static void enum_delay_async(uintptr_t state) {
       }
       TU_LOG_USBH("Get Device Descriptor\r\n");
       if (!tuh_descriptor_get_device(new_addr, _usbh_epbuf.ctrl, sizeof(tusb_desc_device_t), process_enumeration,
-                                     enum_ud(ENUM_GET_STRING_LANGUAGE_ID_LEN))) {
+                                     enum_user_data(ENUM_GET_STRING_LANGUAGE_ID_LEN))) {
         enum_failed();
       }
       break;
@@ -2342,7 +2342,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   // Nor one completing while the device is marked for removal, e.g. from a sibling's tuh_umount_cb() driving tuh_task():
   // its usbh_device_close() follows in the same removal.
   if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 || !tuh_connected(_usbh_data.enumerating_daddr) ||
-      enum_ud_stale(xfer)) {
+      enum_gen_is_stale(xfer)) {
     TU_LOG_USBH("Drop a request of an ended enumeration attempt\r\n");
     return;
   }
@@ -2398,7 +2398,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         is_enum_failed = true;
       } else {
         is_enum_failed = !hub_port_reset(dev0_bus->hub_addr, dev0_bus->hub_port, process_enumeration,
-                                         enum_ud(ENUM_HUB_RESET_COMPLETE));
+                                         enum_user_data(ENUM_HUB_RESET_COMPLETE));
       }
       break;
     }
@@ -2420,7 +2420,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       if (1 == port_status.change.reset) {
         // Acknowledge Port Reset Change
         is_enum_failed = !hub_port_clear_reset_change(dev0_bus->hub_addr, dev0_bus->hub_port, process_enumeration,
-                                                       enum_ud(ENUM_HUB_CLEAR_RESET_COMPLETE));
+                                                       enum_user_data(ENUM_HUB_CLEAR_RESET_COMPLETE));
       } else if (state == ENUM_HUB_CLEAR_RESET) {
         // retry one more time if reset change not set yet
         usbh_defer_func_ms_async(ENUM_RESET_HUB_DELAY_MS, enum_delay_async, ENUM_AFTER_RESET_HUB_DELAY_RETRY);
@@ -2479,7 +2479,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       new_dev->bus_info = *dev0_bus;
       new_dev->desc_device.bMaxPacketSize0 = desc_device->bMaxPacketSize0;
 
-      is_enum_failed = !tuh_address_set(0, new_addr, process_enumeration, enum_ud(ENUM_GET_DEVICE_DESC));
+      is_enum_failed = !tuh_address_set(0, new_addr, process_enumeration, enum_user_data(ENUM_GET_DEVICE_DESC));
       break;
     }
 
@@ -2505,15 +2505,15 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       memcpy(&dev->desc_device, (const uint8_t*) desc_device + offsetof(tusb_desc_device_t, bcdUSB), sizeof(desc_device_noheader_t));
 
       tuh_enum_descriptor_device_cb(daddr, desc_device); // callback
-      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, 2,
-                                                         process_enumeration, enum_ud(ENUM_GET_STRING_LANGUAGE_ID));
+      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, 2, process_enumeration,
+                                                         enum_user_data(ENUM_GET_STRING_LANGUAGE_ID));
       break;
     }
 
     case ENUM_GET_STRING_LANGUAGE_ID: {
       const uint8_t str_len = xfer->buffer[0];
-      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, str_len,
-                                                         process_enumeration, enum_ud(ENUM_GET_STRING_MANUFACTURER_LEN));
+      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, str_len, process_enumeration,
+                                                         enum_user_data(ENUM_GET_STRING_MANUFACTURER_LEN));
       break;
     }
 
@@ -2524,7 +2524,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       }
       if (dev->desc_device.iManufacturer != 0) {
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iManufacturer, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_MANUFACTURER));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_MANUFACTURER));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2535,7 +2535,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
         const uint8_t str_len = xfer->buffer[0];
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iManufacturer, langid, _usbh_epbuf.ctrl,
-                                                    str_len, process_enumeration, enum_ud(ENUM_GET_STRING_PRODUCT_LEN));
+                                                    str_len, process_enumeration,
+                                                    enum_user_data(ENUM_GET_STRING_PRODUCT_LEN));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2547,7 +2548,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
           langid = tu_le16toh(xfer->setup->wIndex); // get langid from previous setup packet if not fall through
         }
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iProduct, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_PRODUCT));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_PRODUCT));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2558,7 +2559,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
         const uint8_t str_len = xfer->buffer[0];
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iProduct, langid, _usbh_epbuf.ctrl, str_len,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_SERIAL_LEN));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_SERIAL_LEN));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2570,7 +2571,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
           langid = tu_le16toh(xfer->setup->wIndex); // get langid from previous setup packet if not fall through
         }
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iSerialNumber, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_SERIAL));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_SERIAL));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2581,7 +2582,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
         const uint8_t str_len = xfer->buffer[0];
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iSerialNumber, langid, _usbh_epbuf.ctrl,
-                                                    str_len, process_enumeration, enum_ud(ENUM_GET_9BYTE_CONFIG_DESC));
+                                                    str_len, process_enumeration,
+                                                    enum_user_data(ENUM_GET_9BYTE_CONFIG_DESC));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2591,8 +2593,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       // Get 9-byte for total length
       uint8_t const config_idx = 0;
       TU_LOG_USBH("Get Configuration[%u] Descriptor (9 bytes)\r\n", config_idx);
-      is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9,
-                                                         process_enumeration, enum_ud(ENUM_GET_FULL_CONFIG_DESC));
+      is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9, process_enumeration,
+                                                         enum_user_data(ENUM_GET_FULL_CONFIG_DESC));
       break;
     }
 
@@ -2613,7 +2615,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       uint8_t const config_idx = (uint8_t) (tu_le16toh(xfer->setup->wValue) & 0xFF);
       TU_LOG_USBH("Get Configuration[%u] Descriptor\r\n", config_idx);
       is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, total_len,
-                                                         process_enumeration, enum_ud(ENUM_SET_CONFIG));
+                                                         process_enumeration, enum_user_data(ENUM_SET_CONFIG));
       break;
     }
 
@@ -2634,7 +2636,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       }
 
       if (tuh_enum_descriptor_configuration_cb(daddr, config_idx, (const tusb_desc_configuration_t*) _usbh_epbuf.ctrl)) {
-        is_enum_failed = !tuh_configuration_set(daddr, desc_config->bConfigurationValue, process_enumeration, enum_ud(ENUM_CONFIG_DRIVER));
+        is_enum_failed = !tuh_configuration_set(daddr, desc_config->bConfigurationValue, process_enumeration,
+                                                enum_user_data(ENUM_CONFIG_DRIVER));
       } else {
         config_idx++;
         if (config_idx >= dev->desc_device.bNumConfigurations) {
@@ -2643,8 +2646,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
           break;
         }
         TU_LOG_USBH("Get Configuration[%u] Descriptor (9 bytes)\r\n", config_idx);
-        is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9,
-                                                           process_enumeration, enum_ud(ENUM_GET_FULL_CONFIG_DESC));
+        is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9, process_enumeration,
+                                                           enum_user_data(ENUM_GET_FULL_CONFIG_DESC));
       }
       break;
     }
@@ -2865,7 +2868,7 @@ static void enum_hub_port_disable_send(void) {
   }
   _usbh_data.enum_xfer_retry++;
   if (!hub_port_clear_feature(dev0_bus->hub_addr, dev0_bus->hub_port, HUB_FEATURE_PORT_ENABLE, enum_hub_port_disabled,
-                              enum_ud(0))) {
+                              enum_user_data(0))) {
     (void) usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_PORT_DISABLE_RETRY_DELAY);
   }
 }
@@ -2873,7 +2876,7 @@ static void enum_hub_port_disable_send(void) {
 // A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task.
 // A held address is freed once the port is disabled, and kept when a timeout or abort ends the stage
 static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
-  if (_usbh_data.enumerating_daddr != 0 || enum_ud_stale(xfer)) {
+  if (_usbh_data.enumerating_daddr != 0 || enum_gen_is_stale(xfer)) {
     return;
   }
   if (xfer->result == XFER_RESULT_FAILED || xfer->result == XFER_RESULT_STALLED) {

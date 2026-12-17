@@ -232,7 +232,7 @@ static void fail_enumerating_child(void) {
   _usbh_data.enum_xfer_retry   = ENUM_XFER_ATTEMPT_MAX - 1;
 
   tuh_xfer_t xfer = {
-    .daddr = CHILD_ADDR, .result = XFER_RESULT_FAILED, .user_data = enum_ud(ENUM_GET_STRING_LANGUAGE_ID_LEN)
+    .daddr = CHILD_ADDR, .result = XFER_RESULT_FAILED, .user_data = enum_user_data(ENUM_GET_STRING_LANGUAGE_ID_LEN)
   };
   process_enumeration(&xfer);
   control_xfer_start_next();
@@ -501,7 +501,8 @@ static void second_child_set_address(uint8_t hub_port) {
   setup_count = 0;
 
   tuh_xfer_t xfer = {
-    .daddr = 0, .result = XFER_RESULT_SUCCESS, .actual_len = sizeof(desc_dev8), .user_data = enum_ud(ENUM_SET_ADDR)
+    .daddr = 0, .result = XFER_RESULT_SUCCESS, .actual_len = sizeof(desc_dev8),
+    .user_data = enum_user_data(ENUM_SET_ADDR)
   };
   process_enumeration(&xfer);
   control_xfer_start_next();
@@ -1099,7 +1100,9 @@ static void bind_fail_addressed_child(void) {
   address_child();
   memcpy(_usbh_epbuf.ctrl, desc_cfg, sizeof(desc_cfg));
 
-  tuh_xfer_t xfer = {.daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = enum_ud(ENUM_CONFIG_DRIVER)};
+  tuh_xfer_t xfer = {
+    .daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = enum_user_data(ENUM_CONFIG_DRIVER)
+  };
   process_enumeration(&xfer);
   control_xfer_start_next();
 }
@@ -1133,7 +1136,7 @@ void test_hub_addressed_child_bind_failure_resumes_poll_once(void) {
 // SET_CONFIGURATION aborted in flight: the child is neither configured nor mounted, its port disabled
 void test_hub_addressed_child_set_config_aborted_fails(void) {
   address_child();
-  TEST_ASSERT_TRUE(tuh_configuration_set(CHILD_ADDR, 1, process_enumeration, enum_ud(ENUM_CONFIG_DRIVER)));
+  TEST_ASSERT_TRUE(tuh_configuration_set(CHILD_ADDR, 1, process_enumeration, enum_user_data(ENUM_CONFIG_DRIVER)));
   control_xfer_start_next();
   TEST_ASSERT_EQUAL(CHILD_ADDR, _usbh_data.ctrl_xfer_info.daddr);
   setup_count = 0;
@@ -1880,7 +1883,7 @@ void test_hub_addressed_child_abort_cancel_deinit_is_refused(void) {
   _app_driver_count = TU_ARRAY_SIZE(two_drivers);
   address_child();
   TEST_ASSERT_TRUE(tuh_descriptor_get_device(CHILD_ADDR, desc_buf, sizeof(desc_buf), process_enumeration,
-                                             enum_ud(ENUM_GET_STRING_LANGUAGE_ID_LEN)));
+                                             enum_user_data(ENUM_GET_STRING_LANGUAGE_ID_LEN)));
   TEST_ASSERT_TRUE(tuh_descriptor_get_device(CHILD_ADDR, desc_buf, sizeof(desc_buf), deinit_from_child_xfer_cb, 0));
   control_xfer_start_next();
   setup_count     = 0;
@@ -1946,7 +1949,9 @@ void test_hub_child_config_leaves_poll_to_status_sequence(void) {
 
   address_child();
   memcpy(_usbh_epbuf.ctrl, desc_cfg, sizeof(desc_cfg));
-  tuh_xfer_t xfer = {.daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = enum_ud(ENUM_CONFIG_DRIVER)};
+  tuh_xfer_t xfer = {
+    .daddr = CHILD_ADDR, .result = XFER_RESULT_SUCCESS, .user_data = enum_user_data(ENUM_CONFIG_DRIVER)
+  };
   process_enumeration(&xfer);
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr); // configured, no interface
   TEST_ASSERT_TRUE(tuh_mounted(CHILD_ADDR));
