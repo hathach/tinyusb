@@ -164,6 +164,16 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_dwc2_multicore:
+      - CFG_TUSB_MCU=OPT_MCU_NONE
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - TUP_USBIP_DWC2
+      - HCD_SPINLOCK=1 # modeled by the test: osal_none has no multi-core lock
+      - CFG_TUH_HUB=1
+      - CFG_TUH_DWC2_SLAVE_ENABLE=0
+      - CFG_TUH_DWC2_DMA_ENABLE=1
     :test_hcd_max3421:
       - CFG_TUSB_MCU=OPT_MCU_NONE
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
