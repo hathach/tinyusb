@@ -412,11 +412,15 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
     return false;
   }
 
-  // one bulk IN and one bulk OUT endpoint, each with its own state and ring (msc_eps): refuse a second endpoint in
-  // the same direction before it overwrites the open one
+  // one bulk IN and one bulk OUT endpoint, each with its own state and ring (msc_eps), released with the slot.
+  // An open endpoint is left as it is: reopening it succeeds without touching its ring, a second endpoint in the
+  // same direction is refused.
   const struct ep_priv *ep = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? &xhci_handle.msc_eps.ep_in
                                                                     : &xhci_handle.msc_eps.ep_out;
-  if ((ep->ep_tr_enq_ptr != NULL) && (ep->ep_addr != ep_addr)) {
+  if (ep->ep_tr_enq_ptr != NULL) {
+    if (ep->ep_addr == ep_addr) {
+      return true;
+    }
     TU_LOG1("xHCI: endpoint 0x%02x: only one bulk endpoint per direction is supported\r\n", ep_addr);
     return false;
   }
@@ -432,19 +436,27 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
   TU_VERIFY(xhci_parse_endpoint_descriptor(&xhci_handle, &xhci_ep_desc) == 0);
 
   // SuperSpeed: the endpoint companion descriptor that follows the endpoint gives the Max Burst Size. It is read
-  // only when it lies whole in the enumeration buffer that holds the configuration descriptor: the device sets
-  // the descriptor lengths, and an endpoint not taken from that buffer keeps a Max Burst of 0.
+  // only when it lies whole in the configuration descriptor, which starts the enumeration buffer while the class
+  // drivers open their endpoints: bounded by its wTotalLength (usbh checked it against the buffer size), as the
+  // bytes after it are stale. The positions are compared as integers before a pointer to the companion is formed;
+  // an endpoint not taken from that buffer keeps a Max Burst of 0.
   struct ep_priv *ep_state = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? &xhci_handle.msc_eps.ep_in
                                                                     : &xhci_handle.msc_eps.ep_out;
   ep_state->max_burst = 0U;
   if (xhci_handle.dev_data.dev_speed == 4U) {
-    const uintptr_t buf_start = (uintptr_t) usbh_get_enum_buf();
-    const uintptr_t buf_end   = buf_start + CFG_TUH_ENUMERATION_BUFSIZE;
-    const uint8_t  *comp      = tu_desc_next(ep_desc);
-    if (((uintptr_t) ep_desc >= buf_start) && ((uintptr_t) comp >= buf_start) &&
-        ((uintptr_t) comp + 6U <= buf_end) &&
-        (tu_desc_type(comp) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) && (tu_desc_len(comp) >= 6U)) {
-      ep_state->max_burst = (uint8_t) (comp[2] & 0x0FU); // bMaxBurst: 0..15
+    const uint8_t  *cfg       = usbh_get_enum_buf();
+    const uint16_t  total_len = tu_le16toh(tu_unaligned_read16(cfg + offsetof(tusb_desc_configuration_t, wTotalLength)));
+    const uintptr_t cfg_start = (uintptr_t) cfg;
+    const uintptr_t cfg_end   = cfg_start + tu_min16(total_len, CFG_TUH_ENUMERATION_BUFSIZE);
+    const uintptr_t ep_pos    = (uintptr_t) ep_desc;
+    if ((ep_pos >= cfg_start) && (ep_pos < cfg_end)) {
+      const uintptr_t comp_pos = ep_pos + tu_desc_len(ep_desc);
+      if (comp_pos + 6U <= cfg_end) {
+        const uint8_t *comp = (const uint8_t *) comp_pos;
+        if ((tu_desc_type(comp) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) && (tu_desc_len(comp) >= 6U)) {
+          ep_state->max_burst = (uint8_t) (comp[2] & 0x0FU); // bMaxBurst: 0..15
+        }
+      }
     }
   }
 
@@ -470,10 +482,11 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
   (void)rhport;
   TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
   // There is no separate data stage for xHCI controller. Hence skip the tinyusb enumeration step for data stage.
-  // A request with a data stage already ran whole (setup, data, status) from its data stage: its status stage
-  // only completes, it must not send the request again.
-  if (buffer == NULL && (buflen == 0) &&
-      ((usb_set_config == 0) || ((ep_num == 0) && (ctrl_req.wLength != 0)))) {
+  // A request with a data stage already ran whole (setup, data, status) from its data stage, and SET_ADDRESS was
+  // carried out by the Address Device command: their status stage only completes, the request is not sent again.
+  // Every other request without a data stage is sent to the device below, so its result reaches the caller.
+  const bool std_set_address = (ctrl_req.bmRequestType == 0x00U) && (ctrl_req.bRequest == TUSB_REQ_SET_ADDRESS);
+  if ((ep_num == 0) && (buffer == NULL) && (buflen == 0) && ((ctrl_req.wLength != 0) || std_set_address)) {
     hcd_event_xfer_complete(daddr, ep_num, 8, XFER_RESULT_SUCCESS, false);
     return true;
   }
