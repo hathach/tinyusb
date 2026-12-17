@@ -1,6 +1,7 @@
 {
   "boards": [
     { "board": "adafruit_fruit_jam", "note": "rp2350 FS + pio-usb host" },
+    { "board": "ch32h417_r0", "note": "ch32h417 usb30 SS + usbhs HS" },
     { "board": "ch32v307v_r1_1v0", "note": "ch32 usbhs HS" },
     { "board": "ch32v407_r0", "note": "wch_usbhs_v2 HS" },
     { "board": "da14695_dk_usb", "note": "da146xx FS" },

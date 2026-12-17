@@ -41,6 +41,7 @@ family_list = {
     "ch32v30x": ["riscv-gcc"],
     "ch32v4x7": ["riscv-gcc"],
     "ch32x035": ["riscv-gcc"],
+    "ch32h417": ["riscv-gcc"],
     "ch569": ["riscv-gcc"],
     "ch583": ["riscv-gcc"],
     "cxd56": ["arm-gcc"],
@@ -116,6 +117,7 @@ family_list = {
 # One SPEED=high build per family type-checks them; --build-name keeps its metrics.json
 # out of the default build's artifact path.
 family_variants = {
+    "ch32h417": ["-bnanoch32h417 -DSPEED=high --build-name nanoch32h417-hs"],
     "ch569": ["-bhydrausb3_v1 -DSPEED=high --build-name hydrausb3_v1-hs"],
 }
 

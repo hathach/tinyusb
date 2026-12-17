@@ -8,12 +8,35 @@
 // Device driver for WCH's USBHS v2 USB2.0 high-speed controller:
 // per-endpoint DONE flags, a SETUP flag in UEP0_RX_CTRL, split UEP_TX_EN/UEP_RX_EN enables,
 // response encoding NAK=00 / STALL=01 / ACK=10 and manual data toggle. Not
-// register-compatible with the CH32V30x USBHS (dcd_wch_usbhs_v1.c). RM below means CH32V407RM.
+// register-compatible with the CH32V30x USBHS (dcd_wch_usbhs_v1.c). RM below means CH32V407RM; the
+// CH32H417 USBHSD is the same block (layout and bits as its SDK's USBHSD_TypeDef / USBHS_*).
 // Clock and PHY bring-up is the BSP's job; only one controller acts as device at a time.
 
 #include "tusb_option.h"
 
 #if CFG_TUD_ENABLED && defined(TUP_USBIP_WCH_USBHS_V2)
+
+// a USB3 dcd owns dcd_*: build the entry points under the names dcd_wch_usbhs_v2.h declares
+#ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
+  #define dcd_init                  wch_usbhs_v2_init
+  #define dcd_deinit                wch_usbhs_v2_deinit
+  #define dcd_int_handler           wch_usbhs_v2_int_handler
+  #define dcd_int_enable            wch_usbhs_v2_int_enable
+  #define dcd_int_disable           wch_usbhs_v2_int_disable
+  #define dcd_set_address           wch_usbhs_v2_set_address
+  #define dcd_remote_wakeup         wch_usbhs_v2_remote_wakeup
+  #define dcd_connect               wch_usbhs_v2_connect
+  #define dcd_disconnect            wch_usbhs_v2_disconnect
+  #define dcd_sof_enable            wch_usbhs_v2_sof_enable
+  #define dcd_edpt0_setup_begin     wch_usbhs_v2_edpt0_setup_begin
+  #define dcd_edpt0_status_complete wch_usbhs_v2_edpt0_status_complete
+  #define dcd_edpt_open             wch_usbhs_v2_edpt_open
+  #define dcd_edpt_close            wch_usbhs_v2_edpt_close
+  #define dcd_edpt_close_all        wch_usbhs_v2_edpt_close_all
+  #define dcd_edpt_xfer             wch_usbhs_v2_edpt_xfer
+  #define dcd_edpt_stall            wch_usbhs_v2_edpt_stall
+  #define dcd_edpt_clear_stall      wch_usbhs_v2_edpt_clear_stall
+#endif
 
 #include "device/dcd.h"
 #include "device/usbd_pvt.h" // for usbd_spin_lock()
@@ -21,16 +44,23 @@
 
 #if TU_CHECK_MCU(OPT_MCU_CH32V4X7)
   #include "ch32v4x7.h"
-static const struct {
-  wch_usbhs_v2_dev_t *regs;
-  IRQn_Type irqn;
-} usbhs_controllers[] = {
-  {(wch_usbhs_v2_dev_t *)USBHS1D_BASE, USBHS1_IRQn},
-  {(wch_usbhs_v2_dev_t *)USBHS2D_BASE, USBHS2_IRQn},
-};
+  #define USBHS_V2_CONTROLLERS                         \
+    {(wch_usbhs_v2_dev_t *)USBHS1D_BASE, USBHS1_IRQn}, \
+    {(wch_usbhs_v2_dev_t *)USBHS2D_BASE, USBHS2_IRQn}
+#elif TU_CHECK_MCU(OPT_MCU_CH32H417)
+  #pragma GCC diagnostic push
+  #pragma GCC diagnostic ignored "-Wstrict-prototypes"
+  #include "ch32h417.h"
+  #pragma GCC diagnostic pop
+  #define USBHS_V2_CONTROLLERS {(wch_usbhs_v2_dev_t *)USBHSD_BASE, USBHS_IRQn}
 #else
   #error "WCH USBHS v2: MCU not supported"
 #endif
+
+static const struct {
+  wch_usbhs_v2_dev_t *regs;
+  IRQn_Type irqn;
+} usbhs_controllers[] = {USBHS_V2_CONTROLLERS};
 
 #define WCH_USBHS_V2_CONTROLLER_COUNT TU_ARRAY_SIZE(usbhs_controllers)
 
@@ -300,6 +330,9 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
 }
 
 bool dcd_deinit(uint8_t rhport) {
+  TU_ASSERT(rhport < WCH_USBHS_V2_CONTROLLER_COUNT);
+  // also valid before any dcd_init(): a USB3 dcd quiesces this controller from its own init
+  usbhs = usbhs_controllers[rhport].regs;
   dcd_int_disable(rhport);
   // Mask and acknowledge before resetting the SIE: resetting it does not touch INT_EN or INT_FG,
   // so a latched flag would otherwise survive into the next init.

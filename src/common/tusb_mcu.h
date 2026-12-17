@@ -722,6 +722,19 @@
     #error "CH569: CFG_TUD_WCH_USB30_MAX_BURST must be 1..4 (hardware-validated range, 8 fails to configure)"
   #endif
 
+#elif TU_CHECK_MCU(OPT_MCU_CH32H417)
+  // USB3.0 device (USBSS, documented in the reference manual; the CH569's link layer with a chain-DMA endpoint
+  // engine) plus a USB2.0 high-speed device (WCH USBHS v2); the USBFS/OTG controller is not supported
+  #define TUP_USBIP_WCH_SS2
+
+  // Bulk burst size; must be 1: wch_ss2 arms OUT one packet per chain
+  #ifndef CFG_TUD_WCH_USB30_MAX_BURST
+    #define CFG_TUD_WCH_USB30_MAX_BURST 1
+  #endif
+  #if CFG_TUD_WCH_USB30_MAX_BURST != 1
+    #error "CH32H417: CFG_TUD_WCH_USB30_MAX_BURST must be 1 (dcd arms OUT one packet per chain)"
+  #endif
+
 #elif TU_CHECK_MCU(OPT_MCU_CH32V4X7)
   // Two WCH USBHS v2 controllers with built-in HS PHY: rhport 0 = USBHS1, rhport 1 = USBHS2 (instances, not IP versions)
   #define TUP_USBIP_WCH_USBHS_V2

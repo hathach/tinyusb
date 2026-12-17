@@ -91,6 +91,7 @@ hw/mcu/st/stm32wbaxx_hal_driver           https://github.com/STMicroelectronics/
 hw/mcu/st/stm32wbxx_hal_driver            https://github.com/STMicroelectronics/stm32wbxx_hal_driver.git    d60dd46996876506f1d2e9abd6b1cc110c8004cd  stm32wb
 hw/mcu/ti                                 https://github.com/hathach/ti_driver.git                          083944907e7d08fcb1f614b47598ce45935b8da1  msp430 msp432e4 tm4c
 hw/mcu/wch/ch32f20x                       https://github.com/openwch/ch32f20x.git                           77c4095087e5ed2c548ec9058e655d0b8757663b  ch32f20x
+hw/mcu/wch/ch32h417                       https://github.com/openwch/ch32h417.git                           a0a56fa830b860297a64a72315a731b71c841329  ch32h417
 hw/mcu/wch/ch32v103                       https://github.com/openwch/ch32v103.git                           ff367d8fec5c9f40029355b2806cd059d9508e4e  ch32v10x
 hw/mcu/wch/ch32v20x                       https://github.com/openwch/ch32v20x.git                           b375bbbc7dfe8642d6fb7c17e6d3207ee1c3c9c1  ch32v20x
 hw/mcu/wch/ch32v307                       https://github.com/openwch/ch32v307.git                           8b3699d9e4eafc3102e382b74266a1165a2bb584  ch32v30x
