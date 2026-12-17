@@ -119,6 +119,9 @@ void configure_setup_stage(struct xhci_data *xhci, void *buffer,
   }
   end_ctrl_flags |= xhci->ep0.pcs_flag;
 
+  /* no parameter, interrupter 0: clear what an earlier use of this ring slot left there */
+  ptr->buffer = 0U;
+  ptr->status = 0U;
   ptr->control = end_ctrl_flags;
 
   hcd_dcache_clean(xhci->ep0.ep_tr_enq_ptr,

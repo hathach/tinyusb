@@ -49,6 +49,7 @@ void set_device_address(struct xhci_data *xhci_ptr) {
   }
 
   enq_ptr->buffer = (uint64_t)xhci_ptr->ip_ctx;
+  enq_ptr->status = 0U;
 
   cmd_ctrl_flags = ((uint32_t) xhci_ptr->dev_data.slot_id << SLOT_ID_FIELD);
   cmd_ctrl_flags |= (ADDRESS_DEVICE_CMD << TRB_FIELD);
@@ -91,6 +92,9 @@ void enable_slot_command(xcr_command_ring_t *xcr_ring) {
   cmd_ctrl_flags = ((uint32_t) ENABLE_SLOT_CMD << TRB_FIELD);
   cmd_ctrl_flags |= xcr_ring->xcr_ccs_flag;
 
+  /* no parameters: clear what an earlier command in this ring slot left there */
+  enq_ptr->buffer = 0U;
+  enq_ptr->status = 0U;
   enq_ptr->control = cmd_ctrl_flags;
 
   hcd_dcache_clean(xcr_ring->xcr_enqueue_ptr,
@@ -113,6 +117,9 @@ void disable_slot_command(xcr_command_ring_t *xcr_ring, uint32_t slotid) {
   cmd_ctrl_flags |= (slotid << SLOTID_FIELD);
   cmd_ctrl_flags |= xcr_ring->xcr_ccs_flag;
 
+  /* no parameters: clear what an earlier command in this ring slot left there */
+  enq_ptr->buffer = 0U;
+  enq_ptr->status = 0U;
   enq_ptr->control = cmd_ctrl_flags;
 
   hcd_dcache_clean(xcr_ring->xcr_enqueue_ptr,

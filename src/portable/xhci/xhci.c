@@ -14,6 +14,7 @@
 //--------------------------------------------------------------------+
 #include "host/hcd.h"
 #include "host/usbh.h"
+#include "host/usbh_pvt.h"
 #include "xhci_common.h"
 
 typedef struct {
@@ -142,11 +143,14 @@ bool xhci_init(void) {
   return xhci_controller_setup();
 }
 
+// Closing a single endpoint (Stop Endpoint and Configure Endpoint with Drop) is not supported yet: report it, so
+// tuh_edpt_close() fails while the controller may still own the endpoint's buffer. The endpoints of a device are
+// released with its slot in hcd_device_close().
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   (void)rhport;
   (void)daddr;
   (void)ep_addr;
-  return true;
+  return false;
 }
 
 static void enable_xhci_interrupts(void) {
@@ -416,13 +420,19 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
   // set up the endpoint state and its transfer ring
   TU_VERIFY(xhci_parse_endpoint_descriptor(&xhci_handle, &xhci_ep_desc) == 0);
 
-  // SuperSpeed: the endpoint companion descriptor that follows the endpoint gives the Max Burst Size
+  // SuperSpeed: the endpoint companion descriptor that follows the endpoint gives the Max Burst Size. It is read
+  // only when it lies whole in the enumeration buffer that holds the configuration descriptor: the device sets
+  // the descriptor lengths, and an endpoint not taken from that buffer keeps a Max Burst of 0.
   struct ep_priv *ep_state = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? &xhci_handle.msc_eps.ep_in
                                                                     : &xhci_handle.msc_eps.ep_out;
   ep_state->max_burst = 0U;
   if (xhci_handle.dev_data.dev_speed == 4U) {
-    const uint8_t *comp = tu_desc_next(ep_desc);
-    if ((tu_desc_type(comp) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) && (tu_desc_len(comp) >= 6U)) {
+    const uintptr_t buf_start = (uintptr_t) usbh_get_enum_buf();
+    const uintptr_t buf_end   = buf_start + CFG_TUH_ENUMERATION_BUFSIZE;
+    const uint8_t  *comp      = tu_desc_next(ep_desc);
+    if (((uintptr_t) ep_desc >= buf_start) && ((uintptr_t) comp >= buf_start) &&
+        ((uintptr_t) comp + 6U <= buf_end) &&
+        (tu_desc_type(comp) == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) && (tu_desc_len(comp) >= 6U)) {
       ep_state->max_burst = (uint8_t) (comp[2] & 0x0FU); // bMaxBurst: 0..15
     }
   }
@@ -592,6 +602,10 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         // Stalls and transfer errors are reported too, so the pending request does not wait forever.
         xfer_result = xhci_xfer_result(tr_event.tc_status_params.compl_code);
         ep_dci = (int) event_data.tr_event.tc_ctrl_params.ep_dci;
+        // Endpoint ID is 1..31 for a transfer event (xHCI 6.4.2.1): ignore any other value from the controller
+        if ((ep_dci < 1) || (ep_dci > XHCI_DCI_MAX)) {
+          break;
+        }
         ep_num = DCI2EP[ep_dci - 1];
         if (ep_num == 0) {
           // A control transfer completes on its status stage TRB, whose event length is not the data length.

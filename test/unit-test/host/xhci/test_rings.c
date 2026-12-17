@@ -83,6 +83,8 @@ static void check_setup_trb(xhci_trb_t const *trb, usb_control_request_t const *
 
 static void check_status_trb(xhci_trb_t const *trb, uint32_t dir) {
   assert(TRB_TYPE(trb) == STATUS_STAGE_TRB);
+  assert(trb->buffer == 0u); // no parameter
+  assert(trb->status == 0u); // interrupter 0
   assert(TRB_BIT(trb, IOC_FLAG) == 1u);
   assert((TRB_DIR(trb) & 1u) == dir);
   assert(TRB_CYCLE(trb) == 1u);
@@ -168,6 +170,8 @@ static void test_control_ring_wrap(void) {
 
     xhci_trb_t *status = model_next(&m);
     assert(TRB_TYPE(status) == STATUS_STAGE_TRB);
+    assert(status->buffer == 0u); // after the wrap this slot held a SETUP TRB: nothing of it may remain
+    assert(status->status == 0u);
     assert(TRB_CYCLE(status) == m.cycle);
   }
   assert(xhci.ep0.pcs_flag == m.cycle);

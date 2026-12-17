@@ -28,7 +28,7 @@
 /* tinyusb specific queue initialization method */
 OSAL_QUEUE_DEF(usbh_int_set, xhci_event_params, XHCI_QUEUE_SZ, xcc_event_t);
 
-static QueueHandle_t xhci_queue;
+static osal_queue_t xhci_queue;
 
 void dealloc_usb_port(struct xhci_data *xhci_handle) {
   deallocate_xhci_context(xhci_handle);
@@ -126,9 +126,10 @@ int wait_for_command_completion_event(struct xhci_data *xhci_ptr, int type) {
   return 0;
 }
 
+// called from hcd_int_handler(), in interrupt context. A completion the full queue cannot take is lost: the
+// waiting command then times out and is aborted (wait_for_command_completion_event()).
 void xhci_command_event_complete(xcc_event_t event) {
-  // isr flag is 0
-  (void) osal_queue_send(xhci_queue, &event, 1);
+  TU_ASSERT(osal_queue_send(xhci_queue, &event, true), );
 }
 
 #endif

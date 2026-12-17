@@ -155,8 +155,8 @@ xhci_event_trb_t get_xhc_event(struct xhci_data *xhci_ptr) {
     event.psc_event.status_field = event_trb->status;
     event.psc_event.control_field = event_trb->control;
   } else {
-    /* error TRB type */
-    configASSERT(trb_id >= 0);
+    /* an event type the driver does not handle: skipped */
+    TU_LOG2("xHCI: event TRB type %u ignored\r\n", (unsigned) trb_id);
   }
   erdp_register_update(&xhci_ptr->xer_ring, runtime);
   return event;
@@ -192,6 +192,13 @@ xhci_psceg_params_t handle_psceg_event(xpsc_event_t psc_event) {
   volatile xhci_portsc_20_t *portsc;
 
   uint8_t rhport = (uint8_t) ((psc_event.buf & 0xff000000UL) >> 24);
+
+  // The Port ID comes from the controller: check it against the number of ports before its PORTSC is accessed.
+  // An invalid one is reported as rhport 0, which the caller ignores.
+  volatile xhci_regs_t *xhci = (volatile xhci_regs_t *)(uintptr_t) USBBASE;
+  if ((rhport < 1U) || (rhport > xhci->hcsparams1.maxports)) {
+    return port_params;
+  }
 
   xhci_oper_reg_params_t op_reg = get_xhci_op_registers();
   portsc = (volatile xhci_portsc_20_t *)(uintptr_t)
