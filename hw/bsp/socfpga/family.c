@@ -86,9 +86,11 @@ void board_load_bitstream(void) {}
 void board_init(void) {
   interrupt_init_gic();
 
-  (void) smmu_enable();
+  const int32_t smmu_ret = smmu_enable();
 
-  (void) console_init(configCONSOLE_UART_ID, "115200-8N1");
+  // the console comes up even if the SMMU failed, so that the failure can be reported
+  TU_ASSERT(console_init(configCONSOLE_UART_ID, "115200-8N1") == 0, );
+  TU_ASSERT(smmu_ret == 0, );
 }
 
 void board_init_after_tusb(void) {}
