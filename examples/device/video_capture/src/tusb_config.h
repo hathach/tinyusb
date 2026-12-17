@@ -87,10 +87,6 @@
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
 
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-#define CFG_TUD_ENDPOINT0_SIZE    64
-#endif
-
 //------------- CLASS -------------//
 // The number of video control interfaces
 #define CFG_TUD_VIDEO            1
