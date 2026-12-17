@@ -407,6 +407,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep_desc) {
   (void) rhport;
   (void) daddr;
+  TU_VERIFY(!slot_release_failed); // the slot could not be released: no command may be issued for it
 
   const uint8_t ep_addr = ep_desc->bEndpointAddress;
   usb_endpoint_descriptor_t xhci_ep_desc;
@@ -604,6 +605,48 @@ static void xhci_error_reset(void* param) {
   enable_xhci_interrupts();
 }
 
+static void xhci_port_rescan(void* param);
+
+// Report a port's attach or removal to usbh. A port left with change bits set is handled again from the usbh task,
+// since it would not report another change: the interrupt handler stays bounded.
+static void xhci_port_change_report(xhci_psceg_params_t rh_params, bool in_isr) {
+  /* RH port id should be always less than maximum supported port */
+  if ((rh_params.rhport < 1U) || (rh_params.rhport > xhci_handle.xhc_cap_ptr->hcsparams1_params.max_ports)) {
+    return;
+  }
+  if (rh_params.dev_attach_flag == 1) {
+    hcd_event_device_attach(rh_params.rhport, in_isr);
+    // rh_port belongs to the device holding the slot: an attach on the other port while it is live must not
+    // overwrite it (hcd_port_reset_end() sets it when that device is enumerated)
+    if (xhci_handle.dev_data.slot_id == 0U) {
+      update_device_rh_params(&xhci_handle, rh_params);
+    }
+  } else if (rh_params.dev_attach_flag == -1) {
+    hcd_event_device_remove(rh_params.rhport, in_isr);
+  } else {
+    /* Nothing to be handled for tinyusb stack */
+  }
+  if (rh_params.rescan) {
+    hcd_event_t event = {.rhport = (uint8_t) rh_params.rhport, .event_id = USBH_EVENT_FUNC_CALL};
+    event.func_call.func = xhci_port_rescan;
+    event.func_call.param = (void*) (uintptr_t) rh_params.rhport;
+    hcd_event_handler(&event, in_isr);
+  }
+}
+
+// Deferred from xhci_port_change_report(): handle the port's remaining changes in the usbh task, with the controller
+// interrupt disabled so the interrupt handler does not handle the same PORTSC at the same time. The events are posted
+// with the non-blocking send (in_isr): this runs in the usbh task, which must not wait for room in its own queue;
+// with the queue full, an event is dropped instead.
+static void xhci_port_rescan(void* param) {
+  xpsc_event_t psc_event = {0};
+  psc_event.buf = (uint64_t) (uintptr_t) param << 24; // Port ID field
+  disable_xhci_interrupts();
+  const xhci_psceg_params_t rh_params = handle_psceg_event(psc_event);
+  enable_xhci_interrupts();
+  xhci_port_change_report(rh_params, true);
+}
+
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
   /*
    * array to convert XHCI DCI to corresponding endpoint address for the
@@ -623,7 +666,6 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   xpsc_event_t psc_event;
   xtc_event_t tr_event;
   xcc_event_t cc_event;
-  xhci_psceg_params_t rh_params;
 
   xhci_event_trb_t event_data;
 
@@ -687,25 +729,7 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
 
       case PORT_STATUS_CHANGE_EVENT:
         psc_event = event_data.psc_event;
-        rh_params = handle_psceg_event(psc_event);
-
-        /* RH port id should be always less than maximum supported port */
-        if ((rh_params.rhport < 1U) || (rh_params.rhport >
-                xhci_handle.xhc_cap_ptr->hcsparams1_params.max_ports)) {
-          break;
-        }
-        if (rh_params.dev_attach_flag == 1) {
-          hcd_event_device_attach(rh_params.rhport, in_isr);
-          // rh_port belongs to the device holding the slot: an attach on the other port while it is live must not
-          // overwrite it (hcd_port_reset_end() sets it when that device is enumerated)
-          if (xhci_handle.dev_data.slot_id == 0U) {
-            update_device_rh_params(&xhci_handle, rh_params);
-          }
-        } else if (rh_params.dev_attach_flag == -1) {
-          hcd_event_device_remove(rh_params.rhport, in_isr);
-        } else {
-          /* Nothing to be handled for tinyusb stack */
-        }
+        xhci_port_change_report(handle_psceg_event(psc_event), in_isr);
         break;
 
       case COMMAND_COMPLETION_EVENT:

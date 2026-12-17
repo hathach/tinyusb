@@ -142,6 +142,7 @@ typedef struct {
   uint32_t rhport;        /* !< root hub port id of the device*/
   int dev_attach_flag;    /* !< 1: device attach, -1: device detach, 0: nothing to report (no connect change,
                                e.g. a port reset or warm reset change only) */
+  bool rescan;            /* !< change bits were still set when the bounded handling ended: handle the port again */
 } xhci_psceg_params_t;
 
 /*

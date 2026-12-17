@@ -222,6 +222,12 @@ xhci_psceg_params_t handle_psceg_event(xpsc_event_t psc_event) {
     portsc->value = (portsc_val & ~PORTSC_CLEAR_FLAGS) | changes;
   }
 
+  // a change bit still set would keep the port from reporting new changes: the caller handles the port again
+  if ((portsc->value & PORTSC_CHANGE_FLAGS) != 0U) {
+    port_params.rhport = rhport;
+    port_params.rescan = true;
+  }
+
   return port_params;
 }
 
