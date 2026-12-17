@@ -868,6 +868,20 @@
   #define TUP_RHPORT_HIGHSPEED 0
 #endif
 
+// Packets per SuperSpeed bulk burst (1..16) the port accepts
+#ifndef TUP_DCD_SS_BULK_BURST_PACKETS
+  #define TUP_DCD_SS_BULK_BURST_PACKETS 1
+#endif
+
+// BOS SuperSpeed capability: wSpeedsSupported and the lowest speed with all functionality (USB 3.2 Table 9-16).
+// SuperSpeed only unless the port has a USB2 fallback
+#ifndef TUP_DCD_SS_SPEEDS
+  #define TUP_DCD_SS_SPEEDS 0x0008
+#endif
+#ifndef TUP_DCD_SS_FUNC_SPEED
+  #define TUP_DCD_SS_FUNC_SPEED 3
+#endif
+
 // Host and device may select different controllers on the same MCU.
 #ifndef TUP_HCD_HIGHSPEED
   #define TUP_HCD_HIGHSPEED TUP_RHPORT_HIGHSPEED

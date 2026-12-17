@@ -163,3 +163,22 @@ void test_high_bandwidth_bits_not_counted(void) {
   TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, (uint16_t) ((2u << 11) | 1024u), TUSB_SPEED_HIGH));
   TEST_ASSERT_TRUE(validate(TUSB_XFER_ISOCHRONOUS, (uint16_t) ((2u << 11) | 1024u), TUSB_SPEED_HIGH));
 }
+
+//--------------------------------------------------------------------+
+// SuperSpeed
+//--------------------------------------------------------------------+
+
+// SuperSpeed bulk is at most 1024: compliant only at exactly 1024, a smaller size is accepted with a warning
+void test_bulk_superspeed_bounded(void) {
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_BULK, 1024, TUSB_SPEED_SUPER));
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_BULK, 512, TUSB_SPEED_SUPER));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_BULK, 1025, TUSB_SPEED_SUPER));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_BULK, 1024, TUSB_SPEED_HIGH));
+}
+
+void test_interrupt_isochronous_superspeed_bounded(void) {
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, 1024, TUSB_SPEED_SUPER));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 1025, TUSB_SPEED_SUPER));
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_ISOCHRONOUS, 1024, TUSB_SPEED_SUPER));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_ISOCHRONOUS, 1025, TUSB_SPEED_SUPER));
+}
