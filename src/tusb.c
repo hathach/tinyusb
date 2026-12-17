@@ -82,7 +82,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
       .role = TUSB_ROLE_HOST,
       .speed = TUH_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL
     };
-    TU_ASSERT( tuh_rhport_init(TUH_OPT_RHPORT, &host_init) );
+    TU_VERIFY(tuh_rhport_init(TUH_OPT_RHPORT, &host_init)); // asserts on its own failures, refused from a teardown
     _tusb_rhport_role[TUH_OPT_RHPORT] = TUSB_ROLE_HOST;
     #endif
 
@@ -102,7 +102,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   #if CFG_TUH_ENABLED
   if (rh_init->role == TUSB_ROLE_HOST) {
-    TU_ASSERT(tuh_rhport_init(rhport, rh_init));
+    TU_VERIFY(tuh_rhport_init(rhport, rh_init)); // asserts on its own failures, refused from a teardown
   }
   #endif
 
@@ -162,7 +162,7 @@ bool tusb_deinit(uint8_t rhport) {
 
   #if CFG_TUH_ENABLED
   if (_tusb_rhport_role[rhport] == TUSB_ROLE_HOST) {
-    TU_ASSERT(tuh_deinit(rhport));
+    TU_VERIFY(tuh_deinit(rhport)); // refused from a callback of the stack, see tuh_deinit()
     _tusb_rhport_role[rhport] = TUSB_ROLE_INVALID;
     ret = true;
   }
@@ -287,6 +287,7 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return true;
 }
 
+// refuses without trapping: on the host the descriptors are a device's, and a refused binding is unwound
 bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t itf2drv[], uint8_t itf_max,
                               uint8_t ep_max, const uint8_t *p_desc, uint16_t desc_len) {
   const uint8_t *desc_end = p_desc + desc_len;
@@ -294,17 +295,17 @@ bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t it
     const uint8_t desc_type = tu_desc_type(p_desc);
 
     if (desc_type == TUSB_DESC_ENDPOINT) {
-      TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
+      TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
       const uint8_t ep_addr  = ((const tusb_desc_endpoint_t *)p_desc)->bEndpointAddress;
       const uint8_t ep_num   = tu_edpt_number(ep_addr);
       const uint8_t ep_dir   = tu_edpt_dir(ep_addr);
-      TU_ASSERT(ep_num < ep_max);
+      TU_VERIFY(ep_num < ep_max);
       ep2drv[ep_num][ep_dir] = driver_id;
     } else if (desc_type == TUSB_DESC_INTERFACE) {
-      TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t));
+      TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t));
       const tusb_desc_interface_t *desc_itf = (const tusb_desc_interface_t *)p_desc;
       if (desc_itf->bAlternateSetting == 0) {
-        TU_ASSERT(desc_itf->bInterfaceNumber < itf_max);
+        TU_VERIFY(desc_itf->bInterfaceNumber < itf_max);
         itf2drv[desc_itf->bInterfaceNumber] = driver_id;
       }
     }

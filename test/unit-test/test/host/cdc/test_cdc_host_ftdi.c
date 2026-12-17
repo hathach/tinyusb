@@ -22,6 +22,8 @@ static unsigned callback_count;
 static unsigned configured_count;
 static unsigned opened_count;
 static uint8_t  edpt_open_fail_addr; // tuh_edpt_open() fails for this endpoint, 0 for none
+static unsigned umount_count;
+static xfer_result_t blocking_result; // result a blocking request completes with
 
 //--------------------------------------------------------------------+
 // Host stack and bulk stream stubs. Control requests use the real CDC driver.
@@ -53,14 +55,29 @@ bool tuh_control_xfer(tuh_xfer_t *xfer) {
   TEST_ASSERT_FALSE(pending);
   TEST_ASSERT_EQUAL(DEV_ADDR, xfer->daddr);
   TEST_ASSERT_EQUAL(0, xfer->ep_addr);
-  TEST_ASSERT_NULL(xfer->buffer);
-  TEST_ASSERT_NOT_NULL(xfer->complete_cb);
+  if (xfer->setup->wLength == 0) {
+    TEST_ASSERT_NULL(xfer->buffer);
+  }
+  request_count++;
+  if (xfer->complete_cb == NULL) {
+    // blocking, as usbh: completed on return, its result also written to a non-zero user_data
+    pending_setup = *xfer->setup;
+    if (xfer->user_data != 0) {
+      *((xfer_result_t *) xfer->user_data) = blocking_result;
+    }
+    xfer->result = blocking_result;
+    return true;
+  }
   pending_setup = *xfer->setup;
   pending_xfer = *xfer;
   pending_xfer.setup = &pending_setup;
   pending = true;
-  request_count++;
   return true;
+}
+
+void tuh_cdc_umount_cb(uint8_t idx) {
+  (void) idx;
+  umount_count++;
 }
 
 static bool device_connected; // false once usbh starts removing the device, ahead of its class close
@@ -136,7 +153,7 @@ static void complete_request(void) {
   xfer.complete_cb(&xfer);
 }
 
-static uint8_t open_ftdi(uint16_t version, uint8_t itf_num) {
+static void open_ftdi_unconfigured(uint16_t version, uint8_t itf_num) {
   device_desc.idVendor = 0x0403;
   device_desc.idProduct = (version == 0x0500) ? 0x6010 : ((version == 0x1000) ? 0x6015 : 0x6001);
   device_desc.bcdDevice = version;
@@ -146,6 +163,10 @@ static uint8_t open_ftdi(uint16_t version, uint8_t itf_num) {
     7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
   };
   TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+}
+
+static uint8_t open_ftdi(uint16_t version, uint8_t itf_num) {
+  open_ftdi_unconfigured(version, itf_num);
   TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, itf_num));
   complete_request(); // RESET -> disable flow control
   complete_request(); // disable flow control -> mounted
@@ -187,6 +208,8 @@ void setUp(void) {
   request_count = callback_count = configured_count = 0;
   opened_count = 0;
   edpt_open_fail_addr = 0;
+  umount_count = 0;
+  blocking_result = XFER_RESULT_SUCCESS;
   TEST_ASSERT_TRUE(cdch_init());
 }
 
@@ -329,4 +352,157 @@ void test_set_config_unplug_stops_configuration(void) {
   TEST_ASSERT_EQUAL(0, configured_count);
   TEST_ASSERT_EQUAL(0, tuh_cdc_itf_get_index(DEV_ADDR, 0));
   TEST_ASSERT_FALSE(tuh_cdc_mounted(0));
+}
+
+// usbh closes every driver when a later interface fails to bind: an interface never configured was never reported
+// mounted, so its close reports no unmount either, while a mounted one does
+void test_close_reports_umount_only_for_mounted_interface(void) {
+  open_ftdi_unconfigured(0x0600, 0);
+  cdch_close(DEV_ADDR);
+  TEST_ASSERT_EQUAL(0, umount_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+
+  open_ftdi(0x0600, 0);
+  cdch_close(DEV_ADDR);
+  TEST_ASSERT_EQUAL(1, umount_count);
+}
+
+//--------------------------------------------------------------------+
+// Blocking setters
+//--------------------------------------------------------------------+
+enum { SET_CONTROL_LINE_STATE, SET_BAUDRATE, SET_DATA_FORMAT, SET_LINE_CODING };
+
+static const cdc_line_coding_t new_coding = {.bit_rate = 115200, .stop_bits = 2, .parity = 1, .data_bits = 7};
+static const uint16_t new_line_state = CDC_CONTROL_LINE_STATE_DTR | CDC_CONTROL_LINE_STATE_RTS;
+
+static bool set_blocking(uint8_t idx, uint8_t setter, uintptr_t user_data) {
+  switch (setter) {
+    case SET_CONTROL_LINE_STATE:
+      return tuh_cdc_set_control_line_state(idx, new_line_state, NULL, user_data);
+    case SET_BAUDRATE:
+      return tuh_cdc_set_baudrate(idx, new_coding.bit_rate, NULL, user_data);
+    case SET_DATA_FORMAT:
+      return tuh_cdc_set_data_format(idx, new_coding.stop_bits, new_coding.parity, new_coding.data_bits, NULL,
+                                     user_data);
+    default:
+      return tuh_cdc_set_line_coding(idx, &new_coding, NULL, user_data);
+  }
+}
+
+// the line state the setter caches once its request succeeded
+static void apply_setter(uint8_t setter, cdc_line_coding_t *coding, uint16_t *line_state) {
+  switch (setter) {
+    case SET_CONTROL_LINE_STATE:
+      *line_state = new_line_state;
+      break;
+    case SET_BAUDRATE:
+      coding->bit_rate = new_coding.bit_rate;
+      break;
+    case SET_DATA_FORMAT:
+      coding->stop_bits = new_coding.stop_bits;
+      coding->parity    = new_coding.parity;
+      coding->data_bits = new_coding.data_bits;
+      break;
+    default:
+      *coding = new_coding;
+      break;
+  }
+}
+
+static void assert_line(uint8_t idx, const cdc_line_coding_t *coding, uint16_t line_state) {
+  cdc_line_coding_t actual_coding;
+  uint16_t actual_state;
+  TEST_ASSERT_TRUE(tuh_cdc_get_line_coding_local(idx, &actual_coding));
+  TEST_ASSERT_TRUE(tuh_cdc_get_control_line_state_local(idx, &actual_state));
+  TEST_ASSERT_EQUAL_MEMORY(coding, &actual_coding, sizeof(cdc_line_coding_t));
+  TEST_ASSERT_EQUAL_HEX16(line_state, actual_state);
+}
+
+// a blocking setter caches the line state only once its request succeeded, a STALL or a request the HCD refused
+// (FAILED) leaves it; the result reaches a non-zero user_data either way
+static void check_blocking_setter(uint8_t idx, uint8_t setter) {
+  cdc_line_coding_t coding;
+  uint16_t line_state;
+  TEST_ASSERT_TRUE(tuh_cdc_get_line_coding_local(idx, &coding));
+  TEST_ASSERT_TRUE(tuh_cdc_get_control_line_state_local(idx, &line_state));
+
+  static const xfer_result_t failures[] = {XFER_RESULT_FAILED, XFER_RESULT_STALLED};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(failures); i++) {
+    blocking_result = failures[i];
+    xfer_result_t result = XFER_RESULT_INVALID;
+    TEST_ASSERT_TRUE(set_blocking(idx, setter, (uintptr_t) &result));
+    TEST_ASSERT_EQUAL(failures[i], result);
+    assert_line(idx, &coding, line_state);
+  }
+
+  blocking_result = XFER_RESULT_FAILED;
+  TEST_ASSERT_TRUE(set_blocking(idx, setter, 0));
+  assert_line(idx, &coding, line_state);
+
+  blocking_result = XFER_RESULT_SUCCESS;
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TEST_ASSERT_TRUE(set_blocking(idx, setter, (uintptr_t) &result));
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, result);
+  apply_setter(setter, &coding, &line_state);
+  assert_line(idx, &coding, line_state);
+  TEST_ASSERT_FALSE(pending);
+}
+
+// ACM sends the whole line coding for a baudrate or data format: start from a valid one
+static uint8_t open_acm(void) {
+  const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, 0, 0,
+    4, TUSB_DESC_CS_INTERFACE, CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT, 0x02, // supports line requests
+  };
+  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+  TEST_ASSERT_FALSE(pending);
+  const uint8_t idx = tuh_cdc_itf_get_index(DEV_ADDR, 0);
+  TEST_ASSERT_TRUE(tuh_cdc_mounted(idx));
+
+  const cdc_line_coding_t coding = {.bit_rate = 9600, .stop_bits = 0, .parity = 0, .data_bits = 8};
+  TEST_ASSERT_TRUE(tuh_cdc_set_line_coding(idx, &coding, NULL, 0));
+  assert_line(idx, &coding, 0);
+  request_count = 0;
+  return idx;
+}
+
+// ACM sends SET_LINE_CODING for each line coding setter, through the driver's set_line_coding for the last
+void test_acm_blocking_setters_cache_line_on_success_only(void) {
+  for (uint8_t setter = SET_CONTROL_LINE_STATE; setter <= SET_LINE_CODING; setter++) {
+    if (setter != SET_CONTROL_LINE_STATE) {
+      tearDown();
+      setUp();
+    }
+    check_blocking_setter(open_acm(), setter);
+  }
+}
+
+void test_ftdi_blocking_setters_cache_line_on_success_only(void) {
+  for (uint8_t setter = SET_CONTROL_LINE_STATE; setter <= SET_DATA_FORMAT; setter++) {
+    if (setter != SET_CONTROL_LINE_STATE) {
+      tearDown();
+      setUp();
+    }
+    check_blocking_setter(open_ftdi(0x0600, 0), setter);
+  }
+}
+
+// FTDI sets the line coding in two requests: a failed first stage stops there, uncached, and reports false
+void test_ftdi_blocking_line_coding_caches_on_success_only(void) {
+  const uint8_t idx = open_ftdi(0x0600, 0);
+  const cdc_line_coding_t zero_coding = {0};
+
+  blocking_result = XFER_RESULT_STALLED;
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TEST_ASSERT_FALSE(set_blocking(idx, SET_LINE_CODING, (uintptr_t) &result));
+  TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, result);
+  TEST_ASSERT_EQUAL(1, request_count);
+  assert_line(idx, &zero_coding, 0);
+
+  blocking_result = XFER_RESULT_SUCCESS;
+  TEST_ASSERT_TRUE(set_blocking(idx, SET_LINE_CODING, (uintptr_t) &result));
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, result);
+  TEST_ASSERT_EQUAL(3, request_count);
+  assert_line(idx, &new_coding, 0);
 }

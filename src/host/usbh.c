@@ -29,6 +29,10 @@
   #endif
 #endif
 
+// the queue's extra entry is the usbh task's alone, see _usbh_pending_ctrl_q:
+// with none, other tasks could queue nothing
+TU_VERIFY_STATIC(CFG_TUH_CONTROL_PENDING_QUEUE_SZ >= 1, "CFG_TUH_CONTROL_PENDING_QUEUE_SZ must be at least 1");
+
 #ifndef CFG_TUH_INTERFACE_MAX
   #define CFG_TUH_INTERFACE_MAX   8
 #endif
@@ -157,7 +161,8 @@ typedef struct {
 // TODO: hub can has its own simpler struct to save memory
 static usbh_device_t _usbh_devices[TOTAL_DEVICES];
 
-// Mutex for claiming endpoint
+// Created by the first init and never deleted: a task that passed its check before tuh_deinit() still takes it
+// afterwards
 #if OSAL_MUTEX_REQUIRED
 static osal_mutex_def_t _usbh_mutexdef;
 static osal_mutex_t _usbh_mutex;
@@ -181,10 +186,15 @@ static osal_queue_t _usbh_daq;
 // Control transfers: since most controllers do not support multiple control transfers
 // on multiple devices concurrently and control transfers are not used much except for
 // enumeration, we will only execute control transfers one at a time.
+// What a control request carries from its submission to its callback, queued or in the slot
 typedef struct {
-  uint8_t* buffer;
+  uint8_t*      buffer;
   tuh_xfer_cb_t complete_cb;
-  uintptr_t user_data;
+  uintptr_t     user_data;
+} usbh_ctrl_xfer_data_t;
+
+typedef struct {
+  usbh_ctrl_xfer_data_t data;
 
   volatile uint32_t timeout_at_ms; // deadline for the in-flight transfer (CFG_TUH_CONTROL_TIMEOUT_MS)
   volatile uint16_t actual_len;
@@ -214,24 +224,28 @@ typedef struct {
 
 typedef struct {
   tusb_control_request_t setup;
-  uint8_t*               buffer;
-  tuh_xfer_cb_t          complete_cb;
-  uintptr_t              user_data;
+  usbh_ctrl_xfer_data_t  data;
   uint8_t                daddr;
 } usbh_pending_ctrl_t;
 
-// FIFO for pending async control transfers since we only execute 1 control transfer at a time
-TU_FIFO_DEF(_usbh_pending_ctrl_q, CFG_TUH_CONTROL_PENDING_QUEUE_SZ * sizeof(usbh_pending_ctrl_t), false);
+// FIFO of every control transfer not yet sent, since we only execute 1 control transfer at a time. One entry more than
+// CFG_TUH_CONTROL_PENDING_QUEUE_SZ, which only the usbh task may use while the slot is idle: a completion callback's
+// first chained request fits even after other tasks refilled the queue, see tuh_control_xfer()
+TU_FIFO_DEF(_usbh_pending_ctrl_q, (CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1) * sizeof(usbh_pending_ctrl_t), false);
 
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
+  uint8_t enum_failed_child_daddr; // a failed hub child's address, kept taken until its port is disabled or it is
+                                   // unplugged: the child still answers at it while the port is enabled
   uint8_t enum_attempt;       // enumeration attempts used for the current attach
   uint8_t enum_xfer_retry;    // resends used for the current enumeration request, see enum_xfer_retry()
-  uint8_t enum_gen;           // bumped when an enumeration attempt starts, carried by its requests, see enum_ud()
+  uint8_t enum_gen;           // bumped when an enumeration attempt starts, carried by its requests: enum_user_data()
   uint8_t attach_debouncing_bm;  // bitmask for roothub port attach debouncing
   uint8_t attach_teardown;    // an attach event is tearing down what was on its port
   uint8_t root_retry_count;   // root port re-enumerations used for the current attachment
   uint8_t root_retry_rhport;  // the port root_retry_count belongs to
+  uint8_t task_depth;         // usbh task callbacks may run: usbh_task_run() or an inline EP0 abort, see tuh_deinit()
+  uint8_t ctrl_abort_daddr;   // device of the EP0 abort recorded for the usbh task, TUSB_INDEX_INVALID_8 if none
   tuh_bus_info_t dev0_bus;    // bus info for dev0 in enumeration
   usbh_ctrl_xfer_info_t ctrl_xfer_info; // control transfer
   usbh_call_after_t call_after;
@@ -241,7 +255,8 @@ typedef struct {
 #endif
   bool task_stop;               // set in the usbh task by the call tuh_task_stop() queues, consumed by tuh_task_ext()
   bool ctrl_cancelling;         // a removing device's control transfers are being failed: cancel or stale dispatch
-  bool deinit_teardown;         // tuh_deinit() is tearing down its port: tuh_task() and tuh_deinit() return at once
+  bool deinit_teardown;         // tuh_deinit() or usbh_stack_deinit() runs: tuh_task() returns at once, init and deinit
+                                // are refused
 } usbh_data_t;
 
 static uint8_t _usbh_controller_id = TUSB_INDEX_INVALID_8;
@@ -359,7 +374,7 @@ static usbh_class_driver_t const * _app_driver = NULL;
 static const uint8_t _builtin_driver_count     = TU_ARRAY_SIZE(usbh_class_drivers);
 static uint8_t _app_driver_count               = 0;
 
-#define TOTAL_DRIVER_COUNT    (_app_driver_count + _builtin_driver_count)
+#define TOTAL_DRIVER_COUNT    ((uint8_t) (_app_driver_count + _builtin_driver_count))
 
 // virtually joins built-in and application drivers together.
 // Application is positioned first to allow overwriting built-in ones.
@@ -387,12 +402,14 @@ static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t 
 static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 
 static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size);
+static inline bool control_xfer_startable(void);
+static void control_xfer_start_next(void);
 static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
-static void control_xfer_dispatch_pending(void);
-static void control_xfer_complete(uint8_t daddr, xfer_result_t result);
-static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending);
+static void control_xfer_complete(xfer_result_t result);
+static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending, xfer_result_t result);
 static void control_xfer_cancel_device(uint8_t daddr);
-static void control_xfer_timeout_expired(void);
+static void control_xfer_process_abort(void);
+static void control_xfer_abort(xfer_result_t result);
 
 TU_ATTR_ALWAYS_INLINE static inline usbh_device_t* get_device(uint8_t dev_addr) {
   TU_VERIFY(dev_addr > 0 && dev_addr <= TOTAL_DEVICES, NULL);
@@ -419,6 +436,28 @@ TU_ATTR_ALWAYS_INLINE static inline bool queue_event(hcd_event_t const * event, 
   return true;
 }
 
+// without a scheduler there is one execution context
+TU_ATTR_ALWAYS_INLINE static inline bool usbh_in_task(void) {
+#if CFG_TUSB_OS_HAS_SCHEDULER
+  return osal_task_get_current_handle() == _usbh_data.task_hdl;
+#else
+  return true;
+#endif
+}
+
+// Wake the usbh task, from another task, for work it finds in _usbh_data, not in the event. A queue holding events needs
+// no wake, the task checks that work on every pass; sending only to an empty one also keeps a blocking RTOS send from
+// waiting on a full queue, unless interrupts fill it in between
+static void usbh_wake_task(void) {
+  if (usbh_in_task() || !osal_queue_empty(_usbh_q)) {
+    return;
+  }
+  const hcd_event_t event = {.rhport = _usbh_controller_id, .event_id = USBH_EVENT_FUNC_CALL};
+  if (usbh_queue_send(_usbh_q, &event, false)) {
+    tuh_event_hook_cb(event.rhport, event.event_id, false);
+  }
+}
+
 // true if at_ms has passed (wrap-safe)
 TU_ATTR_ALWAYS_INLINE static inline bool deadline_passed(uint32_t at_ms) {
   return (int32_t) (at_ms - tusb_time_millis_api()) <= 0;
@@ -435,14 +474,6 @@ TU_ATTR_ALWAYS_INLINE static inline bool deadline_clamp(uint32_t at_ms, uint32_t
     *timeout_ms = (uint32_t) remain_ms;
   }
   return false;
-}
-
-TU_ATTR_ALWAYS_INLINE static inline void control_xfer_set_stage(uint8_t stage) {
-  if (_usbh_data.ctrl_xfer_info.stage != stage) {
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-    _usbh_data.ctrl_xfer_info.stage = stage;
-    (void) osal_mutex_unlock(_usbh_mutex);
-  }
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool hcd_edpt_xfer_traced(uint8_t rhport, uint8_t daddr, uint8_t ep_addr,
@@ -474,9 +505,13 @@ static void usbh_device_close(uint8_t rhport, uint8_t daddr) {
   if (dev != NULL) {
     dev->removing = 1; // every caller clears an addressed device after closing it
   }
-  const bool is_enumerating = (daddr == _usbh_data.enumerating_daddr);
+  // a failed hub child's port-disable stage runs at enumerating_daddr 0 while the child keeps its own address: closing
+  // that address ends the stage too
+  const bool is_enumerating = ((daddr == _usbh_data.enumerating_daddr) ||
+                               (daddr != 0 && daddr == _usbh_data.enum_failed_child_daddr));
   if (is_enumerating) {
-    _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
+    _usbh_data.enumerating_daddr       = TUSB_INDEX_INVALID_8;
+    _usbh_data.enum_failed_child_daddr = 0;
   }
   (void) osal_mutex_unlock(_usbh_mutex);
 
@@ -506,7 +541,7 @@ bool tuh_mounted(uint8_t dev_addr) {
 
 bool tuh_connected(uint8_t daddr) {
   if (daddr == 0) {
-    return _usbh_data.enumerating_daddr == 0;
+    return tuh_inited() && _usbh_data.enumerating_daddr == 0; // zero before the first init and during its setup
   } else {
     const usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev != NULL);
@@ -574,7 +609,42 @@ bool tuh_inited(void) {
   return _usbh_controller_id != TUSB_INDEX_INVALID_8;
 }
 
+// Release what tuh_rhport_init()'s stack setup created (not _usbh_mutex); a callback's re-init is refused, this would
+// delete its queues
+static void usbh_stack_deinit(void) {
+  _usbh_data.deinit_teardown = true;
+
+  // Fire FAILED cb for any control xfer still queued so callers aren't stranded, while the class drivers and
+  // queues a callback may reach still exist
+  usbh_pending_ctrl_t pending;
+  while (tu_fifo_read_n(&_usbh_pending_ctrl_q, &pending, sizeof(pending)) == sizeof(pending)) {
+    control_xfer_cancel_pending(&pending, XFER_RESULT_FAILED);
+  }
+  tu_fifo_clear(&_usbh_pending_ctrl_q);
+
+  // Class drivers
+  for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
+    usbh_class_driver_t const* driver = get_driver(drv_id);
+    if (driver && driver->deinit) {
+      TU_LOG_USBH("%s deinit\r\n", driver->name);
+      driver->deinit();
+    }
+  }
+
+  (void) osal_queue_delete(_usbh_q);
+  _usbh_q = NULL;
+
+  #if CFG_TUH_HUB
+  (void) osal_queue_delete(_usbh_daq);
+  _usbh_daq = NULL;
+  #endif
+
+  osal_spin_deinit(&_usbh_spin);
+  _usbh_data.deinit_teardown = false;
+}
+
 bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
+  TU_VERIFY(!_usbh_data.deinit_teardown); // from a teardown's callback, see usbh_stack_deinit()
   if (tuh_rhport_is_active(rhport)) {
     return true; // skip if already initialized
   }
@@ -622,10 +692,11 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   #endif
 
   #if OSAL_MUTEX_REQUIRED
-    // Init mutex
-    _usbh_mutex = osal_mutex_create(&_usbh_mutexdef);
-    tu_sysview_name_resource(_usbh_mutex, "usbh_mutex");
+    if (_usbh_mutex == NULL) {
+      _usbh_mutex = osal_mutex_create(&_usbh_mutexdef);
+    }
     TU_ASSERT(_usbh_mutex);
+    tu_sysview_name_resource(_usbh_mutex, "usbh_mutex");
   #endif
 
     // Get application driver if available
@@ -638,6 +709,7 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
     _usbh_controller_id = TUSB_INDEX_INVALID_8;
     _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
+    _usbh_data.ctrl_abort_daddr  = TUSB_INDEX_INVALID_8;
 
     for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
       clear_device(&_usbh_devices[i]);
@@ -653,16 +725,25 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     }
   }
 
-  // Init host controller
+  // Init host controller; restore the id on failure so a retry is not skipped as already active
+  const uint8_t prev_controller_id = _usbh_controller_id;
   _usbh_controller_id = rhport;
-  TU_ASSERT(hcd_init(rhport, rh_init));
+  if (!hcd_init(rhport, rh_init)) {
+    _usbh_controller_id = prev_controller_id;
+    if (!tuh_inited()) {
+      usbh_stack_deinit(); // a retry re-runs stack setup, which would leak dynamically allocated queues
+    }
+    TU_ASSERT(false);
+  }
   hcd_int_enable(rhport);
 
   return true;
 }
 
 bool tuh_deinit(uint8_t rhport) {
-  if (!tuh_rhport_is_active(rhport) || _usbh_data.deinit_teardown) {
+  // not from a callback of the usbh task or of a teardown: the caller goes on using the queues
+  TU_VERIFY(_usbh_data.task_depth == 0 && !_usbh_data.deinit_teardown);
+  if (!tuh_rhport_is_active(rhport)) {
     return true;
   }
 
@@ -679,38 +760,7 @@ bool tuh_deinit(uint8_t rhport) {
 
   // deinit host stack if no controller is active
   if (!tuh_inited()) {
-    // Class drivers
-    for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
-      usbh_class_driver_t const* driver = get_driver(drv_id);
-      if (driver && driver->deinit) {
-        TU_LOG_USBH("%s deinit\r\n", driver->name);
-        driver->deinit();
-      }
-    }
-
-    osal_queue_delete(_usbh_q);
-    _usbh_q = NULL;
-
-  #if CFG_TUH_HUB
-    osal_queue_delete(_usbh_daq);
-    _usbh_daq = NULL;
-  #endif
-
-    // Fire FAILED cb for any async control xfer still queued, e.g. for a device on another rhport, so callers aren't
-    // stranded.
-    usbh_pending_ctrl_t pending;
-    while (tu_fifo_read_n(&_usbh_pending_ctrl_q, &pending, sizeof(pending)) == sizeof(pending)) {
-      control_xfer_cancel_pending(&pending);
-    }
-    tu_fifo_clear(&_usbh_pending_ctrl_q);
-
-  #if OSAL_MUTEX_REQUIRED
-    // TODO make sure there is no task waiting on this mutex
-    osal_mutex_delete(_usbh_mutex);
-    _usbh_mutex = NULL;
-  #endif
-
-    osal_spin_deinit(&_usbh_spin);
+    usbh_stack_deinit();
   }
 
   return true;
@@ -725,15 +775,14 @@ bool tuh_task_event_ready(void) {
   }
 
   #if CFG_TUH_HUB
-  if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 &&
-      !osal_queue_empty(_usbh_daq)) {
+  if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 && !osal_queue_empty(_usbh_daq)) {
     return true;
   }
   #endif
 
-  // Pending control xfer waiting for an idle slot
-  if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE &&
-      !tu_fifo_empty(&_usbh_pending_ctrl_q)) {
+  // Pending control xfer waiting for an idle slot, or another task's EP0 abort, whose wake a pass may consume at its
+  // event limit before carrying it out
+  if (control_xfer_startable() || _usbh_data.ctrl_abort_daddr != TUSB_INDEX_INVALID_8) {
     return true;
   }
 
@@ -876,9 +925,7 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
     }
     @endcode
  */
-// stoppable is false for the stack's own polling (sync control transfers without a scheduler), which must not
-// consume a stop meant for the application's tuh_task() loop
-static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
+static bool usbh_task_loop(uint32_t timeout_ms, bool in_isr, bool stoppable) {
   // Skip if stack is not initialized, or from tuh_umount_cb() in tuh_deinit(): a queued event for the port would tear
   // down again, or enumerate on, a controller being stopped
   if (!tuh_inited() || _usbh_data.deinit_teardown) {
@@ -923,42 +970,37 @@ static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
     }
   #endif
 
+    control_xfer_process_abort();
+
     // Process call_after_ms function if ms is reached
     tusb_defer_func_t after_cb = _usbh_data.call_after.func;
-    if (after_cb) {
-      if (deadline_passed(_usbh_data.call_after.at_ms)) {
-        // delay expired, run callback now
-        TU_LOG_USBH("USBH invoke scheduled function\r\n");
-        _usbh_data.call_after.func = NULL;
-        after_cb(_usbh_data.call_after.arg);
-      }
-
-      // above after_cb() can re-schedule another function, we need to re-check and reduce timeout of
-      // the main event timeout to make sure we aren't blocking more than call_after remaining ms.
-      if (_usbh_data.call_after.func != NULL) {
-        (void) deadline_clamp(_usbh_data.call_after.at_ms, &timeout_ms);
-      }
+    if (after_cb && deadline_passed(_usbh_data.call_after.at_ms)) {
+      TU_LOG_USBH("USBH invoke scheduled function\r\n");
+      _usbh_data.call_after.func = NULL;
+      after_cb(_usbh_data.call_after.arg);
     }
 
-    // Drain pending async control xfers. Slot transitions and dispatch are
-    // decoupled: completion / abort / device_close set stage = IDLE via
-    // control_xfer_set_stage() and the actual FIFO drain happens here in the
-    // event loop. The check is a fast non-mutex sanity gate; the dispatcher
-    // itself re-checks under the mutex.
-    if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE &&
-        !tu_fifo_empty(&_usbh_pending_ctrl_q)) {
-      control_xfer_dispatch_pending();
+    control_xfer_start_next();
+    if (control_xfer_startable()) {
+      // requests a callback queued during this pass get no wake event: allow tuh_task() to exit without blocking, its
+      // next run carries them out
+      timeout_ms = 0;
     }
 
-    // Control transfer watchdog. A completion already queued must win over a synthesized timeout,
-    // so an expired transfer fires once the queue is found empty, or once a queue depth of events
-    // has been processed since it expired (sustained traffic). After dispatch_pending(), which can
-    // set a fresh deadline.
+    // a request control_xfer_start_next() failed may schedule a function from its callback too
+    if (_usbh_data.call_after.func != NULL) {
+      (void) deadline_clamp(_usbh_data.call_after.at_ms, &timeout_ms);
+    }
+
+    // Control transfer watchdog, e.g. the device NAKs a stage forever or a completion was lost. A completion already
+    // queued must win over a synthesized timeout, so an expired transfer fires once the queue is found empty, or once a
+    // queue depth of events has been processed since it expired (sustained traffic). After control_xfer_start_next(),
+    // which can set a fresh deadline.
     usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-    const bool ctrl_xfer_expired = ctrl_info->stage != CONTROL_STAGE_IDLE &&
-                                   deadline_clamp(ctrl_info->timeout_at_ms, &timeout_ms);
+    const bool ctrl_xfer_expired = (ctrl_info->stage != CONTROL_STAGE_IDLE &&
+                                    deadline_clamp(ctrl_info->timeout_at_ms, &timeout_ms));
     if (ctrl_xfer_expired && ctrl_info->expired_events >= CFG_TUH_TASK_QUEUE_SZ) {
-      control_xfer_timeout_expired();
+      control_xfer_abort(XFER_RESULT_TIMEOUT);
       continue;
     }
 
@@ -978,7 +1020,7 @@ static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
     {
       if (!usbh_queue_receive(_usbh_q, &event, timeout_ms)) {
         if (ctrl_xfer_expired) {
-          control_xfer_timeout_expired();
+          control_xfer_abort(XFER_RESULT_TIMEOUT);
         }
         return false;
       }
@@ -1002,6 +1044,15 @@ static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
   }
 
   return false;
+}
+
+// stoppable is false for the stack's own polling (sync control transfers without a scheduler), which must not
+// consume a stop meant for the application's tuh_task() loop
+static bool usbh_task_run(uint32_t timeout_ms, bool in_isr, bool stoppable) {
+  _usbh_data.task_depth++;
+  const bool stopped = usbh_task_loop(timeout_ms, in_isr, stoppable);
+  _usbh_data.task_depth--;
+  return stopped;
 }
 
 bool tuh_task_ext(uint32_t timeout_ms, bool in_isr) {
@@ -1033,9 +1084,27 @@ bool tuh_task_stop(void) {
 // Control transfer
 //--------------------------------------------------------------------+
 
-// Carries both fields the sync waiter cares about — capturing from xfer_temp
-// (snapshot taken before release_slot resets ctrl_info for the next pending
-// entry) so the waiter sees this xfer's data, not the next dispatched one's.
+TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
+  return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
+}
+
+TU_ATTR_ALWAYS_INLINE static inline bool control_xfer_in_slot(uint8_t daddr) {
+  return _usbh_data.ctrl_xfer_info.stage != CONTROL_STAGE_IDLE && _usbh_data.ctrl_xfer_info.daddr == daddr;
+}
+
+// Release the control slot, and an EP0 abort recorded for its device: that request ended first, the abort must not move
+// on to the device's next one
+static void control_xfer_release_slot(void) {
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  _usbh_data.ctrl_xfer_info.stage = CONTROL_STAGE_IDLE;
+  if (_usbh_data.ctrl_abort_daddr == _usbh_data.ctrl_xfer_info.daddr) {
+    _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
+  }
+  (void) osal_mutex_unlock(_usbh_mutex);
+}
+
+// Carries both fields the sync waiter cares about, captured by its callback from the finished request's copy: the slot
+// may already hold the next request
 typedef struct {
   volatile xfer_result_t result;
   volatile uint32_t      actual_len;
@@ -1047,6 +1116,39 @@ static void control_xfer_sync_complete(tuh_xfer_t* xfer) {
   s->result     = xfer->result;
 }
 
+// One step of a synchronous wait loop, giving the usbh task a chance to progress; the caller re-checks its condition
+static void usbh_sync_wait(void) {
+  // - OS_HAS_SCHEDULER: delay 1 ms
+  // - Otherwise: single execution context; drive the loop ourselves to progress the queue and the in-flight transfer.
+#if CFG_TUSB_OS_HAS_SCHEDULER
+  osal_task_delay(1);
+#else
+  (void) usbh_task_run(0, false, false);
+#endif
+}
+
+// Queue a request and wake the usbh task; false on a full queue, or with *connected false if its device is gone
+static bool control_xfer_enqueue(const usbh_pending_ctrl_t* entry, bool* connected) {
+  *connected = false;
+  TU_VERIFY(tuh_inited()); // _usbh_mutex exists from the first init
+  bool is_queued = false;
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  // under the mutex usbh_device_close() takes, so nothing is queued for a device after its drain
+  *connected = tuh_connected(entry->daddr);
+  if (*connected) {
+    const bool slot_idle = (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE);
+    const uint16_t queue_depth = CFG_TUH_CONTROL_PENDING_QUEUE_SZ + ((slot_idle && usbh_in_task()) ? 1 : 0);
+    if (control_xfer_pending_count() < queue_depth) {
+      is_queued = (tu_fifo_write_n(&_usbh_pending_ctrl_q, entry, sizeof(*entry)) == sizeof(*entry));
+    }
+  }
+  (void) osal_mutex_unlock(_usbh_mutex);
+  if (is_queued) {
+    usbh_wake_task(); // a host task blocked in its queue wait has not seen the request
+  }
+  return is_queued;
+}
+
 // TODO timeout_ms is not supported yet
 bool tuh_control_xfer (tuh_xfer_t* xfer) {
   const uint8_t daddr = xfer->daddr;
@@ -1056,271 +1158,107 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   // Without a data stage the HCD never touches it: SETUP is sent from _usbh_epbuf, the status stage has no buffer.
   TU_ASSERT(xfer->setup->wLength == 0 || (((uintptr_t) xfer->buffer) & (TUP_HCD_MEM_ALIGN - 1u)) == 0);
 #endif
-  usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
 
-#if CFG_TUSB_OS_HAS_SCHEDULER
-  // Sync (complete_cb == NULL) from a host-stack callback is forbidden on
-  // RTOS targets — the event-loop driver can't block on its own pending xfer
-  // (deadlock if other control xfers are queued behind). Use async with a
-  // chained cb instead. OS_NONE / OS_PICO are exempt: they have a single
-  // execution context and the recursive-drive path is the only way to wait.
-  TU_ASSERT(!(xfer->complete_cb == NULL &&
-              osal_task_get_current_handle() == _usbh_data.task_hdl));
-#else
-  // from a callback failing a removing device's transfer: usbh_task_run() does nothing then, so it would never complete
-  TU_VERIFY(!(xfer->complete_cb == NULL && _usbh_data.ctrl_cancelling));
-#endif
-
-  // Slot is single-threaded — when busy, sync callers block until it frees
-  // (blocking semantics require the result); async callers get queued in the
-  // pending FIFO and submitted by control_xfer_complete() when the slot
-  // drains. The test-and-{claim|enqueue} is one critical section so a slot
-  // that becomes IDLE between the check and the enqueue can't strand an async
-  // request in a queue nothing else drains.
+  // Every request is queued; only the usbh task starts it, see control_xfer_start_next()
+  usbh_pending_ctrl_t entry = {
+    .setup = *xfer->setup,
+    .data  = {.buffer = xfer->buffer, .complete_cb = xfer->complete_cb, .user_data = xfer->user_data},
+    .daddr = daddr
+  };
   const bool is_nonblocking = (xfer->complete_cb != NULL);
-  // a sync wait from a tuh_deinit() callback never completes: the task loop it relies on is skipped until teardown ends
-  TU_VERIFY(is_nonblocking || !_usbh_data.deinit_teardown);
-  while (true) {
-    TU_VERIFY(tuh_connected(daddr)); // before the lock: tuh_deinit() removes every device, then deletes the mutex
-    bool claimed = false;
-    bool is_queued = false;
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-    // under the mutex usbh_device_close() takes, so nothing is queued for a device after its drain
-    const bool connected = tuh_connected(daddr);
-    if (connected) {
-      if (ctrl_info->stage == CONTROL_STAGE_IDLE) {
-        ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
-        ctrl_info->expired_events = 0;
-        ctrl_info->stage        = CONTROL_STAGE_SETUP;
-        ctrl_info->daddr        = daddr;
-        ctrl_info->actual_len   = 0;
-        ctrl_info->failed_count = 0;
+  bool connected;
+  if (is_nonblocking) {
+    return control_xfer_enqueue(&entry, &connected);
+  }
 
-        ctrl_info->buffer       = xfer->buffer;
-        ctrl_info->complete_cb  = xfer->complete_cb;
-        ctrl_info->user_data    = xfer->user_data;
-        _usbh_epbuf.request     = (*xfer->setup);
-        claimed = true;
-      } else if (is_nonblocking) {
-        // Async + busy: queue the transfer.
-        const usbh_pending_ctrl_t entry = {
-          .setup       = *xfer->setup,
-          .buffer      = xfer->buffer,
-          .complete_cb = xfer->complete_cb,
-          .user_data   = xfer->user_data,
-          .daddr       = daddr
-        };
-        is_queued = tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)) == sizeof(entry);
-      }
-    }
-
-    (void) osal_mutex_unlock(_usbh_mutex);
-    TU_VERIFY(connected);
-
-    if (claimed) {
-      break;
-    }
-
-    if (is_nonblocking) {
-      return is_queued;
-    }
-
-    // - OS_HAS_SCHEDULER: delay 1 ms
-    // - Otherwise: single execution context; drive the loop ourselves to progress the in-flight transfer.
+  // sync: wait for its callback, which captures result and actual_len
 #if CFG_TUSB_OS_HAS_SCHEDULER
-    osal_task_delay(1);
+  // from a host-stack callback it would deadlock: the usbh task cannot wait on its own queue, chain async instead.
+  // Without a scheduler the sync wait drives the loop itself.
+  TU_ASSERT(!usbh_in_task());
 #else
-    (void) usbh_task_run(0, false, false);
+  // from a callback failing a removing device's transfer: usbh_task_run() does nothing then, it would never complete
+  TU_VERIFY(!_usbh_data.ctrl_cancelling);
 #endif
-  }
-  TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(daddr), daddr,
-              (xfer->setup->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && xfer->setup->bRequest <= TUSB_REQ_SYNCH_FRAME) ?
-                  tu_str_std_request[xfer->setup->bRequest] : "Class Request");
-  TU_LOG_BUF_USBH(xfer->setup, 8);
+  // from a tuh_deinit() callback it never completes: the task loop it relies on is skipped until teardown ends
+  TU_VERIFY(!_usbh_data.deinit_teardown);
 
-  // Sync: wire control_xfer_sync_complete BEFORE submit so a fast completion
-  // event has the cb in place. control_xfer_complete() captures both result
-  // and actual_len through this cb before release_slot overwrites ctrl_info.
-  volatile control_xfer_sync_param_t sync_state;
-  if (!is_nonblocking) {
-    sync_state.result = XFER_RESULT_INVALID;
-    sync_state.actual_len = 0;
-    ctrl_info->user_data   = (uintptr_t) &sync_state;
-    ctrl_info->complete_cb = control_xfer_sync_complete;
+  volatile control_xfer_sync_param_t sync_state = {.result = XFER_RESULT_INVALID, .actual_len = 0};
+  entry.data.complete_cb = control_xfer_sync_complete;
+  entry.data.user_data   = (uintptr_t) &sync_state;
+  while (!control_xfer_enqueue(&entry, &connected)) {
+    TU_VERIFY(connected); // gone, else the queue is full: wait for room
+    usbh_sync_wait();
   }
 
-  if (!hcd_setup_send(usbh_get_rhport(daddr), daddr, (uint8_t const *) &_usbh_epbuf.request)) {
-    control_xfer_set_stage(CONTROL_STAGE_IDLE);
-    return false;
+  // No tuh_connected() escape needed: a removal or tuh_deinit() fails the request, queued or in flight, which fires
+  // control_xfer_sync_complete and unblocks this poll.
+  while (sync_state.result == XFER_RESULT_INVALID) {
+    usbh_sync_wait();
   }
 
-#if CFG_TUSB_OS_HAS_SCHEDULER
-  if (osal_task_get_current_handle() != _usbh_data.task_hdl) {
-    usbh_defer_func(NULL, NULL, false); // a host task blocked in its queue wait has not seen this deadline
+  // Forward to caller (xfer->user_data, if set, is a xfer_result_t pointer).
+  if (xfer->user_data != 0) {
+    *((xfer_result_t*) xfer->user_data) = sync_state.result;
   }
-#endif
-
-  if (!is_nonblocking) {
-    // No tuh_connected() escape needed: usbh_device_close() routes through
-    // control_xfer_complete(daddr, FAILED) on disconnect, which fires
-    // sync_complete and unblocks this poll.
-    while (sync_state.result == XFER_RESULT_INVALID) {
-#if CFG_TUSB_OS_HAS_SCHEDULER
-      osal_task_delay(1);
-#else
-      (void) usbh_task_run(0, false, false);
-#endif
-    }
-
-    // Forward to caller (xfer->user_data, if set, is a xfer_result_t pointer).
-    if (xfer->user_data != 0) {
-      *((xfer_result_t*) xfer->user_data) = sync_state.result;
-    }
-    xfer->result     = sync_state.result;
-    xfer->actual_len = sync_state.actual_len;
-  }
+  xfer->result     = sync_state.result;
+  xfer->actual_len = sync_state.actual_len;
 
   return true;
 }
 
-// Start control transfer from pending fifo
-static void control_xfer_dispatch_pending(void) {
+// Work for control_xfer_start_next(): a queued request for the idle slot
+TU_ATTR_ALWAYS_INLINE static inline bool control_xfer_startable(void) {
+  return _usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_IDLE && !tu_fifo_empty(&_usbh_pending_ctrl_q);
+}
+
+// Start the queue's next request in the idle slot, failing each head it cannot start before taking the next, so
+// callbacks keep the submit order. Usbh task only: it is the queue's only reader. Bounded by the requests queued on
+// entry: a retry queued from a failure's callback waits for a later pass, so the usbh task still reaches its events.
+static void control_xfer_start_next(void) {
   usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+  if (ctrl_info->stage != CONTROL_STAGE_IDLE) {
+    return; // only the usbh task changes stage, so a busy slot needs no lock to see
+  }
 
-  while (true) {
-    usbh_pending_ctrl_t xfer;
-    bool has_xfer = false;
-    bool is_stale = false;
-
+  for (uint16_t count = control_xfer_pending_count(); count > 0; count--) {
+    usbh_pending_ctrl_t head;
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-    if (ctrl_info->stage == CONTROL_STAGE_IDLE &&
-        tu_fifo_read_n(&_usbh_pending_ctrl_q, &xfer, sizeof(xfer)) == sizeof(xfer)) {
-      has_xfer = true;
-      // a removing device's request, e.g. dispatched from another device's teardown callback: fail it unsent
-      is_stale = !tuh_connected(xfer.daddr);
-      if (!is_stale) {
-        ctrl_info->timeout_at_ms = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
-        ctrl_info->expired_events = 0;
-        ctrl_info->stage        = CONTROL_STAGE_SETUP;
-        ctrl_info->daddr        = xfer.daddr;
-        ctrl_info->actual_len   = 0;
-        ctrl_info->failed_count = 0;
-        ctrl_info->buffer       = xfer.buffer;
-        ctrl_info->complete_cb  = xfer.complete_cb;
-        ctrl_info->user_data    = xfer.user_data;
-        _usbh_epbuf.request     = xfer.setup;
-      }
+    if (ctrl_info->stage != CONTROL_STAGE_IDLE ||
+        tu_fifo_read_n(&_usbh_pending_ctrl_q, &head, sizeof(head)) != sizeof(head)) {
+      (void) osal_mutex_unlock(_usbh_mutex);
+      return;
+    }
+    // a removing device's request, e.g. queued from another device's teardown callback: fail it unsent
+    const bool is_stale = !tuh_connected(head.daddr);
+    if (!is_stale) {
+      ctrl_info->timeout_at_ms  = tusb_time_millis_api() + CFG_TUH_CONTROL_TIMEOUT_MS;
+      ctrl_info->expired_events = 0;
+      ctrl_info->stage          = CONTROL_STAGE_SETUP;
+      ctrl_info->daddr          = head.daddr;
+      ctrl_info->actual_len     = 0;
+      ctrl_info->failed_count   = 0;
+      ctrl_info->data           = head.data;
+      _usbh_epbuf.request       = head.setup;
     }
     (void) osal_mutex_unlock(_usbh_mutex);
 
-    if (!has_xfer) {
-      return; // nothing to do
+    if (!is_stale) {
+      TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(head.daddr), head.daddr,
+                  (head.setup.bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && head.setup.bRequest <= TUSB_REQ_SYNCH_FRAME) ?
+                      tu_str_std_request[head.setup.bRequest] : "Class Request");
+      TU_LOG_BUF_USBH(&head.setup, 8);
+      if (hcd_setup_send(usbh_get_rhport(head.daddr), head.daddr, (uint8_t const *) &_usbh_epbuf.request)) {
+        return;
+      }
+      control_xfer_release_slot();
     }
-
-    if (is_stale) {
-      // its callback may drive tuh_task(), which must not process events while the removal is in progress
-      _usbh_data.ctrl_cancelling = true;
-      control_xfer_cancel_pending(&xfer);
-      _usbh_data.ctrl_cancelling = false; // only usbh_task_run() dispatches, never while cancelling
-      continue;
-    }
-
-    TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(xfer.daddr), xfer.daddr,
-                (xfer.setup.bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && xfer.setup.bRequest <= TUSB_REQ_SYNCH_FRAME) ?
-                    tu_str_std_request[xfer.setup.bRequest] : "Class Request");
-    TU_LOG_BUF_USBH(&xfer.setup, 8);
-    if (hcd_setup_send(usbh_get_rhport(xfer.daddr), xfer.daddr, (uint8_t const *) &_usbh_epbuf.request)) {
-      return; // transfer kicked-off, we are done
-    }
-
-    // complete callback as FAILED and continue with next pending xfer
-    control_xfer_complete(xfer.daddr, XFER_RESULT_FAILED);
-  }
-}
-
-TU_ATTR_ALWAYS_INLINE static inline uint16_t control_xfer_pending_count(void) {
-  return (uint16_t) (tu_fifo_count(&_usbh_pending_ctrl_q) / sizeof(usbh_pending_ctrl_t));
-}
-
-// Remove the oldest queued request of daddr; the others keep their order
-static bool control_xfer_dequeue_device(uint8_t daddr, usbh_pending_ctrl_t* out) {
-  bool found = false;
-  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-  const uint16_t count = control_xfer_pending_count();
-  for (uint16_t i = 0; i < count; i++) {
-    usbh_pending_ctrl_t entry;
-    (void) tu_fifo_read_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry));
-    if (!found && entry.daddr == daddr) {
-      *out  = entry;
-      found = true;
-    } else {
-      (void) tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)); // fits: one entry was just read
-    }
-  }
-  (void) osal_mutex_unlock(_usbh_mutex);
-  return found;
-}
-
-// Fail every control transfer of daddr: the one in flight, then the queued ones in submit order
-static void control_xfer_cancel_device(uint8_t daddr) {
-  const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-  const bool was_cancelling = _usbh_data.ctrl_cancelling;
-  _usbh_data.ctrl_cancelling = true;
-
-  if (daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE) {
-    control_xfer_complete(daddr, XFER_RESULT_FAILED);
-  }
-
-  usbh_pending_ctrl_t pending;
-  while (control_xfer_dequeue_device(daddr, &pending)) {
-    control_xfer_cancel_pending(&pending);
-  }
-
-  _usbh_data.ctrl_cancelling = was_cancelling;
-}
-
-// Complete the transfer in the control slot and release the slot
-static void control_xfer_complete(uint8_t daddr, xfer_result_t result) {
-  TU_LOG_USBH("\r\n");
-  const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-
-  // duplicate xfer since user can execute control transfer within callback
-  tusb_control_request_t const request = _usbh_epbuf.request;
-  tuh_xfer_t xfer_temp = {
-    .daddr       = daddr,
-    .ep_addr     = 0,
-    .result      = result,
-    .setup       = &request,
-    .actual_len  = (uint32_t) ctrl_info->actual_len,
-    .buffer      = ctrl_info->buffer,
-    .complete_cb = ctrl_info->complete_cb,
-    .user_data   = ctrl_info->user_data
-  };
-
-  // set to IDLE before callback since cb can invoke another transfer
-  control_xfer_set_stage(CONTROL_STAGE_IDLE);
-
-  if (xfer_temp.complete_cb != NULL) {
-    xfer_temp.complete_cb(&xfer_temp);
-  }
-}
-
-// Fail a request already taken off the FIFO, never sent: its device is removed or the host deinits. The control slot
-// is not touched, it may hold another device's transfer.
-static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending) {
-  tuh_xfer_t xfer_temp = {
-    .daddr       = pending->daddr,
-    .ep_addr     = 0,
-    .result      = XFER_RESULT_FAILED,
-    .setup       = &pending->setup,
-    .actual_len  = 0,
-    .buffer      = pending->buffer,
-    .complete_cb = pending->complete_cb,
-    .user_data   = pending->user_data
-  };
-
-  if (xfer_temp.complete_cb != NULL) {
-    xfer_temp.complete_cb(&xfer_temp);
+    // a stale request's callback may drive tuh_task(), which must not process events while the removal is in progress;
+    // a refused one's may still wait on a sync request. Entered only with ctrl_cancelling false: usbh_task_run() skips
+    // while cancelling
+    _usbh_data.ctrl_cancelling = is_stale;
+    control_xfer_cancel_pending(&head, XFER_RESULT_FAILED);
+    _usbh_data.ctrl_cancelling = false;
   }
 }
 
@@ -1341,26 +1279,23 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
     case XFER_RESULT_STALLED:
       TU_LOG_USBH("[%u:%u] Control STALLED, xferred_bytes = %" PRIu32 "\r\n", rhport, daddr, xferred_bytes);
       TU_LOG_BUF_USBH(request, 8);
-      control_xfer_complete(daddr, result);
+      control_xfer_complete(result);
     break;
 
     case XFER_RESULT_FAILED:
       if (tuh_connected(daddr) && ctrl_info->failed_count < USBH_CONTROL_RETRY_MAX) {
         TU_LOG_USBH("[%u:%u] Control FAILED %u/%u, retrying\r\n", rhport, daddr, ctrl_info->failed_count+1, USBH_CONTROL_RETRY_MAX);
-        (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
         ctrl_info->stage = CONTROL_STAGE_SETUP;
         ctrl_info->failed_count++;
-        ctrl_info->actual_len = 0; // reset actual_len
-        (void) osal_mutex_unlock(_usbh_mutex);
-
+        ctrl_info->actual_len = 0;
         if (!hcd_setup_send(rhport, daddr, (uint8_t const *) request)) {
-          control_xfer_complete(daddr, XFER_RESULT_FAILED);
+          control_xfer_complete(XFER_RESULT_FAILED);
           return false;
         }
       } else {
         TU_LOG_USBH("[%u:%u] Control FAILED, xferred_bytes = %" PRIu32 "\r\n", rhport, daddr, xferred_bytes);
         TU_LOG_BUF_USBH(request, 8);
-        control_xfer_complete(daddr, result);
+        control_xfer_complete(result);
       }
     break;
 
@@ -1369,10 +1304,10 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
         case CONTROL_STAGE_SETUP:
           if (request->wLength > 0) {
             // DATA stage: initial data toggle is always 1
-            control_xfer_set_stage(CONTROL_STAGE_DATA);
+            ctrl_info->stage = CONTROL_STAGE_DATA;
             const uint8_t ep_data = tu_edpt_addr(0, request->bmRequestType_bit.direction);
-            if (!hcd_edpt_xfer_traced(rhport, daddr, ep_data, ctrl_info->buffer, request->wLength)) {
-              control_xfer_complete(daddr, XFER_RESULT_FAILED);
+            if (!hcd_edpt_xfer_traced(rhport, daddr, ep_data, ctrl_info->data.buffer, request->wLength)) {
+              control_xfer_complete(XFER_RESULT_FAILED);
               return false;
             }
             return true;
@@ -1382,15 +1317,15 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
         case CONTROL_STAGE_DATA: {
             if (request->wLength > 0) {
               TU_LOG_USBH("[%u:%u] Control data:\r\n", rhport, daddr);
-              TU_LOG_MEM_USBH(ctrl_info->buffer, xferred_bytes, 2);
+              TU_LOG_MEM_USBH(ctrl_info->data.buffer, xferred_bytes, 2);
             }
             ctrl_info->actual_len = (uint16_t) xferred_bytes;
 
             // ACK stage: toggle is always 1
-            control_xfer_set_stage(CONTROL_STAGE_ACK);
+            ctrl_info->stage = CONTROL_STAGE_ACK;
             const uint8_t ep_status = tu_edpt_addr(0, 1 - request->bmRequestType_bit.direction);
             if (!hcd_edpt_xfer_traced(rhport, daddr, ep_status, NULL, 0)) {
-              control_xfer_complete(daddr, XFER_RESULT_FAILED);
+              control_xfer_complete(XFER_RESULT_FAILED);
               return false;
             }
             break;
@@ -1407,7 +1342,7 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
             }
           }
 
-          control_xfer_complete(daddr, result);
+          control_xfer_complete(result);
           break;
         }
 
@@ -1419,6 +1354,143 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
   }
 
   return true;
+}
+
+// Complete the transfer in the control slot and release the slot
+static void control_xfer_complete(xfer_result_t result) {
+  TU_LOG_USBH("\r\n");
+  const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
+
+  // duplicate xfer since user can execute control transfer within callback
+  tusb_control_request_t const request = _usbh_epbuf.request;
+  tuh_xfer_t xfer_temp = {
+    .daddr       = ctrl_info->daddr,
+    .ep_addr     = 0,
+    .result      = result,
+    .setup       = &request,
+    .actual_len  = (uint32_t) ctrl_info->actual_len,
+    .buffer      = ctrl_info->data.buffer,
+    .complete_cb = ctrl_info->data.complete_cb,
+    .user_data   = ctrl_info->data.user_data
+  };
+
+  control_xfer_release_slot();
+
+  if (xfer_temp.complete_cb != NULL) {
+    xfer_temp.complete_cb(&xfer_temp);
+  }
+}
+
+// End a request already taken off the FIFO, never sent: FAILED when its device is removed or the host deinits, ABORTED
+// by tuh_edpt_abort_xfer(). The control slot is not touched, it may hold another device's transfer.
+static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending, xfer_result_t result) {
+  tuh_xfer_t xfer_temp = {
+    .daddr       = pending->daddr,
+    .ep_addr     = 0,
+    .result      = result,
+    .setup       = &pending->setup,
+    .actual_len  = 0,
+    .buffer      = pending->data.buffer,
+    .complete_cb = pending->data.complete_cb,
+    .user_data   = pending->data.user_data
+  };
+
+  if (xfer_temp.complete_cb != NULL) {
+    xfer_temp.complete_cb(&xfer_temp);
+  }
+}
+
+// Under _usbh_mutex: find the oldest queued request of daddr, and take it off the FIFO when out is not NULL; the others
+// keep their order
+static bool control_xfer_find_queued(uint8_t daddr, usbh_pending_ctrl_t* out) {
+  bool found = false;
+  for (uint16_t count = control_xfer_pending_count(); count > 0; count--) {
+    usbh_pending_ctrl_t entry;
+    (void) tu_fifo_read_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry));
+    if (!found && entry.daddr == daddr) {
+      found = true;
+      if (out != NULL) {
+        *out = entry;
+        continue;
+      }
+    }
+    (void) tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)); // fits: one entry was just read
+  }
+  return found;
+}
+
+// Fail every control transfer of daddr: the one in flight, then the queued ones in submit order, and drop an EP0 abort
+// recorded for it, which a reused address must not inherit. Nests when a removed hub's request ends dev0's enumeration
+// below it, which closes dev0: the inner cancel keeps the outer's flag.
+static void control_xfer_cancel_device(uint8_t daddr) {
+  const bool was_cancelling = _usbh_data.ctrl_cancelling;
+  _usbh_data.ctrl_cancelling = true;
+
+  if (control_xfer_in_slot(daddr)) {
+    control_xfer_complete(XFER_RESULT_FAILED);
+  }
+
+  while (true) {
+    usbh_pending_ctrl_t pending;
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    if (_usbh_data.ctrl_abort_daddr == daddr) {
+      _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
+    }
+    const bool found = control_xfer_find_queued(daddr, &pending);
+    (void) osal_mutex_unlock(_usbh_mutex);
+    if (!found) {
+      break;
+    }
+    control_xfer_cancel_pending(&pending, XFER_RESULT_FAILED);
+  }
+
+  _usbh_data.ctrl_cancelling = was_cancelling;
+}
+
+// Abort the slot's request in the HCD on the endpoint its stage is active on, whatever EP0 address a caller named:
+// some HCDs (samd, stm32_fsdev) abort only the direction given. A completion the HCD still delivers is dropped as
+// stale unless the same device already has a new transfer in flight (#4070).
+static void control_xfer_abort(xfer_result_t result) {
+  const uint8_t daddr = _usbh_data.ctrl_xfer_info.daddr;
+  const uint8_t dir   = _usbh_epbuf.request.bmRequestType_bit.direction;
+  uint8_t ep_addr = 0; // SETUP stage is OUT
+  if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_DATA) {
+    ep_addr = tu_edpt_addr(0, dir);
+  } else if (_usbh_data.ctrl_xfer_info.stage == CONTROL_STAGE_ACK) {
+    ep_addr = tu_edpt_addr(0, 1 - dir);
+  }
+  TU_LOG_USBH("[%u:%u] Control %s\r\n", usbh_get_rhport(daddr), daddr, tu_str_xfer_result[result]);
+  hcd_edpt_abort_xfer(usbh_get_rhport(daddr), daddr, ep_addr);
+  control_xfer_complete(result);
+}
+
+// Usbh task only: abort daddr's request in the slot, which keeps it once the lock is released (only the usbh task
+// changes the slot), else its oldest queued one, taken off with an abort recorded for daddr in the same lock so a new
+// record cannot pick it again. Leaves ctrl_cancelling as it is: an abort is an ordinary completion.
+static bool control_xfer_abort_device(uint8_t daddr) {
+  usbh_pending_ctrl_t pending;
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  if (_usbh_data.ctrl_abort_daddr == daddr) {
+    _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
+  }
+  const bool in_slot = control_xfer_in_slot(daddr);
+  const bool queued  = (!in_slot && control_xfer_find_queued(daddr, &pending));
+  (void) osal_mutex_unlock(_usbh_mutex);
+
+  if (in_slot) {
+    control_xfer_abort(XFER_RESULT_ABORTED);
+  } else if (queued) {
+    control_xfer_cancel_pending(&pending, XFER_RESULT_ABORTED);
+  }
+  return in_slot || queued;
+}
+
+// Carry out another task's recorded EP0 abort. Unlocked read: once set, only the usbh task clears it.
+static void control_xfer_process_abort(void) {
+  const uint8_t daddr = _usbh_data.ctrl_abort_daddr;
+  if (daddr != TUSB_INDEX_INVALID_8) {
+    (void) control_xfer_abort_device(daddr);
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -1452,14 +1524,26 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   const uint8_t dir   = tu_edpt_dir(ep_addr);
 
   if (epnum == 0) {
-    // Also include dev0 for aborting enumerating
-    const uint8_t rhport = usbh_get_rhport(daddr);
-
-    // control transfer: only 1 control at a time, check if we are aborting the current one
-    const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-    TU_VERIFY(daddr == ctrl_info->daddr && ctrl_info->stage != CONTROL_STAGE_IDLE);
-    hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
-    control_xfer_complete(daddr, XFER_RESULT_ABORTED);
+    // Only the usbh task touches the HCD's EP0 and runs control callbacks: carried out here in its context, else
+    // recorded for its next pass
+    TU_VERIFY(tuh_inited() && !_usbh_data.deinit_teardown); // no request to abort, or tuh_deinit() fails them all
+    if (usbh_in_task()) {
+      TU_VERIFY(!_usbh_data.ctrl_cancelling); // a removing device's cancel callback: would nest in that removal
+      _usbh_data.task_depth++;               // its callbacks run as the usbh task's: tuh_deinit() is refused from them
+      const bool aborted = control_xfer_abort_device(daddr);
+      _usbh_data.task_depth--;
+      return aborted;
+    }
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr;
+    const bool    recorded       = ((recorded_daddr == TUSB_INDEX_INVALID_8 || recorded_daddr == daddr) &&
+                                    (control_xfer_in_slot(daddr) || control_xfer_find_queued(daddr, NULL)));
+    if (recorded) {
+      _usbh_data.ctrl_abort_daddr = daddr;
+    }
+    (void) osal_mutex_unlock(_usbh_mutex);
+    TU_VERIFY(recorded);
+    usbh_wake_task();
   } else {
     usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev);
@@ -1915,7 +1999,9 @@ bool tuh_interface_set(uint8_t daddr, uint8_t itf_num, uint8_t itf_alt,
 // process detach event from rhport:hub_addr:hub_port
 static void process_remove_event(hcd_event_t *event) {
   const tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
-  const bool dev0_enumerating = (_usbh_data.enumerating_daddr == 0) && (event->rhport == dev0_bus->rhport);
+  // a failed hub child held at its address is not dev0: remove_device_tree() closes it, which ends its enumeration
+  const bool dev0_enumerating = (_usbh_data.enumerating_daddr == 0) && (_usbh_data.enum_failed_child_daddr == 0) &&
+                                (event->rhport == dev0_bus->rhport);
 
   if (dev0_enumerating &&
       event->connection.hub_addr == dev0_bus->hub_addr &&
@@ -1960,6 +2046,15 @@ static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t 
   (void) osal_mutex_unlock(_usbh_mutex);
 }
 
+static void close_class_drivers(uint8_t daddr) {
+  for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
+    usbh_class_driver_t const* driver = get_driver(drv_id);
+    if (driver != NULL) {
+      driver->close(daddr);
+    }
+  }
+}
+
 // remove a device at rhport:hub_addr:hub_port and all of its downstream
 static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port) {
   // Find the all devices (star-network) under port that is unplugged
@@ -1998,14 +2093,7 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
           }
         }
 
-        // Close class driver
-        for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
-          usbh_class_driver_t const* driver = get_driver(drv_id);
-          if (driver != NULL) {
-            driver->close(daddr);
-          }
-        }
-
+        close_class_drivers(daddr);
         clear_device(dev);
       }
     }
@@ -2080,7 +2168,12 @@ enum {
 
 static uint8_t enum_get_new_address(bool is_hub);
 static bool    enum_parse_configuration_desc(uint8_t dev_addr, const tusb_desc_configuration_t *desc_cfg);
+static void    enum_failed(void);
 static void    enum_full_complete(bool success);
+#if CFG_TUH_HUB
+static void    enum_hub_port_disable_send(void);
+static void    enum_hub_port_disabled(tuh_xfer_t *xfer);
+#endif
 static bool    enum_retry(void);
 static bool    enum_xfer_retry(const tuh_xfer_t *xfer);
 static void    process_enumeration(tuh_xfer_t *xfer);
@@ -2088,8 +2181,13 @@ static void    process_enumeration(tuh_xfer_t *xfer);
 // user_data of an enumeration request: the state that handles its completion, tagged with the attempt that sent it.
 // A request queued behind another device's control transfer outlives an unplug; the pending queue then completes it
 // as FAILED, and that must not count against the attempt enumerating the next device.
-TU_ATTR_ALWAYS_INLINE static inline uintptr_t enum_ud(uintptr_t state) {
+TU_ATTR_ALWAYS_INLINE static inline uintptr_t enum_user_data(uintptr_t state) {
   return state | ((uintptr_t) _usbh_data.enum_gen << 8);
+}
+
+// true if the request was sent by an earlier attempt, see enum_user_data()
+TU_ATTR_ALWAYS_INLINE static inline bool enum_gen_is_stale(const tuh_xfer_t *xfer) {
+  return (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen;
 }
 
 enum {
@@ -2101,6 +2199,7 @@ enum {
   ENUM_AFTER_RESET_RECOVERY_DELAY,
   ENUM_AFTER_SET_ADDRESS_RECOVERY_DELAY,
   ENUM_AFTER_XFER_RETRY_DELAY,
+  ENUM_AFTER_PORT_DISABLE_RETRY_DELAY,
 };
 
 // process async delay in enumeration
@@ -2113,8 +2212,8 @@ static void enum_delay_async(uintptr_t state) {
         // connected via hub
         TU_VERIFY(dev0_bus->hub_port != 0, );
         if (!hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL, process_enumeration,
-                                 enum_ud(ENUM_HUB_RERSET))) {
-          enum_full_complete(false);
+                                 enum_user_data(ENUM_HUB_RERSET))) {
+          enum_failed();
         }
       } else
   #endif
@@ -2123,7 +2222,7 @@ static void enum_delay_async(uintptr_t state) {
         _usbh_data.attach_debouncing_bm &= (uint8_t)~TU_BIT(dev0_bus->rhport); // clear roothub debouncing delay
         if (!hcd_port_connect_status(dev0_bus->rhport)) {
           TU_LOG_USBH("Device unplugged while debouncing\r\n");
-          enum_full_complete(false);
+          enum_failed();
           return;
         }
         hcd_port_reset(dev0_bus->rhport); // reset port
@@ -2139,7 +2238,7 @@ static void enum_delay_async(uintptr_t state) {
     case ENUM_AFTER_RESET_ROOT_POST_DELAY:
       if (!hcd_port_connect_status(dev0_bus->rhport)) {
         // device unplugged while delaying
-        enum_full_complete(false);
+        enum_failed();
         return;
       }
 
@@ -2150,7 +2249,7 @@ static void enum_delay_async(uintptr_t state) {
       tuh_xfer_t xfer;
       xfer.daddr     = 0;
       xfer.result    = XFER_RESULT_SUCCESS;
-      xfer.user_data = enum_ud(ENUM_ADDR0_DEVICE_DESC);
+      xfer.user_data = enum_user_data(ENUM_ADDR0_DEVICE_DESC);
       process_enumeration(&xfer);
       break;
 
@@ -2159,9 +2258,9 @@ static void enum_delay_async(uintptr_t state) {
     case ENUM_AFTER_RESET_HUB_DELAY_RETRY:
       // get status after reset complete to check for reset change
       if (!hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL, process_enumeration,
-                               enum_ud(state == ENUM_AFTER_RESET_HUB_DELAY ? ENUM_HUB_CLEAR_RESET
-                                                                           : ENUM_HUB_CLEAR_RESET_RETRY))) {
-        enum_full_complete(false);
+                               enum_user_data(state == ENUM_AFTER_RESET_HUB_DELAY ? ENUM_HUB_CLEAR_RESET
+                                                                                  : ENUM_HUB_CLEAR_RESET_RETRY))) {
+        enum_failed();
       }
       break;
   #endif
@@ -2170,13 +2269,13 @@ static void enum_delay_async(uintptr_t state) {
       // TODO probably doesn't need to open/close each enumeration
       if (!usbh_edpt_control_open(0, 8)) {
         TU_LOG_USBH("Failed to open dev0's control endpoint\r\n");
-        enum_full_complete(false); // Stop enumeration gracefully
+        enum_failed(); // Stop enumeration gracefully
         return;
       }
       // Get first 8 bytes of device descriptor for control endpoint size
       TU_LOG_USBH("Get 8 byte of Device Descriptor\r\n");
-      if (!tuh_descriptor_get_device(0, _usbh_epbuf.ctrl, 8, process_enumeration, enum_ud(ENUM_SET_ADDR))) {
-        enum_full_complete(false);
+      if (!tuh_descriptor_get_device(0, _usbh_epbuf.ctrl, 8, process_enumeration, enum_user_data(ENUM_SET_ADDR))) {
+        enum_failed();
       }
       break;
 
@@ -2186,13 +2285,13 @@ static void enum_delay_async(uintptr_t state) {
       TU_ASSERT(new_dev, );
       if (!usbh_edpt_control_open(new_addr, new_dev->desc_device.bMaxPacketSize0)) {
         TU_LOG_USBH("Failed to open new device's control endpoint\r\n");
-        enum_full_complete(false);
+        enum_failed();
         return;
       }
       TU_LOG_USBH("Get Device Descriptor\r\n");
       if (!tuh_descriptor_get_device(new_addr, _usbh_epbuf.ctrl, sizeof(tusb_desc_device_t), process_enumeration,
-                                     enum_ud(ENUM_GET_STRING_LANGUAGE_ID_LEN))) {
-        enum_full_complete(false);
+                                     enum_user_data(ENUM_GET_STRING_LANGUAGE_ID_LEN))) {
+        enum_failed();
       }
       break;
     }
@@ -2203,15 +2302,21 @@ static void enum_delay_async(uintptr_t state) {
         .daddr       = saved->daddr,
         .ep_addr     = 0,
         .setup       = &saved->setup,
-        .buffer      = saved->buffer,
+        .buffer      = saved->data.buffer,
         .complete_cb = process_enumeration,
-        .user_data   = saved->user_data,
+        .user_data   = saved->data.user_data,
       };
       if (!tuh_control_xfer(&retry_xfer) && !enum_retry()) {
-        enum_full_complete(false);
+        enum_failed();
       }
       break;
     }
+
+  #if CFG_TUH_HUB
+    case ENUM_AFTER_PORT_DISABLE_RETRY_DELAY:
+      enum_hub_port_disable_send();
+      break;
+  #endif
 
     default:
       break;
@@ -2237,14 +2342,21 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   // Nor one completing while the device is marked for removal, e.g. from a sibling's tuh_umount_cb() driving tuh_task():
   // its usbh_device_close() follows in the same removal.
   if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8 || !tuh_connected(_usbh_data.enumerating_daddr) ||
-      (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen) {
+      enum_gen_is_stale(xfer)) {
     TU_LOG_USBH("Drop a request of an ended enumeration attempt\r\n");
+    return;
+  }
+
+  // tuh_edpt_abort_xfer() ended the request: no stage goes on from it and it is not resent;
+  // a root port still re-enumerates from enum_full_complete() like any failed attach
+  if (XFER_RESULT_ABORTED == xfer->result) {
+    enum_failed();
     return;
   }
 
   if (XFER_RESULT_FAILED == xfer->result || XFER_RESULT_TIMEOUT == xfer->result) {
     if (!enum_xfer_retry(xfer) && !enum_retry()) {
-      enum_full_complete(false);
+      enum_failed();
     }
     return;
   }
@@ -2263,7 +2375,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   if (XFER_RESULT_STALLED == xfer->result && ENUM_CONFIG_DRIVER == state) {
     TU_LOG_USBH("[%u] SET_CONFIGURATION STALLed\r\n", daddr);
     if (!enum_retry()) {
-      enum_full_complete(false);
+      enum_failed();
     }
     return;
   }
@@ -2286,7 +2398,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         is_enum_failed = true;
       } else {
         is_enum_failed = !hub_port_reset(dev0_bus->hub_addr, dev0_bus->hub_port, process_enumeration,
-                                         enum_ud(ENUM_HUB_RESET_COMPLETE));
+                                         enum_user_data(ENUM_HUB_RESET_COMPLETE));
       }
       break;
     }
@@ -2308,7 +2420,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       if (1 == port_status.change.reset) {
         // Acknowledge Port Reset Change
         is_enum_failed = !hub_port_clear_reset_change(dev0_bus->hub_addr, dev0_bus->hub_port, process_enumeration,
-                                                       enum_ud(ENUM_HUB_CLEAR_RESET_COMPLETE));
+                                                       enum_user_data(ENUM_HUB_CLEAR_RESET_COMPLETE));
       } else if (state == ENUM_HUB_CLEAR_RESET) {
         // retry one more time if reset change not set yet
         usbh_defer_func_ms_async(ENUM_RESET_HUB_DELAY_MS, enum_delay_async, ENUM_AFTER_RESET_HUB_DELAY_RETRY);
@@ -2357,13 +2469,17 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       }
 
       const uint8_t new_addr = enum_get_new_address(desc_device->bDeviceClass == TUSB_CLASS_HUB);
-      TU_ASSERT(new_addr != 0,);
+      if (new_addr == 0) {
+        TU_LOG1("No free device address\r\n");
+        is_enum_failed = true;
+        break;
+      }
 
       usbh_device_t* new_dev = get_device(new_addr);
       new_dev->bus_info = *dev0_bus;
       new_dev->desc_device.bMaxPacketSize0 = desc_device->bMaxPacketSize0;
 
-      is_enum_failed = !tuh_address_set(0, new_addr, process_enumeration, enum_ud(ENUM_GET_DEVICE_DESC));
+      is_enum_failed = !tuh_address_set(0, new_addr, process_enumeration, enum_user_data(ENUM_GET_DEVICE_DESC));
       break;
     }
 
@@ -2389,15 +2505,15 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       memcpy(&dev->desc_device, (const uint8_t*) desc_device + offsetof(tusb_desc_device_t, bcdUSB), sizeof(desc_device_noheader_t));
 
       tuh_enum_descriptor_device_cb(daddr, desc_device); // callback
-      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, 2,
-                                                         process_enumeration, enum_ud(ENUM_GET_STRING_LANGUAGE_ID));
+      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, 2, process_enumeration,
+                                                         enum_user_data(ENUM_GET_STRING_LANGUAGE_ID));
       break;
     }
 
     case ENUM_GET_STRING_LANGUAGE_ID: {
       const uint8_t str_len = xfer->buffer[0];
-      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, str_len,
-                                                         process_enumeration, enum_ud(ENUM_GET_STRING_MANUFACTURER_LEN));
+      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, str_len, process_enumeration,
+                                                         enum_user_data(ENUM_GET_STRING_MANUFACTURER_LEN));
       break;
     }
 
@@ -2408,7 +2524,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       }
       if (dev->desc_device.iManufacturer != 0) {
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iManufacturer, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_MANUFACTURER));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_MANUFACTURER));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2419,7 +2535,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
         const uint8_t str_len = xfer->buffer[0];
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iManufacturer, langid, _usbh_epbuf.ctrl,
-                                                    str_len, process_enumeration, enum_ud(ENUM_GET_STRING_PRODUCT_LEN));
+                                                    str_len, process_enumeration,
+                                                    enum_user_data(ENUM_GET_STRING_PRODUCT_LEN));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2431,7 +2548,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
           langid = tu_le16toh(xfer->setup->wIndex); // get langid from previous setup packet if not fall through
         }
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iProduct, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_PRODUCT));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_PRODUCT));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2442,7 +2559,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
         const uint8_t str_len = xfer->buffer[0];
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iProduct, langid, _usbh_epbuf.ctrl, str_len,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_SERIAL_LEN));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_SERIAL_LEN));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2454,7 +2571,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
           langid = tu_le16toh(xfer->setup->wIndex); // get langid from previous setup packet if not fall through
         }
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iSerialNumber, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_ud(ENUM_GET_STRING_SERIAL));
+                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_SERIAL));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2465,7 +2582,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
         const uint8_t str_len = xfer->buffer[0];
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iSerialNumber, langid, _usbh_epbuf.ctrl,
-                                                    str_len, process_enumeration, enum_ud(ENUM_GET_9BYTE_CONFIG_DESC));
+                                                    str_len, process_enumeration,
+                                                    enum_user_data(ENUM_GET_9BYTE_CONFIG_DESC));
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2475,8 +2593,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       // Get 9-byte for total length
       uint8_t const config_idx = 0;
       TU_LOG_USBH("Get Configuration[%u] Descriptor (9 bytes)\r\n", config_idx);
-      is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9,
-                                                         process_enumeration, enum_ud(ENUM_GET_FULL_CONFIG_DESC));
+      is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9, process_enumeration,
+                                                         enum_user_data(ENUM_GET_FULL_CONFIG_DESC));
       break;
     }
 
@@ -2486,15 +2604,18 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       // Use offsetof to avoid pointer to the odd/misaligned address
       uint16_t const total_len = tu_le16toh(tu_unaligned_read16(desc_config + offsetof(tusb_desc_configuration_t, wTotalLength)));
 
-      // TODO not enough buffer to hold configuration descriptor
-      TU_ASSERT(total_len <= CFG_TUH_ENUMERATION_BUFSIZE,);
+      if (total_len > CFG_TUH_ENUMERATION_BUFSIZE) {
+        TU_LOG1("Configuration wTotalLength %u exceeds CFG_TUH_ENUMERATION_BUFSIZE\r\n", total_len);
+        is_enum_failed = true;
+        break;
+      }
 
       // Get full configuration descriptor
       // Assumption: xfer was a GET_DESCRIPTOR request, so the index is in wValue and not wIndex.
       uint8_t const config_idx = (uint8_t) (tu_le16toh(xfer->setup->wValue) & 0xFF);
       TU_LOG_USBH("Get Configuration[%u] Descriptor\r\n", config_idx);
       is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, total_len,
-                                                         process_enumeration, enum_ud(ENUM_SET_CONFIG));
+                                                         process_enumeration, enum_user_data(ENUM_SET_CONFIG));
       break;
     }
 
@@ -2515,7 +2636,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       }
 
       if (tuh_enum_descriptor_configuration_cb(daddr, config_idx, (const tusb_desc_configuration_t*) _usbh_epbuf.ctrl)) {
-        is_enum_failed = !tuh_configuration_set(daddr, desc_config->bConfigurationValue, process_enumeration, enum_ud(ENUM_CONFIG_DRIVER));
+        is_enum_failed = !tuh_configuration_set(daddr, desc_config->bConfigurationValue, process_enumeration,
+                                                enum_user_data(ENUM_CONFIG_DRIVER));
       } else {
         config_idx++;
         if (config_idx >= dev->desc_device.bNumConfigurations) {
@@ -2524,8 +2646,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
           break;
         }
         TU_LOG_USBH("Get Configuration[%u] Descriptor (9 bytes)\r\n", config_idx);
-        is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9,
-                                                           process_enumeration, enum_ud(ENUM_GET_FULL_CONFIG_DESC));
+        is_enum_failed = !tuh_descriptor_get_configuration(daddr, config_idx, _usbh_epbuf.ctrl, 9, process_enumeration,
+                                                           enum_user_data(ENUM_GET_FULL_CONFIG_DESC));
       }
       break;
     }
@@ -2534,16 +2656,21 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       TU_LOG_USBH("Device configured\r\n");
       dev->configured = 1;
 
+      // Parse configuration & set up drivers
+      // driver_open() must not make any usb transfer
+      if (!enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl)) {
+        TU_LOG1("Failed to bind class drivers\r\n");
+        is_enum_failed = true;
+        break;
+      }
+
   #if CFG_TUH_HUB
-      // get next hub status now since device can be unplugged before set_configure() is complete
+      // get next hub status now since device can be unplugged before set_configure() is complete. Not before the bind:
+      // on its failure enum_full_complete() resumes polling, a second arm could start a second port status sequence
       if (_usbh_data.dev0_bus.hub_addr != 0) {
         hub_edpt_status_xfer(_usbh_data.dev0_bus.hub_addr);
       }
   #endif
-
-      // Parse configuration & set up drivers
-      // driver_open() must not make any usb transfer
-      TU_ASSERT(enum_parse_configuration_desc(daddr, (tusb_desc_configuration_t*) _usbh_epbuf.ctrl),);
 
       // Start the Set Configuration process for interfaces (itf = TUSB_INDEX_INVALID_8)
       // Since driver can perform control transfer within its set_config, this is done asynchronously.
@@ -2559,7 +2686,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   }
 
   if (is_enum_failed) {
-    enum_full_complete(false);
+    enum_failed();
   }
 }
 
@@ -2639,7 +2766,7 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
           TU_LOG_USBH("  %s opened\r\n", driver->name);
 
           // bind found driver to all interfaces and endpoint within drv_len
-          TU_ASSERT(tu_bind_driver_to_ep_itf(drv_id, dev->ep2drv, dev->itf2drv, CFG_TUH_INTERFACE_MAX,
+          TU_VERIFY(tu_bind_driver_to_ep_itf(drv_id, dev->ep2drv, dev->itf2drv, CFG_TUH_INTERFACE_MAX,
                                              CFG_TUH_ENDPOINT_MAX, p_desc, drv_len));
 
           p_desc += drv_len; // next Interface
@@ -2700,60 +2827,127 @@ void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   }
 }
 
-// Watchdog expired (e.g. the device NAKs a stage forever, or a completion was lost): abort and
-// complete as TIMEOUT. A completion the hcd still delivers is dropped as stale unless the same
-// device already has a new transfer in flight (#4070).
-static void control_xfer_timeout_expired(void) {
-  const usbh_ctrl_xfer_info_t* ctrl_info = &_usbh_data.ctrl_xfer_info;
-  TU_VERIFY(ctrl_info->stage != CONTROL_STAGE_IDLE, );
-  const uint8_t daddr = ctrl_info->daddr;
-
-  const tusb_control_request_t* request = &_usbh_epbuf.request;
-  uint8_t ep_addr = 0; // SETUP stage is OUT
-  if (ctrl_info->stage == CONTROL_STAGE_DATA) {
-    ep_addr = tu_edpt_addr(0, request->bmRequestType_bit.direction);
-  } else if (ctrl_info->stage == CONTROL_STAGE_ACK) {
-    ep_addr = tu_edpt_addr(0, 1 - request->bmRequestType_bit.direction);
-  }
-
-  const uint8_t rhport = usbh_get_rhport(daddr);
-  TU_LOG_USBH("[%u:%u] Control transfer timed out after %u ms\r\n", rhport, daddr, (unsigned) CFG_TUH_CONTROL_TIMEOUT_MS);
-  hcd_edpt_abort_xfer(rhport, daddr, ep_addr);
-  control_xfer_complete(daddr, XFER_RESULT_TIMEOUT);
-}
-
-// End the current enumeration; on failure also close the half-enumerated device.
+// End the current enumeration; on failure also close the half-enumerated device and its class drivers, unless
+// enum_failed() already did
 static void enum_teardown(bool success) {
-  const uint8_t daddr = _usbh_data.enumerating_daddr;
-  _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8; // end this enumeration attempt
+  const uint8_t daddr      = _usbh_data.enumerating_daddr;
+  const bool    child_held = (_usbh_data.enum_failed_child_daddr != 0);
+  _usbh_data.enumerating_daddr       = TUSB_INDEX_INVALID_8; // end this enumeration attempt
+  _usbh_data.enum_failed_child_daddr = 0;
   _usbh_data.call_after.func = NULL;
 
-  if (!success && daddr <= TOTAL_DEVICES) {
+  if (!success && !child_held && daddr <= TOTAL_DEVICES) {
     usbh_device_close(_usbh_data.dev0_bus.rhport, daddr);
     if (daddr > 0) {
+      close_class_drivers(daddr); // a bind failure can leave drivers open
       clear_device(get_device(daddr));
     }
   }
 }
 
+#if CFG_TUH_HUB
+// A failed hub child's port is disabled before the enumeration ends, see enum_hub_port_disable_send()
+static bool enum_hub_can_disable_port(void) {
+  const uint8_t hub_addr = _usbh_data.dev0_bus.hub_addr;
+  return hub_addr != 0 && _usbh_data.enumerating_daddr <= TOTAL_DEVICES && !_usbh_data.attach_teardown &&
+         tuh_connected(hub_addr);
+}
+
+// A hub keeps a failed child's port enabled after usbh gave up on it, so the child still answers on the bus: at
+// address 0 together with the next child the hub resets, or at its own address together with the next device
+// enum_get_new_address() gives that address to. Its enumeration stays open, holding every attach, until the hub
+// disabled its port (USB 2.0 11.5, 11.24.2.2: a compliant hub accepts it, even for a port already disabled, as
+// corrected by the 2000-12 errata; no C_PORT_ENABLE follows, 11.24.2.7.2.2). Given up once the hub is gone or after
+// ENUM_XFER_ATTEMPT_MAX requests, failed or refused, ENUM_XFER_RETRY_DELAY_MS apart
+static void enum_hub_port_disable_send(void) {
+  const tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
+  if (!tuh_connected(dev0_bus->hub_addr) || _usbh_data.enum_xfer_retry >= ENUM_XFER_ATTEMPT_MAX) {
+    TU_LOG_USBH("Hub %u port %u not disabled, giving up\r\n", dev0_bus->hub_addr, dev0_bus->hub_port);
+    enum_full_complete(false);
+    return;
+  }
+  _usbh_data.enum_xfer_retry++;
+  if (!hub_port_clear_feature(dev0_bus->hub_addr, dev0_bus->hub_port, HUB_FEATURE_PORT_ENABLE, enum_hub_port_disabled,
+                              enum_user_data(0))) {
+    (void) usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_PORT_DISABLE_RETRY_DELAY);
+  }
+}
+
+// A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task.
+// A held address is freed once the port is disabled, and kept when a timeout or abort ends the stage
+static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
+  if (_usbh_data.enumerating_daddr != 0 || enum_gen_is_stale(xfer)) {
+    return;
+  }
+  if (xfer->result == XFER_RESULT_FAILED || xfer->result == XFER_RESULT_STALLED) {
+    (void) usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_PORT_DISABLE_RETRY_DELAY);
+    return;
+  }
+  // every close of the failed child zeroes enum_failed_child_daddr, so a child found here is as enum_failed() left it
+  usbh_device_t *child = get_device(_usbh_data.enum_failed_child_daddr);
+  if (xfer->result == XFER_RESULT_SUCCESS && child != NULL) {
+    clear_device(child);
+  }
+  enum_full_complete(false);
+}
+#endif
+
+// End a failed enumeration; a hub child's port is disabled first, see enum_hub_port_disable_send()
+static void enum_failed(void) {
+  #if CFG_TUH_HUB
+  if (enum_hub_can_disable_port()) {
+    _usbh_data.call_after.func = NULL;
+    _usbh_data.enum_xfer_retry = 0;
+    _usbh_data.enum_gen++; // drops a request of the failed attempt still in flight
+    const uint8_t daddr = _usbh_data.enumerating_daddr;
+    // the child already has an address: close it as an unplug does, but keep the address from being given to the
+    // next device until its port is disabled
+    if (daddr != 0) {
+      // enter the port-disable stage, as a failed child at address 0 does; usbh_device_close() then closes daddr as a
+      // device outside the enumeration, which stays open
+      _usbh_data.enumerating_daddr = 0;
+      usbh_device_close(_usbh_data.dev0_bus.rhport, daddr);
+      _usbh_data.enum_failed_child_daddr = daddr; // only now, so a later close of daddr is a removal
+      close_class_drivers(daddr);
+      usbh_device_t *dev = get_device(daddr);
+      if (dev != NULL) { // always: daddr is the enumerating device's address
+        clear_device(dev);
+        // removing keeps it out of tuh_connected(), and connected out of enum_get_new_address() until the port is
+        // disabled or remove_device_tree() sees it unplugged
+        dev->bus_info  = _usbh_data.dev0_bus;
+        dev->removing  = 1;
+        dev->connected = 1;
+      }
+    }
+    enum_hub_port_disable_send();
+    return;
+  }
+  #endif
+  enum_full_complete(false);
+}
+
 static void enum_full_complete(bool success) {
   TU_LOG_USBH("Enumeration complete: success = %u\r\n", success);
+  // defensive: the next enumeration would rewrite dev0_bus, but the teardown's cancel callbacks cannot start one, as
+  // usbh_task_run() skips while ctrl_cancelling
+  const tuh_bus_info_t dev0_bus = _usbh_data.dev0_bus;
   enum_teardown(success);
 
   #if CFG_TUH_HUB
   // Hub status is already requested in case of successful enumeration
-  if (!success && _usbh_data.dev0_bus.hub_addr != 0) {
-    hub_edpt_status_xfer(_usbh_data.dev0_bus.hub_addr);
+  // a removed hub took the child with it, and is neither polled nor sent a request
+  if (!success && dev0_bus.hub_addr != 0 && tuh_connected(dev0_bus.hub_addr)) {
+    hub_edpt_status_xfer(dev0_bus.hub_addr);
   }
   #endif
 
-  const uint8_t rhport = _usbh_data.dev0_bus.rhport;
+  const uint8_t rhport = dev0_bus.rhport;
   if (rhport != _usbh_data.root_retry_rhport) {
     _usbh_data.root_retry_rhport = rhport; // the budget is per port, and only one port enumerates at a time
     _usbh_data.root_retry_count = 0;
   }
 
-  if (success || _usbh_data.attach_teardown || _usbh_data.dev0_bus.hub_addr != 0 ||
+  if (success || _usbh_data.attach_teardown || dev0_bus.hub_addr != 0 ||
       !hcd_port_connect_status(rhport)) {
     // The budget covers one attachment, so it has to be given back when that attachment ends,
     // whether it succeeded or the device was unplugged part-way through. Carrying a spent count
@@ -2807,8 +3001,8 @@ static bool enum_xfer_retry(const tuh_xfer_t *xfer) {
   }
   usbh_pending_ctrl_t *saved = &_usbh_data.enum_xfer;
   saved->setup     = *xfer->setup;
-  saved->buffer    = xfer->buffer;
-  saved->user_data = xfer->user_data;
+  saved->data.buffer    = xfer->buffer;
+  saved->data.user_data = xfer->user_data;
   saved->daddr     = xfer->daddr;
   TU_VERIFY(usbh_defer_func_ms_async(ENUM_XFER_RETRY_DELAY_MS, enum_delay_async, ENUM_AFTER_XFER_RETRY_DELAY));
 

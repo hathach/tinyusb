@@ -118,13 +118,15 @@ static uint32_t pending_delay_ms(void) {
   return _usbh_data.call_after.at_ms - now_ms - 1;
 }
 
-// Run the pending enumeration delay as tuh_task_ext() does once it is due
+// Run the pending enumeration delay as tuh_task_ext() does once it is due, then start a request it queued as the same
+// pass does
 static void fire_delay(void) {
   const tusb_defer_func_t func = _usbh_data.call_after.func;
   TEST_ASSERT_NOT_NULL(func);
   now_ms                     = _usbh_data.call_after.at_ms;
   _usbh_data.call_after.func = NULL;
   func(_usbh_data.call_after.arg);
+  control_xfer_start_next();
 }
 
 // Handle the next queued host event as tuh_task_ext() does
@@ -164,18 +166,20 @@ static void request_fails(void) {
   TEST_ASSERT_EQUAL_UINT32(USBH_CONTROL_RETRY_MAX, setup_send_count);
 }
 
-// The device answers the request in flight with the given data
+// The device answers the request in flight with the given data; the next request queued from its callback starts on
+// the usbh task's next pass
 static void request_succeeds(const void *data, uint16_t len) {
   const uint8_t daddr = _usbh_data.ctrl_xfer_info.daddr;
   const bool    in    = _usbh_epbuf.request.bmRequestType_bit.direction == TUSB_DIR_IN;
   usbh_control_xfer_cb(daddr, 0, XFER_RESULT_SUCCESS, 0); // SETUP
   if (_usbh_epbuf.request.wLength > 0) {
     if (in) {
-      memcpy(_usbh_data.ctrl_xfer_info.buffer, data, len);
+      memcpy(_usbh_data.ctrl_xfer_info.data.buffer, data, len);
     }
     usbh_control_xfer_cb(daddr, in ? 0x80 : 0x00, XFER_RESULT_SUCCESS, len); // DATA
   }
   usbh_control_xfer_cb(daddr, in ? 0x00 : 0x80, XFER_RESULT_SUCCESS, 0); // STATUS
+  control_xfer_start_next();
 }
 
 static const tusb_desc_device_t desc_device = {
@@ -200,6 +204,7 @@ static const tusb_desc_device_t desc_device = {
 //--------------------------------------------------------------------+
 void setUp(void) {
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8; // no EP0 abort recorded
   tu_memclr(_usbh_devices, sizeof(_usbh_devices));
   now_ms                       = 1000;
   port_connected               = false;
@@ -209,6 +214,7 @@ void setUp(void) {
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
   _usbh_q                      = osal_queue_create(&_usbh_qdef);
   tu_fifo_clear(&_usbh_pending_ctrl_q);
+  _usbh_controller_id          = RHPORT; // tuh_inited(), which control requests need
 }
 
 void tearDown(void) {
@@ -286,7 +292,7 @@ void test_last_try_failing_resets_port(void) {
 void test_timeout_is_not_sent_again(void) {
   send_first_request();
   now_ms += CFG_TUH_CONTROL_TIMEOUT_MS + 1;
-  control_xfer_timeout_expired();
+  control_xfer_abort(XFER_RESULT_TIMEOUT);
 
   TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
   TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
@@ -307,7 +313,7 @@ static void set_config_stalled(void) {
     .daddr     = 1,
     .ep_addr   = 0,
     .result    = XFER_RESULT_STALLED,
-    .user_data = enum_ud(ENUM_CONFIG_DRIVER),
+    .user_data = enum_user_data(ENUM_CONFIG_DRIVER),
   };
   process_enumeration(&xfer);
 }
@@ -413,11 +419,11 @@ void test_resend_waits_for_busy_control_slot(void) {
   TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enumerating_daddr);
 
   _usbh_data.ctrl_xfer_info.stage = CONTROL_STAGE_IDLE;
-  control_xfer_dispatch_pending();
+  control_xfer_start_next();
   TEST_ASSERT_EQUAL_UINT32(1, setup_send_count);
   TEST_ASSERT_EQUAL_UINT8(0, setup_send_daddr);
   TEST_ASSERT_EQUAL_MEMORY(&request, &_usbh_epbuf.request, sizeof(request));
-  TEST_ASSERT_EQUAL_PTR(process_enumeration, _usbh_data.ctrl_xfer_info.complete_cb);
+  TEST_ASSERT_EQUAL_PTR(process_enumeration, _usbh_data.ctrl_xfer_info.data.complete_cb);
 }
 
 // A resend queued behind another device's transfer outlives an unplug, and the pending queue later completes it as
@@ -445,12 +451,12 @@ void test_stale_queued_resend_does_not_affect_next_device(void) {
 
   setup_send_count                = 0;
   _usbh_data.ctrl_xfer_info.stage = CONTROL_STAGE_IDLE;
-  control_xfer_dispatch_pending();
+  control_xfer_start_next();
 
   // the stale resend is dropped, the new device's request goes out and its attempt is untouched
   TEST_ASSERT_EQUAL_UINT32(1, setup_send_count);
   TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
-  TEST_ASSERT_EQUAL_PTR(process_enumeration, _usbh_data.ctrl_xfer_info.complete_cb);
+  TEST_ASSERT_EQUAL_PTR(process_enumeration, _usbh_data.ctrl_xfer_info.data.complete_cb);
   TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_attempt);
   TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_xfer_retry);
   TEST_ASSERT_NULL(_usbh_data.call_after.func);

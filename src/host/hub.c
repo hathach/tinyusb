@@ -36,13 +36,14 @@ typedef struct {
 
   // from hub descriptor
   uint8_t bNbrPorts;
-  uint8_t bPwrOn2PwrGood_2ms; // port power on to good, in 2ms unit
   // uint16_t wHubCharacteristics;
   bool mtt;
 
   uint8_t poll_failed_count; // consecutive failed status-change interrupt polls
   uint8_t recover_port;      // last status read by the recovery: 0 = hub, 1..bNbrPorts = port
+  bool    status_seq_active; // a status sequence owns ctrl_buf: it re-arms the poll, or an attach hands that to usbh
 } hub_interface_t;
+TU_VERIFY_STATIC(sizeof(hub_interface_t) == 8, "keep get_hub_itf() indexing a shift");
 
 typedef struct {
   TUH_EPBUF_DEF(status_change, HUB_STATUS_CHANGE_BUFSIZE); // interrupt endpoint
@@ -53,16 +54,16 @@ static hub_interface_t hub_itfs[CFG_TUH_HUB];
 CFG_TUH_MEM_SECTION static hub_epbuf_t hub_epbufs[CFG_TUH_HUB];
 
 
-TU_ATTR_ALWAYS_INLINE static inline hub_interface_t* get_hub_itf(uint8_t daddr) {
+static hub_interface_t* get_hub_itf(uint8_t daddr) {
   return &hub_itfs[daddr-1-CFG_TUH_DEVICE_MAX];
 }
 
-TU_ATTR_ALWAYS_INLINE static inline hub_epbuf_t* get_hub_epbuf(uint8_t daddr) {
+static hub_epbuf_t* get_hub_epbuf(uint8_t daddr) {
   return &hub_epbufs[daddr-1-CFG_TUH_DEVICE_MAX];
 }
 
 // last port GET_STATUS response, kept in ctrl_buf until the next data-stage request to this hub
-TU_ATTR_ALWAYS_INLINE static inline const hub_port_status_response_t* get_port_status(uint8_t daddr) {
+static const hub_port_status_response_t* get_port_status(uint8_t daddr) {
   return (const hub_port_status_response_t*) (uintptr_t) get_hub_epbuf(daddr)->ctrl_buf;
 }
 
@@ -112,8 +113,7 @@ bool hub_port_clear_feature(uint8_t hub_addr, uint8_t hub_port, uint8_t feature,
   };
 
   TU_LOG_DRV("HUB Clear Feature: %s, addr = %u port = %u\r\n", _hub_feature_str[feature], hub_addr, hub_port);
-  TU_ASSERT(tuh_control_xfer(&xfer));
-  return true;
+  return tuh_control_xfer(&xfer);
 }
 
 bool hub_port_set_feature(uint8_t hub_addr, uint8_t hub_port, uint8_t feature,
@@ -140,8 +140,7 @@ bool hub_port_set_feature(uint8_t hub_addr, uint8_t hub_port, uint8_t feature,
   };
 
   TU_LOG_DRV("HUB Set Feature: %s, addr = %u port = %u\r\n", _hub_feature_str[feature], hub_addr, hub_port);
-  TU_ASSERT(tuh_control_xfer(&xfer));
-  return true;
+  return tuh_control_xfer(&xfer);
 }
 
 bool hub_port_get_status(uint8_t hub_addr, uint8_t hub_port, void* resp,
@@ -263,6 +262,7 @@ bool hub_edpt_status_xfer(uint8_t daddr) {
   hub_epbuf_t* p_epbuf = get_hub_epbuf(daddr);
 
   TU_VERIFY(p_hub->ep_in != 0); // closed
+  TU_VERIFY(!p_hub->status_seq_active); // usbh ending an enumeration: the running sequence re-arms
   TU_VERIFY(usbh_edpt_claim(daddr, p_hub->ep_in));
   if (!usbh_edpt_xfer(daddr, p_hub->ep_in, p_epbuf->status_change, p_hub->ep_in_mps)) {
     usbh_edpt_release(daddr, p_hub->ep_in);
@@ -330,9 +330,9 @@ static void config_get_hub_descriptor(tuh_xfer_t* xfer) {
       .direction = TUSB_DIR_IN
     },
     .bRequest = HUB_REQUEST_GET_DESCRIPTOR,
-    .wValue   = HUB_DESC_TYPE_HUB << 8,
+    .wValue   = tu_htole16(HUB_DESC_TYPE_HUB << 8),
     .wIndex   = 0,
-    .wLength  = sizeof(hub_desc_cs_t)
+    .wLength  = tu_htole16(sizeof(hub_desc_cs_t))
   };
 
   xfer->setup       = &request;
@@ -356,7 +356,8 @@ static void config_power_next_port(uint8_t daddr, uint8_t prev_port) {
 static void config_set_port_power (tuh_xfer_t* xfer) {
   uint8_t const daddr = xfer->daddr;
   TU_VERIFY(tuh_connected(daddr),);
-  if (XFER_RESULT_SUCCESS != xfer->result) {
+  // a compliant hub returns all 9 bytes requested (USB 2.0 11.23.2.1); a short reply leaves stale ctrl_buf bytes
+  if (XFER_RESULT_SUCCESS != xfer->result || xfer->actual_len < sizeof(hub_desc_cs_t)) {
     TU_LOG_DRV("HUB Get Hub Descriptor failed, addr = %u: no port is served\r\n", daddr);
     config_complete(daddr, false);
     return;
@@ -368,7 +369,6 @@ static void config_set_port_power (tuh_xfer_t* xfer) {
   // only use the number of ports in the hub descriptor
   hub_desc_cs_t const* desc_hub = (hub_desc_cs_t const*) p_epbuf->ctrl_buf;
   p_hub->bNbrPorts = desc_hub->bNbrPorts;
-  p_hub->bPwrOn2PwrGood_2ms = desc_hub->bPwrOn2PwrGood;
 
   // May need to GET_STATUS
 
@@ -455,7 +455,9 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
 
   // If new status event is processed: next status pool is queued by usbh.c after handled this request
   // Otherwise re-queue the status poll here
-  if (!processed) {
+  if (processed) {
+    p_hub->status_seq_active = true; // false while the poll was armed
+  } else {
     TU_ASSERT(hub_edpt_status_xfer(daddr));
   }
 
@@ -467,10 +469,12 @@ static void process_new_status(tuh_xfer_t* xfer) {
 
   // usbh fails a removed hub's requests before hub_close(): nothing to re-arm
   TU_VERIFY(tuh_connected(daddr),);
+  hub_interface_t *p_hub = get_hub_itf(daddr);
 
   // a reply shorter than requested (GET_STATUS: 4 bytes, CLEAR_FEATURE: none) fails, so a short status is
   // never decoded from the previous buffer contents
   if (xfer->result != XFER_RESULT_SUCCESS || xfer->actual_len < tu_le16toh(xfer->setup->wLength)) {
+    p_hub->status_seq_active = false;
     TU_ASSERT(hub_edpt_status_xfer(daddr),);
     return;
   }
@@ -531,8 +535,10 @@ static void process_new_status(tuh_xfer_t* xfer) {
         }
       };
       hcd_event_handler(&event, false);
-      // skip status for attach event, usbh will do it after handled this enumeration
-      processed = (event.event_id == HCD_EVENT_DEVICE_ATTACH);
+      if (event.event_id == HCD_EVENT_DEVICE_ATTACH) {
+        p_hub->status_seq_active = false; // usbh re-arms the poll once it has handled this enumeration
+        return;
+      }
       break;
     }
 
@@ -544,6 +550,7 @@ static void process_new_status(tuh_xfer_t* xfer) {
   }
 
   if (!processed) {
+    p_hub->status_seq_active = false;
     TU_ASSERT(hub_edpt_status_xfer(daddr),);
   }
 }

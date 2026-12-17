@@ -520,6 +520,19 @@ bool tuh_cdc_read_clear (uint8_t idx) {
 // Control Endpoint API
 //--------------------------------------------------------------------+
 
+// A non-blocking request completes through cdch_internal_control_complete(), leaving *result untouched. A blocking one
+// (complete_cb NULL) has completed on return: its result goes to *result, and to a non-zero user_data as documented
+static bool cdch_driver_request(cdch_interface_t *p_cdc, serial_driver_func_t request, tuh_xfer_cb_t complete_cb,
+                                uintptr_t user_data, xfer_result_t *result) {
+  const bool blocking = (complete_cb == NULL);
+  TU_VERIFY(request(p_cdc, blocking ? NULL : cdch_internal_control_complete,
+                    blocking ? (uintptr_t) result : user_data));
+  if (blocking && user_data != 0) {
+    *((xfer_result_t *) user_data) = *result;
+  }
+  return true;
+}
+
 bool tuh_cdc_set_control_line_state(uint8_t idx, uint16_t line_state, tuh_xfer_cb_t complete_cb, uintptr_t user_data) {
   cdch_interface_t * p_cdc = get_itf(idx);
   TU_VERIFY(p_cdc && p_cdc->serial_drid < SERIAL_DRIVER_COUNT);
@@ -528,10 +541,10 @@ bool tuh_cdc_set_control_line_state(uint8_t idx, uint16_t line_state, tuh_xfer_c
 
   p_cdc->requested_line.control_state.value = (uint8_t) line_state;
   p_cdc->user_complete_cb = complete_cb;
-  TU_VERIFY(driver->set_control_line_state(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TU_VERIFY(cdch_driver_request(p_cdc, driver->set_control_line_state, complete_cb, user_data, &result));
 
-  if (!complete_cb) {
-    // blocking, update line state if request was successful
+  if (result == XFER_RESULT_SUCCESS) {
     p_cdc->line.control_state.value = (uint8_t) line_state;
   }
 
@@ -547,9 +560,10 @@ bool tuh_cdc_set_baudrate(uint8_t idx, uint32_t baudrate, tuh_xfer_cb_t complete
   p_cdc->requested_line = p_cdc->line; // keep current line coding
   p_cdc->requested_line.coding.bit_rate = baudrate;
   p_cdc->user_complete_cb = complete_cb;
-  TU_VERIFY(driver->set_baudrate(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TU_VERIFY(cdch_driver_request(p_cdc, driver->set_baudrate, complete_cb, user_data, &result));
 
-  if (!complete_cb) {
+  if (result == XFER_RESULT_SUCCESS) {
     p_cdc->line.coding.bit_rate = baudrate;
   }
 
@@ -571,10 +585,10 @@ bool tuh_cdc_set_data_format(uint8_t idx, uint8_t stop_bits, uint8_t parity, uin
   p_cdc->requested_line.coding.data_bits = data_bits;
 
   p_cdc->user_complete_cb = complete_cb;
-  TU_VERIFY(driver->set_data_format(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TU_VERIFY(cdch_driver_request(p_cdc, driver->set_data_format, complete_cb, user_data, &result));
 
-  if (!complete_cb) {
-    // blocking
+  if (result == XFER_RESULT_SUCCESS) {
     p_cdc->line.coding.stop_bits = stop_bits;
     p_cdc->line.coding.parity    = parity;
     p_cdc->line.coding.data_bits = data_bits;
@@ -594,12 +608,13 @@ bool tuh_cdc_set_line_coding(uint8_t idx, cdc_line_coding_t const *line_coding,
   cdch_serial_driver_t const *driver = &serial_drivers[p_cdc->serial_drid];
   p_cdc->requested_line.coding = *line_coding;
   p_cdc->user_complete_cb = complete_cb;
+  xfer_result_t result = XFER_RESULT_INVALID;
 
   if (driver->set_line_coding != NULL) {
     // driver support set_line_coding request
-    TU_VERIFY(driver->set_line_coding(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+    TU_VERIFY(cdch_driver_request(p_cdc, driver->set_line_coding, complete_cb, user_data, &result));
 
-    if (!complete_cb) {
+    if (result == XFER_RESULT_SUCCESS) {
       p_cdc->line.coding = *line_coding;
     }
   } else {
@@ -609,20 +624,11 @@ bool tuh_cdc_set_line_coding(uint8_t idx, cdc_line_coding_t const *line_coding,
       TU_VERIFY(driver->set_baudrate(p_cdc, cdch_set_line_coding_stage1_baudrate_complete, user_data));
     } else {
       // blocking
-      xfer_result_t result = XFER_RESULT_INVALID;
-
-      TU_VERIFY(driver->set_baudrate(p_cdc, NULL, (uintptr_t) &result));
-      if (user_data != 0) {
-        *((xfer_result_t *) user_data) = result;
-      }
+      TU_VERIFY(cdch_driver_request(p_cdc, driver->set_baudrate, NULL, user_data, &result));
       TU_VERIFY(result == XFER_RESULT_SUCCESS);
       p_cdc->line.coding.bit_rate = p_cdc->requested_line.coding.bit_rate; // update baudrate
 
-      result = XFER_RESULT_INVALID;
-      TU_VERIFY(driver->set_data_format(p_cdc, NULL, (uintptr_t) &result));
-      if (user_data != 0) {
-        *((xfer_result_t *) user_data) = result;
-      }
+      TU_VERIFY(cdch_driver_request(p_cdc, driver->set_data_format, NULL, user_data, &result));
       TU_VERIFY(result == XFER_RESULT_SUCCESS);
       p_cdc->line.coding = p_cdc->requested_line.coding; // update data format
     }
@@ -664,7 +670,9 @@ void cdch_close(uint8_t daddr) {
     cdch_interface_t *p_cdc = &cdch_data[idx];
     if (p_cdc->daddr == daddr) {
       TU_LOG_CDC(p_cdc, "close");
-      tuh_cdc_umount_cb(idx); // invoke callback
+      if (p_cdc->mounted) {
+        tuh_cdc_umount_cb(idx); // only an interface the application got tuh_cdc_mount_cb() for
+      }
 
       p_cdc->daddr            = 0;
       p_cdc->bInterfaceNumber = 0;

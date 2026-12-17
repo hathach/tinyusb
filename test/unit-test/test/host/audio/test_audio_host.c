@@ -2381,6 +2381,10 @@ void test_audio_host_sync_mute_and_volume_wrappers_return_transfer_result(void) 
   TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, tuh_audio_mute_set_sync(0, 0, false));
   TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, tuh_audio_volume_get_sync(0, 0, 0, &volume));
 
+  // the HCD refusing the request: usbh accepts it and reports FAILED, which the wrapper passes on
+  control_sync_result = XFER_RESULT_FAILED;
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, tuh_audio_mute_set_sync(0, 0, false));
+
   // A short GET response is a failure even though the transfer itself succeeded
   control_sync_result     = XFER_RESULT_SUCCESS;
   control_sync_actual_len = 1;
@@ -2388,7 +2392,7 @@ void test_audio_host_sync_mute_and_volume_wrappers_return_transfer_result(void) 
 
   control_xfer_result = false;
   TEST_ASSERT_EQUAL(XFER_RESULT_TIMEOUT, tuh_audio_mute_get_sync(0, 0, &mute));
-  TEST_ASSERT_EQUAL_UINT8(base_count + 8, control_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(base_count + 9, control_xfer_count);
 }
 
 // Unplugged with an asynchronous Feature Unit request in flight: usbh fails it before the class close
