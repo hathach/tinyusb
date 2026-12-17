@@ -88,77 +88,11 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_remote_wakeup_delay(void) {
   osal_task_delay(1);
 }
 
-// MCU specific PHY init, called BEFORE core reset
-// - dwc2 3.30a (H5) use USB_HS_PHYC
-// - dwc2 4.11a (U5) use femtoPHY
+// MCU specific PHY init, called BEFORE core reset. Nothing to do on SoC FPGA: the PHY is selected by the common DWC2
+// code, and offset 0x38 is GGPIO here (the STM32 GCCFG bits would drive the general-purpose outputs)
 static inline void dwc2_phy_init(dwc2_regs_t* dwc2, uint8_t hs_phy_type) {
-  if (hs_phy_type == GHWCFG2_HSPHY_NOT_SUPPORTED) {
-    // Enable on-chip FS PHY
-    dwc2->stm32_gccfg |= STM32_GCCFG_PWRDWN;
-
-    #if defined(USB_OTG_FS_PERIPH_BASE) && defined(RCC_AHB1LPENR_USB2OTGFSULPILPEN)
-    if ( USB_OTG_FS_PERIPH_BASE == (uint32_t) dwc2 ) {
-      RCC->AHB1LPENR &= ~RCC_AHB1LPENR_USB2OTGFSULPILPEN;
-    }
-    #endif
-
-    #if defined(USB_OTG_HS_PERIPH_BASE) && defined(RCC_AHB1LPENR_USB1OTGHSULPILPEN)
-    if ( USB_OTG_HS_PERIPH_BASE == (uint32_t) dwc2 ) {
-      RCC->AHB1LPENR &= ~RCC_AHB1LPENR_USB1OTGHSULPILPEN;
-    }
-    #endif
-
-    #if defined(USB_OTG_HS_PERIPH_BASE) && defined(RCC_AHB1LPENR_OTGHSULPILPEN)
-    if ( USB_OTG_HS_PERIPH_BASE == (uint32_t) dwc2 ) {
-      RCC->AHB1LPENR &= ~RCC_AHB1LPENR_OTGHSULPILPEN;
-    }
-    #endif
-
-  } else {
-#if CFG_TUSB_MCU != OPT_MCU_STM32U5
-    // Disable FS PHY, TODO on U5A5 (dwc2 4.11a) 16th bit is 'Host CDP behavior enable'
-    dwc2->stm32_gccfg &= ~STM32_GCCFG_PWRDWN;
-#endif
-
-    // Enable on-chip HS PHY
-    if (hs_phy_type == GHWCFG2_HSPHY_UTMI || hs_phy_type == GHWCFG2_HSPHY_UTMI_ULPI) {
-      #ifdef USB_HS_PHYC
-      // Enable UTMI HS PHY
-      dwc2->stm32_gccfg |= STM32_GCCFG_PHYHSEN;
-
-      // Enable LDO
-      USB_HS_PHYC->USB_HS_PHYC_LDO |= USB_HS_PHYC_LDO_ENABLE;
-
-      // Wait until LDO ready
-      while ( 0 == (USB_HS_PHYC->USB_HS_PHYC_LDO & USB_HS_PHYC_LDO_STATUS) ) {}
-
-      uint32_t phyc_pll = 0;
-
-      // TODO Try to get HSE_VALUE from registers instead of depending CFLAGS
-      switch ( HSE_VALUE )
-      {
-        case 12000000: phyc_pll = USB_HS_PHYC_PLL1_PLLSEL_12MHZ   ; break;
-        case 12500000: phyc_pll = USB_HS_PHYC_PLL1_PLLSEL_12_5MHZ ; break;
-        case 16000000: phyc_pll = USB_HS_PHYC_PLL1_PLLSEL_16MHZ   ; break;
-        case 24000000: phyc_pll = USB_HS_PHYC_PLL1_PLLSEL_24MHZ   ; break;
-        case 25000000: phyc_pll = USB_HS_PHYC_PLL1_PLLSEL_25MHZ   ; break;
-        case 32000000: phyc_pll = USB_HS_PHYC_PLL1_PLLSEL_Msk     ; break; // Value not defined in header
-        default:
-          TU_ASSERT(false, );
-      }
-      USB_HS_PHYC->USB_HS_PHYC_PLL = phyc_pll;
-
-      // Control the tuning interface of the High Speed PHY
-      // Use magic value (USB_HS_PHYC_TUNE_VALUE) from ST driver for F7
-      USB_HS_PHYC->USB_HS_PHYC_TUNE |= 0x00000F13U;
-
-      // Enable PLL internal PHY
-      USB_HS_PHYC->USB_HS_PHYC_PLL |= USB_HS_PHYC_PLL_PLLEN;
-      #else
-
-      #endif
-    }
-  }
+  (void) dwc2;
+  (void) hs_phy_type;
 }
 
 // MCU specific PHY deinit
