@@ -163,3 +163,14 @@ void test_high_bandwidth_bits_not_counted(void) {
   TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, (uint16_t) ((2u << 11) | 1024u), TUSB_SPEED_HIGH));
   TEST_ASSERT_TRUE(validate(TUSB_XFER_ISOCHRONOUS, (uint16_t) ((2u << 11) | 1024u), TUSB_SPEED_HIGH));
 }
+
+void test_rx_buf_fits_non_power_of_2(void) {
+  set_endpoint(0x82, TUSB_XFER_INTERRUPT, 12);
+  TEST_ASSERT_TRUE(tu_edpt_rx_buf_fits(&desc_ep, 12, false));
+  TEST_ASSERT_FALSE(tu_edpt_rx_buf_fits(&desc_ep, 11, false));
+  TEST_ASSERT_TRUE(tu_edpt_rx_buf_fits(&desc_ep, 24, true));
+  TEST_ASSERT_FALSE(tu_edpt_rx_buf_fits(&desc_ep, 20, true));
+
+  set_endpoint(0x82, TUSB_XFER_INTERRUPT, 0);
+  TEST_ASSERT_FALSE(tu_edpt_rx_buf_fits(&desc_ep, 64, false));
+}

@@ -247,11 +247,8 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
         // the loop condition already bounds bLength within desc_end
         TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), NULL);
 
-        // tuh_edpt_open() bounds bulk to TUH_EPSIZE_BULK_MAX, interrupt and isochronous can still exceed _midi2_epbuf,
-        // or, for IN, not be the power of 2 the receive stream needs
-        TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK ||
-                    (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
-                     (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))),
+        // tuh_edpt_open() bounds bulk to TUH_EPSIZE_BULK_MAX; interrupt and isochronous can still exceed _midi2_epbuf
+        TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK || tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX,
                   NULL);
         TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep), NULL);
         // kept as opened, after tuh_edpt_open() which can rewrite a bulk size, to restore it (midih2_alt0_reopen)
@@ -295,17 +292,6 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
   return p_desc;
 }
 
-// Settle while parsing what tuh_edpt_open() would rewrite or refuse in an endpoint opened only when
-// setting 0's is swapped out (MIDIH2_ALT1_EP_REOPEN), so a descriptor it cannot use keeps setting 0
-static bool midih2_alt1_reopen_desc_fit(uint8_t daddr, tusb_desc_endpoint_t *desc) {
-  const tusb_speed_t speed = tuh_speed_get(daddr);
-  // tuh_edpt_open()'s rewrite of a bulk size some full-speed devices report as 512
-  if (desc->bmAttributes.xfer == TUSB_XFER_BULK && tu_edpt_packet_size(desc) > 64 && speed == TUSB_SPEED_FULL) {
-    desc->wMaxPacketSize = tu_htole16(64);
-  }
-  return tu_edpt_packet_size(desc) <= TUH_EPSIZE_BULK_MAX && tu_edpt_validate(desc, speed);
-}
-
 // Record a setting 1 endpoint (USB-MIDI 2.0 5.3: Bulk or Interrupt). One identical to setting 0's
 // reuses that endpoint. One at another address is opened now, so that a host which cannot open it
 // stays on setting 0. One at setting 0's address that differs is checked now and swapped in for
@@ -329,23 +315,15 @@ static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_de
     return true;
   }
 
-  // a bulk size is bounded after the open, which can rewrite it. An Interrupt IN one must also be the power of 2 the
-  // receive stream needs, else the device stays on setting 0; OUT sends whole UMPs of any size (_tuh_tx_start_xfer)
-  TU_VERIFY(type == TUSB_XFER_BULK ||
-            (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
-             (dir == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))));
+  // usbh already normalizes full-speed bulk 512 before binding, so bound size before opening
+  TU_VERIFY(tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX);
   alt1_ep->desc = *p_ep;
 
   if (ep_addr == alt0_ep->bEndpointAddress) {
-    TU_VERIFY(midih2_alt1_reopen_desc_fit(p_midi->daddr, &alt1_ep->desc));
+    TU_VERIFY(tu_edpt_validate(&alt1_ep->desc, tuh_speed_get(p_midi->daddr)));
     alt1_ep->kind = MIDIH2_ALT1_EP_REOPEN;
   } else {
     TU_ASSERT(tuh_edpt_open(p_midi->daddr, &alt1_ep->desc));
-    // after tuh_edpt_open(), which can rewrite a bulk size: the transfer length follows it into _midi2_epbuf
-    if (tu_edpt_packet_size(&alt1_ep->desc) > TUH_EPSIZE_BULK_MAX) {
-      (void) tuh_edpt_close(p_midi->daddr, ep_addr);
-      return false;
-    }
     alt1_ep->kind = MIDIH2_ALT1_EP_OWN;
   }
 
@@ -363,14 +341,15 @@ static void midih2_alt1_discard(midih2_interface_t *p_midi) {
   tu_memclr(p_midi->alt1_ep, sizeof(p_midi->alt1_ep));
 }
 
-// The interface runs on setting 0 (USB-MIDI 1.0): drop what was parsed from setting 1, so the descriptor and mount
-// callbacks and tuh_midi2_get_protocol_version() describe setting 0
-static void midih2_alt0_protocol(midih2_interface_t *p_midi) {
+// Fall back to setting 0 (USB-MIDI 1.0): close setting 1's own endpoints and drop its parsed metadata
+static void midih2_alt1_fallback(midih2_interface_t *p_midi) {
+  midih2_alt1_discard(p_midi);
   p_midi->protocol_version    = 0;
   p_midi->bcdMSC_hi           = 0;
   p_midi->bcdMSC_lo           = 0;
   p_midi->rx_cable_count_alt1 = 0;
   p_midi->tx_cable_count_alt1 = 0;
+  p_midi->alt_setting_current = 0;
 }
 
 // Reopen setting 0's endpoint of the directions in dir_mask, swapped out for setting 1's
@@ -444,9 +423,7 @@ static void midih2_alt1_abandon(midih2_interface_t *p_midi) {
   const uint8_t swapped = midih2_alt1_reopen_mask(p_midi);
   midih2_alt1_swap_close(p_midi, swapped);
   midih2_alt0_reopen(p_midi, swapped);
-  midih2_alt1_discard(p_midi);
-  midih2_alt0_protocol(p_midi);
-  p_midi->alt_setting_current = 0;
+  midih2_alt1_fallback(p_midi);
 }
 
 // Point the streams at setting 1's endpoints once the device has switched to it, and close setting
@@ -610,6 +587,15 @@ bool midih2_deinit(void) {
 // Class driver callbacks
 //--------------------------------------------------------------------+
 
+static uint8_t midih2_find_idx_by_itf(uint8_t daddr, uint8_t itf_num) {
+  for (uint8_t idx = 0; idx < CFG_TUH_MIDI2; idx++) {
+    if (_midi2_host[idx].daddr == daddr && _midi2_host[idx].bInterfaceNumber == itf_num) {
+      return idx;
+    }
+  }
+  return TUSB_INDEX_INVALID_8;
+}
+
 uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
   (void) rhport;
 
@@ -661,20 +647,14 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
       midih2_slot_clear(p_midi);
     }
   } else if (desc_itf->bAlternateSetting == 1) {
-    uint8_t idx;
-    for (idx = 0; idx < CFG_TUH_MIDI2; idx++) {
-      if (_midi2_host[idx].daddr == dev_addr && _midi2_host[idx].bInterfaceNumber == desc_itf->bInterfaceNumber) {
-        break;
-      }
-    }
+    const uint8_t idx = midih2_find_idx_by_itf(dev_addr, desc_itf->bInterfaceNumber);
     TU_VERIFY(idx < CFG_TUH_MIDI2, 0);
     midih2_interface_t *p_midi = &_midi2_host[idx];
 
     p_end = midih2_parse_descriptors_alt1(p_midi, desc_itf, desc_end);
     if (p_end == NULL) {
       // stay on Alt Setting 0
-      midih2_alt0_protocol(p_midi);
-      midih2_alt1_discard(p_midi);
+      midih2_alt1_fallback(p_midi);
     }
   }
 
@@ -730,15 +710,6 @@ static void midih2_set_config_complete(midih2_interface_t *p_midi, uint8_t idx) 
   usbh_driver_set_config_complete(dev_addr, p_midi->bInterfaceNumber);
 }
 
-static uint8_t midih2_find_idx_by_itf(uint8_t daddr, uint8_t itf_num) {
-  for (uint8_t idx = 0; idx < CFG_TUH_MIDI2; idx++) {
-    if (_midi2_host[idx].daddr == daddr && _midi2_host[idx].bInterfaceNumber == itf_num) {
-      return idx;
-    }
-  }
-  return TUSB_INDEX_INVALID_8;
-}
-
 static void midih2_set_interface_cb(tuh_xfer_t *xfer) {
   TU_VERIFY(tuh_connected(xfer->daddr),);
   uint8_t const idx = midih2_find_idx_by_itf(xfer->daddr, (uint8_t) tu_le16toh(xfer->setup->wIndex));
@@ -773,9 +744,7 @@ bool midih2_set_config(uint8_t dev_addr, uint8_t itf_num) {
     if (!midih2_alt1_swap_in(p_midi)) {
       // setting 0's endpoints are as parsed again
       TU_LOG_DRV("MIDI2 alt 1 endpoints cannot be swapped in, staying on alt 0\r\n");
-      midih2_alt1_discard(p_midi);
-      midih2_alt0_protocol(p_midi);
-      p_midi->alt_setting_current = 0;
+      midih2_alt1_fallback(p_midi);
     } else {
       TU_LOG_DRV("MIDI2 requesting SET_INTERFACE alt 1 for itf %u\r\n", itf_num);
       if (tuh_interface_set(dev_addr, itf_num, 1, midih2_set_interface_cb, 0)) {
