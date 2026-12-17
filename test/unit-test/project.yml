@@ -306,6 +306,16 @@
       - CFG_TUD_VENDOR_RX_EPSIZE=64
       - CFG_TUD_VENDOR_RX_BUFSIZE=1024
       - CFG_TUD_VENDOR_TX_BUFSIZE=1024
+    :test_ncm_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUSB_DEBUG=0
+    # two receive NTBs, so tud_network_recv_hold() can keep one while the other receives
+    :test_ncm_recv_hold:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUD_NCM_OUT_NTB_N=2
+      - CFG_TUSB_DEBUG=0
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1
