@@ -243,6 +243,12 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_ro
 //------------- DCache -------------//
 #if CFG_TUD_MEM_DCACHE_ENABLE || CFG_TUH_MEM_DCACHE_ENABLE
 
+// The SDK cache_force_*() routines issue no barrier: complete the maintenance before the helper returns, so the
+// write-back is done before the controller's DMA starts and the invalidate before the CPU reads the data
+TU_ATTR_ALWAYS_INLINE static inline void dwc2_dsb(void) {
+  __asm volatile ("dsb sy" ::: "memory");
+}
+
 // The cache lines intersecting [addr, addr + data_size). The SDK cache_force_*() loops also process the line at
 // addr + size (inclusive end): the size returned is one byte less, so the line after the buffer is not touched.
 TU_ATTR_ALWAYS_INLINE static inline uint32_t* dwc2_dcache_range(void const* addr, uint32_t data_size, size_t* size) {
@@ -260,6 +266,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean(void const* addr, uin
   size_t size;
   uint32_t* start = dwc2_dcache_range(addr, data_size, &size);
   cache_force_write_back(start, size);
+  dwc2_dsb();
   return true;
 }
 
@@ -270,6 +277,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_invalidate(void const* addr
   size_t size;
   uint32_t* start = dwc2_dcache_range(addr, data_size, &size);
   cache_force_invalidate(start, size);
+  dwc2_dsb();
   return true;
 }
 
@@ -282,6 +290,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean_invalidate(void const
   // write back first: invalidating first would discard dirty data before it is saved
   cache_force_write_back(start, size);
   cache_force_invalidate(start, size);
+  dwc2_dsb();
   return true;
 }
 #endif

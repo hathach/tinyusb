@@ -38,7 +38,7 @@ static const dwc3_controller_t _dwc3_controller[] = {
 #if CFG_TUH_MEM_DCACHE_ENABLE
 
 // The SDK cache_force_*() routines issue no barrier: complete the write-back before the controller is told to
-// start its DMA (doorbell write)
+// start its DMA (doorbell write), and the invalidate before the CPU reads the DMA data
 TU_ATTR_ALWAYS_INLINE static inline void dwc3_dsb(void) {
   __asm volatile ("dsb sy" ::: "memory");
 }
@@ -101,6 +101,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc3_dcache_invalidate(void const* addr
   }
 
   cache_force_invalidate(aligned_addr, aligned_size);
+  dwc3_dsb();
   return true;
 }
 
