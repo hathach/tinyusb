@@ -356,13 +356,17 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
   TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
   memcpy(&ctrl_req, &setup_packet[0], sizeof(ctrl_req));
 
+  // SET_ADDRESS and SET_CONFIGURATION are standard, host-to-device requests to the device (bmRequestType 0x00):
+  // class and vendor requests reuse their bRequest values (e.g. HID SET_REPORT is 0x09)
+  const bool std_device_out = (ctrl_req.bmRequestType == 0x00U);
+
   // From SET_CONFIGURATION on, requests without a data stage are sent to the device
   // (the bulk endpoints are added later, in hcd_edpt_open())
-  if ((tusb_request_code_t) setup_packet[1] == TUSB_REQ_SET_CONFIGURATION) {
+  if (std_device_out && ((tusb_request_code_t) setup_packet[1] == TUSB_REQ_SET_CONFIGURATION)) {
     usb_set_config = 1;
   }
 
-  if ((tusb_request_code_t) setup_packet[1] == TUSB_REQ_SET_ADDRESS) {
+  if (std_device_out && ((tusb_request_code_t) setup_packet[1] == TUSB_REQ_SET_ADDRESS)) {
     hcd_dwc3_update_device_address(ctrl_req.wValue);
   }
   hcd_event_xfer_complete(daddr, 0, 8, XFER_RESULT_SUCCESS, false);
@@ -388,11 +392,18 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
         (((ip_ctx->xe_context[0].xec_info >> EP_CTX_MAX_PKT_SIZE_POS) & 0xFFFFU) == mps)) {
       return true;
     }
+    // the input context keeps the size the controller applied: restored if Evaluate Context fails, so a later open
+    // with the same new size is not taken as already applied
+    const uint64_t applied_info = ip_ctx->xe_context[0].xec_info;
     ip_ctx->xi_context.xic_context_flags = ((uint64_t) (EP0_DCI << EP0_DCI_POS) << 32);
     ip_ctx->xe_context[0].xec_info &= ~((uint64_t) 0xFFFFU << EP_CTX_MAX_PKT_SIZE_POS);
     ip_ctx->xe_context[0].xec_info |= (mps << EP_CTX_MAX_PKT_SIZE_POS);
     evaluate_endpoint(&xhci_handle);
-    return wait_for_command_completion_event(&xhci_handle, EVALUATE_CONTEXT_CMD) == 0;
+    if (wait_for_command_completion_event(&xhci_handle, EVALUATE_CONTEXT_CMD) != 0) {
+      ip_ctx->xe_context[0].xec_info = applied_info;
+      return false;
+    }
+    return true;
   }
 
   // only bulk endpoints (mass storage) are supported
@@ -441,7 +452,14 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *ep
   init_xhc_endpoint_context(&xhci_handle, (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? BULK_IN : BULK_OUT);
   configure_endpoint(&xhci_handle);
 
-  return wait_for_command_completion_event(&xhci_handle, CONFIGURE_ENDPOINT_CMD) == 0;
+  if (wait_for_command_completion_event(&xhci_handle, CONFIGURE_ENDPOINT_CMD) != 0) {
+    // the controller did not add the endpoint: release the state and ring claimed above, so the direction is free
+    ep_state->ep_tr_enq_ptr = NULL;
+    ep_state->ep_addr = 0U;
+    ep_state->max_burst = 0U;
+    return false;
+  }
+  return true;
 }
 
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
@@ -635,7 +653,11 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         }
         if (rh_params.dev_attach_flag == 1) {
           hcd_event_device_attach(rh_params.rhport, in_isr);
-          update_device_rh_params(&xhci_handle, rh_params);
+          // rh_port belongs to the device holding the slot: an attach on the other port while it is live must not
+          // overwrite it (hcd_port_reset_end() sets it when that device is enumerated)
+          if (xhci_handle.dev_data.slot_id == 0U) {
+            update_device_rh_params(&xhci_handle, rh_params);
+          }
         } else if (rh_params.dev_attach_flag == -1) {
           hcd_event_device_remove(rh_params.rhport, in_isr);
         } else {
