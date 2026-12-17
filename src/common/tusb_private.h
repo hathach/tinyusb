@@ -20,7 +20,9 @@ typedef void (*tusb_defer_func_t)(uintptr_t param);
  // Configuration
  //--------------------------------------------------------------------+
 
-#define TUP_USBIP_CONTROLLER_NUM 2
+#ifndef TUP_USBIP_CONTROLLER_NUM
+  #define TUP_USBIP_CONTROLLER_NUM 2
+#endif
 extern tusb_role_t _tusb_rhport_role[TUP_USBIP_CONTROLLER_NUM];
 
 //--------------------------------------------------------------------+
