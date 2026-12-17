@@ -187,7 +187,6 @@ static void erdp_register_update(xer_event_ring_t *xer_ring,
 }
 
 xhci_psceg_params_t handle_psceg_event(xpsc_event_t psc_event) {
-  uint32_t temp = 0U;
   xhci_psceg_params_t port_params = { 0 };
   volatile xhci_portsc_20_t *portsc;
 
@@ -205,29 +204,23 @@ xhci_psceg_params_t handle_psceg_event(xpsc_event_t psc_event) {
           (op_reg.xhci_op_base + PORTSC_REG_OFFSET +
            (0x10U * ((uint64_t) rhport - 1UL)));
 
-  if ((portsc->value & USB3_PORTSC_20_CSC_MASK) != 0U) {
-    /* device connected to RH PORT */
-    if ((portsc->value & USB3_PORTSC_20_CCS_MASK) ==
-            USB3_PORTSC_20_CCS_MASK) {
-      /* acknowledge the status bit change */
-      temp |= (USB3_PORTSC_20_CSC_MASK);
-      port_params.rhport = rhport;
-      port_params.dev_attach_flag = 1;
-    } else
-      /* device detach event from RH PORT */
-    {
-      /* acknowledge the status bit change */
-      temp |= (USB3_PORTSC_20_CSC_MASK);
-      port_params.rhport = rhport;
-      port_params.dev_attach_flag = -1;
+  // Handle the port from one PORTSC snapshot and acknowledge only the change bits (CSC, PEC, WRC, OCC, PRC, PLC,
+  // CEC) in it, then read it again for changes that arrived meanwhile: the port reports a new status change only
+  // when a change bit is set with none left set, so one left set would hide the later attach and removal events.
+  // The latest connect status is reported; the passes are bounded, as this runs in the interrupt handler.
+  for (uint32_t pass = 0U; pass < 4U; pass++) {
+    const uint32_t portsc_val = portsc->value;
+    const uint32_t changes = portsc_val & PORTSC_CHANGE_FLAGS;
+    if (changes == 0U) {
+      break;
     }
+    if ((changes & USB3_PORTSC_20_CSC_MASK) != 0U) {
+      port_params.rhport = rhport;
+      port_params.dev_attach_flag = ((portsc_val & USB3_PORTSC_20_CCS_MASK) != 0U) ? 1 : -1;
+    }
+    // neutral value with only the snapshot's change bits set: writing back PED or other RW1C bits would clear them
+    portsc->value = (portsc_val & ~PORTSC_CLEAR_FLAGS) | changes;
   }
-  // acknowledge every change bit that is set (CSC, PEC, WRC, OCC, PRC, PLC, CEC): the port reports a new status
-  // change only when a change bit is set with none left set, so one left set (e.g. PLC after a link state change)
-  // would hide the later attach and removal events
-  temp |= (portsc->value & PORTSC_CHANGE_FLAGS);
-
-  portsc->value = (portsc->value & ~PORTSC_CLEAR_FLAGS) | temp;
 
   return port_params;
 }

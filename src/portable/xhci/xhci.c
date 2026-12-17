@@ -29,6 +29,7 @@ static struct xhci_data xhci_handle TU_ATTR_ALIGNED(64);
 static tusb_control_request_t ctrl_req;
 static int usb_set_config = 0;
 static uint16_t ctrl_xferred = 0; // bytes of the control data stage, reported when the status stage completes
+static bool slot_release_failed = false; // Disable Slot failed: the slot is kept but no request may use it
 uint8_t device_addr = 0;
 
 static int configure_xhci_max_slots(void) {
@@ -282,9 +283,11 @@ static bool hcd_release_slot(void) {
   if (wait_for_command_completion_event(&xhci_handle,
           DISABLE_SLOT_CMD) != 0) {
     TU_LOG1("xHCI command failed\r\n");
+    slot_release_failed = true;
     return false;
   }
 
+  slot_release_failed = false;
   dealloc_usb_port(&xhci_handle);
   device_addr = 0U;
   usb_set_config = 0;
@@ -378,6 +381,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
   (void)rhport;
   TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
+  TU_VERIFY(!slot_release_failed); // the slot could not be released: it belongs to no device
   memcpy(&ctrl_req, &setup_packet[0], sizeof(ctrl_req));
 
   // SET_ADDRESS and SET_CONFIGURATION are standard, host-to-device requests to the device (bmRequestType 0x00):
@@ -505,6 +509,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buf
 
   (void)rhport;
   TU_VERIFY(xhci_handle.dev_data.slot_id != 0U); // no slot: the device was never addressed
+  TU_VERIFY(!slot_release_failed); // the slot could not be released: it belongs to no device
   // There is no separate data stage for xHCI controller. Hence skip the tinyusb enumeration step for data stage.
   // A request with a data stage already ran whole (setup, data, status) from its data stage, and SET_ADDRESS was
   // carried out by the Address Device command: their status stage only completes, the request is not sent again.
@@ -590,6 +595,7 @@ static void xhci_error_reset(void* param) {
   }
   device_addr = 0U;
   usb_set_config = 0;
+  slot_release_failed = false; // the reset releases every slot
 
   if (!xhci_controller_setup()) {
     TU_LOG1("xHCI: recovery after a controller error failed\r\n");
