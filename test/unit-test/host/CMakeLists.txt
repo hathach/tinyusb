@@ -70,6 +70,10 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
+add_host_test(test_xhci_rings ${CMAKE_CURRENT_LIST_DIR}/xhci/test_rings.c)
+# the xHCI headers include tusb_compiler.h without its common/ directory
+target_include_directories(test_xhci_rings PRIVATE ${TINYUSB_ROOT}/src/common)
+
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)

@@ -68,6 +68,7 @@ typedef enum {
   TUSB_SPEED_FULL = 0,
   TUSB_SPEED_LOW  = 1,
   TUSB_SPEED_HIGH = 2,
+  TUSB_SPEED_SUPER = 3,
   TUSB_SPEED_AUTO = 0xaa,
   TUSB_SPEED_INVALID = 0xff,
 } tusb_speed_t;
@@ -100,7 +101,9 @@ enum {
 
 // Endpoint Bulk size depending on host/device max speed
 #define TUD_EPSIZE_BULK_MAX   (TUD_OPT_HIGH_SPEED ? 512 : 64)
-#define TUH_EPSIZE_BULK_MAX   (TUH_OPT_HIGH_SPEED ? 512 : 64)
+#ifndef TUH_EPSIZE_BULK_MAX
+  #define TUH_EPSIZE_BULK_MAX (TUH_OPT_HIGH_SPEED ? 512 : 64)
+#endif
 
 /// Isochronous Endpoint Attributes
 typedef enum {
