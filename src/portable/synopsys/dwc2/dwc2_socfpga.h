@@ -270,9 +270,23 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean(void const* addr, uin
   return true;
 }
 
+// hcd_edpt_xfer() invalidates an IN buffer before the DMA. A buffer that does not start or end on a cache line shares
+// its first or last line with other data (e.g. FatFs fields next to fs->win): write those partial lines back first,
+// so the invalidate of the whole lines does not discard that data. Data written into them during the transfer is
+// not supported.
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_invalidate(void const* addr, uint32_t data_size) {
   if (data_size == 0U) {
     return true;
+  }
+  const uintptr_t line_mask = CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT - 1U;
+  const uintptr_t first_line = (uintptr_t) addr & ~line_mask;
+  const uintptr_t last_line = ((uintptr_t) addr + data_size - 1U) & ~line_mask;
+  if (((uintptr_t) addr & line_mask) != 0U) {
+    cache_force_write_back((uint32_t*) first_line, line_mask); // one line: the SDK end is inclusive
+  }
+  if (((((uintptr_t) addr + data_size) & line_mask) != 0U) &&
+      ((last_line != first_line) || (((uintptr_t) addr & line_mask) == 0U))) {
+    cache_force_write_back((uint32_t*) last_line, line_mask);
   }
   size_t size;
   uint32_t* start = dwc2_dcache_range(addr, data_size, &size);
