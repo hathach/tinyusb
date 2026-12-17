@@ -286,13 +286,15 @@ void hcd_port_reset_end(uint8_t rhport) {
   // its slot enabled: release it, the commands and doorbells use one slot
   hcd_release_slot();
 
-  // a failed attempt releases the slot and clears rh_port; a retry has no new attach event to set it
-  xhci_handle.dev_data.rh_port = rhport;
-
   if (!hcd_enable_slot()) {
     TU_LOG1("xHCI: Enable Slot failed\r\n");
     return;
   }
+
+  // Set after Enable Slot, for Address Device: a failed attempt releases the slot and clears rh_port, and a retry
+  // has no new attach event to set it. While Enable Slot was pending slot_id was still 0, so an attach on the other
+  // port could change rh_port in hcd_int_handler(); from here slot_id is set and the attach path leaves it alone.
+  xhci_handle.dev_data.rh_port = rhport;
 
   // A device that does not complete SET_ADDRESS leaves the slot enabled: release it, since
   // the driver keeps one device slot, and the next attach must get a free one.
