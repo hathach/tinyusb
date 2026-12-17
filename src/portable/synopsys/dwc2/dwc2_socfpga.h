@@ -239,34 +239,45 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_ro
 //------------- DCache -------------//
 #if CFG_TUD_MEM_DCACHE_ENABLE || CFG_TUH_MEM_DCACHE_ENABLE
 
-TU_ATTR_ALWAYS_INLINE static inline uint32_t round_up_to_cache_line_size(uint32_t size) {
-  if (size & (CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT-1)) {
-    size = (size & ~(CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT-1)) + CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT;
-  }
-  return size;
+// The cache lines intersecting [addr, addr + data_size). The SDK cache_force_*() loops also process the line at
+// addr + size (inclusive end): the size returned is one byte less, so the line after the buffer is not touched.
+TU_ATTR_ALWAYS_INLINE static inline uint32_t* dwc2_dcache_range(void const* addr, uint32_t data_size, size_t* size) {
+  const uintptr_t line_mask = CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT - 1U;
+  const uintptr_t start = (uintptr_t) addr & ~line_mask;
+  const uintptr_t end = ((uintptr_t) addr + data_size + line_mask) & ~line_mask;
+  *size = (size_t) (end - start - 1U);
+  return (uint32_t*) start;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean(void const* addr, uint32_t data_size) {
-  const uintptr_t addr32 = (uintptr_t) addr;
-  data_size = round_up_to_cache_line_size(data_size);
-  cache_force_write_back((uint32_t *) addr32, (int32_t) data_size);
+  if (data_size == 0U) {
+    return true;
+  }
+  size_t size;
+  uint32_t* start = dwc2_dcache_range(addr, data_size, &size);
+  cache_force_write_back(start, size);
   return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_invalidate(void const* addr, uint32_t data_size) {
-  // round the start down to its cache line, so the range covers every line of the buffer
-  const uintptr_t addr32 = (uintptr_t) addr & ~(uintptr_t) (CFG_TUSB_MEM_DCACHE_LINE_SIZE_DEFAULT - 1);
-  data_size = round_up_to_cache_line_size(data_size + (uint32_t) ((uintptr_t) addr - addr32));
-  cache_force_invalidate((uint32_t *) addr32, (int32_t) data_size);
+  if (data_size == 0U) {
+    return true;
+  }
+  size_t size;
+  uint32_t* start = dwc2_dcache_range(addr, data_size, &size);
+  cache_force_invalidate(start, size);
   return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean_invalidate(void const* addr, uint32_t data_size) {
-  const uintptr_t addr32 = (uintptr_t) addr;
-  data_size = round_up_to_cache_line_size(data_size);
+  if (data_size == 0U) {
+    return true;
+  }
+  size_t size;
+  uint32_t* start = dwc2_dcache_range(addr, data_size, &size);
   // write back first: invalidating first would discard dirty data before it is saved
-  cache_force_write_back((uint32_t *) addr32, (int32_t) data_size);
-  cache_force_invalidate((uint32_t *) addr32, (int32_t) data_size);
+  cache_force_write_back(start, size);
+  cache_force_invalidate(start, size);
   return true;
 }
 #endif
