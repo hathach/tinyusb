@@ -15,6 +15,7 @@
 
 #include "host/hcd.h"
 #include "host/usbh.h"
+#include "host/usbh_pvt.h"
 #if CFG_TUH_HUB
 #include "host/hub.h"
 #endif
@@ -320,10 +321,31 @@ static tusb_speed_t hprt_speed_get(dwc2_regs_t* dwc2) {
   return speed;
 }
 
+// On a multi-core MCU masking GINT does not stop an ISR already running on the other core, nor a task there. The usbh
+// spinlock also guards, in the ISR too: channel allocation, GINTMSK and HAINTMSK, the transfers deferred to SOF, the
+// low-speed frame claim and the channel enables. The rest of the channel ISR does not take it, so a gint_mask() region
+// does not exclude that. Never wait for request-queue space or call back to usbh with it held.
+// The lock must nest and work in an ISR called with in_isr = false, as only Espressif's portMUX does.
+#ifndef HCD_SPINLOCK
+  #define HCD_SPINLOCK (TUP_MCU_MULTIPLE_CORE && CFG_TUSB_OS == OPT_OS_FREERTOS)
+#endif
+
+TU_ATTR_ALWAYS_INLINE static inline void hcd_lock(void) {
+#if HCD_SPINLOCK
+  usbh_spin_lock(false);
+#endif
+}
+
+TU_ATTR_ALWAYS_INLINE static inline void hcd_unlock(void) {
+#if HCD_SPINLOCK
+  usbh_spin_unlock(false);
+#endif
+}
+
 // Mask this controller's interrupt over a region shared with the ISR; returns GAHBCFG for gint_restore(). A region
-// that finds it masked writes neither: the mask belongs to an enclosing region or, on a multi-core MCU, to one running
-// on the other core, after whose unmask restoring the 0 read here would leave the interrupt masked for good.
+// that finds it masked writes neither: the mask belongs to an enclosing region.
 TU_ATTR_ALWAYS_INLINE static inline uint32_t gint_mask(dwc2_regs_t* dwc2) {
+  hcd_lock();
   const uint32_t gahbcfg = dwc2->gahbcfg;
   if (gahbcfg & GAHBCFG_GINT) {
     dwc2->gahbcfg = gahbcfg & ~GAHBCFG_GINT;
@@ -335,6 +357,7 @@ TU_ATTR_ALWAYS_INLINE static inline void gint_restore(dwc2_regs_t* dwc2, uint32_
   if (gahbcfg & GAHBCFG_GINT) {
     dwc2->gahbcfg = gahbcfg;
   }
+  hcd_unlock();
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dma_host_enabled(const dwc2_regs_t* dwc2) {
@@ -471,10 +494,12 @@ TU_ATTR_ALWAYS_INLINE static inline void ls_bus_release(const dwc2_regs_t* dwc2,
 
 // Turn on the SOF interrupt, dropping an SOF that went by while it was off
 TU_ATTR_ALWAYS_INLINE static inline void sof_irq_arm(dwc2_regs_t* dwc2) {
+  hcd_lock();
   if (0 == (dwc2->gintmsk & GINTMSK_SOFM)) {
     dwc2->gintsts = GINTSTS_SOF;
     dwc2->gintmsk |= GINTMSK_SOFM;
   }
+  hcd_unlock();
 }
 
 #if HCD_CHANNEL_PARK
@@ -494,6 +519,7 @@ static void channel_park(dwc2_regs_t* dwc2, dwc2_channel_t* channel, channel_par
 
 static void channel_dealloc(dwc2_regs_t* dwc2, uint8_t ch_id) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
+  hcd_lock(); // a task on the other core may claim the channel as soon as it reads free
   xfer->allocated = false;
 #if HCD_CHANNEL_PARK
   xfer->park = PARK_NONE;
@@ -502,6 +528,7 @@ static void channel_dealloc(dwc2_regs_t* dwc2, uint8_t ch_id) {
   ls_bus_release(dwc2, ch_id); // a completed periodic IN can retire without a halt interrupt of its own
 #endif
   dwc2->haintmsk &= ~TU_BIT(ch_id);
+  hcd_unlock();
 }
 
 #if HCD_CHANNEL_PARK
@@ -669,6 +696,7 @@ TU_ATTR_ALWAYS_INLINE static inline void channel_disable_wait(const dwc2_regs_t*
 // halt for enabled channels, then clear their interrupt and software state.
 static void channel_cleanup_on_disconnect(dwc2_regs_t *dwc2) {
   const uint32_t xfer_ints = GINTSTS_NPTX_FIFO_EMPTY | GINTSTS_PTX_FIFO_EMPTY | GINTSTS_HCINT;
+  hcd_lock();
   dwc2->gintmsk &= ~xfer_ints;
   dwc2->gintsts  = xfer_ints;
   dwc2->haintmsk = 0;
@@ -723,6 +751,7 @@ static void channel_cleanup_on_disconnect(dwc2_regs_t *dwc2) {
       edpt->xfer_pending = 0;
     }
   }
+  hcd_unlock();
 }
 
 // periodic_frame value of a channel that channel_enable() did not enable, never a frame number nor DWC2_LS_PARKED
@@ -852,10 +881,15 @@ static uint16_t channel_send_in_token(dwc2_regs_t* dwc2, dwc2_channel_t* channel
 #endif
   // slave mode: the enable writes a request-queue entry. In DMA mode the core's DMA scheduler writes it (Databook
   // 2.2.3.1), and a NAKed bulk IN can keep the queue full
+  hcd_lock(); // the other core cannot take the entry seen free before the enable
   while (!dma_host_enabled(dwc2) && 0 == req_queue_avail(dwc2, channel_is_periodic(channel->hcchar))) {
     // blocking wait for request queue available
+    hcd_unlock();
+    hcd_lock();
   }
-  return channel_enable(dwc2, channel, next_periodic_frame, split_ss);
+  const uint16_t periodic_frame = channel_enable(dwc2, channel, next_periodic_frame, split_ss);
+  hcd_unlock();
+  return periodic_frame;
 }
 
 #if HCD_SPLIT
@@ -1940,6 +1974,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
     if (hcchar_bm->ep_dir == TUSB_DIR_IN) {
       periodic_frame = channel_send_in_token(dwc2, channel, is_period, split_ss);
     } else {
+      hcd_dcache_clean(edpt->buffer, edpt->buflen); // ahead of the region below: it may be long
 #if DWC2_LS_ONE_XACT_PER_FRAME
       // Claim and enable in one go, see channel_send_in_token(). Without a claim here a SETUP would leave the
       // frame free for the next stage of its own control transfer.
@@ -1952,7 +1987,6 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
         return true; // accepted, SOF will start it
       }
 #endif
-      hcd_dcache_clean(edpt->buffer, edpt->buflen);
       periodic_frame = channel_enable(dwc2, channel, is_period, split_ss);
 #if DWC2_LS_ONE_XACT_PER_FRAME
       gint_restore(dwc2, gahbcfg);
@@ -2511,7 +2545,9 @@ static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id) {
     xfer->fifo_bytes = xfer->xferred_bytes;
     channel->hcchar |= HCCHAR_CHENA;
     if (channel_txfifo_write(dwc2, ch_id, true)) {
+      hcd_lock();
       dwc2->gintmsk |= GINTSTS_PTX_FIFO_EMPTY;
+      hcd_unlock();
     } else {
       split_iso_out_queued(dwc2, ch_id);
     }
@@ -3494,7 +3530,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 #if DWC2_LS_ONE_XACT_PER_FRAME
       // ahead of the handlers below, which re-arm through ls_frame_claim()
       if (hcint & HCINT_HALTED) {
+        hcd_lock();
         ls_bus_release(dwc2, ch_id);
+        hcd_unlock();
       }
 #endif
 
@@ -3577,7 +3615,8 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 #endif
 }
 
-// SOF is enabled for scheduled periodic transfer
+// SOF is enabled for scheduled periodic transfer, and turned off here once nothing waits for it. Return true if
+// something still does.
 static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   dwc2->gintsts = GINTSTS_SOF; // Clear the SOF interrupt flag
@@ -3594,6 +3633,8 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
   (void) in_isr;
   bool more_isr = false;
 #endif
+
+  hcd_lock(); // held until SOF is turned off: a transfer deferred to it meanwhile on the other core must keep it on
 
   // A second pass starts isochronous split OUT packets, so that start-splits for the microframe of a BEGIN go first
   for (uint16_t i = 0; i < (HCD_SPLIT ? 2u : 1u) * CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
@@ -3714,6 +3755,11 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
     more_isr = true;
   }
 #endif
+
+  if (!more_isr) {
+    dwc2->gintmsk &= ~GINTSTS_SOF;
+  }
+  hcd_unlock();
 
   return more_isr;
 }
@@ -3843,10 +3889,7 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   // TU_LOG1_HEX(gintsts);
 
   if (gintsts & GINTSTS_SOF) {
-    const bool more_sof = handle_sof_irq(rhport, in_isr);
-    if (!more_sof) {
-      dwc2->gintmsk &= ~GINTSTS_SOF;
-    }
+    (void) handle_sof_irq(rhport, in_isr);
   }
 
   if (gintsts & GINTSTS_DISCINT) {
@@ -3873,31 +3916,39 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   // RxFIFO non-empty interrupt handling
   if (gintsts & GINTSTS_RXFLVL) {
     // RXFLVL bit is read-only
+    hcd_lock();
     dwc2->gintmsk &= ~GINTSTS_RXFLVL; // disable RXFLVL interrupt while reading
+    hcd_unlock();
 
     do {
       handle_rxflvl_irq(rhport); // read all packets
     } while(dwc2->gintsts & GINTSTS_RXFLVL);
 
+    hcd_lock();
     dwc2->gintmsk |= GINTSTS_RXFLVL;
+    hcd_unlock();
   }
 
   if (gintsts & GINTSTS_NPTX_FIFO_EMPTY) {
     // NPTX FIFO empty interrupt, this is read-only and cleared by hardware when FIFO is written
+    hcd_lock(); // a task's write left pending meanwhile must keep the interrupt on
     const bool more_nptxfe = handle_txfifo_empty(dwc2, false);
     if (!more_nptxfe) {
       // no more pending packet, disable interrupt
       dwc2->gintmsk &= ~GINTSTS_NPTX_FIFO_EMPTY;
     }
+    hcd_unlock();
   }
 
   if (gintsts & GINTSTS_PTX_FIFO_EMPTY) {
     // PTX FIFO empty interrupt, this is read-only and cleared by hardware when FIFO is written
+    hcd_lock(); // a task's write left pending meanwhile must keep the interrupt on
     const bool more_ptxfe = handle_txfifo_empty(dwc2, true);
     if (!more_ptxfe) {
       // no more pending packet, disable interrupt
       dwc2->gintmsk &= ~GINTSTS_PTX_FIFO_EMPTY;
     }
+    hcd_unlock();
   }
 #endif
 
