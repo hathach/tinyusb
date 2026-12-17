@@ -56,6 +56,7 @@ typedef enum {
   TRANSFER_EVENT = 32,                /* !< Transfer event TRB id */
   COMMAND_COMPLETION_EVENT,           /* !< Command Completion event TRB id */
   PORT_STATUS_CHANGE_EVENT,           /* !< PSCEG event TRB id */
+  MFINDEX_WRAP_EVENT = 39,            /* !< MFINDEX Wrap event TRB id: a periodic interrupt, about every 2 s */
 } xhci_event_trb_type_t;
 
 /* @struct  xtc_event_t

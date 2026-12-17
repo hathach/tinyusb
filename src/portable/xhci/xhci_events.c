@@ -154,6 +154,8 @@ xhci_event_trb_t get_xhc_event(struct xhci_data *xhci_ptr) {
     event.psc_event.buf = event_trb->buffer;
     event.psc_event.status_field = event_trb->status;
     event.psc_event.control_field = event_trb->control;
+  } else if (trb_id == MFINDEX_WRAP_EVENT) {
+    /* only the interrupt it raises is used (pending port changes are handled at the end of the interrupt handler) */
   } else {
     /* an event type the driver does not handle: skipped */
     TU_LOG2("xHCI: event TRB type %u ignored\r\n", (unsigned) trb_id);

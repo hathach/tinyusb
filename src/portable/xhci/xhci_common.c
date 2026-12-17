@@ -112,11 +112,19 @@ int wait_for_command_completion_event(struct xhci_data *xhci_ptr, int type) {
   }
 
   switch (type) {
-    case ENABLE_SLOT_CMD:
-      /* Get slot id from the CC event trb */
-      update_device_slot_id(&xhci_ptr->dev_data,
-              (uint8_t) ((event.control_field & 0xff000000U) >> 24));
+    case ENABLE_SLOT_CMD: {
+      /* Get slot id from the CC event trb. It comes from the controller: 1..MaxSlots, as it indexes the DCBAA and the
+       * doorbells (entry 0 is the scratchpad array and the host controller doorbell) */
+      volatile xhci_regs_t *xhci = (volatile xhci_regs_t *)(uintptr_t) USBBASE;
+      const uint8_t slot_id = (uint8_t) ((event.control_field & 0xff000000U) >> 24);
+      const uint32_t max_slots = (xhci->hcsparams1.value & USB3_HCSPARAMS1_MAXSLOTS_MASK) >> USB3_HCSPARAMS1_MAXSLOTS_POS;
+      if ((slot_id < 1U) || (slot_id > max_slots)) {
+        TU_LOG1("xHCI: Enable Slot returned an invalid slot id %u\r\n", (unsigned) slot_id);
+        return -1;
+      }
+      update_device_slot_id(&xhci_ptr->dev_data, slot_id);
       break;
+    }
 
     default: /*do nothing*/
       break;

@@ -30,6 +30,9 @@ static tusb_control_request_t ctrl_req;
 static int usb_set_config = 0;
 static uint16_t ctrl_xferred = 0; // bytes of the control data stage, reported when the status stage completes
 static bool slot_release_failed = false; // Disable Slot failed: the slot is kept but no request may use it
+// Ports left with change bits set (bit n: Port ID n, 1..255), handled again in the interrupt handler. Written only
+// there and in xhci_error_reset(), which runs with the controller interrupt disabled.
+static uint32_t port_rescan_bm[256U / 32U];
 uint8_t device_addr = 0;
 
 static int configure_xhci_max_slots(void) {
@@ -56,6 +59,9 @@ static void start_xhci_controller(void) {
   volatile xhci_regs_t *xhci =
           (volatile xhci_regs_t *)(uintptr_t) USBBASE;
 
+  // MFINDEX Wrap events give a periodic interrupt (about every 2 s), so a port left with change bits set is handled
+  // again even when no other event arrives (see port_rescan_bm)
+  xhci->usbcmd.ewe = 1U;
   xhci->usbcmd.r_s = START_XHCI;
 }
 
@@ -143,9 +149,9 @@ static bool xhci_controller_setup(void) {
 
   TU_ASSERT((configure_xhci_max_slots() == 0));
 
-  alloc_xhci_contexts(&xhci_handle);
+  TU_ASSERT((alloc_xhci_contexts(&xhci_handle) == 0));
 
-  init_xhci_context_params(&xhci_handle);
+  TU_ASSERT((init_xhci_context_params(&xhci_handle) == 0));
 
   start_xhci_controller();
 
@@ -597,6 +603,7 @@ static void xhci_error_reset(void* param) {
   device_addr = 0U;
   usb_set_config = 0;
   slot_release_failed = false; // the reset releases every slot
+  tu_memclr(port_rescan_bm, sizeof(port_rescan_bm)); // and clears the port change bits
 
   if (!xhci_controller_setup()) {
     TU_LOG1("xHCI: recovery after a controller error failed\r\n");
@@ -605,10 +612,8 @@ static void xhci_error_reset(void* param) {
   enable_xhci_interrupts();
 }
 
-static void xhci_port_rescan(void* param);
-
-// Report a port's attach or removal to usbh. A port left with change bits set is handled again from the usbh task,
-// since it would not report another change: the interrupt handler stays bounded.
+// Report a port's attach or removal to usbh. A port left with change bits set would not report another change: it is
+// recorded in port_rescan_bm and handled again at the end of the interrupt handler, which stays bounded.
 static void xhci_port_change_report(xhci_psceg_params_t rh_params, bool in_isr) {
   /* RH port id should be always less than maximum supported port */
   if ((rh_params.rhport < 1U) || (rh_params.rhport > xhci_handle.xhc_cap_ptr->hcsparams1_params.max_ports)) {
@@ -627,24 +632,8 @@ static void xhci_port_change_report(xhci_psceg_params_t rh_params, bool in_isr) 
     /* Nothing to be handled for tinyusb stack */
   }
   if (rh_params.rescan) {
-    hcd_event_t event = {.rhport = (uint8_t) rh_params.rhport, .event_id = USBH_EVENT_FUNC_CALL};
-    event.func_call.func = xhci_port_rescan;
-    event.func_call.param = (void*) (uintptr_t) rh_params.rhport;
-    hcd_event_handler(&event, in_isr);
+    port_rescan_bm[rh_params.rhport / 32U] |= TU_BIT(rh_params.rhport % 32U);
   }
-}
-
-// Deferred from xhci_port_change_report(): handle the port's remaining changes in the usbh task, with the controller
-// interrupt disabled so the interrupt handler does not handle the same PORTSC at the same time. The events are posted
-// with the non-blocking send (in_isr): this runs in the usbh task, which must not wait for room in its own queue;
-// with the queue full, an event is dropped instead.
-static void xhci_port_rescan(void* param) {
-  xpsc_event_t psc_event = {0};
-  psc_event.buf = (uint64_t) (uintptr_t) param << 24; // Port ID field
-  disable_xhci_interrupts();
-  const xhci_psceg_params_t rh_params = handle_psceg_event(psc_event);
-  enable_xhci_interrupts();
-  xhci_port_change_report(rh_params, true);
 }
 
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
@@ -737,11 +726,24 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         xhci_command_event_complete(cc_event);
         break;
 
-      default: /* do nothing */
+      default: /* do nothing: e.g. MFINDEX Wrap, which only gives the periodic interrupt */
         break;
     }
   }
 
+  // Ports left with change bits set: handle them again on every interrupt until none is left. The record is kept by
+  // the driver, not queued, and the MFINDEX Wrap interrupt brings the handler back even when no other event arrives.
+  // Each port is handled at most once per interrupt (and handle_psceg_event() is bounded), so this stays bounded.
+  const uint32_t max_ports = xhci_handle.xhc_cap_ptr->hcsparams1_params.max_ports;
+  for (uint32_t port = 1U; port <= max_ports; port++) {
+    const uint32_t bit = TU_BIT(port % 32U);
+    if ((port_rescan_bm[port / 32U] & bit) != 0U) {
+      port_rescan_bm[port / 32U] &= ~bit; // set again by xhci_port_change_report() if change bits are still left
+      psc_event = (xpsc_event_t) {0};
+      psc_event.buf = (uint64_t) port << 24; // Port ID field
+      xhci_port_change_report(handle_psceg_event(psc_event), in_isr);
+    }
+  }
 }
 
 #endif
