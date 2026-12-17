@@ -170,10 +170,12 @@ void test_ep0_abort_from_abort_callback_ends_next_request(void) {
   TEST_ASSERT_EQUAL(1, complete_count_after_nested_abort);
   TEST_ASSERT_EQUAL(1, complete_count[0]);
   TEST_ASSERT_EQUAL(1, complete_count[1]);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, results[0]);
   TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, results[1]);
   TEST_ASSERT_EQUAL(0, _usbh_data.task_depth);
   TEST_ASSERT_TRUE(tu_fifo_empty(&_usbh_pending_ctrl_q));
 
+  TEST_ASSERT_FALSE(tuh_task_event_ready());
   TEST_ASSERT_FALSE(tuh_task()); // nothing left: no SETUP, no completion
   TEST_ASSERT_EQUAL(1, complete_count[0]);
   TEST_ASSERT_EQUAL(1, complete_count[1]);

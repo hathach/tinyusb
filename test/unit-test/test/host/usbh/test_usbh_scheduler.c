@@ -63,6 +63,7 @@ static unsigned async_complete_count;
 static xfer_result_t async_result;
 static osal_task_handle_t async_task;
 static unsigned hcd_abort_count;
+static bool hcd_abort_result;         // false: the HCD cannot stop the stage under way
 static unsigned setup_count_at_abort; // setup_send_count at the last HCD abort
 static uint8_t abort_ep_addr;         // ep_addr of the last HCD abort
 static unsigned xfer_count_at_abort;  // hcd_xfer_count at the last HCD abort
@@ -90,6 +91,7 @@ static void run_hook_once(void (**hook)(void)) {
 
 static bool test_mutex_lock(void) {
   run_hook_once(&lock_hook);
+  TEST_ASSERT_FALSE(mutex_held); // not recursive: a second take would deadlock
   mutex_held = true;
   return true;
 }
@@ -102,6 +104,7 @@ static bool test_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec) {
 }
 
 static bool test_mutex_unlock(void) {
+  TEST_ASSERT_TRUE(mutex_held);
   mutex_held = false;
   run_hook_once(&unlock_hook);
   return true;
@@ -149,7 +152,7 @@ bool test_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   abort_ep_addr        = ep_addr;
   setup_count_at_abort = setup_send_count;
   xfer_count_at_abort  = hcd_xfer_count;
-  return true;
+  return hcd_abort_result;
 }
 
 bool test_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen) {
@@ -260,6 +263,7 @@ void setUp(void) {
   async_result         = XFER_RESULT_INVALID;
   async_task           = NULL;
   hcd_abort_count      = 0;
+  hcd_abort_result     = true;
   setup_count_at_abort = 0;
   xfer_count_at_abort  = 0;
   abort_ep_addr        = 0xFF;
@@ -1107,6 +1111,33 @@ void test_stalled_event_with_abort_mid_pass_reports_stalled(void) {
   TEST_ASSERT_EQUAL(1, async_complete_count);
   TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, async_result);
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+}
+
+// a request the HCD cannot abort is ended all the same, by an abort or the watchdog
+void test_ep0_abort_from_usbh_task_ends_request_hcd_cannot_abort(void) {
+  submit_async_started();
+  hcd_abort_result = false;
+
+  current_task = USBH_TASK;
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, 0));
+
+  TEST_ASSERT_EQUAL(1, hcd_abort_count);
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, async_result);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+}
+
+void test_watchdog_ends_request_hcd_cannot_abort(void) {
+  submit_async_started();
+  hcd_abort_result = false;
+  _usbh_data.ctrl_xfer_info.timeout_at_ms = tusb_time_millis_api(); // expired
+
+  run_usbh_task();
+
+  TEST_ASSERT_EQUAL(1, hcd_abort_count);
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_TIMEOUT, async_result);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
 }
 
 // the HCD abort targets the endpoint the stage is active on

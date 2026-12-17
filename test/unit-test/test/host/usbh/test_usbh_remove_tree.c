@@ -718,6 +718,9 @@ void test_remove_cancel_callback_abort_of_sibling_is_refused(void) {
   TEST_ASSERT_EQUAL(DEV_B, _usbh_data.enumerating_daddr);
   TEST_ASSERT_TRUE(control_xfer_in_slot(DEV_B));
   TEST_ASSERT_EQUAL(0, count_xfer_events(0xB1, XFER_RESULT_FAILED));
+  TEST_ASSERT_EQUAL(0, count_xfer_events(0xB1, XFER_RESULT_ABORTED));
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count()); // B1, still queued
+  TEST_ASSERT_TRUE(control_xfer_find_queued(DEV_B, NULL));
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
 }
 

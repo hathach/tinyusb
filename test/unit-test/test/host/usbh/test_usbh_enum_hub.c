@@ -574,6 +574,7 @@ static const usbh_class_driver_t two_drivers[] = {
 // Setup
 //--------------------------------------------------------------------+
 void setUp(void) {
+  TEST_ASSERT_EQUAL(0, breakpoint_count); // a test calling setUp() per case: the case before it hit none
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
   _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8; // no EP0 abort recorded
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
@@ -629,7 +630,9 @@ void setUp(void) {
 
 void tearDown(void) {
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
-  TEST_ASSERT_EQUAL(0, breakpoint_count); // a test that calls setUp() again asserts before it
+  const uint8_t hits = breakpoint_count;
+  breakpoint_count   = 0; // a failure here must not fail the next test's setUp() too
+  TEST_ASSERT_EQUAL(0, hits);
 }
 
 //--------------------------------------------------------------------+
@@ -1776,6 +1779,10 @@ void test_hub_addressed_child_bind_failure_closes_each_driver_once(void) {
   TEST_ASSERT_EQUAL(1, drv_close_count[0]);
   TEST_ASSERT_EQUAL(1, drv_close_count[1]);
   assert_child_port_disable_sent();
+
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, drv_close_count[0]);
+  TEST_ASSERT_EQUAL(1, drv_close_count[1]);
 }
 
 // the hub's status poll is active as the child fails, as once ENUM_CONFIG_DRIVER armed it: the cleanup and the retries

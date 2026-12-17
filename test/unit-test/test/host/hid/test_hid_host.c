@@ -371,6 +371,8 @@ void test_hidh_set_config_set_idle_failed_continues(void) {
 
   complete_ctrl_xfer(XFER_RESULT_SUCCESS);
   TEST_ASSERT_EQUAL(1, mount_cb_count);
+  TEST_ASSERT_EQUAL_PTR(usbh_get_enum_buf(), mount_cb_desc);
+  TEST_ASSERT_EQUAL(63, mount_cb_len);
   TEST_ASSERT_EQUAL(1, config_complete_count);
   TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
 }
@@ -387,7 +389,10 @@ void test_hidh_set_config_set_protocol_failed_continues(void) {
 
   complete_ctrl_xfer(XFER_RESULT_SUCCESS);
   TEST_ASSERT_EQUAL(1, mount_cb_count);
+  TEST_ASSERT_EQUAL_PTR(usbh_get_enum_buf(), mount_cb_desc);
+  TEST_ASSERT_EQUAL(63, mount_cb_len);
   TEST_ASSERT_EQUAL(1, config_complete_count);
+  TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
   TEST_ASSERT_EQUAL(HID_PROTOCOL_REPORT, tuh_hid_get_protocol(HID_DEV_ADDR, 0));
 }
 
