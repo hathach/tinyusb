@@ -174,6 +174,10 @@ TinyUSB is completely thread-safe by pushing all Interrupt Service Request (ISR)
 
 Supported CPUs
 --------------
+
+Max Speed is the fastest link the hardware supports: FS = Full Speed (12 Mbps), **HS** = High Speed (480 Mbps),
+**SS** = SuperSpeed (5 Gbps).
+
 +--------------+-----------------------------+--------+------+-----------+------------------------+--------------------+
 | Manufacturer | Family                      | Device | Host | Max Speed | Driver                 | Note               |
 +==============+=============================+========+======+===========+========================+====================+
@@ -339,9 +343,6 @@ Table Legend
 ❌         Not supported by hardware
 \[empty\] Unknown
 ========= =========================
-
-Max Speed is the fastest link the hardware supports: FS = Full Speed (12 Mbps), **HS** = High Speed (480 Mbps),
-**SS** = SuperSpeed (5 Gbps).
 
 .. [1] NRND (Not Recommended for New Design), see `NXP LPC54600 issues <docs/reference/device_issues.rst#nxp-lpc54600>`_
 .. [2] ISO data loss, see `WCH isochronous transfer status overwritten <docs/reference/device_issues.rst#wch-iso-status-overwrite>`_
