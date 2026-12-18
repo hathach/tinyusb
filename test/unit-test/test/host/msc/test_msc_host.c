@@ -39,11 +39,22 @@ static uint8_t  data[98304];
 
 static uint8_t opened_ep[4];
 static uint8_t opened_count;
+static uint8_t open_fail_index;
+static uint8_t closed_ep[2];
+static uint8_t closed_count;
 
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   (void) daddr;
   TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(opened_ep), opened_count);
+  const uint8_t index = opened_count;
   opened_ep[opened_count++] = desc_ep->bEndpointAddress;
+  return index != open_fail_index;
+}
+
+bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
+  (void) daddr;
+  TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(closed_ep), closed_count);
+  closed_ep[closed_count++] = ep_addr;
   return true;
 }
 
@@ -277,6 +288,8 @@ static void enumerate(void) {
 void setUp(void) {
   xfer_count      = 0;
   xfer_fail_index = UINT8_MAX;
+  open_fail_index = UINT8_MAX;
+  closed_count    = 0;
   complete_count  = 0;
   set_config_count = 0;
   retry_submitted = false;
@@ -345,6 +358,82 @@ void test_msc_host_second_device_opens(void) {
 void test_msc_host_open_rejects_bad_num_endpoints(void) {
   check_open(9, 1, 7, 7, 0);
   check_open(9, 3, 7, 7, 0);
+}
+
+void test_msc_host_open_accepts_additional_endpoints(void) {
+  memset(desc_buf, 0, sizeof(desc_buf));
+  const tusb_desc_interface_t itf = {9, TUSB_DESC_INTERFACE, ITF_NUM, 0, 6, TUSB_CLASS_MSC,
+                                     MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0};
+  const tusb_desc_endpoint_t endpoints[] = {
+      {7, TUSB_DESC_ENDPOINT, 0x82, {.xfer = TUSB_XFER_INTERRUPT}, 16, 1},
+      {7, TUSB_DESC_ENDPOINT, EP_OUT, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, EP_IN, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x02, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x82, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x03, {.xfer = TUSB_XFER_INTERRUPT}, 16, 1},
+  };
+  memcpy(desc_buf, &itf, sizeof(itf));
+  memcpy(desc_buf + sizeof(itf), endpoints, sizeof(endpoints));
+
+  const uint16_t len = (uint16_t) (sizeof(itf) + sizeof(endpoints));
+  msch_close(DADDR);
+  opened_count = 0;
+  TEST_ASSERT_EQUAL(len, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, opened_ep[0]);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, opened_ep[1]);
+}
+
+void test_msc_host_open_accepts_additional_endpoints_in_first(void) {
+  memset(desc_buf, 0, sizeof(desc_buf));
+  const tusb_desc_interface_t itf = {9, TUSB_DESC_INTERFACE, ITF_NUM, 0, 4, TUSB_CLASS_MSC,
+                                     MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0};
+  const tusb_desc_endpoint_t endpoints[] = {
+      {7, TUSB_DESC_ENDPOINT, EP_IN, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, EP_OUT, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x82, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x02, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+  };
+  memcpy(desc_buf, &itf, sizeof(itf));
+  memcpy(desc_buf + sizeof(itf), endpoints, sizeof(endpoints));
+
+  const uint16_t len = (uint16_t) (sizeof(itf) + sizeof(endpoints));
+  msch_close(DADDR);
+  opened_count = 0;
+  TEST_ASSERT_EQUAL(len, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, opened_ep[0]);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, opened_ep[1]);
+}
+
+void test_msc_host_open_rejects_unbindable_additional_endpoint(void) {
+  memset(desc_buf, 0, sizeof(desc_buf));
+  const tusb_desc_interface_t itf = {9, TUSB_DESC_INTERFACE, ITF_NUM, 0, 3, TUSB_CLASS_MSC,
+                                     MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0};
+  const tusb_desc_endpoint_t endpoints[] = {
+      {7, TUSB_DESC_ENDPOINT, EP_OUT, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, EP_IN, {.xfer = TUSB_XFER_BULK}, BULK_MPS, 0},
+      {7, TUSB_DESC_ENDPOINT, 0x8f, {.xfer = TUSB_XFER_INTERRUPT}, 16, 1},
+  };
+  memcpy(desc_buf, &itf, sizeof(itf));
+  memcpy(desc_buf + sizeof(itf), endpoints, sizeof(endpoints));
+
+  const uint16_t len = (uint16_t) (sizeof(itf) + sizeof(endpoints));
+  msch_close(DADDR);
+  opened_count = 0;
+  TEST_ASSERT_EQUAL(0, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+void test_msc_host_open_closes_first_endpoint_when_second_open_fails(void) {
+  const uint16_t len = build_bot(9, 2, 7, EP_OUT, 7, EP_IN);
+  msch_close(DADDR);
+  opened_count    = 0;
+  open_fail_index = 1;
+  TEST_ASSERT_EQUAL(0, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed_ep[0]);
 }
 
 void test_msc_host_open_rejects_short_interface(void) {
