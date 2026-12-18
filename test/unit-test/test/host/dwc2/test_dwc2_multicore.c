@@ -8,7 +8,7 @@
 #include "unity.h"
 #include "mock_dwc2_test.h"
 
-// The driver as built for a multi-core MCU: its spinlock calls land in the model below
+// The driver as built for any MCU: its spinlock calls land in the model below, which plays the other core
 #include "../../../../../src/portable/synopsys/dwc2/hcd_dwc2.c"
 
 enum { EP_HUB = 0, EP_OUT = 1 };
@@ -21,8 +21,39 @@ typedef struct {
 
 static uint8_t  payload[64];
 static unsigned lock_depth;
-static shared_t shared; // as the last lock holder left it
+static bool     in_isr_now;   // context of the code running: the ISR, or a task (or a polled handler)
+static shared_t shared;       // as the last lock holder left it
 static void (*on_lock)(void); // the other core gets the lock first
+
+// What an abort tears down, checked like shared_t while abort_checked is set
+typedef struct {
+  bool     xfer_aborting[DWC2_CHANNEL_COUNT_MAX];
+  uint8_t  edpt_aborting[CFG_TUH_DWC2_ENDPOINT_MAX];
+  uint32_t hcchar_en[DWC2_CHANNEL_COUNT_MAX]; // CHENA and CHDIS
+} abort_t;
+
+static bool    abort_checked;
+static abort_t abort_state;
+
+static abort_t abort_now(void) {
+  abort_t now;
+  memset(&now, 0, sizeof(now));
+  for (unsigned i = 0; i < DWC2_CHANNEL_COUNT_MAX; i++) {
+    now.xfer_aborting[i] = _hcd_data.xfer[i].aborting;
+    now.hcchar_en[i]     = test_regs.channel[i].hcchar & (HCCHAR_CHENA | HCCHAR_CHDIS);
+  }
+  for (unsigned i = 0; i < CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
+    now.edpt_aborting[i] = _hcd_data.edpt[i].aborting;
+  }
+  return now;
+}
+
+static void assert_abort_changed_only_locked(void) {
+  if (abort_checked) {
+    const abort_t now = abort_now();
+    TEST_ASSERT_EQUAL_MEMORY(&abort_state, &now, sizeof(now));
+  }
+}
 
 static shared_t shared_now(void) {
   shared_t now;
@@ -39,39 +70,50 @@ static void assert_shared_changed_only_locked(void) {
   const shared_t now = shared_now();
   TEST_ASSERT_EQUAL(0, lock_depth);
   TEST_ASSERT_EQUAL_MEMORY(&shared, &now, sizeof(now));
+  assert_abort_changed_only_locked();
 }
 
-void usbh_spin_lock(bool in_isr) {
-  (void) in_isr;
-  if (lock_depth == 0) {
-    assert_shared_changed_only_locked();
-    void (*other)(void) = on_lock;
-    on_lock = NULL;
-    if (other != NULL) {
-      other();
-    }
+// The driver's lock contract: never taken twice, and in_isr is the caller's real context
+static void spin_lock(bool in_isr, int num_calls) {
+  (void) num_calls;
+  TEST_ASSERT_EQUAL(in_isr_now, in_isr);
+  TEST_ASSERT_EQUAL(0, lock_depth);
+  assert_shared_changed_only_locked();
+  void (*other)(void) = on_lock;
+  on_lock = NULL;
+  if (other != NULL) {
+    other();
   }
   lock_depth++;
 }
 
-void usbh_spin_unlock(bool in_isr) {
-  (void) in_isr;
-  TEST_ASSERT_GREATER_THAN(0, lock_depth);
-  if (--lock_depth == 0) {
-    shared = shared_now();
-  }
+static void spin_unlock(bool in_isr, int num_calls) {
+  (void) num_calls;
+  TEST_ASSERT_EQUAL(in_isr_now, in_isr);
+  TEST_ASSERT_EQUAL(1, lock_depth);
+  lock_depth  = 0;
+  shared      = shared_now();
+  abort_state = abort_now();
 }
 
 static unsigned events;
 static void event_unlocked(hcd_event_t const* event, bool in_isr, int num_calls) {
-  (void) event; (void) in_isr; (void) num_calls;
+  (void) event; (void) num_calls;
   TEST_ASSERT_EQUAL(0, lock_depth); // usbh is never called with the lock held
+  TEST_ASSERT_EQUAL(in_isr_now, in_isr);
   events++;
+}
+
+static void int_handler(bool in_isr) {
+  const bool interrupted = in_isr_now;
+  in_isr_now             = in_isr;
+  hcd_int_handler(0, in_isr);
+  in_isr_now = interrupted;
 }
 
 static void sof_isr(void) {
   test_regs.gintsts = GINTSTS_SOF;
-  hcd_int_handler(0, true);
+  int_handler(true);
 }
 
 static void channel_isr(uint8_t ch, uint32_t hcint) {
@@ -79,7 +121,7 @@ static void channel_isr(uint8_t ch, uint32_t hcint) {
   test_regs.channel[ch].hcint = hcint;
   test_regs.haint             = TU_BIT(ch);
   test_regs.gintsts           = GINTSTS_HCINT;
-  hcd_int_handler(0, true);
+  int_handler(true);
   test_regs.haint = 0;
 }
 
@@ -118,8 +160,12 @@ void setUp(void) {
   out->hcchar_bm.enable   = 1;
 
   lock_depth = events = 0;
-  on_lock    = NULL;
-  shared     = shared_now();
+  in_isr_now    = false;
+  on_lock       = NULL;
+  abort_checked = false;
+  shared        = shared_now();
+  usbh_spin_lock_StubWithCallback(spin_lock);
+  usbh_spin_unlock_StubWithCallback(spin_unlock);
   hcd_event_handler_StubWithCallback(event_unlocked);
   hcd_dcache_clean_IgnoreAndReturn(true);
 }
@@ -161,4 +207,42 @@ void test_sof_is_turned_off_with_the_lock_held(void) {
   sof_isr();
   TEST_ASSERT_BITS_LOW(GINTMSK_SOFM, test_regs.gintmsk);
   assert_shared_changed_only_locked();
+}
+
+// A polled handler (in_isr false) takes the lock as a task does; the other core's SOF ISR, modeled as holding it first,
+// ends before the polled one starts its own work
+void test_polled_handler_takes_the_lock_as_a_task_and_waits_for_the_other_cores_sof(void) {
+  on_lock = sof_isr;
+  test_regs.gintsts = GINTSTS_SOF;
+  int_handler(false);
+  TEST_ASSERT_NULL(on_lock);
+  assert_shared_changed_only_locked();
+  TEST_ASSERT_TRUE(_hcd_data.xfer[0].allocated); // the hub poll, started by whichever SOF ran first
+  TEST_ASSERT_FALSE(_hcd_data.xfer[1].allocated);
+}
+
+static void bulk_out_started(void) {
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 2, 0x01, payload, 31));
+  TEST_ASSERT_TRUE(_hcd_data.xfer[0].allocated);
+  TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
+}
+
+// The abort of a started transfer tears it down with the lock held, leaves GINT as it found it, and never toggles the
+// port interrupt itself: an osal_none lock would be left counting a region the direct enable already ended
+void test_abort_tears_down_with_the_lock_held_and_restores_gint_as_found(void) {
+  for (unsigned gint = 0; gint < 2; gint++) {
+    setUp();
+    _hcd_data.edpt[EP_HUB].xfer_pending = 0;
+    test_regs.gahbcfg                   = gint ? GAHBCFG_GINT : 0;
+    bulk_out_started();
+    on_lock       = sof_isr; // the other core's SOF, with nothing to start
+    abort_checked = true;
+    abort_state   = abort_now();
+    TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 2, 0x01));
+    TEST_ASSERT_NULL(on_lock);
+    assert_shared_changed_only_locked();
+    TEST_ASSERT_EQUAL_HEX32(gint ? GAHBCFG_GINT : 0, test_regs.gahbcfg);
+    TEST_ASSERT_TRUE(_hcd_data.xfer[0].aborting);
+    TEST_ASSERT_BITS_HIGH(HCCHAR_CHDIS | HCCHAR_CHENA, test_regs.channel[0].hcchar);
+  }
 }
