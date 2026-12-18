@@ -131,9 +131,6 @@ void test_open_ss_interface_with_companions(void) {
   uint8_t desc[] = { TUD_CDC_SS_DESCRIPTOR(0, 0, EP_NOTIF, 8, EP_OUT, EP_IN, 0) };
   uint8_t* itf = desc + 8; // after the IAD
   const uint16_t len = (uint16_t) (sizeof(desc) - 8);
-  // the suite's 512-byte CDC RX FIFO (support/tusb_config.h) cannot arm a 1024-byte OUT packet
-  itf[50 + 4] = TU_U16_LOW(512);
-  itf[50 + 5] = TU_U16_HIGH(512);
 
   bus_reset(TUSB_SPEED_SUPER); // usbd_edpt_open() accepts the 1024-byte bulk endpoints only at SuperSpeed
   dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 28), true);

@@ -95,7 +95,9 @@
 //------------- CDC -------------//
 
 // FIFO size of CDC TX and RX
+#ifndef CFG_TUD_CDC_RX_BUFSIZE
 #define CFG_TUD_CDC_RX_BUFSIZE   512
+#endif
 #define CFG_TUD_CDC_TX_BUFSIZE   512
 
 //------------- MSC -------------//

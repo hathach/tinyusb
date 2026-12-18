@@ -54,10 +54,15 @@ typedef struct {
 // Endpoint
 //--------------------------------------------------------------------+
 
-// Check an endpoint descriptor against USB specs: wMaxPacketSize must be non-zero and within the spec maximum, which
-// endpoint buffers are sized to. Other non-compliant sizes are accepted with a warning, but transfers on them are not
-// guaranteed (e.g. a bulk size that is not a power of 2, see tu_edpt_stream_open).
+// Check an endpoint descriptor's wMaxPacketSize against USB specs: non-zero, within the spec maximum (which endpoint
+// buffers are sized to), a compliant bulk size (fullspeed any power of 2) and lowspeed interrupt at most 8.
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed);
+
+// Parse ep_count (1 or 2) xfer_type endpoints at p_desc, one per direction; returns the descriptor after them, or NULL.
+// A direction without an endpoint is NULL, outputs are valid only on success. Class-specific and companion descriptors
+// after an endpoint are skipped with it.
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in);
 
 // Bind drivers to all interfaces and endpoints in the provided configuration descriptor
 bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t itf2drv[], uint8_t itf_max,
@@ -100,8 +105,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool tu_edpt_rx_buf_fits(const tusb_desc_end
 }
 
 // Open an endpoint stream. Its packet size must be a power of 2, since whole packets are counted by masking: a Bulk
-// one is when compliant (tu_edpt_validate accepts a non-compliant one, with no guaranteed result), and a class opening a
-// stream on an Interrupt endpoint checks it first (e.g. midi_host, midi2_host, midi2_device)
+// one is (tu_edpt_validate), and a class opening a stream on an Interrupt endpoint checks it first (e.g. midi_host,
+// midi2_host, midi2_device)
 TU_ATTR_ALWAYS_INLINE static inline void tu_edpt_stream_open(tu_edpt_stream_t *s, uint8_t hwid,
                                                              const tusb_desc_endpoint_t *desc_ep, uint16_t xfer_len) {
   s->hwid    = hwid;

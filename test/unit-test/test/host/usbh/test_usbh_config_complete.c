@@ -355,6 +355,32 @@ void test_clear_stall_rejects_invalid_target(void) {
   TEST_ASSERT_EQUAL(0, clear_stall_count);
 }
 
+extern uint8_t hcd_edpt_open_count; // usbh_test_hcd_stubs.c
+
+static bool open_bulk(uint8_t ep_addr) {
+  tusb_desc_endpoint_t desc_ep = {
+    .bLength          = sizeof(tusb_desc_endpoint_t),
+    .bDescriptorType  = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = ep_addr,
+    .bmAttributes     = {.xfer = TUSB_XFER_BULK},
+    .wMaxPacketSize   = 64,
+    .bInterval        = 0,
+  };
+  return tuh_edpt_open(DADDR, &desc_ep);
+}
+
+// EP0 is usbh's, an endpoint from CFG_TUH_ENDPOINT_MAX up has no usbh state: refused before the HCD sees it
+void test_edpt_open_rejects_invalid_target(void) {
+  hcd_edpt_open_count = 0;
+  TEST_ASSERT_FALSE(open_bulk(0x00));
+  TEST_ASSERT_FALSE(open_bulk(0x80));
+  TEST_ASSERT_FALSE(open_bulk(CFG_TUH_ENDPOINT_MAX));
+  TEST_ASSERT_FALSE(open_bulk(0x80 | CFG_TUH_ENDPOINT_MAX));
+  TEST_ASSERT_EQUAL(0, hcd_edpt_open_count);
+  TEST_ASSERT_TRUE(open_bulk(0x80 | (CFG_TUH_ENDPOINT_MAX - 1)));
+  TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
+}
+
 //--------------------------------------------------------------------+
 // Enumeration failures end the enumeration: the next attach is not held behind it
 //--------------------------------------------------------------------+

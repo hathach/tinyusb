@@ -110,7 +110,7 @@ static uint16_t data_xfer_len(const msch_interface_t* p_msc, const msc_cbw_t* cb
   if (!MSCH_BOUNCE || (cbw->dir & TUSB_DIR_IN_MASK) == 0 || len < mps) {
     return len;
   }
-  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (msch_open())
+  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (tu_edpt_validate())
 }
 
 static bool data_stage_xfer(uint8_t daddr, msch_interface_t* p_msc, const msc_cbw_t* cbw) {
@@ -590,8 +590,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   TU_VERIFY(dev_addr <= CFG_TUH_DEVICE_MAX, 0); // per-device arrays have no slot for hub addresses
   const uint8_t *desc_end = (const uint8_t *) desc_itf + max_len;
 
-  TU_VERIFY(tu_desc_in_bounds((const uint8_t *) desc_itf, desc_end) &&
-              tu_desc_len(desc_itf) >= sizeof(tusb_desc_interface_t), 0);
+  TU_VERIFY(tu_desc_len_valid((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
   TU_VERIFY(2 == desc_itf->bNumEndpoints, 0);
 
@@ -602,38 +601,19 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     return 0;
   }
 
-  // one bulk IN and one bulk OUT, validated before either is opened. A descriptor longer than defined is valid and
-  // its extra bytes are skipped (USB 2.0 9.5), so walk by bLength within max_len.
-  const tusb_desc_endpoint_t *ep_in  = NULL;
-  const tusb_desc_endpoint_t *ep_out = NULL;
-  const uint8_t              *p_desc = tu_desc_next(desc_itf);
-  for (uint32_t i = 0; i < 2; i++) {
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
-    const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == ep->bDescriptorType && TUSB_XFER_BULK == ep->bmAttributes.xfer, 0);
-    if (TUSB_DIR_IN == tu_edpt_dir(ep->bEndpointAddress)) {
-      ep_in = ep;
-    } else {
-      ep_out = ep;
-    }
-    p_desc = tu_desc_next(p_desc);
-  }
-  TU_ASSERT(ep_in != NULL && ep_out != NULL, 0);
-  const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
-  // The device's Bulk-In size. With MSCH_BOUNCE a data stage is cut to whole packets by masking, which a size of zero
-  // would turn into an endless run of zero-length transfers and one that is not a power of 2 (non-compliant) into a
-  // transfer that is not whole packets, letting the last packet write past the caller's buffer; a packet larger than
-  // the endpoint buffer would write past it. Failing here leaves the interface unopened, so the device is not mounted;
-  // its other interfaces still open
-  TU_ASSERT(ep_in_mps > 0, 0);
-  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX && (!MSCH_BOUNCE || tu_is_power_of_two(ep_in_mps))),
-            0);
+  const tusb_desc_endpoint_t *ep_in;
+  const tusb_desc_endpoint_t *ep_out;
+  const uint8_t              *p_desc =
+    tu_edpt_pair_parse(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
+  TU_VERIFY(p_desc, 0);
 
-  // open in descriptor order: OUT-first devices opened IN first stalled their first READ10 on the
-  // espressif_s3_devkitm DWC2 DMA host (#4511)
-  const tusb_desc_endpoint_t *ep_first = (const tusb_desc_endpoint_t *) tu_desc_next(desc_itf);
-  TU_ASSERT(tuh_edpt_open(dev_addr, ep_first), 0);
-  TU_ASSERT(tuh_edpt_open(dev_addr, (ep_first == ep_in) ? ep_out : ep_in), 0);
+  // With MSCH_BOUNCE a Bulk-In packet lands in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
+  const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
+  TU_ASSERT(ep_in_mps > 0, 0);
+  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
+
+  TU_ASSERT(tuh_edpt_open(dev_addr, ep_out), 0);
+  TU_ASSERT(tuh_edpt_open(dev_addr, ep_in), 0);
 
   p_msc->ep_in            = ep_in->bEndpointAddress;
   p_msc->ep_out           = ep_out->bEndpointAddress;
