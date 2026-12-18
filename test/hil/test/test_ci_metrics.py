@@ -739,7 +739,10 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
 
     def test_ci_ok_needs_every_job_it_does_not_name_as_left_out(self):
         # a job in neither list could fail without turning the required check red
-        names = re.findall(r'^  ([a-z][\w-]*):\n', self.build.split('\njobs:\n', 1)[1], re.M)
+        keys = re.findall(r'^  ([^ #].*)$', self.build.split('\njobs:\n', 1)[1], re.M)
+        # only bare keys, which setUp's split also needs: `name:  # note` would escape both
+        self.assertEqual([k for k in keys if not re.fullmatch(r'[a-z][\w-]*:', k)], [])
+        names = [k[:-1] for k in keys]
         self.assertEqual(set(names) - self.UNGATED, set(self.GATED))
         gate = self.jobs['ci-ok']
         self.assertEqual(set(re.search(r'    needs: \[ (.*) \]\n', gate)[1].split(', ')), set(self.GATED))
