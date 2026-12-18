@@ -287,6 +287,27 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return true;
 }
 
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+  TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
+  *ep_out = NULL;
+  *ep_in  = NULL;
+  for (uint8_t i = 0; i < ep_count; i++) {
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
+    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
+    const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
+    TU_ASSERT(*slot == NULL, NULL);
+    *slot = desc_ep;
+    // class-specific and companion descriptors extend the endpoint they follow (USB 2.0 9.5, USB 3.2 9.6.7)
+    do {
+      p_desc = tu_desc_next(p_desc);
+    } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
+             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  }
+  return p_desc;
+}
+
 // refuses without trapping: on the host the descriptors are a device's, and a refused binding is unwound
 bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t itf2drv[], uint8_t itf_max,
                               uint8_t ep_max, const uint8_t *p_desc, uint16_t desc_len) {

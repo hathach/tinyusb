@@ -5,18 +5,21 @@
  * This file is part of the TinyUSB stack.
  */
 
-// Fuzz harness for msch_open(), which walks a device-supplied interface and endpoint descriptor span by bLength. The
-// whole input is the span (max_len = input size), copied into a heap buffer of exactly max_len bytes so
-// AddressSanitizer catches any read past it whichever engine supplies the input.
+// Fuzz harness for msch_open() over the production usbh.c: the driver hands its endpoint pair to
+// tu_edpt_pair_parse(), which walks the device-supplied descriptors by bLength. The whole input is the interface span
+// (max_len = input size), copied into a heap buffer of exactly max_len bytes so AddressSanitizer catches any read past
+// it whichever engine supplies the input. Only the controller is stubbed.
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "host/usbh.c"
 #include "class/msc/msc_host.c"
 
-#define TEST_DADDR 1u
+#define TEST_RHPORT 0u
+#define TEST_DADDR  1u
 
 // Unlike assert(), these checks remain enabled when NDEBUG is defined.
 #define CHECK(condition)                                                                \
@@ -32,60 +35,70 @@ static const uint8_t *span_end;
 static uint8_t        open_count;
 static uint8_t        opened_addr[2];
 
+// past the class-specific and companion descriptors that follow an endpoint, up to the next standard one
+static const uint8_t *skip_endpoint_extensions(const uint8_t *p, const uint8_t *end) {
+  while (end - p >= 2 && p[0] >= 2 && p[0] <= end - p && p[1] != TUSB_DESC_ENDPOINT && p[1] != TUSB_DESC_INTERFACE &&
+         p[1] != TUSB_DESC_INTERFACE_ASSOCIATION) {
+    p += p[0];
+  }
+  return p;
+}
+
 //--------------------------------------------------------------------+
-// Stubs: msch_open() reaches only tuh_edpt_open(); the others resolve the driver's remaining references
+// HCD stubs: msch_open() reaches hcd_edpt_open(); the others resolve usbh.c's remaining references
 //--------------------------------------------------------------------+
-bool tuh_edpt_open(uint8_t daddr, tusb_desc_endpoint_t const *desc_ep) {
+bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *desc_ep) {
   const uint8_t *p = (const uint8_t *) desc_ep;
-  CHECK(daddr == TEST_DADDR);
+  CHECK(rhport == TEST_RHPORT && daddr == TEST_DADDR);
   CHECK(open_count < 2);
   CHECK(p >= span_begin && p + sizeof(tusb_desc_endpoint_t) <= span_end);
   opened_addr[open_count++] = desc_ep->bEndpointAddress;
   return true;
 }
 
-bool usbh_edpt_xfer_with_callback(uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes,
-                                  tuh_xfer_cb_t complete_cb, uintptr_t user_data) {
-  (void) daddr; (void) ep_addr; (void) buffer; (void) total_bytes; (void) complete_cb; (void) user_data;
+bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
+  (void) rhport; (void) daddr; (void) ep_addr;
   return false;
 }
 
-bool usbh_edpt_busy(uint8_t daddr, uint8_t ep_addr) {
-  (void) daddr; (void) ep_addr;
+bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen) {
+  (void) rhport; (void) daddr; (void) ep_addr; (void) buffer; (void) buflen;
+  return false;
+}
+
+bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
+  (void) rhport; (void) daddr; (void) setup_packet;
+  return false;
+}
+
+void hcd_int_enable(uint8_t rhport) {
+  (void) rhport;
+}
+
+void hcd_int_disable(uint8_t rhport) {
+  (void) rhport;
+}
+
+void hcd_device_close(uint8_t rhport, uint8_t daddr) {
+  (void) rhport; (void) daddr;
+}
+
+bool hcd_port_connect_status(uint8_t rhport) {
+  (void) rhport;
   return true;
 }
 
-bool usbh_edpt_claim(uint8_t daddr, uint8_t ep_addr) {
-  (void) daddr; (void) ep_addr;
-  return false;
+void hcd_port_reset(uint8_t rhport) {
+  (void) rhport;
 }
 
-bool usbh_edpt_release(uint8_t daddr, uint8_t ep_addr) {
-  (void) daddr; (void) ep_addr;
-  return true;
+void hcd_port_reset_end(uint8_t rhport) {
+  (void) rhport;
 }
 
-bool tuh_control_xfer(tuh_xfer_t *xfer) {
-  (void) xfer;
-  return false;
-}
-
-bool usbh_edpt_clear_stall(uint8_t daddr, uint8_t ep_addr) {
-  (void) daddr; (void) ep_addr;
-  return false;
-}
-
-bool tuh_connected(uint8_t daddr) {
-  (void) daddr;
-  return false;
-}
-
-void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
-  (void) dev_addr; (void) itf_num;
-}
-
-uint8_t *usbh_get_enum_buf(void) {
-  return NULL;
+tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
+  (void) rhport;
+  return TUSB_SPEED_FULL;
 }
 
 uint32_t tusb_time_millis_api(void) {
@@ -112,29 +125,41 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   span_begin = desc;
   span_end   = desc + max_len;
   open_count = 0;
+
+  // a fresh, addressed full-speed device with no endpoint bound: libFuzzer runs every input in one process
+  memset(&_usbh_data, 0, sizeof(_usbh_data));
+  _usbh_controller_id = TEST_RHPORT; // tuh_inited()
+  usbh_device_t *dev  = get_device(TEST_DADDR);
+  clear_device(dev);
+  dev->connected       = true;
+  dev->addressed       = true;
+  dev->bus_info.rhport = TEST_RHPORT;
+  dev->bus_info.speed  = TUSB_SPEED_FULL;
   msch_init();
 
   const uint16_t ret = msch_open(0, TEST_DADDR, (const tusb_desc_interface_t *) desc, max_len);
 
+  const msch_interface_t *p_msc = get_itf(TEST_DADDR);
   if (ret == 0) {
-    // every rejection is decided before the first endpoint is opened
-    CHECK(open_count == 0);
+    // a rejection leaves no interface state; only a refused IN open leaves OUT, opened first, open
+    CHECK(open_count < 2);
+    CHECK(open_count == 0 || tu_edpt_dir(opened_addr[0]) == TUSB_DIR_OUT);
+    CHECK(p_msc->ep_in == 0 && p_msc->ep_out == 0);
   } else {
     CHECK(ret <= max_len);
     CHECK(open_count == 2);
 
-    // the claimed length is the interface plus both endpoints, each by its own bLength
+    // the claimed length is the interface plus both endpoints, each with the descriptors extending it
     const uint8_t *ep1 = desc + desc[0];
-    const uint8_t *ep2 = ep1 + ep1[0];
-    CHECK(ret == (uint16_t) (desc[0] + ep1[0] + ep2[0]));
+    const uint8_t *ep2 = skip_endpoint_extensions(ep1 + ep1[0], span_end);
+    CHECK(ret == (uint16_t) (skip_endpoint_extensions(ep2 + ep2[0], span_end) - desc));
 
-    const msch_interface_t *p_msc = get_itf(TEST_DADDR);
     CHECK(tu_edpt_dir(p_msc->ep_in) == TUSB_DIR_IN);
     CHECK(tu_edpt_dir(p_msc->ep_out) == TUSB_DIR_OUT);
-    // opened in descriptor order, and they are the endpoints the interface records
+    // opened OUT then IN, and they are the endpoints the interface records
     const uint8_t addr1 = ((const tusb_desc_endpoint_t *) ep1)->bEndpointAddress;
     const uint8_t addr2 = ((const tusb_desc_endpoint_t *) ep2)->bEndpointAddress;
-    CHECK(opened_addr[0] == addr1 && opened_addr[1] == addr2);
+    CHECK(opened_addr[0] == p_msc->ep_out && opened_addr[1] == p_msc->ep_in);
     CHECK((addr1 == p_msc->ep_in && addr2 == p_msc->ep_out) || (addr1 == p_msc->ep_out && addr2 == p_msc->ep_in));
     CHECK(p_msc->itf_num == ((const tusb_desc_interface_t *) desc)->bInterfaceNumber);
   }

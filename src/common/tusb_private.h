@@ -59,6 +59,12 @@ typedef struct {
 // guaranteed (e.g. a bulk size that is not a power of 2, see tu_edpt_stream_open).
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed);
 
+// Parse ep_count (1 or 2) xfer_type endpoints at p_desc, one per direction; returns the descriptor after them, or NULL.
+// A direction without an endpoint is NULL, outputs are valid only on success. Class-specific and companion descriptors
+// after an endpoint are skipped with it.
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in);
+
 // Bind drivers to all interfaces and endpoints in the provided configuration descriptor
 bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t itf2drv[], uint8_t itf_max,
                               uint8_t ep_max, const uint8_t *p_desc, uint16_t desc_len);
