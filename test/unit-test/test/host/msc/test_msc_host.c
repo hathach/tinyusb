@@ -349,14 +349,6 @@ void test_msc_host_csw_over_small_packets(void) {
   TEST_ASSERT_EQUAL_HEX8(EP_OUT, xfer_ep[xfer_count - 1]);
 }
 
-// A whole-packet controller cuts a data stage to whole packets by masking: a Bulk-In size that is not a power of 2
-// (non-compliant, e.g. 24) is refused before either endpoint opens rather than armed with a transfer that is not
-// whole packets
-void test_msc_host_open_rejects_non_power_of_2_bulk_in(void) {
-  bulk_mps = 24;
-  check_open(9, 2, 7, 7, 0);
-}
-
 // The endpoint buffers are per device: a second device opens beside the first, whatever CFG_TUH_MSC (1 here)
 void test_msc_host_second_device_opens(void) {
   const uint16_t len = build_bot(9, 2, 7, EP_OUT, 7, EP_IN);

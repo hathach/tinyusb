@@ -110,7 +110,7 @@ static uint16_t data_xfer_len(const msch_interface_t* p_msc, const msc_cbw_t* cb
   if (!MSCH_BOUNCE || (cbw->dir & TUSB_DIR_IN_MASK) == 0 || len < mps) {
     return len;
   }
-  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (msch_open())
+  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (tu_edpt_validate())
 }
 
 static bool data_stage_xfer(uint8_t daddr, msch_interface_t* p_msc, const msc_cbw_t* cbw) {
@@ -607,12 +607,10 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     tu_edpt_pair_parse(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
   TU_VERIFY(p_desc, 0);
 
-  // Bulk-In packets land in a TUH_EPSIZE_BULK_MAX buffer; with MSCH_BOUNCE, masking a data stage to whole packets needs a
-  // non-zero power-of-2 size, else the last packet writes past the caller's buffer. Checked before either endpoint opens
+  // Bulk-In packets land in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
   const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
   TU_ASSERT(ep_in_mps > 0, 0);
-  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX && (!MSCH_BOUNCE || tu_is_power_of_two(ep_in_mps))),
-            0);
+  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
 
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_out), 0);
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_in), 0);

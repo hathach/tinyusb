@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-// tu_edpt_validate() wMaxPacketSize rules, the same in every build: zero or above the spec maximum is rejected (endpoint
-// buffers are sized to it), other non-compliant sizes are accepted with a warning and kept as reported.
+// tu_edpt_validate() wMaxPacketSize rules, the same in every build: zero, above the spec maximum (endpoint buffers are
+// sized to it) or non-compliant is rejected, except a fullspeed bulk power of 2 below 8 (e.g. USB-MIDI 4).
 
 #include "unity.h"
 
@@ -88,17 +88,18 @@ void test_bulk_fullspeed_spec_sizes_accepted(void) {
   }
 }
 
-// Non-compliant sizes within the bound (e.g. USB-MIDI bulk 4, one event packet) are accepted and kept as reported
-void test_bulk_fullspeed_noncompliant_accepted_unchanged(void) {
-  const uint16_t sizes[] = {1, 2, 3, 4, 5, 12, 63};
-  for (size_t i = 0; i < TU_ARRAY_SIZE(sizes); i++) {
-    TEST_ASSERT_TRUE_MESSAGE(validate(TUSB_XFER_BULK, sizes[i], TUSB_SPEED_FULL), "fullspeed bulk size rejected");
-    TEST_ASSERT_EQUAL_UINT16(sizes[i], tu_edpt_packet_size(&desc_ep));
-  }
+// a power of 2 below 8 is non-compliant but accepted, e.g. USB-MIDI bulk 4 (one event packet)
+void test_bulk_fullspeed_small_power_of_2_accepted(void) {
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_BULK, 1, TUSB_SPEED_FULL));
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_BULK, 2, TUSB_SPEED_FULL));
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_BULK, 4, TUSB_SPEED_FULL));
+}
 
-  set_endpoint(0x02, TUSB_XFER_BULK, 4);
-  TEST_ASSERT_TRUE(tu_edpt_validate(&desc_ep, TUSB_SPEED_FULL));
-  TEST_ASSERT_EQUAL_UINT16(4, tu_edpt_packet_size(&desc_ep));
+void test_bulk_fullspeed_noncompliant_rejected(void) {
+  const uint16_t sizes[] = {3, 5, 12, 24, 48, 63};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(sizes); i++) {
+    TEST_ASSERT_FALSE_MESSAGE(validate(TUSB_XFER_BULK, sizes[i], TUSB_SPEED_FULL), "fullspeed bulk size accepted");
+  }
 }
 
 void test_bulk_fullspeed_over_bound_rejected(void) {
@@ -116,11 +117,10 @@ void test_bulk_highspeed_512_accepted(void) {
   TEST_ASSERT_TRUE(validate(TUSB_XFER_BULK, 512, TUSB_SPEED_HIGH));
 }
 
-void test_bulk_highspeed_noncompliant_accepted_unchanged(void) {
-  const uint16_t sizes[] = {4, 8, 64, 256};
+void test_bulk_highspeed_noncompliant_rejected(void) {
+  const uint16_t sizes[] = {4, 8, 64, 256, 500};
   for (size_t i = 0; i < TU_ARRAY_SIZE(sizes); i++) {
-    TEST_ASSERT_TRUE_MESSAGE(validate(TUSB_XFER_BULK, sizes[i], TUSB_SPEED_HIGH), "highspeed bulk size rejected");
-    TEST_ASSERT_EQUAL_UINT16(sizes[i], tu_edpt_packet_size(&desc_ep));
+    TEST_ASSERT_FALSE_MESSAGE(validate(TUSB_XFER_BULK, sizes[i], TUSB_SPEED_HIGH), "highspeed bulk size accepted");
   }
 }
 
@@ -141,13 +141,10 @@ void test_interrupt_bounded(void) {
   TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 1025, TUSB_SPEED_HIGH));
 }
 
-// lowspeed allows 8, a larger size up to the fullspeed bound is only non-compliant: accepted and kept as reported
-void test_interrupt_lowspeed_over_8_accepted_unchanged(void) {
+void test_interrupt_lowspeed_over_8_rejected(void) {
   TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, 8, TUSB_SPEED_LOW));
-  TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, 9, TUSB_SPEED_LOW));
-  TEST_ASSERT_EQUAL_UINT16(9, tu_edpt_packet_size(&desc_ep));
-  TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, 64, TUSB_SPEED_LOW));
-  TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 65, TUSB_SPEED_LOW));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 9, TUSB_SPEED_LOW));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 64, TUSB_SPEED_LOW));
 }
 
 void test_isochronous_bounded(void) {

@@ -254,34 +254,22 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
 
     case TUSB_XFER_BULK:
       spec_max = is_highspeed ? 512 : 64;
-      // Bulk highspeed must be exactly 512, fullspeed 8, 16, 32 or 64
-      compliant = is_highspeed ? (max_packet_size == 512)
-                               : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
-                                  max_packet_size == 64);
+      // Bulk highspeed must be exactly 512, fullspeed 8, 16, 32 or 64. A smaller fullspeed power of 2 is non-compliant
+      // but accepted as Linux does, e.g. USB-MIDI bulk 4 (Moog Slim Phatty, #4457); whole packets need a power of 2
+      compliant = is_highspeed ? (max_packet_size == 512) : tu_is_power_of_two(max_packet_size);
       break;
 
     case TUSB_XFER_INTERRUPT:
-      spec_max = is_highspeed ? 1024 : 64;
-      // Interrupt lowspeed is at most 8, above that only non-compliant: buffers are sized to the fullspeed bound
-      compliant = (speed != TUSB_SPEED_LOW) || (max_packet_size <= 8);
+      spec_max = is_highspeed ? 1024 : (speed == TUSB_SPEED_LOW ? 8 : 64);
       break;
 
     default:
       return false;
   }
 
-  // endpoint buffers are sized to the spec maximum: a larger size can never be accepted
-  if (max_packet_size == 0 || max_packet_size > spec_max) {
+  if (max_packet_size == 0 || max_packet_size > spec_max || !compliant) {
     TU_LOG1("  EP %02X max packet size %u is invalid\r\n", desc_ep->bEndpointAddress, max_packet_size);
     return false;
-  }
-
-  // Some devices report a non-compliant size (e.g. USB-MIDI bulk 4, one event packet): accept it with a warning as
-  // Linux does, keeping the reported size so the host never sends the device a packet larger than it can take.
-  // Transfers on such an endpoint are not guaranteed: a bulk size that is not a power of 2 breaks the whole-packet
-  // counting of streams and receive buffers
-  if (!compliant) {
-    TU_LOG1("  WARN: EP %02X max packet size %u is non-compliant\r\n", desc_ep->bEndpointAddress, max_packet_size);
   }
 
   return true;
