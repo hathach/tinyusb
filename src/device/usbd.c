@@ -1364,8 +1364,7 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
     #if CFG_TUD_SPEED_SUPER
     case TUSB_REQ_SET_SEL:
       // U1/U2 System Exit Latency values (6-byte OUT data stage). Informational only:
-      // receive into the control buffer and discard. DCD may observe them via
-      // dcd_edpt0_status_complete().
+      // receive into the control buffer and discard; the values are not passed to the DCD.
       // Reject a spoofed IN (would transmit stale _ctrl_epbuf bytes) or malformed wIndex/wLength,
       // and the whole request on a USB 2.0 link where it is undefined.
       TU_VERIFY(link_is_superspeed() && p_request->bmRequestType_bit.direction == TUSB_DIR_OUT &&

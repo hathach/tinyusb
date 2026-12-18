@@ -1142,7 +1142,8 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   }
 
   // CLEAR_FEATURE(ENDPOINT_HALT) resets the packet sequence. A transfer still armed on a non-halted endpoint is
-  // not resubmitted by the class: re-arm it, or the endpoint never answers again (usbtest 29).
+  // not resubmitted by the class: account what the burst already moved, then complete or re-arm it, or the endpoint
+  // never answers again (usbtest 29).
   // The completion ISR shares the xfer state and re-arms: keep it out until the re-arm is done.
   xfer_ctl_t *xfer = &xfer_status[ep_num][dir];
   usbd_spin_lock(false);
