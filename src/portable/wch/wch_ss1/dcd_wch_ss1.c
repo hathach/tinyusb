@@ -481,19 +481,9 @@ static void handle_ep_in(uint8_t rhport, uint8_t ep) {
   }
 }
 
-static void handle_ep_out(uint8_t rhport, uint8_t ep) {
+// Account the packets of the armed burst from an RX_CTRL snapshot, then complete the transfer or re-arm
+static void out_burst_done(uint8_t rhport, uint8_t ep, uint32_t ctrl, bool in_isr) {
   xfer_ctl_t *xfer = &xfer_status[ep][TUSB_DIR_OUT];
-  const uint32_t ctrl = USBSS_RX_CTRL(ep);
-  USBSS_RX_CTRL(ep) &= USBSS_EP_SEQ_MASK; // clear event, NRDY while processing
-  if (xfer->stalled) {
-    // halted while a receive was armed: keep answering STALL, do not advance or re-arm
-    ep_arm_stall(&USBSS_RX_CTRL(ep));
-    return;
-  }
-  if (!xfer->active) {
-    return;
-  }
-
   const uint16_t last_len = (uint16_t)(ctrl & USBSS_EP_RX_LEN_MASK);
   const uint8_t nump_left = (uint8_t)((ctrl & USBSS_EP_NUMP_MASK) >> USBSS_EP_NUMP_SHIFT);
   const uint8_t nump_armed = (uint8_t)TU_DIV_CEIL(xfer->armed_len, xfer->mps);
@@ -517,9 +507,23 @@ static void handle_ep_out(uint8_t rhport, uint8_t ep) {
   const bool short_packet = (last_len < xfer->mps);
   if (short_packet || (xfer->queued_len >= xfer->total_len)) {
     xfer->active = false;
-    dcd_event_xfer_complete(rhport, ep, xfer->queued_len, XFER_RESULT_SUCCESS, true);
+    dcd_event_xfer_complete(rhport, ep, xfer->queued_len, XFER_RESULT_SUCCESS, in_isr);
   } else {
     xfer_out_arm(ep);
+  }
+}
+
+static void handle_ep_out(uint8_t rhport, uint8_t ep) {
+  xfer_ctl_t *xfer = &xfer_status[ep][TUSB_DIR_OUT];
+  const uint32_t ctrl = USBSS_RX_CTRL(ep);
+  USBSS_RX_CTRL(ep) &= USBSS_EP_SEQ_MASK; // clear event, NRDY while processing
+  if (xfer->stalled) {
+    // halted while a receive was armed: keep answering STALL, do not advance or re-arm
+    ep_arm_stall(&USBSS_RX_CTRL(ep));
+    return;
+  }
+  if (xfer->active) {
+    out_burst_done(rhport, ep, ctrl, true);
   }
 }
 
@@ -1160,9 +1164,11 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
       }
     }
   } else {
+    const uint32_t ctrl = USBSS_RX_CTRL(ep_num);
     USBSS_RX_CTRL(ep_num) = 0;
     if (xfer->active) {
-      xfer_out_arm(ep_num);
+      // keep the packets this burst already ACKed: a re-arm at the unadvanced queued_len would overwrite them
+      out_burst_done(rhport, ep_num, ctrl, false);
     }
   }
   usbd_spin_unlock(false);
