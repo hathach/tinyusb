@@ -230,7 +230,8 @@ void hcd_int_handler(uint8_t rhport, bool in_isr)
   //
   // Check INTFLAG
   //
-  int_flags = USB->HOST.INTFLAG.reg;
+  // Flags set even when masked: leave them for polling code, e.g. RST for hcd_port_reset_end()
+  int_flags = USB->HOST.INTFLAG.reg & USB->HOST.INTENSET.reg;
   if (int_flags & USB_HOST_INTFLAG_HSOF) {
     USB->HOST.INTFLAG.reg = USB_HOST_INTFLAG_HSOF;
   }
