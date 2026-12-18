@@ -255,37 +255,47 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
 
     case TUSB_XFER_BULK:
       spec_max = is_superspeed ? 1024 : above_fullspeed ? 512 : 64;
-      // Bulk superspeed must be exactly 1024, highspeed 512, fullspeed 8, 16, 32 or 64
-      compliant = above_fullspeed ? (max_packet_size == spec_max)
-                                  : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
-                                     max_packet_size == 64);
+      // Bulk superspeed must be exactly 1024, highspeed 512, fullspeed 8, 16, 32 or 64. A smaller fullspeed power of 2 is
+      // non-compliant but accepted as Linux does, e.g. USB-MIDI bulk 4 (Moog Slim Phatty, #4457); whole packets need a
+      // power of 2
+      compliant = above_fullspeed ? (max_packet_size == spec_max) : tu_is_power_of_two(max_packet_size);
       break;
 
     case TUSB_XFER_INTERRUPT:
-      spec_max = above_fullspeed ? 1024 : 64;
-      // Interrupt lowspeed is at most 8, above that only non-compliant: buffers are sized to the fullspeed bound
-      compliant = (speed != TUSB_SPEED_LOW) || (max_packet_size <= 8);
+      spec_max = above_fullspeed ? 1024 : (speed == TUSB_SPEED_LOW ? 8 : 64);
       break;
 
     default:
       return false;
   }
 
-  // endpoint buffers are sized to the spec maximum: a larger size can never be accepted
-  if (max_packet_size == 0 || max_packet_size > spec_max) {
+  if (max_packet_size == 0 || max_packet_size > spec_max || !compliant) {
     TU_LOG1("  EP %02X max packet size %u is invalid\r\n", desc_ep->bEndpointAddress, max_packet_size);
     return false;
   }
 
-  // Some devices report a non-compliant size (e.g. USB-MIDI bulk 4, one event packet): accept it with a warning as
-  // Linux does, keeping the reported size so the host never sends the device a packet larger than it can take.
-  // Transfers on such an endpoint are not guaranteed: a bulk size that is not a power of 2 breaks the whole-packet
-  // counting of streams and receive buffers
-  if (!compliant) {
-    TU_LOG1("  WARN: EP %02X max packet size %u is non-compliant\r\n", desc_ep->bEndpointAddress, max_packet_size);
-  }
-
   return true;
+}
+
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+  TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
+  *ep_out = NULL;
+  *ep_in  = NULL;
+  for (uint8_t i = 0; i < ep_count; i++) {
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
+    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
+    const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
+    TU_ASSERT(*slot == NULL, NULL);
+    *slot = desc_ep;
+    // class-specific and companion descriptors extend the endpoint they follow (USB 2.0 9.5, USB 3.2 9.6.7)
+    do {
+      p_desc = tu_desc_next(p_desc);
+    } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
+             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  }
+  return p_desc;
 }
 
 // refuses without trapping: on the host the descriptors are a device's, and a refused binding is unwound

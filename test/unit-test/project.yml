@@ -183,6 +183,8 @@
     :test_cdc_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_CDC=1
+      # SuperSpeed bulk must be 1024 (tu_edpt_validate): the RX FIFO must hold one packet to arm it
+      - CFG_TUD_CDC_RX_BUFSIZE=1024
     :test_vendor_ss_burst:
       - TUP_DCD_SS_BULK_BURST_PACKETS=4
       - CFG_TUD_MSC=0

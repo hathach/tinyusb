@@ -1721,6 +1721,9 @@ bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
   // removing: hcd_device_close() ran or is about to, nothing would free an endpoint opened now
   const usbh_device_t* dev = get_device(dev_addr);
   TU_VERIFY(dev == NULL || !dev->removing);
+  // EP0 is usbh's, usbh keeps no state for an endpoint number from CFG_TUH_ENDPOINT_MAX up
+  const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
+  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
   // enumeration already fixed the configuration descriptor, this covers descriptors the application opens itself
   edpt_fix_fullspeed_bulk_size((tusb_desc_endpoint_t *)(uintptr_t)desc_ep, tuh_speed_get(dev_addr));
   TU_ASSERT(tu_edpt_validate(desc_ep, tuh_speed_get(dev_addr)));

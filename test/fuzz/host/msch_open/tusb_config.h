@@ -8,7 +8,7 @@
 #ifndef _TUSB_CONFIG_H_
 #define _TUSB_CONFIG_H_
 
-// Host MSC driver alone for the msch_open() descriptor-walk harness; no HCD or usbh core is linked.
+// Host MSC driver over the usbh core for the msch_open() descriptor-walk harness; the HCD is stubbed.
 // CMake builds a second target with CFG_TUSB_VALIDATION_LEVEL=TUSB_VALIDATION_NONE.
 #define CFG_TUSB_MCU          OPT_MCU_NONE
 #define CFG_TUSB_OS           OPT_OS_NONE
