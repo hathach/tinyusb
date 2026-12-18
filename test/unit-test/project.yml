@@ -189,6 +189,11 @@
       - CFG_TUH_HUB=0
     :test_osal_none_queue_mc:
       - TUP_MCU_MULTIPLE_CORE=1
+    :test_osal_rtx4_spin:
+      - CFG_TUSB_OS=OPT_OS_RTX4
+    :test_osal_rtthread_spin:
+      - CFG_TUSB_OS=OPT_OS_RTTHREAD
+      - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_HID=1
