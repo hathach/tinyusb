@@ -339,20 +339,44 @@ def _openocd_esp_session(board, operation):
     p, serial = hil_util.openocd_esp(), board['flasher']['uid']
     if why := p.pending_refusal(serial) or left_refusal(p, serial):
         raise RuntimeError(why)
-    op = None
+    op, proven, withdraw = None, False, mark_unproven(serial)
     try:
         op = operation(p)
+        proven = True
     except BaseException as e:
         op = getattr(e, 'operation', None)
+        # only an interrupt without its Operation leaves it unproven; one landing before this line keeps the mark
+        proven = op is not None or isinstance(e, Exception)
         raise
     finally:
         if op is not None and op.cleanup != 'done':
             _note_left(p, serial, op)
+        if proven:
+            withdraw()
     if op.returncode != 0:
         print(f'openocd_esp: {op.session["failure"]} (cleanup {op.cleanup}, log {op.session["log"]})', flush=True)
     elif op.cleanup == 'done':
         shutil.rmtree(op.session['dir'], ignore_errors=True)   # read-back copies, a few hundred KB per flash
     return op
+
+
+UNPROVEN = 'openocd_esp interrupted; cleanup unproven, receipt missing'
+
+
+def mark_unproven(serial, what=UNPROVEN):
+    """Latch in left_pending[serial] an operation about to run, as unrecheckable `what` until proven;
+    the returned call withdraws that entry alone once its outcome is known."""
+    marker = {'unreceipted': what, 'serial': serial}
+    evidence = left_pending.setdefault(serial, {'receipts': [], 'retained': [], 'unrecheckable': []})
+    evidence['unrecheckable'].append(marker)
+
+    def withdraw():
+        if (evidence := left_pending.get(serial)) is None:
+            return
+        evidence['unrecheckable'] = [r for r in evidence['unrecheckable'] if r is not marker]
+        if not any(evidence.values()):
+            del left_pending[serial]
+    return withdraw
 
 
 def _note_left(p, serial, op):

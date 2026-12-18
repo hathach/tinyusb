@@ -861,20 +861,67 @@ class UsbtestRecoveryLeft(unittest.TestCase):
         op = types.SimpleNamespace(returncode=0, cleanup='done', receipts=(), session={'dir': str(session)})
         self.assertEqual(self.battery(lambda flasher, **kw: op)['left_pending'], {})
 
-    def device_usbtest(self, left):
-        """hil_test's usbtest test of the board over a battery that hung and reported `left`."""
+    def device_usbtest(self, left, run_cmd=None):
+        """hil_test's usbtest test of the board over a battery that hung and reported `left`, or whose
+        child ended in `run_cmd`."""
         from helper import usb_observe
         h, hil_test = self.h, self.hil_test
         out = json.dumps({'serial': 'U', 'speed': '480', 'tier': 1, 'passed': 0, 'failed': 1, 'notrun': 0,
                           'wedged': False, 'cases': [{'num': 1, 'status': 'HUNG'}], 'left_pending': left})
-        h.patch(self, hil_util, 'run_cmd', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, out.encode(), b''))
+        h.patch(self, hil_util, 'run_cmd',
+                run_cmd or (lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, out.encode(), b'')))
         h.patch(self, usb_observe, 'usb_scan', lambda **kw: [{'busport': '3-1', 'dir': '/x/3-1', 'serial': 'U'}])
         for name, value in (('USBTEST_SETTLE', 0), ('_current_fw', '/x/fw.bin'), ('skip_flash', False),
                             ('board_wedged', ''), ('board_pci', 'P'), ('board_pending', '')):
             h.patch(self, hil_test, name, value)
         self.assertEqual(hil_test.cleanup_pending(self.board), '')     # the provider's record lists nothing
-        with self.assertRaises(hil_test.TestFail):
+        with self.assertRaises(hil_test.TestFail if run_cmd is None else BaseException):
             hil_test.test_device_usbtest(self.board)
+
+    def test_an_interrupted_battery_child_latches_its_recovery_unproven(self):
+        def interrupted(cmd, **kw):
+            raise KeyboardInterrupt('SIGTERM')
+        self.device_usbtest({}, interrupted)
+        self.assertIn('earlier in this run', self.hil_test.cleanup_pending(self.board))
+        self.assertIn('hang recovery not handed on',
+                      self.hil_test.pending_evidence(self.board, 'why')['receipts'][0]['unrecheckable'])
+
+    def test_a_battery_child_that_could_not_run_leaves_nothing(self):
+        def failed(cmd, **kw):
+            raise OSError('no such file')
+        self.device_usbtest({}, failed)
+        self.assertEqual(hil_flash.left_pending, {})
+
+    def test_a_battery_that_reported_withdraws_its_mark(self):
+        self.device_usbtest({})
+        self.assertEqual((hil_flash.left_pending, self.hil_test.cleanup_pending(self.board)), ({}, ''))
+
+    def test_an_interrupt_before_the_outcome_is_classified_keeps_the_mark(self):
+        class Raised(RuntimeError):
+            @property
+            def operation(self):
+                raise KeyboardInterrupt('SIGTERM')     # lands as the handler reads it
+
+        def operation(p):
+            raise Raised('refused')
+        with self.assertRaises(KeyboardInterrupt):
+            hil_flash._openocd_esp_session(self.board, operation)
+        self.assertEqual(hil_flash.left_pending[self.FLASHER['uid']]['unrecheckable'],
+                         [{'unreceipted': hil_flash.UNPROVEN, 'serial': self.FLASHER['uid']}])
+
+    def test_an_ordinary_exception_without_an_operation_leaves_nothing(self):
+        def operation(p):
+            raise ValueError('refused before anything ran')
+        with self.assertRaises(ValueError):
+            hil_flash._openocd_esp_session(self.board, operation)
+        self.assertEqual(hil_flash.left_pending, {})
+
+    def test_a_later_proven_operation_keeps_an_earlier_unproven_one(self):
+        serial = self.FLASHER['uid']
+        hil_flash.mark_unproven(serial)          # interrupted: never withdrawn
+        hil_flash.mark_unproven(serial)()
+        self.assertEqual(hil_flash.left_pending[serial]['unrecheckable'],
+                         [{'unreceipted': hil_flash.UNPROVEN, 'serial': serial}])
 
     def test_hil_test_latches_it_after_the_record_clears(self):
         self.device_usbtest({self.FLASHER['uid']: {'receipts': [], 'retained': [self.RECEIPT], 'unrecheckable': []}})

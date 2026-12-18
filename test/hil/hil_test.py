@@ -1793,7 +1793,16 @@ def test_device_usbtest(board):
     # SIGKILLs usbtest.py mid-recovery, losing the JSON and the diagnosis.
     # split_stderr: the battery's final JSON is parsed from stdout, and stderr is the
     # only detail left when the outer timeout kills the battery before it prints
-    r = hil_util.run_cmd(cmd, timeout=outer, split_stderr=True)
+    # its recovery's openocd_esp operations stay unproven here unless the child ends and hands them on
+    withdraw = (hil_flash.mark_unproven(hil_flash.openocd_esp_serial(board),
+                                        f'usbtest.py hang recovery not handed on: {hil_flash.UNPROVEN}')
+                if recovery and _rec_flasher['name'].lower() == 'openocd_esp' else None)
+    try:
+        r = hil_util.run_cmd(cmd, timeout=outer, split_stderr=True)
+    except BaseException as e:
+        if isinstance(e, Exception) and withdraw:
+            withdraw()
+        raise
     out = hil_util.cmd_stdout_text(r.stdout)
     brace = out.find('{')
     try:
@@ -1818,6 +1827,8 @@ def test_device_usbtest(board):
                        metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
 
     latch_usbtest_left(board, data.get('left_pending', {}))
+    if withdraw:
+        withdraw()
     return _usbtest_verdict(board, data, out, passed, failed, recovery,
                             _rec_flasher)
 
@@ -2306,17 +2317,15 @@ def test_board(board: Board) -> tuple:
 def _give_verdict(task, board: Board, parked: list, unrestored: str, exc: BaseException | None) -> None:
     """The battery's cleanup verdict, the board task's collector (the HIL contract's Reservation).
     A battery that raised `exc` is restored when its final park still succeeded (the run itself
-    stays aborted by `exc`), failed with unrecheckable evidence for an openocd_esp interrupt that
-    may have landed after the provider's session ended pending but before it listed the receipt in
-    its pending record, and otherwise failed, the task naming `exc` after its detail."""
+    stays aborted by `exc`), and otherwise failed, the task naming `exc` after its detail; an
+    openocd_esp operation interrupted without its Operation (the interrupt may have landed after the
+    provider's session ended pending but before it listed the receipt) is cleanup_pending's, by the
+    unrecheckable entry hil_flash.mark_unproven left for it."""
     if pending := cleanup_pending(board):
         task.failed(detail=pending, **pending_evidence(board, pending))
     elif exc is not None:
         if parked:
             task.restored(evidence='device/board_test park succeeded')
-        elif board['flasher']['name'].lower() == 'openocd_esp' and not isinstance(exc, Exception):
-            missing = 'openocd_esp interrupted; cleanup unproven, receipt missing'
-            task.failed(detail=missing, receipts=[{'unrecheckable': missing}])
         else:
             task.failed(detail='board battery aborted')    # board_task names `exc` after it
     elif unrestored:
