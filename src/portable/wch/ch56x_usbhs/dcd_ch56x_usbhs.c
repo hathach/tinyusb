@@ -57,7 +57,8 @@
 // Max number of bi-directional endpoints including EP0
 #define EP_MAX          8
 
-// One max packet (bulk/interrupt <= 512); larger HS isochronous endpoints need DMA-capable buffers
+// One bulk max packet: HS interrupt/isochronous endpoints above 512 need zero-copy buffers (RAMX, 16-byte
+// aligned), as a bounced transfer on them fails the max_size assert in edpt_xfer_start()
 #define BOUNCE_BUF_SIZE 512
 
 typedef struct {
