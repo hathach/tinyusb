@@ -710,6 +710,47 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                 if name in ('new branch push', 'push without before', 'dispatch', 'release', 'suites fail'):
                     self.assertIsNone(argv)
 
+    GATED = ('check-paths', 'set-matrix', 'cmake', 'cmake-required', 'build-os', 'hil-build', 'hil-build-esp',
+             'hfp-iar-build')
+    # the jobs ci-ok leaves out: itself, the rig jobs, the measurements and the disabled zephyr
+    UNGATED = {'ci-ok', 'hil-tinyusb', 'hil-tinyusb-esp', 'hil-hfp-iar', 'code-size-scope', 'membrowse-identical',
+               'zephyr'}
+
+    def _ci_ok(self, results):
+        results = {**dict.fromkeys(self.GATED, 'success'), **results}
+        env = {**os.environ, 'SELECTORS': f"{results['check-paths']} {results['set-matrix']}",
+               'RESULTS': json.dumps(list(results.values()))}
+        return run_bash(['-e', '-c', step_script('Required check', 'build.yml')], env=env,
+                        capture_output=True).returncode == 0
+
+    @unittest.skipIf(NO_JQ, NO_JQ)
+    def test_ci_ok_is_red_unless_the_selectors_succeed_and_no_job_fails(self):
+        skipped = dict.fromkeys(self.GATED[2:], 'skipped')
+        for name, results, green in (
+                ('every build ran', {}, True),
+                ('builds the selectors left empty', {**skipped, 'cmake': 'success', 'build-os': 'success'}, True),
+                ('no code change', skipped, True),
+                ('a failed build', {'hil-build-esp': 'failure'}, False),
+                ('a cancelled build', {'cmake': 'cancelled'}, False),
+                ('a failed selector', {**skipped, 'check-paths': 'failure'}, False),
+                ('a skipped selector', {**skipped, 'set-matrix': 'skipped'}, False)):
+            with self.subTest(name):
+                self.assertEqual(self._ci_ok(results), green)
+
+    def test_ci_ok_needs_every_job_it_does_not_name_as_left_out(self):
+        # a job in neither list could fail without turning the required check red
+        keys = re.findall(r'^  ([^ #].*)$', self.build.split('\njobs:\n', 1)[1], re.M)
+        # only bare keys, which setUp's split also needs: `name:  # note` would escape both
+        self.assertEqual([k for k in keys if not re.fullmatch(r'[a-z][\w-]*:', k)], [])
+        names = [k[:-1] for k in keys]
+        self.assertEqual(set(names) - self.UNGATED, set(self.GATED))
+        gate = self.jobs['ci-ok']
+        self.assertEqual(set(re.search(r'    needs: \[ (.*) \]\n', gate)[1].split(', ')), set(self.GATED))
+        self.assertIn('    if: always()\n', gate)
+        # what _ci_ok stands in for
+        self.assertIn('SELECTORS: ${{ needs.check-paths.result }} ${{ needs.set-matrix.result }}\n', gate)
+        self.assertIn('RESULTS: ${{ toJSON(needs.*.result) }}\n', gate)
+
     ALL_RUN = {'run_tinyusb': 'true', 'run_tinyusb_esp': 'true', 'run_hfp': 'true'}
 
     def test_rig_outputs_skip_an_unselected_rig(self):
