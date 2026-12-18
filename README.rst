@@ -315,7 +315,7 @@ Supported CPUs
 +--------------+-----------------------------+--------+------+-----------+------------------------+--------------------+
 | WCH          | CH32F20x                    | 🟡     |      | **HS**    | usbhs_v1               | ISO/INT [2]_ [3]_  |
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
-|              | CH32H417                    | ✅     |      | **SS**    | wch_ss2/usbhs_v2       | USBSS errata [8]_  |
+|              | CH32H417                    | ✅     |      | **SS**    | usbhs_v2/wch_ss2       | USBSS errata [8]_  |
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
 |              | CH32V20x                    | 🟡     | ✅   | FS        | stm32_fsdev/usbfs      | ISO data loss [2]_ |
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
@@ -323,7 +323,7 @@ Supported CPUs
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
 |              | CH32V407, CH32V467          | ✅     |      | **HS**    | usbhs_v2               |                    |
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
-|              | CH569                       | ✅     |      | **SS**    | wch_ss1/ch56x_usbhs    | USBSS errata [8]_  |
+|              | CH569                       | ✅     |      | **SS**    | ch56x_usbhs/wch_ss1    | USBSS errata [8]_  |
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
 |              | CH583/2, CH32V103           | 🟡     |      | FS        | usbfs                  | ISO data loss [2]_ |
 |              +-----------------------------+--------+------+-----------+------------------------+--------------------+
@@ -341,7 +341,7 @@ Table Legend
 ========= =========================
 
 Max Speed is the fastest link the hardware supports: FS = Full Speed (12 Mbps), **HS** = High Speed (480 Mbps),
-**SS** = SuperSpeed (5 Gbps), empty = unknown.
+**SS** = SuperSpeed (5 Gbps).
 
 .. [1] NRND (Not Recommended for New Design), see `NXP LPC54600 issues <docs/reference/device_issues.rst#nxp-lpc54600>`_
 .. [2] ISO data loss, see `WCH isochronous transfer status overwritten <docs/reference/device_issues.rst#wch-iso-status-overwrite>`_
