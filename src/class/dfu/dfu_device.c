@@ -290,6 +290,8 @@ bool dfu_moded_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
           TU_VERIFY(_dfu_ctx.attrs & DFU_ATTR_CAN_DOWNLOAD);
           TU_VERIFY(_dfu_ctx.state == DFU_IDLE || _dfu_ctx.state == DFU_DNLOAD_IDLE);
           TU_VERIFY(request->wLength <= CFG_TUD_DFU_XFER_BUFSIZE);
+          // wLength = 0 ends a download (DFU 1.1 A.2.6): dfuIDLE has none to manifest (A.2.3)
+          TU_VERIFY(request->wLength > 0 || _dfu_ctx.state == DFU_DNLOAD_IDLE);
 
           // set to true for both download and manifest
           _dfu_ctx.flashing_in_progress = true;
