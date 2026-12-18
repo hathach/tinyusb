@@ -12,8 +12,8 @@
 //
 // - Software drives the LTSSM from the LINK interrupt (training, LMP port capability/configuration, warm/hot
 //   reset); the stack's bus reset is the link reaching U0 (LINK_IF_RDY after TXEQ).
-// - Bulk bursts up to CFG_TUD_WCH_USB30_MAX_BURST packets per arm; 8 fails to configure (the link layer has 4
-//   header-packet buffers, NUM_HP_BUF).
+// - Bursts are capped by the endpoint companion and CFG_TUD_WCH_USB30_MAX_BURST. A limit of 8 fails to
+//   configure (the link layer has 4 header-packet buffers, NUM_HP_BUF).
 // - Isochronous uses the UEP_CFG ISO mode bits (WCH USB30 blob, USB30_ISO_Setendp), armed like bulk with no
 //   service-interval scheduling; ITP events are acknowledged and dropped.
 // - No SOF: the CH569 map has no bus interval counter to report with ITP (the CH32H417 has R32_USBSS_ITP,
@@ -51,6 +51,7 @@ typedef struct {
   uint16_t queued_len;
   uint16_t armed_len; // bytes armed in the current burst
   uint16_t mps;
+  uint8_t  max_burst; // maximum packets per arm for this endpoint direction
   bool     bounce;    // current transfer goes through the bounce slot
   volatile bool active;
   volatile bool stalled; // endpoint halted: keep answering STALL until CLEAR_FEATURE
@@ -266,11 +267,8 @@ static void xfer_in_arm(uint8_t ep) {
   // per burst, like the OUT side: a partial drain or an mps that is not a multiple of 16 moves
   // the source off the 16-byte DMA alignment mid-transfer
   xfer->bounce = (remaining != 0) && !ch56x_is_dma_capable((const void *)(uintptr_t)src);
-  uint16_t burst_max = (uint16_t)(xfer->mps * CFG_TUD_WCH_USB30_MAX_BURST);
-  if (xfer->bounce) {
-    // whole packets only: a short packet mid-transfer would end the host's read early
-    burst_max = TU_MIN(burst_max, (uint16_t)((BOUNCE_SLOT_SIZE / xfer->mps) * xfer->mps));
-  }
+  // Each bounce slot holds one maximum-size SuperSpeed packet.
+  const uint16_t burst_max = xfer->bounce ? xfer->mps : (uint16_t)(xfer->mps * xfer->max_burst);
   const uint16_t chunk = TU_MIN(remaining, burst_max);
   const uint8_t nump = (chunk == 0) ? 1 : (uint8_t)TU_DIV_CEIL(chunk, xfer->mps);
   // length field holds the length of the last packet of the burst
@@ -291,13 +289,13 @@ static void xfer_out_arm(uint8_t ep) {
   xfer_ctl_t *xfer = &xfer_status[ep][TUSB_DIR_OUT];
   const uint16_t remaining = xfer->total_len - xfer->queued_len;
   uint8_t nump = (uint8_t)TU_MAX(1u, TU_MIN((uint32_t)TU_DIV_CEIL(remaining, xfer->mps),
-                                            (uint32_t)CFG_TUD_WCH_USB30_MAX_BURST));
+                                            (uint32_t)xfer->max_burst));
   // The receiver has no byte limit: an armed packet may write up to mps bytes. Bounce whenever
   // the remaining user buffer cannot hold the armed burst; bounced bursts fit one slot.
   xfer->bounce = ((uint32_t)remaining < (uint32_t)nump * xfer->mps) ||
                  !ch56x_is_dma_capable(xfer->buffer + xfer->queued_len);
   if (xfer->bounce) {
-    nump = (uint8_t)TU_MAX(1u, TU_MIN((uint32_t)nump, (uint32_t)(BOUNCE_SLOT_SIZE / xfer->mps)));
+    nump = 1;
   }
   uint8_t *dst = xfer->bounce ? xfer->slot : (xfer->buffer + xfer->queued_len);
   *usbss_rx_dma(ep) = (uint32_t)(uintptr_t)dst;
@@ -1086,6 +1084,9 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
 
   // the arm ends in usbss_send_erdy(): keep the ISR's ERDYs out of its mailbox drain window
   usbd_spin_lock(is_isr);
+  // Keep the same limit when an interrupt rearms the rest of this transfer.
+  const uint8_t packets = xfer->mps == 1024 ? usbd_edpt_max_burst(ep_addr) : 1;
+  xfer->max_burst = tu_min8(packets, CFG_TUD_WCH_USB30_MAX_BURST);
   if (dir == TUSB_DIR_IN) {
     xfer_in_arm(ep_num);
   } else {
