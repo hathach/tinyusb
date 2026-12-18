@@ -183,6 +183,12 @@
     :test_cdc_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_CDC=1
+    :test_vendor_ss_burst:
+      - TUP_DCD_SS_BULK_BURST_PACKETS=4
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_ALT_SETTINGS=1
+      - CFG_TUD_VENDOR_TXRX_BUFFERED=0
     :test_hid_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=1
