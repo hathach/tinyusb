@@ -181,6 +181,8 @@
 #define OPT_MCU_CH583            2240 ///< WCH CH583
 #define OPT_MCU_CH582            OPT_MCU_CH583 ///< WCH CH582 (alias, same USB IP as CH583)
 #define OPT_MCU_CH32X035         2250 ///< WCH CH32X035
+#define OPT_MCU_CH569            2260 ///< WCH CH569
+#define OPT_MCU_CH32H417         2270 ///< WCH CH32H417
 #define OPT_MCU_CH32V4X7         2280 ///< WCH CH32V407, CH32V467
 
 // NXP LPC MCX
@@ -530,8 +532,26 @@
 // For backward compatible
 #define TUSB_OPT_DEVICE_ENABLED CFG_TUD_ENABLED
 
+// SuperSpeed support: defaults to the port's capability unless CFG_TUD_MAX_SPEED caps the speed; an explicit value
+// takes precedence over CFG_TUD_MAX_SPEED
+#ifndef CFG_TUD_SPEED_SUPER
+  #ifndef CFG_TUD_SPEED_SUPER_DEFAULT
+  #define CFG_TUD_SPEED_SUPER_DEFAULT 0
+  #endif
+
+  #define CFG_TUD_SPEED_SUPER (CFG_TUD_MAX_SPEED ? 0 : CFG_TUD_SPEED_SUPER_DEFAULT)
+#endif
+
 // highspeed support indicator
-#define TUD_OPT_HIGH_SPEED    (CFG_TUD_MAX_SPEED ? (CFG_TUD_MAX_SPEED & OPT_MODE_HIGH_SPEED) : TUP_RHPORT_HIGHSPEED)
+// A SuperSpeed build is implicitly HighSpeed-capable: the HS descriptors/logic must remain compiled in for the USB2
+// fallback link.
+#define TUD_OPT_HIGH_SPEED    (CFG_TUD_SPEED_SUPER || (CFG_TUD_MAX_SPEED ? (CFG_TUD_MAX_SPEED & OPT_MODE_HIGH_SPEED) : TUP_RHPORT_HIGHSPEED))
+
+// bMaxBurst for a SuperSpeed bulk endpoint companion
+#define TUD_OPT_SS_BULK_MAXBURST (TUP_DCD_SS_BULK_BURST_PACKETS - 1)
+#if TUP_DCD_SS_BULK_BURST_PACKETS < 1 || TUP_DCD_SS_BULK_BURST_PACKETS > 16
+  #error "SuperSpeed bulk burst must be 1..16 packets (USB 3.2 Table 9-27 bMaxBurst 0..15)"
+#endif
 
 //------------- Root hub as Host -------------//
 
@@ -687,12 +707,17 @@
   #define CFG_TUD_MEM_DCACHE_LINE_SIZE CFG_TUSB_MEM_DCACHE_LINE_SIZE
 #endif
 
+// EP0 max packet size of the USB2 (FS/HS) link
 #ifndef CFG_TUD_ENDPOINT0_SIZE
   #define CFG_TUD_ENDPOINT0_SIZE  64
 #endif
 
+// EP0 max packet size of a SuperSpeed link, the only one allowed (USB 3.2 §9.6.1). A macro, not a tusb_types.h enum:
+// CFG_TUD_ENDPOINT0_BUFSIZE, which defaults to it, is tested in #if
+#define TUSB_EPSIZE_CTRL_SS  512
+
 #ifndef CFG_TUD_ENDPOINT0_BUFSIZE
-  #define CFG_TUD_ENDPOINT0_BUFSIZE  CFG_TUD_ENDPOINT0_SIZE
+  #define CFG_TUD_ENDPOINT0_BUFSIZE  (CFG_TUD_SPEED_SUPER ? TUSB_EPSIZE_CTRL_SS : CFG_TUD_ENDPOINT0_SIZE)
 #endif
 
 #ifndef CFG_TUD_INTERFACE_MAX

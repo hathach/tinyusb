@@ -92,10 +92,6 @@ extern "C" {
 #define CFG_AUDIO_DEBUG           1
 #endif
 
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-#define CFG_TUD_ENDPOINT0_SIZE    64
-#endif
-
 #define CFG_TUD_HID_EP_BUFSIZE    64
 
 //------------- CLASS -------------//

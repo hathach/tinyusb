@@ -68,6 +68,27 @@ foreach (device_hs IN ITEMS 0 1)
   endforeach ()
 endforeach ()
 
+# CFG_TUD_SPEED_SUPER: the port's capability by default, off under a nonzero CFG_TUD_MAX_SPEED, an explicit value wins
+foreach (mode IN ITEMS default capped off override)
+  set(name test_speed_super_${mode})
+  add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/speed/test_speed_super.c)
+  target_compile_definitions(${name} PRIVATE
+    "CFG_TUSB_CONFIG_FILE=<stdint.h>"
+    CFG_TUSB_MCU=OPT_MCU_CH32H417 CFG_TUSB_OS=OPT_OS_NONE
+    CFG_TUD_ENABLED=1 CFG_TUD_WCH_USBIP_USB30=1
+    )
+  if (mode STREQUAL "default")
+    target_compile_definitions(${name} PRIVATE EXPECT_DEVICE_SS=1)
+  elseif (mode STREQUAL "capped")
+    target_compile_definitions(${name} PRIVATE CFG_TUD_MAX_SPEED=OPT_MODE_HIGH_SPEED EXPECT_DEVICE_SS=0)
+  elseif (mode STREQUAL "off")
+    target_compile_definitions(${name} PRIVATE CFG_TUD_SPEED_SUPER=0 EXPECT_DEVICE_SS=0)
+  else ()
+    target_compile_definitions(${name} PRIVATE
+      CFG_TUD_MAX_SPEED=OPT_MODE_FULL_SPEED CFG_TUD_SPEED_SUPER=1 EXPECT_DEVICE_SS=1)
+  endif ()
+endforeach ()
+
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
