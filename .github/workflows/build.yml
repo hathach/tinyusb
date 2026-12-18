@@ -526,6 +526,9 @@ jobs:
       # ceiling here, so ceiling > guard holds by construction. Pin it to SHORTEN a run
       # only -- pinning it above a ceiling re-inverts the two.
       HIL_JSON: ${{ matrix.hil_json }}
+      # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
+      # inside that, so its report is written; the boards it leaves are waited for by the next step
+      HIL_STOP_GRACE_S: '5'
     steps:
       - name: Set HIL report dir (per run+job; persists across run attempts)
         run: |
@@ -606,7 +609,16 @@ jobs:
           # the self-hosted workspace still holds an earlier job's files when this job fails before "Clean workspace".
           SV_ARGS=''
           if [ "${{ github.run_attempt }}" = 1 ]; then SV_ARGS="--sysview-out $RUNNER_TEMP/sysview-out"; fi
-          python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS $SV_ARGS
+          exec python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS $SV_ARGS
+
+      - &hil_wait_boards
+        name: Wait for stopped HIL boards
+        # the runner SIGKILLs, at the job's end, every process left with the job's tracking id:
+        # board processes still ending their cleanup after a cancel or a stop get the time first
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 test/hil/helper/wait_job_processes.py --timeout 120
 
       - &hil_report_prepare
         name: Prepare HIL report
@@ -679,6 +691,9 @@ jobs:
     env:
       HIL_JSON: test/hil/tinyusb.json
       TEST_ARGS: '--flasher esptool --flasher openocd_esp'
+      # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
+      # inside that, so its report is written; the boards it leaves are waited for by the next step
+      HIL_STOP_GRACE_S: '5'
     steps:
       - name: Set HIL report dir (per run+job; persists across run attempts)
         run: |
@@ -742,7 +757,9 @@ jobs:
           # that failed); -b/-bt accumulate, so keeping SEL_ARGS here would re-run the
           # entire original selection instead of just what failed
           if [ -n "$RERUN_ARGS" ]; then SEL_ARGS=''; fi
-          python3 test/hil/hil_test.py --retry 1 $TEST_ARGS $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS
+          exec python3 test/hil/hil_test.py --retry 1 $TEST_ARGS $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS
+
+      - *hil_wait_boards
 
       - *hil_report_prepare
 
@@ -781,6 +798,9 @@ jobs:
     env:
       IAR_LMS_BEARER_TOKEN: ${{ secrets.IAR_LMS_BEARER_TOKEN }}
       PYTHONUNBUFFERED: '1'
+      # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
+      # inside that, so its report is written; the boards it leaves are waited for by the next step
+      HIL_STOP_GRACE_S: '5'
     steps:
       - name: Clean workspace
         run: |
@@ -917,7 +937,9 @@ jobs:
           # empty/absent on a non-PR event or a selector fallback -> full hfp matrix
           SEL_ARGS=$(cat hil_sel_args.txt 2>/dev/null || true)
           # one attempt per test, matching the other HIL legs
-          python3 test/hil/hil_test.py --retry 1 $SEL_ARGS hfp.json
+          exec python3 test/hil/hil_test.py --retry 1 $SEL_ARGS hfp.json
+
+      - *hil_wait_boards
 
       - *hil_report_prepare
 

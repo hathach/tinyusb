@@ -2540,8 +2540,9 @@ class PoolGuardExpired(Exception):
     """The run's deadline passed with boards unfinished; what finished is in run_boards' `out`."""
 
 
-# seconds a stopped board process gets for its interrupt path before the run reports without it
-STOP_GRACE_S = 60
+# seconds a stopped board process gets for its interrupt path before the run reports without it; CI sets
+# it inside the runner's SIGINT window so the report is written before the step is killed
+STOP_GRACE_S = hil_util.pos_int_env('HIL_STOP_GRACE_S', 60)
 _left_running: list = []   # board processes still running past their stop grace (_exit_past_left_boards)
 
 

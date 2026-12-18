@@ -204,11 +204,16 @@ A failed verdict appends a `failed` event, with its tracked child receipts and r
 Stopping a `hil_test.py` run:
 
 - Signal its main process: SIGTERM to its pid, or SIGINT to its process group (Ctrl-C). It SIGTERMs each running board
-  process once, whose task runs its interrupt path once (verdict, record, flock), and waits up to 60 s
-  (`STOP_GRACE_S`) for them. It then writes the report of what finished, with an `**HIL run interrupted by
+  process once, whose task runs its interrupt path once (verdict, record, flock), and waits up to `STOP_GRACE_S`
+  (`HIL_STOP_GRACE_S`, default 60 s) for them. It then writes the report of what finished, with an `**HIL run interrupted by
   SIGTERM.**` (or `SIGINT`) notice naming the rest, and the re-run spec, and exits 143 (130).
 - A board process still in its cleanup after the grace is named and left to end on its own, never killed in it; the
   run then exits past it (without the interpreter's unbounded join of its children) once its report is written.
+- In CI the run step `exec`s `hil_test.py`, since a cancelled step's runner (v2.338.0) signals only the step's own
+  process: SIGINT, SIGTERM 7.5 s later, SIGKILL 2.5 s after that. `HIL_STOP_GRACE_S: '5'` keeps the report inside that
+  window, and the next step, `test/hil/helper/wait_job_processes.py`, waits up to 120 s for the board processes left
+  ending their cleanup before the runner SIGKILLs, at the job's end, every process with the job's
+  `RUNNER_TRACKING_ID`. A job timeout's budget for that wait is unverified.
 - No signal is lost as a board process forks: the run blocks SIGINT and SIGTERM until the process is enrolled, so its
   stop reaches it, and the process until its handlers are in, so one sent to it then ends it before its board starts.
 - A SIGKILLed run's board processes get SIGTERM from the kernel (Linux `PR_SET_PDEATHSIG`) and end the same way, with
