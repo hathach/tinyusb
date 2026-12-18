@@ -254,6 +254,9 @@
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
       - CFG_TUD_SPEED_SUPER=0
+    # also configured by test_mtp_device: a buffer of 3 HS packets, not a power of 2
+    :test_mtp_device_1536:
+      - CFG_TUD_MTP_EP_BUFSIZE=1536
     :test_mtp_fs_example:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
