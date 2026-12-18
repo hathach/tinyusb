@@ -283,8 +283,10 @@ What the stack already does:
   SuperSpeed support must do both.
 * ``usbd.c`` validates and acknowledges SET_SEL, SET_ISOCH_DELAY, U1/U2 enable and FUNCTION_SUSPEND; a controller that
   needs U1/U2 enable or the isochronous delay (``wValue`` of SET_ISOCH_DELAY) on the link applies them in
-  ``dcd_edpt0_status_complete()``, which gets only the setup packet, as ``wch_ss2`` does. The SET_SEL values are not
-  passed to the DCD.
+  ``dcd_edpt0_status_complete()``, which gets only the setup packet, as ``wch_ss2`` does. It must skip a completion
+  when a bus or link reset ran after ``dcd_edpt0_setup_begin()`` accepted the request (``wch_ss2`` records a reset tag
+  there): a status completion queued before the reset must not restore the U1/U2 enable the reset cleared. The SET_SEL
+  values are not passed to the DCD.
 
 Examples switch descriptors on ``tud_speed_get()``; ``examples/device/cdc_msc`` is the pattern: ``desc_device_ss``
 (bcdUSB 0x0320, ``bMaxPacketSize0`` 9, an exponent), a USB2 device descriptor reporting bcdUSB 0x0210 in SuperSpeed
