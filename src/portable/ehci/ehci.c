@@ -1626,7 +1626,7 @@ static ehci_edpt_t edpt_find(uint8_t dev_addr, uint8_t ep_addr) {
   }
 #endif
   // Protect QH ownership flags, which can change during async advance.
-  usbh_spin_lock(false);
+  usbh_critical_enter(false);
   for (size_t i = 0; i < QHD_MAX; i++) {
 #if EHCI_ISO_ENABLED
     if (qhd_is_iso(i)) {
@@ -1639,7 +1639,7 @@ static ehci_edpt_t edpt_find(uint8_t dev_addr, uint8_t ep_addr) {
       break;
     }
   }
-  usbh_spin_unlock(false);
+  usbh_critical_exit(false);
   return result;
 }
 

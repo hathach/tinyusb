@@ -39,7 +39,7 @@
 #endif
 
 #include "device/dcd.h"
-#include "device/usbd_pvt.h" // for usbd_spin_lock()
+#include "device/usbd_pvt.h" // for usbd_critical_enter()
 #include "wch_usbhs_v2_reg.h"
 
 #if TU_CHECK_MCU(OPT_MCU_CH32V4X7)
@@ -387,11 +387,11 @@ void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *req
       request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
       request->bRequest == TUSB_REQ_SET_ADDRESS) {
     // a bus reset since this request left the device at address 0 (USB 2.0 7.1.7.5): keep it there
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     if (!ep0_superseded()) {
       usbhs->DEV_AD = (uint8_t)request->wValue;
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
   }
 }
 
@@ -507,12 +507,12 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
 
   if (ep_num == 0) {
     // the SETUP ISR must not land between the check and the arm
-    usbd_spin_lock(is_isr);
+    usbd_critical_enter(is_isr);
     if (!ep0_superseded()) {
       edpt_xfer_start(ep_num, dir, buffer, total_bytes);
     }
     // a superseded stage is dropped, not refused: the newer SETUP resets EP0 in usbd
-    usbd_spin_unlock(is_isr);
+    usbd_critical_exit(is_isr);
   } else {
     // UEPn_TX_DMA/RX_DMA must be 4-byte aligned (CH32V407RM 22.2.1.23-24), at every packet start
     TU_ASSERT(((uintptr_t)buffer & 3u) == 0);
@@ -545,11 +545,11 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 
   if (ep_num == 0) {
     // a stall for an abandoned control transfer must not stall the newer one
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     if (!ep0_superseded()) {
       edpt_halt(ep_num, dir);
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
   } else {
     edpt_halt(ep_num, dir);
   }
@@ -562,7 +562,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   TU_ASSERT(ep_num < EP_MAX, );
 
   // a completion ISR between the valid check and the re-arm would re-arm a finished transfer with ACK
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (dir == TUSB_DIR_OUT) {
     ep_data_tog[ep_num][TUSB_DIR_OUT] = false; // clear-halt resets the toggle to DATA0
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
@@ -590,7 +590,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
       EP_TX_CTRL(ep_num) = WCH_USBHS_V2_UEP_T_RES_NAK | WCH_USBHS_V2_UEP_T_TOG_DATA0;
     }
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 

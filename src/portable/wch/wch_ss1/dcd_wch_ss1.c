@@ -27,7 +27,7 @@
 #if CFG_TUD_ENABLED && defined(TUP_USBIP_WCH_SS1) && CFG_TUD_WCH_USBIP_USB30
 
 #include "device/dcd.h"
-#include "device/usbd_pvt.h" // usbd_defer_func, usbd_spin_lock
+#include "device/usbd_pvt.h" // usbd_defer_func, usbd_critical_enter
 #include "portable/wch/ch56x_usbhs/dcd_ch56x.h"
 #include "wch_ss1_reg.h"
 
@@ -852,11 +852,11 @@ void dcd_int_disable(uint8_t rhport) {
 // The pool now belongs to the current configuration. A request superseded by a reset (or a newer
 // SETUP) must not clear the reset's mark: its slots are already retired.
 static void pool_claim(void) {
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (!ep0_superseded()) {
     _pool_retired = false;
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 // Task context only: the allocation in dcd_edpt_open must never race it
@@ -878,13 +878,13 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
     pool_release();
   }
   // Applied at the status stage (handle_ep0_rx); respond with the status transaction
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (!ep0_superseded()) {
     _pending_addr = 0x80u | dev_addr;
     _ep0_status_dir = TUSB_DIR_IN;
     ep0_arm_status();
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
@@ -1037,9 +1037,9 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   if (ep_num == 0) {
     // the SETUP ISR must not land between the check and the arm; a superseded stage is dropped, not
     // refused: the newer SETUP resets EP0 in usbd
-    usbd_spin_lock(is_isr);
+    usbd_critical_enter(is_isr);
     if (ep0_superseded()) {
-      usbd_spin_unlock(is_isr);
+      usbd_critical_exit(is_isr);
       return true;
     }
   }
@@ -1072,7 +1072,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
           xfer->active = false;
           // posted under the lock, as the last step: a SETUP queued ahead of it would take this completion
           dcd_event_xfer_complete(rhport, 0x00, len, XFER_RESULT_SUCCESS, is_isr);
-          usbd_spin_unlock(is_isr);
+          usbd_critical_exit(is_isr);
           return true;
         }
         // a full packet and room for more: the ISR collects the rest of this arm
@@ -1080,18 +1080,18 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
       ep0_rx_arm(USBSS_UEP0_RX_ARM);
       usbss_send_erdy(0, false, 1);
     }
-    usbd_spin_unlock(is_isr);
+    usbd_critical_exit(is_isr);
     return true;
   }
 
   // the arm ends in usbss_send_erdy(): keep the ISR's ERDYs out of its mailbox drain window
-  usbd_spin_lock(is_isr);
+  usbd_critical_enter(is_isr);
   if (dir == TUSB_DIR_IN) {
     xfer_in_arm(ep_num);
   } else {
     xfer_out_arm(ep_num);
   }
-  usbd_spin_unlock(is_isr);
+  usbd_critical_exit(is_isr);
   return true;
 }
 
@@ -1104,18 +1104,18 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   if (ep_num == 0) {
     // cleared automatically at the next SETUP; a stall for an abandoned control transfer must not
     // stall the newer one
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     if (!ep0_superseded()) {
       USBSS->UEP0_TX_CTRL = USBSS_UEP0_STALL;
       USBSS->UEP0_RX_CTRL = USBSS_UEP0_STALL;
       usbss_send_erdy(0, dir == TUSB_DIR_IN, 1);
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
     return;
   }
 
   // as dcd_edpt_xfer(): the ERDY below must not share its drain window with the ISR's
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   xfer_status[ep_num][dir].stalled = true;
   // a halt cancels the transfer (dcd.h): clear-halt must not re-arm a buffer the class reused
   xfer_status[ep_num][dir].active = false;
@@ -1128,7 +1128,7 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
     ep_arm_stall(&USBSS_RX_CTRL(ep_num));
   }
   usbss_send_erdy(ep_num, dir == TUSB_DIR_IN, 1);
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
@@ -1146,7 +1146,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   // never answers again (usbtest 29).
   // The completion ISR shares the xfer state and re-arms: keep it out until the re-arm is done.
   xfer_ctl_t *xfer = &xfer_status[ep_num][dir];
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   xfer->stalled = false;
   if (dir == TUSB_DIR_IN) {
     const uint32_t ctrl = USBSS_TX_CTRL(ep_num);
@@ -1172,7 +1172,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
       out_burst_done(rhport, ep_num, ctrl, false);
     }
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 #endif
