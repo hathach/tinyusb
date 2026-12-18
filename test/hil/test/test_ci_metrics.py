@@ -831,6 +831,18 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         step = self.util[self.util.index('- name: Membrowse Upload'):]
         self.assertIn("if: ${{ !cancelled() && inputs.upload-membrowse }}", step.split('run: |')[0])
 
+    def test_the_esp_upload_trusts_the_mounted_checkout_before_membrowse_runs(self):
+        # the image's git refuses the runner-owned /project mount, so membrowse's git metadata needs it trusted
+        step = self.util[self.util.index('- name: Membrowse Upload'):]
+        step = step[:step.index('\n      - name: ')]
+        docker = [l for l in step.splitlines() if l.strip().startswith('docker run ')]
+        self.assertEqual(len(docker), 1)
+        inner = re.search(r'bash -c "([^"]*)"\s*$', docker[0])
+        self.assertIsNotNone(inner, docker[0])
+        self.assertTrue(inner.group(1).startswith('git config --global --add safe.directory /project && '
+                                                  'pip install --only-binary :all: membrowse==1.5.1 '),
+                        inner.group(1))
+
     def test_the_build_step_stays_scoped_by_the_pr_filter(self):
         # the fix above only touches the Membrowse Upload step - the Build step
         # must keep compiling just the PR-selected examples
