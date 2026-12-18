@@ -81,7 +81,6 @@ function(family_add_board BOARD_TARGET)
 
   if (CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(${BOARD_TARGET} PUBLIC
-      -flto
       -msmall-data-limit=16
       -mno-save-restore
       -fmessage-length=0
