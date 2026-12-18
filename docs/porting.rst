@@ -281,7 +281,9 @@ What the stack already does:
 * The class drivers that support SuperSpeed skip the endpoint companion that follows every endpoint descriptor
   (``usbd_skip_ss_ep_companion()``) and include its bytes in the length ``open()`` returns; a class driver gaining
   SuperSpeed support must do both.
-* SET_SEL, SET_ISOCH_DELAY, U1/U2 enable and FUNCTION_SUSPEND are handled in ``usbd.c``.
+* ``usbd.c`` validates and acknowledges SET_SEL, SET_ISOCH_DELAY, U1/U2 enable and FUNCTION_SUSPEND; a controller that
+  needs them on the link (U1/U2 allow bits, isochronous delay) applies them in ``dcd_edpt0_status_complete()``, as
+  ``wch_ss2`` does.
 
 Examples switch descriptors on ``tud_speed_get()``; ``examples/device/cdc_msc`` is the pattern: ``desc_device_ss``
 (bcdUSB 0x0320, ``bMaxPacketSize0`` 9, an exponent), a USB2 device descriptor reporting bcdUSB 0x0210 in SuperSpeed
