@@ -204,14 +204,14 @@ jobs:
           family: << parameters.family >>
           build-args: << parameters.build-args >>
 
-  no-op:
+  ci-ok:
     docker:
       - image: cimg/base:current
     resource_class: small
     steps:
       - run:
-          name: No families selected
-          command: echo "PR selection - no families to build on CircleCI"
+          name: Required check
+          command: echo "every build selected for CircleCI succeeded"
 
 workflows:
   build:
