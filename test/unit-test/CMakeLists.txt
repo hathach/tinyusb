@@ -127,6 +127,12 @@ add_ceedling_test(
   "${CEEDLING_WORKDIR}/../../src/tusb.c;${CEEDLING_WORKDIR}/../../src/device/usbd.c;${CEEDLING_WORKDIR}/../../src/class/msc/msc_device.c;${CEEDLING_WORKDIR}/../../src/common/tusb_fifo.c"
   "${CEEDLING_BUILD_DIR}/test/mocks/test_msc_device/mock_dcd.c"
   )
+target_compile_definitions(test_msc_device PRIVATE  # project.yml :test_msc_device:
+  CFG_TUSB_SYSVIEW=4
+  CFG_TUD_SPEED_SUPER=0
+  CFG_TUD_MSC_PAD_SHORT_REPLY=1
+  )
+target_include_directories(test_msc_device PRIVATE ${CEEDLING_WORKDIR}/test/support/fake_vendor)
 
 add_ceedling_test(
   test_audio_host

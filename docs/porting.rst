@@ -244,6 +244,62 @@ The arguments are:
 
 Stalling is one way an endpoint can indicate failure such as when an unsupported command is transmitted. The pair of ``dcd_edpt_stall()``, ``dcd_edpt_clear_stall()`` help manage the stall state of all endpoints.
 
+SuperSpeed
+----------
+
+To the stack, SuperSpeed is one more speed. The DCD hides the link layer (LTSSM, LMP, warm and hot reset) and
+reports ordinary events; usbd only needs the operating speed to size EP0 transactions and to pick descriptors. The
+reference drivers are ``src/portable/wch/wch_ss1`` (CH569, with its own USB2 driver ``ch56x_usbhs``) and
+``src/portable/wch/wch_ss2`` (CH32H417, whose USB3 driver owns ``dcd_*`` and drives ``usbhs_v2`` for the USB2
+fallback).
+
+What the port provides:
+
+* ``CFG_TUD_SPEED_SUPER_DEFAULT 1`` in its ``tusb_mcu.h`` block. ``CFG_TUD_SPEED_SUPER`` defaults to it while
+  ``CFG_TUD_MAX_SPEED`` is left at default.
+* ``TUP_DCD_SS_BULK_BURST_PACKETS``, the bulk burst (1..16 packets) the endpoint engine handles. Examples encode
+  ``bMaxBurst`` as ``TUD_OPT_SS_BULK_MAXBURST``.
+* ``TUP_DCD_SS_SPEEDS`` and ``TUP_DCD_SS_FUNC_SPEED`` when a USB2 fallback adds speeds to the BOS SuperSpeed
+  capability; without them it reports SuperSpeed only.
+* The actual link speed in every ``dcd_event_bus_reset()``: ``TUSB_SPEED_SUPER`` once the link is up, the USB2 speed
+  after a fallback. Where in the link bring-up to report it is the controller's choice.
+
+A USB2 fallback on a second controller stays behind the same rhport: the USB3 driver owns ``dcd_*`` and calls the USB2
+driver under a private prefix. A timer bounds SuperSpeed training and then brings USB2 up, and usbd re-initializes on
+its bus reset. ``dcd_int_enable()`` runs in task context whenever usbd releases its interrupt lock: the outermost usbd
+spin-lock release (bare metal, and every release under ThreadX) and, without an RTOS, every task-context queue send, and
+every queue receive too when ``OSAL_MUTEX_REQUIRED``. So it must honour the fallback state and any vector the driver
+masked itself, instead of unmasking every vector. Do not rely on the next task-loop receive to unmask a vector.
+
+What the stack already does:
+
+* EP0 max packet size is fixed at 512 (USB 3.2 §9.6.1), ``TUSB_EPSIZE_CTRL_SS``; ``CFG_TUD_ENDPOINT0_SIZE`` stays the
+  USB2 link's. ``CFG_TUD_ENDPOINT0_BUFSIZE`` defaults to 512, and a SuperSpeed build rejects one that is not a multiple
+  of it.
+* ``tu_edpt_validate()`` rejects a SuperSpeed max packet size of zero or above 1024, and warns on a bulk size other
+  than 1024.
+* The class drivers that support SuperSpeed skip the endpoint companion that follows every endpoint descriptor
+  (``usbd_skip_ss_ep_companion()``) and include its bytes in the length ``open()`` returns; a class driver gaining
+  SuperSpeed support must do both.
+* ``usbd.c`` validates and acknowledges SET_SEL, SET_ISOCH_DELAY, U1/U2 enable and FUNCTION_SUSPEND; a controller that
+  needs U1/U2 enable or the isochronous delay (``wValue`` of SET_ISOCH_DELAY) on the link applies them in
+  ``dcd_edpt0_status_complete()``, which gets only the setup packet, as ``wch_ss2`` does. It must skip a completion
+  when a bus or link reset ran after ``dcd_edpt0_setup_begin()`` accepted the request (``wch_ss2`` records a reset tag
+  there): a status completion queued before the reset must not restore the U1/U2 enable the reset cleared. The SET_SEL
+  values are not passed to the DCD.
+
+Examples switch descriptors on ``tud_speed_get()``; ``examples/device/cdc_msc`` is the pattern: ``desc_device_ss``
+(bcdUSB 0x0320, ``bMaxPacketSize0`` 9, an exponent), a USB2 device descriptor reporting bcdUSB 0x0210 in SuperSpeed
+builds (USB 3.2 §9.6.1), a configuration built from the ``TUD_*_SS_DESCRIPTOR`` templates, and a BOS with the USB 2.0
+extension and SuperSpeed capabilities (``TUD_BOS_SS_CAPS_DESCRIPTOR``).
+
+To verify: build the examples for both the SuperSpeed and high-speed configuration; check that ``wTotalLength`` matches
+the SuperSpeed configuration array (a wrong length builds and then enumerates wrong); confirm a 0-byte code-size delta on
+a non-SuperSpeed board; run usbtest at 5 Gbps, and data integrity before throughput; repeat replug and suspend/resume
+cycles, and the USB2 fallback on a USB2-only port. ``uhubctl -l <hub> -p <port>`` shows the link state of a hub port:
+``Rx.Detect`` is receiver detection or reset, ``Polling`` is link training, ``U0`` is trained. uhubctl skips a hub
+without per-port power switching unless given ``-f``; without ``-a`` it only queries status.
+
 Validate with usbtest
 ---------------------
 

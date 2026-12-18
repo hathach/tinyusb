@@ -57,7 +57,9 @@ enum {
   CONFIG_ID_COUNT
 };
 
-#if CFG_TUD_NCM
+#if CFG_TUD_SPEED_SUPER
+#define USB_BCD 0x0210 // an Enhanced SuperSpeed device in a USB 2.0 mode reports 2.1 (USB 3.2 9.6.1)
+#elif CFG_TUD_NCM
 #define USB_BCD 0x0201
 #else
 #define USB_BCD 0x0200
@@ -88,9 +90,38 @@ static const tusb_desc_device_t desc_device = {
   .bNumConfigurations = CONFIG_ID_COUNT // multiple configurations
 };
 
+#if CFG_TUD_SPEED_SUPER
+// SuperSpeed device descriptor: bcdUSB >= 3.0
+static const tusb_desc_device_t desc_device_ss = {
+  .bLength         = sizeof(tusb_desc_device_t),
+  .bDescriptorType = TUSB_DESC_DEVICE,
+  .bcdUSB          = 0x0320,
+  .bDeviceClass    = TUSB_CLASS_MISC,
+  .bDeviceSubClass = MISC_SUBCLASS_COMMON,
+  .bDeviceProtocol = MISC_PROTOCOL_IAD,
+
+  .bMaxPacketSize0 = 9, // exponent: 2^9 = 512
+
+  .idVendor  = 0xCafe,
+  .idProduct = USB_PID,
+  .bcdDevice = 0x0101,
+
+  .iManufacturer = STRID_MANUFACTURER,
+  .iProduct      = STRID_PRODUCT,
+  .iSerialNumber = STRID_SERIAL,
+
+  .bNumConfigurations = CONFIG_ID_COUNT // multiple configurations
+};
+#endif
+
 // Invoked when received GET DEVICE DESCRIPTOR
 // Application return pointer to descriptor
 const uint8_t *tud_descriptor_device_cb(void) {
+#if CFG_TUD_SPEED_SUPER
+  if (tud_speed_get() == TUSB_SPEED_SUPER) {
+    return (const uint8_t *)&desc_device_ss;
+  }
+#endif
   return (const uint8_t *)&desc_device;
 }
 
@@ -209,6 +240,21 @@ static uint8_t const ncm_hs_configuration[] = {
 };
 #endif // highspeed
 
+#if CFG_TUD_SPEED_SUPER
+#define NCM_SS_CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_CDC_NCM_SS_DESC_LEN)
+
+// superspeed configuration: bulk endpoints are 1024 with companion descriptors
+static uint8_t const ncm_ss_configuration[] = {
+  // Config number (index+1), interface count, string index, total length, attribute, power in mA
+  TUD_CONFIG_SS_DESCRIPTOR(CONFIG_ID_NCM + 1, ITF_NUM_TOTAL, 0, NCM_SS_CONFIG_TOTAL_LEN, 0, 96),
+
+  // Interface number, description string index, MAC address string index, EP notification address and size, EP data address (out, in), max segment size, EP notification bInterval, NCM capabilities, bulk max burst.
+  TUD_CDC_NCM_SS_DESCRIPTOR(ITF_NUM_CDC, STRID_INTERFACE, STRID_MAC, EPNUM_NET_NOTIF, 64, EPNUM_NET_OUT, EPNUM_NET_IN,
+    CFG_TUD_NET_MTU, 9, (uint8_t)((uint8_t)NCM_NETWORK_CAPS_ETH_FILTER | (uint8_t)NCM_NETWORK_CAPS_NTB_INPUT_SIZE),
+    TUD_OPT_SS_BULK_MAXBURST),
+};
+#endif // superspeed
+
 #endif
 
 // NCM work with all latest OS i.e macos 10.10+, windows 10+, and Linux.
@@ -244,6 +290,12 @@ static const uint16_t configuration_sz_arr[CONFIG_ID_COUNT] = {
 static const uint8_t *const configuration_fs_arr[CONFIG_ID_COUNT] = {
   [CONFIG_ID_NCM] = ncm_fs_configuration
 };
+
+#if CFG_TUD_SPEED_SUPER
+static const uint8_t *const configuration_ss_arr[CONFIG_ID_COUNT] = {
+  [CONFIG_ID_NCM] = ncm_ss_configuration
+};
+#endif
 
 #if TUD_OPT_HIGH_SPEED
 static const uint8_t *const configuration_hs_arr[CONFIG_ID_COUNT] = {
@@ -308,8 +360,17 @@ uint8_t const *tud_descriptor_other_speed_configuration_cb(uint8_t index) {
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 // Application return pointer to descriptor
 // Descriptor contents must exist long enough for transfer to complete
+#if CFG_TUD_SPEED_SUPER && !CFG_TUD_NCM
+#error "SuperSpeed configuration exists only for NCM: build with the default USE_ECM=0 (no ECM/RNDIS SS descriptor set)"
+#endif
+
 const uint8_t *tud_descriptor_configuration_cb(uint8_t index) {
   if (index >= CONFIG_ID_COUNT) return NULL;
+#if CFG_TUD_SPEED_SUPER
+  if (tud_speed_get() == TUSB_SPEED_SUPER) {
+    return configuration_ss_arr[index];
+  }
+#endif
 #if TUD_OPT_HIGH_SPEED
   // Although we are highspeed, host may be fullspeed.
   return (tud_speed_get() == TUSB_SPEED_HIGH) ? configuration_hs_arr[index] : configuration_fs_arr[index];
@@ -340,14 +401,25 @@ https://developers.google.com/web/fundamentals/native-hardware/build-for-webusb/
 (Section Microsoft OS compatibility descriptors)
 */
 
+#if CFG_TUD_SPEED_SUPER
+// SuperSpeed devices must carry USB 2.0 extension + SuperSpeed device capabilities
+#define BOS_TOTAL_LEN     (TUD_BOS_DESC_LEN + TUD_BOS_SS_CAPS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
+#define BOS_CAP_COUNT     3
+#else
 #define BOS_TOTAL_LEN     (TUD_BOS_DESC_LEN + TUD_BOS_MICROSOFT_OS_DESC_LEN)
+#define BOS_CAP_COUNT     1
+#endif
 
 #define MS_OS_20_DESC_LEN 0xB2
 
 // BOS Descriptor is required for webUSB
 const uint8_t desc_bos[] = {
   // total length, number of device caps
-  TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 1),
+  TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, BOS_CAP_COUNT),
+
+#if CFG_TUD_SPEED_SUPER
+  TUD_BOS_SS_CAPS_DESCRIPTOR,
+#endif
 
   // Microsoft OS 2.0 descriptor
   TUD_BOS_MS_OS_20_DESCRIPTOR(MS_OS_20_DESC_LEN, 1)};
