@@ -57,13 +57,13 @@ def main() -> int:
         return 2
     skip, deadline, named = _ancestors(), time.monotonic() + args.timeout, False
     while left := tracked(tracking_id, skip):
+        names = '; '.join(f'{pid} {cmd}' for pid, cmd in left)
         if not named:
-            print('waiting up to %gs for: %s' % (args.timeout, '; '.join(f'{pid} {cmd}' for pid, cmd in left)),
-                  flush=True)
+            print('waiting up to %gs for: %s' % (args.timeout, names), flush=True)
             named = True
         if time.monotonic() >= deadline:
             print('::warning::still running after %gs, left to the runner\'s job-end kill: %s'
-                  % (args.timeout, '; '.join(f'{pid} {cmd}' for pid, cmd in left)), flush=True)
+                  % (args.timeout, names), flush=True)
             return 1
         time.sleep(args.interval)
     if named:

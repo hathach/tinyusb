@@ -16,6 +16,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
+  # inside that, so its report is written; the boards it leaves are waited for by the next step
+  HIL_STOP_GRACE_S: '5'
+
 jobs:
   # Check if the code changes and we need to run ci build
   # Cannot use paths filter in the on-event since we want this workflow to run even when there are no code changes, to register the commit chain
@@ -526,9 +531,6 @@ jobs:
       # ceiling here, so ceiling > guard holds by construction. Pin it to SHORTEN a run
       # only -- pinning it above a ceiling re-inverts the two.
       HIL_JSON: ${{ matrix.hil_json }}
-      # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
-      # inside that, so its report is written; the boards it leaves are waited for by the next step
-      HIL_STOP_GRACE_S: '5'
     steps:
       - name: Set HIL report dir (per run+job; persists across run attempts)
         run: |
@@ -691,9 +693,6 @@ jobs:
     env:
       HIL_JSON: test/hil/tinyusb.json
       TEST_ARGS: '--flasher esptool --flasher openocd_esp'
-      # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
-      # inside that, so its report is written; the boards it leaves are waited for by the next step
-      HIL_STOP_GRACE_S: '5'
     steps:
       - name: Set HIL report dir (per run+job; persists across run attempts)
         run: |
@@ -798,9 +797,6 @@ jobs:
     env:
       IAR_LMS_BEARER_TOKEN: ${{ secrets.IAR_LMS_BEARER_TOKEN }}
       PYTHONUNBUFFERED: '1'
-      # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
-      # inside that, so its report is written; the boards it leaves are waited for by the next step
-      HIL_STOP_GRACE_S: '5'
     steps:
       - name: Clean workspace
         run: |
