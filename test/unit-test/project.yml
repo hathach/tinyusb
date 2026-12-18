@@ -170,7 +170,6 @@
       - CFG_TUD_ENABLED=0
       - CFG_TUSB_DEBUG=0
       - TUP_USBIP_DWC2
-      - HCD_SPINLOCK=1 # modeled by the test: osal_none has no multi-core lock
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=0
       - CFG_TUH_DWC2_DMA_ENABLE=1

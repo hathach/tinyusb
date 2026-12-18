@@ -325,27 +325,34 @@ static tusb_speed_t hprt_speed_get(dwc2_regs_t* dwc2) {
 // spinlock also guards, in the ISR too: channel allocation, GINTMSK and HAINTMSK, the transfers deferred to SOF, the
 // low-speed frame claim and the channel enables. The rest of the channel ISR does not take it, so a gint_mask() region
 // does not exclude that. Never wait for request-queue space or call back to usbh with it held.
-// The lock must nest and work in an ISR called with in_isr = false, as only Espressif's portMUX does.
-#ifndef HCD_SPINLOCK
-  #define HCD_SPINLOCK (TUP_MCU_MULTIPLE_CORE && CFG_TUSB_OS == OPT_OS_FREERTOS)
-#endif
+// The lock is not recursive (a generic multi-core FreeRTOS port keeps one saved ISR mask), so a function that may be
+// called inside a region takes the owner of its own: HCD_LOCK_HELD when an enclosing region already holds it.
+typedef enum {
+  HCD_LOCK_TASK = 0, // task, or a handler polled outside an interrupt
+  HCD_LOCK_ISR,
+  HCD_LOCK_HELD,
+} hcd_lock_t;
 
-TU_ATTR_ALWAYS_INLINE static inline void hcd_lock(void) {
-#if HCD_SPINLOCK
-  usbh_spin_lock(false);
-#endif
+TU_ATTR_ALWAYS_INLINE static inline hcd_lock_t hcd_lock_owner(bool in_isr) {
+  return in_isr ? HCD_LOCK_ISR : HCD_LOCK_TASK;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline void hcd_unlock(void) {
-#if HCD_SPINLOCK
-  usbh_spin_unlock(false);
-#endif
+TU_ATTR_ALWAYS_INLINE static inline void hcd_lock(hcd_lock_t owner) {
+  if (owner != HCD_LOCK_HELD) {
+    usbh_spin_lock(owner == HCD_LOCK_ISR);
+  }
 }
 
-// Mask this controller's interrupt over a region shared with the ISR; returns GAHBCFG for gint_restore(). A region
-// that finds it masked writes neither: the mask belongs to an enclosing region.
-TU_ATTR_ALWAYS_INLINE static inline uint32_t gint_mask(dwc2_regs_t* dwc2) {
-  hcd_lock();
+TU_ATTR_ALWAYS_INLINE static inline void hcd_unlock(hcd_lock_t owner) {
+  if (owner != HCD_LOCK_HELD) {
+    usbh_spin_unlock(owner == HCD_LOCK_ISR);
+  }
+}
+
+// Lock and mask this controller's interrupt over a region shared with the ISR; returns GAHBCFG for gint_restore(). A
+// region that finds it masked writes neither: the mask belongs to an enclosing region.
+TU_ATTR_ALWAYS_INLINE static inline uint32_t gint_mask(dwc2_regs_t* dwc2, hcd_lock_t owner) {
+  hcd_lock(owner);
   const uint32_t gahbcfg = dwc2->gahbcfg;
   if (gahbcfg & GAHBCFG_GINT) {
     dwc2->gahbcfg = gahbcfg & ~GAHBCFG_GINT;
@@ -353,11 +360,11 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t gint_mask(dwc2_regs_t* dwc2) {
   return gahbcfg;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline void gint_restore(dwc2_regs_t* dwc2, uint32_t gahbcfg) {
+TU_ATTR_ALWAYS_INLINE static inline void gint_restore(dwc2_regs_t* dwc2, uint32_t gahbcfg, hcd_lock_t owner) {
   if (gahbcfg & GAHBCFG_GINT) {
     dwc2->gahbcfg = gahbcfg;
   }
-  hcd_unlock();
+  hcd_unlock(owner);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dma_host_enabled(const dwc2_regs_t* dwc2) {
@@ -493,33 +500,33 @@ TU_ATTR_ALWAYS_INLINE static inline void ls_bus_release(const dwc2_regs_t* dwc2,
 #endif
 
 // Turn on the SOF interrupt, dropping an SOF that went by while it was off
-TU_ATTR_ALWAYS_INLINE static inline void sof_irq_arm(dwc2_regs_t* dwc2) {
-  hcd_lock();
+TU_ATTR_ALWAYS_INLINE static inline void sof_irq_arm(dwc2_regs_t* dwc2, hcd_lock_t owner) {
+  hcd_lock(owner);
   if (0 == (dwc2->gintmsk & GINTMSK_SOFM)) {
     dwc2->gintsts = GINTSTS_SOF;
     dwc2->gintmsk |= GINTMSK_SOFM;
   }
-  hcd_unlock();
+  hcd_unlock(owner);
 }
 
 #if HCD_CHANNEL_PARK
 #define DWC2_LS_PARKED 0xFFFFu // channel_send_in_token() parked the channel, never a frame number
 
 // Park a channel for the SOF interrupt to replay the call kind names, and make sure SOF is running to pick it up.
-static void channel_park(dwc2_regs_t* dwc2, dwc2_channel_t* channel, channel_park_t kind) {
+static void channel_park(dwc2_regs_t* dwc2, dwc2_channel_t* channel, channel_park_t kind, hcd_lock_t owner) {
   _hcd_data.xfer[channel - dwc2->channel].park = (uint8_t) kind;
 #if HCD_SPLIT
   if (!channel_is_periodic(channel->hcchar)) {
     _hcd_nonperiodic_uframe = nonperiodic_uframe_tag(dwc2->hfnum); // its NAKed tokens may have run in this microframe
   }
 #endif
-  sof_irq_arm(dwc2);
+  sof_irq_arm(dwc2, owner);
 }
 #endif
 
-static void channel_dealloc(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static void channel_dealloc(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
-  hcd_lock(); // a task on the other core may claim the channel as soon as it reads free
+  hcd_lock(owner); // a task on the other core may claim the channel as soon as it reads free
   xfer->allocated = false;
 #if HCD_CHANNEL_PARK
   xfer->park = PARK_NONE;
@@ -528,7 +535,7 @@ static void channel_dealloc(dwc2_regs_t* dwc2, uint8_t ch_id) {
   ls_bus_release(dwc2, ch_id); // a completed periodic IN can retire without a halt interrupt of its own
 #endif
   dwc2->haintmsk &= ~TU_BIT(ch_id);
-  hcd_unlock();
+  hcd_unlock(owner);
 }
 
 #if HCD_CHANNEL_PARK
@@ -536,7 +543,7 @@ static void channel_dealloc(dwc2_regs_t* dwc2, uint8_t ch_id) {
 // no halt will come to retire it, since in DMA mode channel_disable() leaves a periodic channel to an automatic halt
 // that only an enabled channel produces. Returns false otherwise, including for a slave IN parked between the packets
 // of its transfer, which is still enabled and goes through channel_disable() and its halt instead. The caller masks
-// this controller's interrupt so SOF cannot replay the channel meanwhile.
+// this controller's interrupt and holds the lock so SOF cannot replay the channel meanwhile.
 static bool channel_park_retire(dwc2_regs_t* dwc2, uint8_t ch_id) {
   const hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   const dwc2_channel_t* channel = &dwc2->channel[ch_id];
@@ -549,7 +556,7 @@ static bool channel_park_retire(dwc2_regs_t* dwc2, uint8_t ch_id) {
     const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
     _hcd_data.edpt[xfer->ep_id].next_pid = hctsiz.pid;
   }
-  channel_dealloc(dwc2, ch_id);
+  channel_dealloc(dwc2, ch_id, HCD_LOCK_HELD);
   return true;
 }
 #endif
@@ -591,12 +598,12 @@ static bool channel_nak_hold(dwc2_regs_t* dwc2, uint8_t ch_id) {
 // its start-split ACK, and after a NYET. The hub forwards the full-speed transaction meanwhile, about 50 us for a
 // 64-byte packet, and a complete-split sent sooner gets NYET, an interrupt each, as fast as the CPU can re-arm them.
 // Waiting leaves the CPU to the application, for one transaction per pipe per microframe.
-static void split_csplit_park(dwc2_regs_t* dwc2, dwc2_channel_t* channel) {
+static void split_csplit_park(dwc2_regs_t* dwc2, dwc2_channel_t* channel, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[channel - dwc2->channel];
   xfer->park_uframe = (uint8_t) (dwc2->hfnum & HCD_FRAME_NUMBER_MASK);
   xfer->uframe_hold = 1;
   const dwc2_channel_char_t hcchar = {.value = channel->hcchar};
-  channel_park(dwc2, channel, hcchar.ep_dir == TUSB_DIR_IN ? PARK_CSPLIT_IN : PARK_CSPLIT_OUT);
+  channel_park(dwc2, channel, hcchar.ep_dir == TUSB_DIR_IN ? PARK_CSPLIT_IN : PARK_CSPLIT_OUT, owner);
 }
 #endif
 
@@ -618,7 +625,7 @@ static bool abort_csplit_ok(const dwc2_channel_t* channel, uint32_t hcchar) {
 
 // The halt of an aborted split: the TT holds an accepted control/bulk transaction until its complete-split, and would
 // take a later start-split as its retry. Return true if the complete-split was parked again.
-static bool abort_csplit_rearm(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcchar, uint32_t hcint) {
+static bool abort_csplit_rearm(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcchar, uint32_t hcint, hcd_lock_t owner) {
   hcd_xfer_t*     xfer    = &_hcd_data.xfer[ch_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
   if (!abort_csplit_ok(channel, hcchar)) {
@@ -644,7 +651,7 @@ static bool abort_csplit_rearm(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcchar
   if (hcchar & HCCHAR_EPDIR) {
     channel->hcdma = (uintptr_t) _hcd_abort_rx.buf; // the caller may have its buffer back
   }
-  split_csplit_park(dwc2, channel);
+  split_csplit_park(dwc2, channel, owner);
   return true;
 }
 #endif
@@ -694,9 +701,9 @@ TU_ATTR_ALWAYS_INLINE static inline void channel_disable_wait(const dwc2_regs_t*
 // Channel Halted interrupts.
 // stop new channel/FIFO interrupts, flush queued slave requests, request a
 // halt for enabled channels, then clear their interrupt and software state.
-static void channel_cleanup_on_disconnect(dwc2_regs_t *dwc2) {
+static void channel_cleanup_on_disconnect(dwc2_regs_t *dwc2, hcd_lock_t owner) {
   const uint32_t xfer_ints = GINTSTS_NPTX_FIFO_EMPTY | GINTSTS_PTX_FIFO_EMPTY | GINTSTS_HCINT;
-  hcd_lock();
+  hcd_lock(owner);
   dwc2->gintmsk &= ~xfer_ints;
   dwc2->gintsts  = xfer_ints;
   dwc2->haintmsk = 0;
@@ -751,7 +758,7 @@ static void channel_cleanup_on_disconnect(dwc2_regs_t *dwc2) {
       edpt->xfer_pending = 0;
     }
   }
-  hcd_unlock();
+  hcd_unlock(owner);
 }
 
 // periodic_frame value of a channel that channel_enable() did not enable, never a frame number nor DWC2_LS_PARKED
@@ -828,26 +835,26 @@ TU_ATTR_ALWAYS_INLINE static inline bool split_ss_start_ok(dwc2_regs_t* dwc2, ui
 // CHENA, ahead of its ACK.
 // Clear CHDIS explicitly: a halted channel may retain it in HCCHAR.
 static uint16_t channel_enable(dwc2_regs_t* dwc2, dwc2_channel_t* channel,
-                               bool next_periodic_frame, uint8_t split_ss) {
+                               bool next_periodic_frame, uint8_t split_ss, hcd_lock_t owner) {
   uint32_t hcchar = channel->hcchar & ~HCCHAR_CHDIS;
   uint16_t periodic_frame = 0;
   if (next_periodic_frame) {
     // Prevent the USB interrupt from consuming the selected frame before
     // HCCHAR.CHENA is written. Queue-space waits happen before this helper.
-    const uint32_t gahbcfg = gint_mask(dwc2);
+    const uint32_t gahbcfg = gint_mask(dwc2, owner);
     const uint32_t hfnum   = dwc2->hfnum;
     periodic_frame         = (uint16_t) ((hfnum + 1u) & HCD_FRAME_NUMBER_MASK);
     if (split_ss != HCD_SPLIT_SLOT_NONE) {
       const uint8_t ch_id = (uint8_t) (channel - dwc2->channel);
       if (!split_ss_start_ok(dwc2, ch_id, periodic_frame, split_ss)) {
-        gint_restore(dwc2, gahbcfg);
+        gint_restore(dwc2, gahbcfg, owner);
         return HCD_PERIODIC_FRAME_NOT_STARTED;
       }
       split_ss_record(dwc2, ch_id, periodic_frame);
     }
     hcchar          = (hcchar & ~HCCHAR_ODDFRM) | (((hfnum & 1u) ^ 1u) << HCCHAR_ODDFRM_Pos);
     channel->hcchar = hcchar | HCCHAR_CHENA;
-    gint_restore(dwc2, gahbcfg);
+    gint_restore(dwc2, gahbcfg, owner);
   } else {
     channel->hcchar = hcchar | HCCHAR_CHENA;
   }
@@ -858,7 +865,7 @@ static uint16_t channel_enable(dwc2_regs_t* dwc2, dwc2_channel_t* channel,
 // select its frame only after request-queue space is available.
 // With DWC2_LS_ONE_XACT_PER_FRAME, returns DWC2_LS_PARKED when the channel was parked instead.
 static uint16_t channel_send_in_token(dwc2_regs_t* dwc2, dwc2_channel_t* channel,
-                                      bool next_periodic_frame, uint8_t split_ss) {
+                                      bool next_periodic_frame, uint8_t split_ss, hcd_lock_t owner) {
 #if DWC2_LS_ONE_XACT_PER_FRAME
   // ls_frame_claim() books a periodic channel for the next frame, so pick ODDFRM at the enable. A retry that set it
   // beforehand may be a frame late by then, and so would the SOF replay of a parked call.
@@ -869,26 +876,28 @@ static uint16_t channel_send_in_token(dwc2_regs_t* dwc2, dwc2_channel_t* channel
   // replays this whole function, and that wait must not run on the deferral path. Taking the frame is a
   // read-modify-write on state shared with the ISR, and hcd_edpt_xfer() reaches here from task context,
   // so mask this controller's interrupt across it.
-  const uint32_t gahbcfg = gint_mask(dwc2);
+  const uint32_t gahbcfg = gint_mask(dwc2, owner);
   const bool claimed = ls_frame_claim(dwc2, channel);
   if (!claimed) {
-    channel_park(dwc2, channel, next_periodic_frame ? PARK_IN_TOKEN_PERIODIC : PARK_IN_TOKEN);
+    channel_park(dwc2, channel, next_periodic_frame ? PARK_IN_TOKEN_PERIODIC : PARK_IN_TOKEN, HCD_LOCK_HELD);
   }
-  gint_restore(dwc2, gahbcfg);
+  gint_restore(dwc2, gahbcfg, owner);
   if (!claimed) {
     return DWC2_LS_PARKED; // the park itself may already be replayed by now, so callers go by this
   }
 #endif
   // slave mode: the enable writes a request-queue entry. In DMA mode the core's DMA scheduler writes it (Databook
   // 2.2.3.1), and a NAKed bulk IN can keep the queue full
-  hcd_lock(); // the other core cannot take the entry seen free before the enable
+  // The wait lets the other side in, but for an enclosing region's owner (SOF, FIFO-empty), whose callers reach it
+  // only with an entry free.
+  hcd_lock(owner); // the other core cannot take the entry seen free before the enable
   while (!dma_host_enabled(dwc2) && 0 == req_queue_avail(dwc2, channel_is_periodic(channel->hcchar))) {
     // blocking wait for request queue available
-    hcd_unlock();
-    hcd_lock();
+    hcd_unlock(owner);
+    hcd_lock(owner);
   }
-  const uint16_t periodic_frame = channel_enable(dwc2, channel, next_periodic_frame, split_ss);
-  hcd_unlock();
+  const uint16_t periodic_frame = channel_enable(dwc2, channel, next_periodic_frame, split_ss, HCD_LOCK_HELD);
+  hcd_unlock(owner);
   return periodic_frame;
 }
 
@@ -1061,9 +1070,9 @@ static bool split_iso_out_missed(dwc2_regs_t* dwc2, uint16_t uframe) {
 }
 
 // Let the SOF interrupt enable the next complete-split
-static void channel_csplit_wait(dwc2_regs_t* dwc2, hcd_xfer_t* xfer) {
+static void channel_csplit_wait(dwc2_regs_t* dwc2, hcd_xfer_t* xfer, hcd_lock_t owner) {
   xfer->csplit_wait = 1;
-  sof_irq_arm(dwc2);
+  sof_irq_arm(dwc2, owner);
 }
 
 // Enable the next complete-split of a periodic split transaction, xfer->csplit_next microframes after its start-split
@@ -1074,7 +1083,7 @@ static void channel_csplit_wait(dwc2_regs_t* dwc2, hcd_xfer_t* xfer) {
 // would wait two microframes for its parity, as one queued behind a request for the next microframe does: the periodic
 // request queue does not pass a request of the other frame parity. Return false when the complete-split window has
 // passed, or for isochronous IN when a microframe was skipped: the TT has freed what it held for it (11.18.7).
-static bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*     xfer    = &_hcd_data.xfer[ch_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
 
@@ -1089,7 +1098,7 @@ static bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id) {
     // The enable queues it, a zero-data OUT one too (Databook HPTXSTS.PTxQTop CSPLIT). An IN at the queue head waits
     // for RxFIFO space only the RxFIFO service frees (Programming Guide Table 1-2).
     _hcd_csplit_behind = true;
-    channel_csplit_wait(dwc2, xfer);
+    channel_csplit_wait(dwc2, xfer, owner);
     return true;
   }
   while (is_in && 0 == req_queue_avail(dwc2, true)) {
@@ -1099,7 +1108,7 @@ static bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id) {
   const dwc2_hfnum_t hfnum = {.value = dwc2->hfnum};
   const uint16_t     now   = (uint16_t) ((hfnum.value - xfer->split_uframe) & HCD_FRAME_NUMBER_MASK);
   if (now + 1u < xfer->csplit_next) {
-    channel_csplit_wait(dwc2, xfer);
+    channel_csplit_wait(dwc2, xfer, owner);
     return true;
   }
 
@@ -1125,7 +1134,7 @@ static bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id) {
   if (defer || split_csplit_older(dwc2, ch_id, hfnum.value, (uint16_t) (target - now))) {
     _hcd_csplit_behind    = true;
     _hcd_csplit_late_held = _hcd_csplit_late_held || (target == now);
-    channel_csplit_wait(dwc2, xfer);
+    channel_csplit_wait(dwc2, xfer, owner);
     return true;
   }
   xfer->csplit_wait = 0;
@@ -1169,9 +1178,10 @@ TU_ATTR_ALWAYS_INLINE static inline void channel_out_expect_posted(dwc2_regs_t* 
   (void) ch_id;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id) {
+TU_ATTR_ALWAYS_INLINE static inline bool channel_csplit_arm(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   (void) dwc2;
   (void) ch_id;
+  (void) owner;
   return false;
 }
 
@@ -1259,7 +1269,7 @@ static channel_teardown_t channel_teardown(dwc2_regs_t* dwc2, uint8_t ch_id, boo
       edpt->next_pid = hctsiz.pid;
     }
     xfer->csplit_wait = 0;
-    channel_dealloc(dwc2, ch_id);
+    channel_dealloc(dwc2, ch_id, HCD_LOCK_HELD);
     return CHANNEL_TEARDOWN_RETIRED;
   }
   if (!channel_disable_ready(dwc2, channel)) {
@@ -1280,11 +1290,12 @@ static channel_teardown_t channel_teardown(dwc2_regs_t* dwc2, uint8_t ch_id, boo
 
 // close an opened endpoint
 static void edpt_close(dwc2_regs_t *dwc2, uint8_t ep_id) {
+  const hcd_lock_t owner         = HCD_LOCK_TASK;
   hcd_endpoint_t *edpt           = &_hcd_data.edpt[ep_id];
   uint32_t        gahbcfg;
   bool            channel_active = false;
   while (1) {
-    gahbcfg = gint_mask(dwc2);
+    gahbcfg = gint_mask(dwc2, owner);
     uint8_t ch_id = TUSB_INDEX_INVALID_8;
     for (uint8_t i = 0; i < DWC2_CHANNEL_COUNT_MAX; i++) {
       if (_hcd_data.xfer[i].allocated && _hcd_data.xfer[i].ep_id == ep_id) {
@@ -1300,7 +1311,7 @@ static void edpt_close(dwc2_regs_t *dwc2, uint8_t ep_id) {
       channel_active = teardown == CHANNEL_TEARDOWN_HALTING;
       break;
     }
-    gint_restore(dwc2, gahbcfg);
+    gint_restore(dwc2, gahbcfg, owner);
     channel_disable_wait(dwc2, &dwc2->channel[ch_id]);
   }
 
@@ -1308,7 +1319,7 @@ static void edpt_close(dwc2_regs_t *dwc2, uint8_t ep_id) {
   if (!channel_active) {
     edpt_dealloc(edpt); // no active channel, safe to de-alloc now
   }
-  gint_restore(dwc2, gahbcfg);
+  gint_restore(dwc2, gahbcfg, owner);
 }
 
 // Find an endpoint that is opened previously with hcd_edpt_open()
@@ -1867,19 +1878,19 @@ static void channel_xfer_out_wrapup(dwc2_regs_t* dwc2, uint8_t ch_id) {
 static bool channel_txfifo_write(dwc2_regs_t* dwc2, uint8_t ch_id, bool is_periodic);
 #endif
 #if HCD_SPLIT
-static void split_iso_out_close(dwc2_regs_t* dwc2, uint8_t ch_id);
+static void split_iso_out_close(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner);
 #endif
-static void periodic_xfer_defer(dwc2_regs_t* dwc2, hcd_endpoint_t* edpt, bool next_interval);
+static void periodic_xfer_defer(dwc2_regs_t* dwc2, hcd_endpoint_t* edpt, bool next_interval, hcd_lock_t owner);
 
 // The ISR read-modify-writes both registers too, and hcd_edpt_xfer() reaches here from task context
-static void channel_int_unmask(dwc2_regs_t* dwc2, uint8_t ch_id) {
-  const uint32_t gahbcfg = gint_mask(dwc2);
+static void channel_int_unmask(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
+  const uint32_t gahbcfg = gint_mask(dwc2, owner);
   dwc2->gintmsk |= GINTSTS_HCINT;
   dwc2->haintmsk |= TU_BIT(ch_id);
-  gint_restore(dwc2, gahbcfg);
+  gint_restore(dwc2, gahbcfg, owner);
 }
 
-static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_periodic_out) {
+static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_periodic_out, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
   dwc2_channel_char_t* hcchar_bm = &edpt->hcchar_bm;
@@ -1967,29 +1978,30 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
 
   if (dma_host_enabled(dwc2)) {
     channel->hcintmsk = HCINT_HALTED;
-    channel_int_unmask(dwc2, ch_id);
+    channel_int_unmask(dwc2, ch_id, owner);
 
     channel->hcdma = (uintptr_t) dma_buf;
 
     if (hcchar_bm->ep_dir == TUSB_DIR_IN) {
-      periodic_frame = channel_send_in_token(dwc2, channel, is_period, split_ss);
+      periodic_frame = channel_send_in_token(dwc2, channel, is_period, split_ss, owner);
     } else {
       hcd_dcache_clean(edpt->buffer, edpt->buflen); // ahead of the region below: it may be long
 #if DWC2_LS_ONE_XACT_PER_FRAME
       // Claim and enable in one go, see channel_send_in_token(). Without a claim here a SETUP would leave the
       // frame free for the next stage of its own control transfer.
-      const uint32_t gahbcfg = gint_mask(dwc2);
+      const uint32_t gahbcfg = gint_mask(dwc2, owner);
       if (!ls_frame_claim(dwc2, channel)) {
         edpt->next_pid = saved_pid;
         edpt->next_do_ping = saved_do_ping;
-        channel_park(dwc2, channel, defer_periodic_out ? PARK_XFER_START_PERIODIC : PARK_XFER_START);
-        gint_restore(dwc2, gahbcfg);
+        channel_park(dwc2, channel, defer_periodic_out ? PARK_XFER_START_PERIODIC : PARK_XFER_START, HCD_LOCK_HELD);
+        gint_restore(dwc2, gahbcfg, owner);
         return true; // accepted, SOF will start it
       }
 #endif
-      periodic_frame = channel_enable(dwc2, channel, is_period, split_ss);
+      periodic_frame = channel_enable(dwc2, channel, is_period, split_ss,
+                                      DWC2_LS_ONE_XACT_PER_FRAME ? HCD_LOCK_HELD : owner);
 #if DWC2_LS_ONE_XACT_PER_FRAME
-      gint_restore(dwc2, gahbcfg);
+      gint_restore(dwc2, gahbcfg, owner);
 #endif
     }
   }
@@ -2009,7 +2021,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
       }
     }
     channel->hcintmsk = hcintmsk;
-    channel_int_unmask(dwc2, ch_id);
+    channel_int_unmask(dwc2, ch_id, owner);
 
     // enable channel for slave mode:
     // - OUT: it will enable corresponding FIFO channel
@@ -2017,18 +2029,18 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
     // IN Token. If we got NAK, we have to re-enable the channel again in the interrupt. Due to the way usbh stack only
     // call hcd_edpt_xfer() once, we will need to manage de-allocate/re-allocate IN channel dynamically.
     if (hcchar_bm->ep_dir == TUSB_DIR_IN) {
-      periodic_frame = channel_send_in_token(dwc2, channel, is_period, split_ss);
+      periodic_frame = channel_send_in_token(dwc2, channel, is_period, split_ss, owner);
     } else {
       // The final FIFO word creates the OUT request. Keep CHENA and that write
       // atomic with respect to this controller's ISR.
       // This region never waits for FIFO or queue space.
-      const uint32_t gahbcfg = gint_mask(dwc2);
+      const uint32_t gahbcfg = gint_mask(dwc2, owner);
       if (defer_periodic_out && is_period) {
         const dwc2_hfnum_t hfnum = {.value = dwc2->hfnum};
         if (hfnum.remainning < DWC2_PERIODIC_OUT_MIN_FRREM) {
           edpt->next_pid = saved_pid;
           edpt->next_do_ping = saved_do_ping;
-          gint_restore(dwc2, gahbcfg);
+          gint_restore(dwc2, gahbcfg, owner);
           return false;
         }
       }
@@ -2039,12 +2051,12 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
       if (!ls_frame_claim(dwc2, channel)) {
         edpt->next_pid = saved_pid;
         edpt->next_do_ping = saved_do_ping;
-        channel_park(dwc2, channel, defer_periodic_out ? PARK_XFER_START_PERIODIC : PARK_XFER_START);
-        gint_restore(dwc2, gahbcfg);
+        channel_park(dwc2, channel, defer_periodic_out ? PARK_XFER_START_PERIODIC : PARK_XFER_START, HCD_LOCK_HELD);
+        gint_restore(dwc2, gahbcfg, owner);
         return true; // accepted, SOF will start it
       }
 #endif
-      periodic_frame = channel_enable(dwc2, channel, is_period, split_ss);
+      periodic_frame = channel_enable(dwc2, channel, is_period, split_ss, HCD_LOCK_HELD);
       // an isochronous split BEGIN is written after the periodic writes pending ahead of it, by FIFO-empty interrupt
       const bool behind = HCD_SPLIT && split_iso && is_period && (dwc2->gintmsk & GINTSTS_PTX_FIFO_EMPTY);
       if (periodic_frame != HCD_PERIODIC_FRAME_NOT_STARTED && edpt->buflen > 0 &&
@@ -2053,7 +2065,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
         // initial synchronous write.
         dwc2->gintmsk |= (is_period ? GINTSTS_PTX_FIFO_EMPTY : GINTSTS_NPTX_FIFO_EMPTY);
       }
-      gint_restore(dwc2, gahbcfg);
+      gint_restore(dwc2, gahbcfg, owner);
     }
   }
 #endif
@@ -2081,10 +2093,10 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
 // kick-off transfer with an endpoint. The ISR also allocates channels, and may handle the started transfer before this
 // returns when called from task context: claim the channel and write the endpoint state ahead of the start, with the
 // interrupt masked. The start itself may wait for request queue space, which slave mode only gets with the interrupt.
-static bool edpt_xfer_kickoff(dwc2_regs_t* dwc2, uint8_t ep_id) {
+static bool edpt_xfer_kickoff(dwc2_regs_t* dwc2, uint8_t ep_id, hcd_lock_t owner) {
   hcd_endpoint_t* edpt      = &_hcd_data.edpt[ep_id];
   const bool      is_period = channel_is_periodic(edpt->hcchar);
-  uint32_t        gahbcfg   = gint_mask(dwc2);
+  uint32_t        gahbcfg   = gint_mask(dwc2, owner);
   const uint8_t ch_id       = channel_alloc(dwc2);
   const bool    phase       = edpt->periodic_phase;
   if (ch_id < 16) {
@@ -2098,15 +2110,15 @@ static bool edpt_xfer_kickoff(dwc2_regs_t* dwc2, uint8_t ep_id) {
       edpt->xfer_pending = 0;
     }
   }
-  gint_restore(dwc2, gahbcfg);
+  gint_restore(dwc2, gahbcfg, owner);
   TU_VERIFY(ch_id < DWC2_CHANNEL_COUNT_MAX); // all channels in use: a periodic or split caller retries from SOF
 
-  if (!channel_xfer_start(dwc2, ch_id, true)) {
-    gahbcfg = gint_mask(dwc2);
+  if (!channel_xfer_start(dwc2, ch_id, true, owner)) {
+    gahbcfg = gint_mask(dwc2, owner);
     edpt->periodic_phase = phase;
-    channel_dealloc(dwc2, ch_id);
-    periodic_xfer_defer(dwc2, edpt, false);
-    gint_restore(dwc2, gahbcfg);
+    channel_dealloc(dwc2, ch_id, HCD_LOCK_HELD);
+    periodic_xfer_defer(dwc2, edpt, false, HCD_LOCK_HELD);
+    gint_restore(dwc2, gahbcfg, owner);
   }
   return true;
 }
@@ -2128,19 +2140,20 @@ static uint32_t periodic_xfer_countdown(dwc2_regs_t* dwc2, hcd_endpoint_t const*
 
 // Defer a periodic transfer to the SOF interrupt: the next SOF, or with next_interval the endpoint's next service
 // interval. Its countdown is taken once the SOF interrupt is armed, so that no SOF goes uncounted.
-static void periodic_xfer_defer(dwc2_regs_t* dwc2, hcd_endpoint_t* edpt, bool next_interval) {
-  const uint32_t gahbcfg = gint_mask(dwc2);
+static void periodic_xfer_defer(dwc2_regs_t* dwc2, hcd_endpoint_t* edpt, bool next_interval, hcd_lock_t owner) {
+  const uint32_t gahbcfg = gint_mask(dwc2, owner);
 
-  sof_irq_arm(dwc2);
+  sof_irq_arm(dwc2, HCD_LOCK_HELD);
 
   edpt->uframe_countdown = next_interval ? periodic_xfer_countdown(dwc2, edpt) : 0;
   edpt->xfer_pending = 1;
 
-  gint_restore(dwc2, gahbcfg);
+  gint_restore(dwc2, gahbcfg, owner);
 }
 
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  const hcd_lock_t owner = HCD_LOCK_TASK;
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = tu_edpt_dir(ep_addr);
 
@@ -2189,16 +2202,16 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
   if (HCD_SPLIT && channel_is_periodic(edpt->hcchar) && edpt->hcsplt_bm.split_en) {
     // Started in its start-split microframe: from here when that is the next one, otherwise by the SOF interrupt, or
     // after the END of an isochronous OUT packet that holds it
-    const uint32_t gahbcfg = gint_mask(dwc2);
-    periodic_xfer_defer(dwc2, edpt, edpt->periodic_phase);
+    const uint32_t gahbcfg = gint_mask(dwc2, owner);
+    periodic_xfer_defer(dwc2, edpt, edpt->periodic_phase, HCD_LOCK_HELD);
     const bool start = edpt->uframe_countdown == 0 && ((dwc2->hfnum + 1u) & 7u) == split_ss_uframe(edpt) &&
                        !split_ss_hold(dwc2, edpt);
     if (start) {
       edpt->xfer_pending = 0;
     }
-    gint_restore(dwc2, gahbcfg);
-    if (start && !edpt_xfer_kickoff(dwc2, ep_id)) {
-      periodic_xfer_defer(dwc2, edpt, false); // no channel free, try from SOF
+    gint_restore(dwc2, gahbcfg, owner);
+    if (start && !edpt_xfer_kickoff(dwc2, ep_id, owner)) {
+      periodic_xfer_defer(dwc2, edpt, false, owner); // no channel free, try from SOF
     }
     return true;
   }
@@ -2210,20 +2223,20 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
     // losing every other service opportunity.
     if (!dma_host_enabled(dwc2) && ep_dir == TUSB_DIR_OUT && !edpt->periodic_phase &&
         edpt->uframe_interval > ucount) {
-      periodic_xfer_defer(dwc2, edpt, false);
+      periodic_xfer_defer(dwc2, edpt, false, owner);
       return true;
     }
 #endif
     if (edpt->periodic_phase && edpt->uframe_interval > ucount) {
       const uint32_t countdown = periodic_xfer_countdown(dwc2, edpt);
       if (countdown > 0) {
-        periodic_xfer_defer(dwc2, edpt, true);
+        periodic_xfer_defer(dwc2, edpt, true, owner);
         return true;
       }
     }
   }
 
-  TU_ASSERT(edpt_xfer_kickoff(dwc2, ep_id)); // all channels in use
+  TU_ASSERT(edpt_xfer_kickoff(dwc2, ep_id, owner)); // all channels in use
   return true;
 }
 
@@ -2237,9 +2250,11 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   TU_VERIFY(ep_id < CFG_TUH_DWC2_ENDPOINT_MAX);
   hcd_endpoint_t* edpt = &_hcd_data.edpt[ep_id];
 
+  const hcd_lock_t  owner   = HCD_LOCK_TASK;
   const hcd_xfer_t* halting = NULL;
+  uint32_t          gahbcfg;
   while (1) {
-    hcd_int_disable(rhport);
+    gahbcfg = gint_mask(dwc2, owner);
     if (edpt->xfer_pending) {
       edpt->xfer_pending     = 0;
       edpt->uframe_countdown = 0;
@@ -2257,11 +2272,11 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
       }
       break;
     }
-    hcd_int_enable(rhport);
+    gint_restore(dwc2, gahbcfg, owner);
     channel_disable_wait(dwc2, &dwc2->channel[ch_id]);
   }
 
-  hcd_int_enable(rhport);
+  gint_restore(dwc2, gahbcfg, owner);
 
   // Wait for the halt of an aborted channel, so that the endpoint takes a new transfer and the controller no longer
   // writes the aborted buffer. A periodic channel in DMA mode is not disabled but halts by itself at the end of its
@@ -2320,7 +2335,7 @@ TU_ATTR_ALWAYS_INLINE static inline void channel_int_in_drop(hcd_xfer_t* xfer) {
 
 // Retry an IN transfer, channel must be halted. Return true when the transfer completes instead: an isochronous split
 // IN is not retried once its complete-split window has passed.
-static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint) {
+static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
@@ -2331,7 +2346,7 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
     // periodic split NYET: next complete-split in the following microframe, while its window lasts
     if (HCD_SPLIT && hcsplt.split_en && hcsplt.split_compl && (hcint & HCINT_NYET || xfer->halted_nyet)) {
       xfer->halted_nyet = 0;
-      if (channel_csplit_arm(dwc2, ch_id)) {
+      if (channel_csplit_arm(dwc2, ch_id, owner)) {
         return false;
       }
       // window passed, de-allocate channel with below code
@@ -2351,7 +2366,7 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
       channel->hctsiz &= ~HCTSIZ_DOPING;
       hcchar.odd_frame = 1 - (dwc2->hfnum & 1);
       channel->hcchar = hcchar.value;
-      channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE);
+      channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE, owner);
     } else {
       // otherwise, de-allocate channel, enable SOF set frame counter for later transfer
       const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
@@ -2365,21 +2380,21 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
         // one resumes at buffer + xferred_bytes (channel_xfer_start()).
         edpt->periodic_xferred = xfer->xferred_bytes;
       }
-      periodic_xfer_defer(dwc2, edpt, true);
+      periodic_xfer_defer(dwc2, edpt, true, owner);
       // already halted, de-allocate channel (called from DMA isr)
-      channel_dealloc(dwc2, ch_id);
+      channel_dealloc(dwc2, ch_id, owner);
     }
   } else {
 #if HCD_SPLIT
     const dwc2_channel_split_t hcsplt = {.value = channel->hcsplt};
     if (hcsplt.split_en && hcsplt.split_compl && ((hcint & HCINT_NYET) || xfer->halted_nyet)) {
       xfer->halted_nyet = 0;
-      split_csplit_park(dwc2, channel); // the hub is still on it
+      split_csplit_park(dwc2, channel, owner); // the hub is still on it
       return false;
     }
 #endif
     // for control/bulk: retry immediately
-    channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE);
+    channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE, owner);
   }
   return false;
 }
@@ -2389,7 +2404,7 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
 // Guide 4.2.3: re-initialize in the next b_interval). Restarting it at once would retry a NAKing interrupt OUT every
 // frame, and a low-speed one behind a full-speed hub would win every frame's preamble slot from the others
 // (ls_frame_claim()).
-static void channel_xfer_out_restart(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static void channel_xfer_out_restart(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*     xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
   if (channel_is_periodic(edpt->hcchar)) {
@@ -2398,13 +2413,13 @@ static void channel_xfer_out_restart(dwc2_regs_t* dwc2, uint8_t ch_id) {
     // BEGIN.
     const bool iso_split = edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS && edpt->hcsplt_bm.split_en;
     edpt->periodic_xferred = iso_split ? 0 : xfer->xferred_bytes;
-    periodic_xfer_defer(dwc2, edpt, true);
+    periodic_xfer_defer(dwc2, edpt, true, owner);
   #if HCD_SPLIT
-    split_iso_out_close(dwc2, ch_id);
+    split_iso_out_close(dwc2, ch_id, owner);
   #endif
-    channel_dealloc(dwc2, ch_id);
+    channel_dealloc(dwc2, ch_id, owner);
   } else {
-    TU_ASSERT(channel_xfer_start(dwc2, ch_id, false),);
+    TU_ASSERT(channel_xfer_start(dwc2, ch_id, false, owner),);
   }
 }
 
@@ -2412,7 +2427,7 @@ static void channel_xfer_out_restart(dwc2_regs_t* dwc2, uint8_t ch_id) {
 // A packet of a split control, bulk or interrupt OUT transfer completed, channel halted. With more data to send, the
 // next packet follows (one packet per split transaction, see channel_packet_count()): an interrupt one in the
 // endpoint's slot of the next service interval, a control or bulk one now. Return true if the transfer continues.
-static bool channel_split_out_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static bool channel_split_out_more(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*     xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
   const uint16_t  mps  = edpt->hcchar_bm.ep_size;
@@ -2427,7 +2442,7 @@ static bool channel_split_out_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
   xfer->err_count  = 0;
   edpt->buffer += mps;
   edpt->buflen -= mps;
-  channel_xfer_out_restart(dwc2, ch_id);
+  channel_xfer_out_restart(dwc2, ch_id, owner);
   return true;
 }
 #endif
@@ -2435,7 +2450,7 @@ static bool channel_split_out_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
 // A periodic split transaction missed its complete-split window. An isochronous IN packet fails; another transaction
 // is retried in the next service interval with the data toggle it had. A channel still enabled (slave mode) is
 // disabled first, its halt interrupt carrying on. Return true when the transfer is complete.
-static bool channel_split_missed(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static bool channel_split_missed(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*               xfer    = &_hcd_data.xfer[ch_id];
   dwc2_channel_t*           channel = &dwc2->channel[ch_id];
   const dwc2_channel_char_t hcchar  = {.value = channel->hcchar};
@@ -2452,16 +2467,16 @@ static bool channel_split_missed(dwc2_regs_t* dwc2, uint8_t ch_id) {
     return true;
   }
   if (hcchar.ep_dir == TUSB_DIR_IN) {
-    return channel_xfer_in_retry(dwc2, ch_id, 0);
+    return channel_xfer_in_retry(dwc2, ch_id, 0, owner);
   }
-  channel_xfer_out_restart(dwc2, ch_id);
+  channel_xfer_out_restart(dwc2, ch_id, owner);
   return false;
 }
 
 #if HCD_SPLIT
 // The END start-split of the isochronous OUT packet on channel ch_id is queued, or the packet ended: start the
 // interrupt start-splits held behind it on its TT, which queue after that END
-static void split_iso_out_close(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static void split_iso_out_close(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   if (!xfer->iso_open) {
     return;
@@ -2476,10 +2491,10 @@ static void split_iso_out_close(dwc2_regs_t* dwc2, uint8_t ch_id) {
       // interrupt to free one (Programming Guide Table 1-2): leave it held for SOF, as handle_sof_irq() does.
       if (CFG_TUH_DWC2_SLAVE_ENABLE && edpt->hcchar_bm.ep_dir == TUSB_DIR_IN && !dma_host_enabled(dwc2) &&
           0 == req_queue_avail(dwc2, true)) {
-        periodic_xfer_defer(dwc2, edpt, false);
+        periodic_xfer_defer(dwc2, edpt, false, owner);
         continue;
       }
-      const bool kicked = edpt_xfer_kickoff(dwc2, ep_id);
+      const bool kicked = edpt_xfer_kickoff(dwc2, ep_id, owner);
 #if CFG_TUH_DWC2_SLAVE_ENABLE
       _hcd_split_kicked = _hcd_split_kicked || kicked;
 #else
@@ -2490,16 +2505,16 @@ static void split_iso_out_close(dwc2_regs_t* dwc2, uint8_t ch_id) {
 }
 
 // The request of the current start-split of the isochronous OUT packet on channel ch_id is queued
-static void split_iso_out_queued(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static void split_iso_out_queued(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   const hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   if (xfer->iso_open && xfer->xferred_bytes + HCD_SPLIT_ISO_PAYLOAD >= _hcd_data.edpt[xfer->ep_id].buflen) {
-    split_iso_out_close(dwc2, ch_id); // it is the END
+    split_iso_out_close(dwc2, ch_id, owner); // it is the END
   }
 }
 
 // After a start-split of an isochronous split OUT packet, send the next 188 bytes in the following microframe. Return
 // false when the packet is complete, or failed because that microframe has passed (xfer->result tells).
-static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*           xfer    = &_hcd_data.xfer[ch_id];
   const hcd_endpoint_t* edpt    = &_hcd_data.edpt[xfer->ep_id];
   dwc2_channel_t*       channel = &dwc2->channel[ch_id];
@@ -2507,7 +2522,7 @@ static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id) {
   xfer->xferred_bytes += tu_min16(edpt->buflen - xfer->xferred_bytes, HCD_SPLIT_ISO_PAYLOAD);
   if (xfer->xferred_bytes >= edpt->buflen) {
     xfer->result = XFER_RESULT_SUCCESS;
-    split_iso_out_close(dwc2, ch_id);
+    split_iso_out_close(dwc2, ch_id, owner);
     return false;
   }
 
@@ -2515,7 +2530,7 @@ static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id) {
   const uint16_t target = xfer->xferred_bytes / HCD_SPLIT_ISO_PAYLOAD;
   if (split_iso_out_missed(dwc2, (uint16_t) (xfer->split_uframe + target))) {
     xfer->result = XFER_RESULT_FAILED; // the TT discards an incomplete packet
-    split_iso_out_close(dwc2, ch_id);
+    split_iso_out_close(dwc2, ch_id, owner);
     return false;
   }
 
@@ -2537,7 +2552,7 @@ static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id) {
   if (dma_host_enabled(dwc2)) {
     channel->hcdma = (uintptr_t) (edpt->buffer + xfer->xferred_bytes);
     channel->hcchar |= HCCHAR_CHENA;
-    split_iso_out_queued(dwc2, ch_id);
+    split_iso_out_queued(dwc2, ch_id, owner);
   }
   #if CFG_TUH_DWC2_SLAVE_ENABLE
   else {
@@ -2545,11 +2560,11 @@ static bool channel_iso_out_next(dwc2_regs_t* dwc2, uint8_t ch_id) {
     xfer->fifo_bytes = xfer->xferred_bytes;
     channel->hcchar |= HCCHAR_CHENA;
     if (channel_txfifo_write(dwc2, ch_id, true)) {
-      hcd_lock();
+      hcd_lock(owner);
       dwc2->gintmsk |= GINTSTS_PTX_FIFO_EMPTY;
-      hcd_unlock();
+      hcd_unlock(owner);
     } else {
-      split_iso_out_queued(dwc2, ch_id);
+      split_iso_out_queued(dwc2, ch_id, owner);
     }
   }
   #endif
@@ -2578,7 +2593,7 @@ static bool channel_iso_out_late(dwc2_regs_t* dwc2, uint8_t ch_id) {
   channel_out_expect_posted(dwc2, ch_id); // its piece is not in the FIFO
   xfer->fifo_bytes = 0;
   channel_disable(dwc2, channel);
-  split_iso_out_close(dwc2, ch_id);
+  split_iso_out_close(dwc2, ch_id, HCD_LOCK_HELD);
   return true;
 }
 
@@ -2610,7 +2625,7 @@ static bool channel_split_out_late(dwc2_regs_t* dwc2, uint8_t ch_id) {
 // before its last complete-split (USB 2.0 Figure 11-89), or the buffer filled before DATA0 with more or less than MPS.
 // A buffer of exactly MPS filled by MDATA completes without the terminal complete-split, so an ERR there (a full-speed
 // CRC failure, USB 2.0 11.21.4) is not seen: the DWC2 documents do not cover a complete-split with no buffer left.
-static bool channel_iso_in_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static bool channel_iso_in_more(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*                xfer    = &_hcd_data.xfer[ch_id];
   const hcd_endpoint_t*      edpt    = &_hcd_data.edpt[xfer->ep_id];
   dwc2_channel_t*            channel = &dwc2->channel[ch_id];
@@ -2637,7 +2652,7 @@ static bool channel_iso_in_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
   }
   #endif
   channel->hctsiz = hctsiz.value;
-  if (channel_csplit_arm(dwc2, ch_id)) {
+  if (channel_csplit_arm(dwc2, ch_id, owner)) {
     return true;
   }
   xfer->result = XFER_RESULT_FAILED;
@@ -2652,7 +2667,7 @@ static bool channel_iso_in_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
 // passed: the packet is dropped and retried in the next service interval. The channel keeps the packets of the transfer
 // left from the start of this one, so a full packet moves on to the next as without MDATA. DMA mode reports MDATA
 // nowhere: there it ends the transfer short.
-static bool channel_int_in_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
+static bool channel_int_in_more(dwc2_regs_t* dwc2, uint8_t ch_id, hcd_lock_t owner) {
   hcd_xfer_t*           xfer    = &_hcd_data.xfer[ch_id];
   const hcd_endpoint_t* edpt    = &_hcd_data.edpt[xfer->ep_id];
   dwc2_channel_t*       channel = &dwc2->channel[ch_id];
@@ -2665,7 +2680,7 @@ static bool channel_int_in_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
   hctsiz.packet_count = cal_packet_count(packet_left, edpt->hcchar_bm.ep_size);
   hctsiz.xfer_size    = edpt->buflen - xfer->xferred_bytes;
   channel->hctsiz     = hctsiz.value;
-  if (channel_csplit_arm(dwc2, ch_id)) {
+  if (channel_csplit_arm(dwc2, ch_id, owner)) {
     return true;
   }
   channel_int_in_drop(xfer);
@@ -2839,7 +2854,7 @@ static bool handle_txfifo_empty(dwc2_regs_t* dwc2, bool is_periodic) {
       }
 #if HCD_SPLIT
       if (is_periodic) {
-        split_iso_out_queued(dwc2, ch_id);
+        split_iso_out_queued(dwc2, ch_id, HCD_LOCK_HELD);
       }
 #endif
     }
@@ -2852,7 +2867,15 @@ static bool handle_txfifo_empty(dwc2_regs_t* dwc2, bool is_periodic) {
 #endif
 }
 
-static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint) {
+static void txfifo_empty_irq(dwc2_regs_t* dwc2, bool is_periodic, hcd_lock_t owner) {
+  hcd_lock(owner); // a task's write left pending meanwhile must keep the interrupt on
+  if (!handle_txfifo_empty(dwc2, is_periodic)) {
+    dwc2->gintmsk &= ~(is_periodic ? GINTSTS_PTX_FIFO_EMPTY : GINTSTS_NPTX_FIFO_EMPTY); // no more pending packet
+  }
+  hcd_unlock(owner);
+}
+
+static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
@@ -2869,11 +2892,11 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
   if (hcint & HCINT_XFER_COMPLETE) {
 #if HCD_SPLIT
     if (hcsplt.split_en && edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
-      return !channel_iso_in_more(dwc2, ch_id); // the core halted the completed periodic channel
+      return !channel_iso_in_more(dwc2, ch_id, owner); // the core halted the completed periodic channel
     }
     if (xfer->int_mdata_last) {
       // the core halted the completed periodic channel
-      return !channel_int_in_more(dwc2, ch_id) && channel_xfer_in_retry(dwc2, ch_id, 0);
+      return !channel_int_in_more(dwc2, ch_id, owner) && channel_xfer_in_retry(dwc2, ch_id, 0, owner);
     }
     const uint16_t packet_bytes = (uint16_t) (xfer->fifo_bytes + xfer->int_mdata);
     xfer->int_mdata      = 0; // DATA0/DATA1 ended the packet: its MDATA bytes are taken
@@ -2952,12 +2975,12 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
         channel->hcsplt = hcsplt.value;
         if (HCD_SPLIT && channel_is_periodic(channel->hcchar)) {
           xfer->csplit_next = HCD_SPLIT_CSPLIT_FIRST;
-          if (!channel_csplit_arm(dwc2, ch_id)) {
-            is_done = channel_split_missed(dwc2, ch_id);
+          if (!channel_csplit_arm(dwc2, ch_id, owner)) {
+            is_done = channel_split_missed(dwc2, ch_id, owner);
           }
         } else {
 #if HCD_SPLIT
-          split_csplit_park(dwc2, channel);
+          split_csplit_park(dwc2, channel, owner);
 #endif
         }
       } else {
@@ -2970,7 +2993,7 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
         // still more packet to receive, also reset to start split
         hcsplt.split_compl = 0;
         channel->hcsplt = hcsplt.value;
-        channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE);
+        channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE, owner);
       }
     }
   } else if (hcint & HCINT_HALTED) {
@@ -2986,11 +3009,11 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
       // got here due to NAK or NYET
 #if HCD_CHANNEL_PARK
       if (xfer->nak_hold) {
-        channel_park(dwc2, channel, PARK_IN_TOKEN); // max_nak reached, retry in the next frame
+        channel_park(dwc2, channel, PARK_IN_TOKEN, owner); // max_nak reached, retry in the next frame
         return false;
       }
 #endif
-      is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+      is_done = channel_xfer_in_retry(dwc2, ch_id, hcint, owner);
     }
   } else if (hcint & HCINT_DATATOGGLE_ERR) {
     channel->hcintmsk &= ~HCINT_DATATOGGLE_ERR;
@@ -3004,7 +3027,7 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
   return is_done;
 }
 
-static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint) {
+static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
@@ -3014,13 +3037,13 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
   if (hcint & HCINT_XFER_COMPLETE) {
 #if HCD_SPLIT
     if (hcsplt.split_en && edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
-      if (channel_iso_out_next(dwc2, ch_id)) {
+      if (channel_iso_out_next(dwc2, ch_id, owner)) {
         return false;
       }
       xfer->fifo_bytes = 0; // channel_iso_out_next() counted the bytes
       return true;
     }
-    if (channel_split_out_more(dwc2, ch_id)) {
+    if (channel_split_out_more(dwc2, ch_id, owner)) {
       return false;
     }
 #endif
@@ -3048,9 +3071,9 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
       channel->hcsplt = hcsplt.value;
 #if HCD_SPLIT
       if (!channel_is_periodic(channel->hcchar)) {
-        split_csplit_park(dwc2, channel);
-      } else if (!channel_csplit_arm(dwc2, ch_id)) {
-        is_done = channel_split_missed(dwc2, ch_id);
+        split_csplit_park(dwc2, channel, owner);
+      } else if (!channel_csplit_arm(dwc2, ch_id, owner)) {
+        is_done = channel_split_missed(dwc2, ch_id, owner);
       }
 #endif
     } else {
@@ -3101,11 +3124,11 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
       // Got here due to NAK or NYET
 #if HCD_CHANNEL_PARK
       if (xfer->nak_hold) {
-        channel_park(dwc2, channel, PARK_XFER_START); // max_nak reached, retry in the next frame
+        channel_park(dwc2, channel, PARK_XFER_START, owner); // max_nak reached, retry in the next frame
       } else
 #endif
       {
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_out_restart(dwc2, ch_id, owner);
       }
     }
   } else if (hcint & HCINT_ACK) {
@@ -3125,11 +3148,11 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
         hctsiz_cs.xfer_size = 0;
         channel->hctsiz = hctsiz_cs.value;
         if (!channel_is_periodic(channel->hcchar)) {
-          split_csplit_park(dwc2, channel);
+          split_csplit_park(dwc2, channel, owner);
         } else {
           xfer->csplit_next = HCD_SPLIT_CSPLIT_FIRST;
-          if (!channel_csplit_arm(dwc2, ch_id)) {
-            is_done = channel_split_missed(dwc2, ch_id);
+          if (!channel_csplit_arm(dwc2, ch_id, owner)) {
+            is_done = channel_split_missed(dwc2, ch_id, owner);
           }
         }
 #endif
@@ -3154,7 +3177,7 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
 #endif
 
 #if CFG_TUH_DWC2_DMA_ENABLE
-static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint) {
+static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
@@ -3173,11 +3196,11 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
       xfer->retry_disabled = 0;
 #if HCD_SPLIT
       if (xfer->nak_hold) {
-        channel_park(dwc2, channel, PARK_IN_TOKEN); // max_nak reached, retry in the next frame
+        channel_park(dwc2, channel, PARK_IN_TOKEN, owner); // max_nak reached, retry in the next frame
       } else
 #endif
       {
-        channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE);
+        channel_send_in_token(dwc2, channel, false, HCD_SPLIT_SLOT_NONE, owner);
       }
     } else if (hcint & (HCINT_XFER_COMPLETE | HCINT_STALL | HCINT_BABBLE_ERR)) {
 #if HCD_SPLIT_ISO_BOUNCE
@@ -3194,7 +3217,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
           memcpy(edpt->buffer + xfer->xferred_bytes, bounce, len);
           xfer->xferred_bytes += len;
         }
-        return !channel_iso_in_more(dwc2, ch_id);
+        return !channel_iso_in_more(dwc2, ch_id, owner);
       }
 #endif
       if (edpt->hcchar_bm.ep_num != 0 && (hcint & HCINT_XFER_COMPLETE)) {
@@ -3220,7 +3243,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
 
         hcsplt.split_compl = 0;
         channel->hcsplt = hcsplt.value;
-        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint, owner);
       } else {
         xfer->result = XFER_RESULT_SUCCESS;
       }
@@ -3236,7 +3259,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
         channel->hcintmsk |= HCINT_ACK | HCINT_NAK | HCINT_DATATOGGLE_ERR;
         hcsplt.split_compl = 0;
         channel->hcsplt = hcsplt.value;
-        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint, owner);
       }
     } else if (hcint & HCINT_NYET) {
       // Must handle nyet before nak or ack. Could get a nyet at the same time as either of those on a BULK/CONTROL
@@ -3245,7 +3268,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
         // split not yet mean hub has no data, retry complete split
         hcsplt.split_compl = 1;
         channel->hcsplt = hcsplt.value;
-        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint, owner);
       }
     } else if (hcint & HCINT_ACK) {
       xfer->err_count = 0;
@@ -3256,12 +3279,12 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
         channel->hcsplt = hcsplt.value;
         if (!HCD_SPLIT || !channel_is_periodic(channel->hcchar)) {
 #if HCD_SPLIT
-          split_csplit_park(dwc2, channel);
+          split_csplit_park(dwc2, channel, owner);
 #endif
         } else {
           xfer->csplit_next = HCD_SPLIT_CSPLIT_FIRST;
-          if (!channel_csplit_arm(dwc2, ch_id)) {
-            is_done = channel_split_missed(dwc2, ch_id);
+          if (!channel_csplit_arm(dwc2, ch_id, owner)) {
+            is_done = channel_split_missed(dwc2, ch_id, owner);
           }
         }
       }
@@ -3280,14 +3303,14 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
 #endif
         channel_disable(dwc2, channel);
       } else {
-        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint, owner);
       }
     } else if (hcint & HCINT_FARME_OVERRUN) {
       if (hcchar.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
         xfer->result = XFER_RESULT_FAILED;
         is_done      = true;
       } else {
-        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+        is_done = channel_xfer_in_retry(dwc2, ch_id, hcint, owner);
       }
     }
   }
@@ -3295,7 +3318,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
   return is_done;
 }
 
-static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint) {
+static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hcint, hcd_lock_t owner) {
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
   dwc2_channel_t* channel = &dwc2->channel[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
@@ -3310,13 +3333,13 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
       // Halt from our split-XactErr throttle disable (below): re-issue the start-split (pointers already
       // rewound), giving the hub TT a recovery gap. Programming Guide 3.5 "Halting a Channel" (p73).
       xfer->retry_disabled = 0;
-      channel_xfer_start(dwc2, ch_id, false);
+      channel_xfer_start(dwc2, ch_id, false, owner);
     } else if (hcint & (HCINT_XFER_COMPLETE | HCINT_STALL)) {
 #if HCD_SPLIT
       if ((hcint & HCINT_XFER_COMPLETE) && hcsplt.split_en && edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
-        return !channel_iso_out_next(dwc2, ch_id);
+        return !channel_iso_out_next(dwc2, ch_id, owner);
       }
-      if ((hcint & HCINT_XFER_COMPLETE) && channel_split_out_more(dwc2, ch_id)) {
+      if ((hcint & HCINT_XFER_COMPLETE) && channel_split_out_more(dwc2, ch_id, owner)) {
         return false;
       }
 #endif
@@ -3335,7 +3358,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
         xfer->err_count = 0;
         // clean up transfer so far and start again
         channel_xfer_out_wrapup(dwc2, ch_id);
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_out_restart(dwc2, ch_id, owner);
       } else {
         xfer->err_count++;
         if (xfer->err_count >= HCD_XFER_ERROR_MAX) {
@@ -3351,7 +3374,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
             xfer->retry_disabled = 1;
             channel_disable(dwc2, channel);
           } else {
-            channel_xfer_out_restart(dwc2, ch_id);
+            channel_xfer_out_restart(dwc2, ch_id, owner);
           }
         }
       }
@@ -3361,7 +3384,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
         xfer->result = XFER_RESULT_FAILED;
         is_done      = true;
       } else {
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_out_restart(dwc2, ch_id, owner);
       }
     } else if (hcint & HCINT_NYET) {
       if (hcsplt.split_en && hcsplt.split_compl) {
@@ -3370,10 +3393,10 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
         channel->hcsplt = hcsplt.value;
         if (!HCD_SPLIT || !channel_is_periodic(channel->hcchar)) {
 #if HCD_SPLIT
-          split_csplit_park(dwc2, channel);
+          split_csplit_park(dwc2, channel, owner);
 #endif
-        } else if (!channel_csplit_arm(dwc2, ch_id)) {
-          is_done = channel_split_missed(dwc2, ch_id);
+        } else if (!channel_csplit_arm(dwc2, ch_id, owner)) {
+          is_done = channel_split_missed(dwc2, ch_id, owner);
         }
       }
     } else if (hcint & HCINT_ACK) {
@@ -3382,7 +3405,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
       // an isochronous OUT start-split has no complete-split (USB 2.0 11.18.4 rule 3a): its ACK ends the piece
       // (Programming Guide 5.3.4)
       if (hcsplt.split_en && edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
-        return !channel_iso_out_next(dwc2, ch_id);
+        return !channel_iso_out_next(dwc2, ch_id, owner);
       }
 #endif
       if (hcsplt.split_en && !hcsplt.split_compl) {
@@ -3391,12 +3414,12 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
         channel->hcsplt = hcsplt.value;
         if (!HCD_SPLIT || !channel_is_periodic(channel->hcchar)) {
 #if HCD_SPLIT
-          split_csplit_park(dwc2, channel);
+          split_csplit_park(dwc2, channel, owner);
 #endif
         } else {
           xfer->csplit_next = HCD_SPLIT_CSPLIT_FIRST;
-          if (!channel_csplit_arm(dwc2, ch_id)) {
-            is_done = channel_split_missed(dwc2, ch_id);
+          if (!channel_csplit_arm(dwc2, ch_id, owner)) {
+            is_done = channel_split_missed(dwc2, ch_id, owner);
           }
         }
       }
@@ -3407,11 +3430,11 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
       channel_xfer_out_wrapup(dwc2, ch_id);
 #if HCD_SPLIT
       if (!channel_is_periodic(channel->hcchar) && channel_nak_hold(dwc2, ch_id)) {
-        channel_park(dwc2, channel, PARK_XFER_START); // max_nak reached, retry in the next frame
+        channel_park(dwc2, channel, PARK_XFER_START, owner); // max_nak reached, retry in the next frame
       } else
 #endif
       {
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_out_restart(dwc2, ch_id, owner);
       }
     }
   } else if (hcint & HCINT_ACK) {
@@ -3425,6 +3448,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
 
 // Report the completed transfer of a channel and release the channel
 static void channel_xfer_done(dwc2_regs_t* dwc2, uint8_t ch_id, bool in_isr) {
+  const hcd_lock_t owner = hcd_lock_owner(in_isr);
   hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
 #if HCD_SPLIT
   if (xfer->result != XFER_RESULT_SUCCESS) {
@@ -3439,12 +3463,12 @@ static void channel_xfer_done(dwc2_regs_t* dwc2, uint8_t ch_id, bool in_isr) {
     hcd_event_xfer_complete(hcchar.dev_addr, ep_addr, xfer->xferred_bytes, (xfer_result_t) xfer->result, in_isr);
   }
 #if HCD_SPLIT
-  split_iso_out_close(dwc2, ch_id); // an isochronous OUT packet that failed
+  split_iso_out_close(dwc2, ch_id, owner); // an isochronous OUT packet that failed
   if (!channel_is_periodic(_hcd_data.edpt[xfer->ep_id].hcchar)) {
     _hcd_nonperiodic_uframe = nonperiodic_uframe_tag(dwc2->hfnum);
   }
 #endif
-  channel_dealloc(dwc2, ch_id);
+  channel_dealloc(dwc2, ch_id, owner);
 }
 
 #if HCD_SPLIT
@@ -3452,6 +3476,7 @@ static void channel_xfer_done(dwc2_regs_t* dwc2, uint8_t ch_id, bool in_isr) {
 // periodic request queue would hold behind one for the next, then each group by oldest start-split (USB 2.0 11.18.8).
 // Return true if one still waits.
 static bool split_csplit_service(dwc2_regs_t* dwc2, bool in_isr) {
+  const hcd_lock_t owner = hcd_lock_owner(in_isr);
   const uint8_t  max_channel = dwc2_channel_count(dwc2);
   const uint32_t hfnum       = dwc2->hfnum;
   uint32_t       waiting     = 0;
@@ -3479,7 +3504,7 @@ static bool split_csplit_service(dwc2_regs_t* dwc2, bool in_isr) {
     late &= ~TU_BIT(first);
 
     hcd_xfer_t* xfer = &_hcd_data.xfer[first];
-    if (!channel_csplit_arm(dwc2, first) && channel_split_missed(dwc2, first)) {
+    if (!channel_csplit_arm(dwc2, first, owner) && channel_split_missed(dwc2, first, owner)) {
       channel_xfer_done(dwc2, first, in_isr);
     }
     more = more || (xfer->allocated && xfer->csplit_wait);
@@ -3489,6 +3514,7 @@ static bool split_csplit_service(dwc2_regs_t* dwc2, bool in_isr) {
 #endif
 
 static void handle_channel_irq(uint8_t rhport, bool in_isr) {
+  const hcd_lock_t owner = hcd_lock_owner(in_isr);
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   const bool is_dma = dma_host_enabled(dwc2);
   const uint8_t max_channel = dwc2_channel_count(dwc2);
@@ -3530,9 +3556,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 #if DWC2_LS_ONE_XACT_PER_FRAME
       // ahead of the handlers below, which re-arm through ls_frame_claim()
       if (hcint & HCINT_HALTED) {
-        hcd_lock();
+        hcd_lock(owner);
         ls_bus_release(dwc2, ch_id);
-        hcd_unlock();
+        hcd_unlock(owner);
       }
 #endif
 
@@ -3545,7 +3571,7 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
       }
       if (retire && (hcint & HCINT_HALTED)) {
 #if HCD_SPLIT && CFG_TUH_DWC2_DMA_ENABLE
-        if (is_dma && abort_csplit_rearm(dwc2, ch_id, hcchar.value, hcint)) {
+        if (is_dma && abort_csplit_rearm(dwc2, ch_id, hcchar.value, hcint, owner)) {
           continue;
         }
 #endif
@@ -3559,9 +3585,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
         }
         xfer->aborting = false;
 #if HCD_SPLIT
-        split_iso_out_close(dwc2, ch_id);
+        split_iso_out_close(dwc2, ch_id, owner);
 #endif
-        channel_dealloc(dwc2, ch_id);
+        channel_dealloc(dwc2, ch_id, owner);
         if (closing) {
           edpt_dealloc(edpt);
         } else {
@@ -3574,9 +3600,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
       if (is_dma) {
         #if CFG_TUH_DWC2_DMA_ENABLE
         if (hcchar.ep_dir == TUSB_DIR_OUT) {
-          is_done = handle_channel_out_dma(dwc2, ch_id, hcint);
+          is_done = handle_channel_out_dma(dwc2, ch_id, hcint, owner);
         } else {
-          is_done = handle_channel_in_dma(dwc2, ch_id, hcint);
+          is_done = handle_channel_in_dma(dwc2, ch_id, hcint, owner);
           bool invalidate = is_done && (channel->hcdma > xfer->xferred_bytes);
           #if HCD_SPLIT_ISO_BOUNCE
           invalidate = invalidate && 0 == _hcd_data.edpt[xfer->ep_id].split_bounce; // copied there by the CPU
@@ -3591,9 +3617,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
       } else {
         #if CFG_TUH_DWC2_SLAVE_ENABLE
         if (hcchar.ep_dir == TUSB_DIR_OUT) {
-          is_done = handle_channel_out_slave(dwc2, ch_id, hcint);
+          is_done = handle_channel_out_slave(dwc2, ch_id, hcint, owner);
         } else {
-          is_done = handle_channel_in_slave(dwc2, ch_id, hcint);
+          is_done = handle_channel_in_slave(dwc2, ch_id, hcint, owner);
         }
   #endif
       }
@@ -3618,6 +3644,7 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 // SOF is enabled for scheduled periodic transfer, and turned off here once nothing waits for it. Return true if
 // something still does.
 static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
+  const hcd_lock_t owner = hcd_lock_owner(in_isr);
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   dwc2->gintsts = GINTSTS_SOF; // Clear the SOF interrupt flag
 
@@ -3630,11 +3657,10 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
   _hcd_csplit_pass = false; // in case channel interrupt handling ended early
   bool more_isr = split_csplit_service(dwc2, in_isr);
 #else
-  (void) in_isr;
   bool more_isr = false;
 #endif
 
-  hcd_lock(); // held until SOF is turned off: a transfer deferred to it meanwhile on the other core must keep it on
+  hcd_lock(owner); // held until SOF is turned off: a transfer deferred to it meanwhile on the other core must keep it on
 
   // A second pass starts isochronous split OUT packets, so that start-splits for the microframe of a BEGIN go first
   for (uint16_t i = 0; i < (HCD_SPLIT ? 2u : 1u) * CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
@@ -3664,7 +3690,7 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
           continue;
         }
         if (edpt->uframe_countdown == 0) {
-          if (!edpt_xfer_kickoff(dwc2, ep_id)) {
+          if (!edpt_xfer_kickoff(dwc2, ep_id, HCD_LOCK_HELD)) {
             edpt->uframe_countdown = ucount; // failed to start, try again next frame
           }
         }
@@ -3740,17 +3766,17 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
     if (kind == PARK_CSPLIT_OUT) {
       dwc2->channel[ch_id].hcchar |= HCCHAR_CHENA;
     } else if (kind == PARK_CSPLIT_IN) {
-      (void) channel_send_in_token(dwc2, &dwc2->channel[ch_id], false, HCD_SPLIT_SLOT_NONE);
+      (void) channel_send_in_token(dwc2, &dwc2->channel[ch_id], false, HCD_SPLIT_SLOT_NONE, HCD_LOCK_HELD);
     } else if (kind == PARK_IN_TOKEN || kind == PARK_IN_TOKEN_PERIODIC) {
       const uint16_t periodic_frame = channel_send_in_token(dwc2, &dwc2->channel[ch_id],
-                                                            kind == PARK_IN_TOKEN_PERIODIC, HCD_SPLIT_SLOT_NONE);
+                                                            kind == PARK_IN_TOKEN_PERIODIC, HCD_SPLIT_SLOT_NONE, HCD_LOCK_HELD);
       if (periodic_frame != DWC2_LS_PARKED && kind == PARK_IN_TOKEN_PERIODIC) {
         edpt->periodic_frame = periodic_frame;
       }
-    } else if (!channel_xfer_start(dwc2, ch_id, kind == PARK_XFER_START_PERIODIC)) {
+    } else if (!channel_xfer_start(dwc2, ch_id, kind == PARK_XFER_START_PERIODIC, HCD_LOCK_HELD)) {
       // same retreat edpt_xfer_kickoff() does, otherwise the transfer would be stranded here
-      channel_dealloc(dwc2, ch_id);
-      periodic_xfer_defer(dwc2, edpt, 0);
+      channel_dealloc(dwc2, ch_id, HCD_LOCK_HELD);
+      periodic_xfer_defer(dwc2, edpt, 0, HCD_LOCK_HELD);
     }
     more_isr = true;
   }
@@ -3759,7 +3785,7 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
   if (!more_isr) {
     dwc2->gintmsk &= ~GINTSTS_SOF;
   }
-  hcd_unlock();
+  hcd_unlock(owner);
 
   return more_isr;
 }
@@ -3826,6 +3852,7 @@ static void port0_enable(dwc2_regs_t* dwc2, tusb_speed_t speed) {
    - Over Current Change
 */
 static void handle_hprt_irq(uint8_t rhport, bool in_isr) {
+  const hcd_lock_t owner = hcd_lock_owner(in_isr);
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   const dwc2_hprt_t hprt_bm = {.value = dwc2->hprt};
   uint32_t hprt = hprt_bm.value & ~HPRT_W1_MASK;
@@ -3864,7 +3891,7 @@ static void handle_hprt_irq(uint8_t rhport, bool in_isr) {
     hprt |= HPRT_OVER_CURRENT_CHANGE;
     if (hprt_bm.over_current_active == 1u) {
       TU_LOG1("DWC2: root port overcurrent\r\n");
-      channel_cleanup_on_disconnect(dwc2);
+      channel_cleanup_on_disconnect(dwc2, owner);
       hcd_event_device_remove(rhport, in_isr);
     } else if (hprt_bm.conn_status == 1u) {
       hcd_event_device_attach(rhport, in_isr);
@@ -3882,6 +3909,7 @@ static void handle_hprt_irq(uint8_t rhport, bool in_isr) {
     GINTSTS :  HCInt     | PrtInt | NPTxFEmp | PTxFEmpp | RXFLVL | SOF
 */
 void hcd_int_handler(uint8_t rhport, bool in_isr) {
+  const hcd_lock_t owner = hcd_lock_owner(in_isr);
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   const uint32_t gintmsk = dwc2->gintmsk;
   const uint32_t gintsts = dwc2->gintsts & gintmsk;
@@ -3895,7 +3923,7 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   if (gintsts & GINTSTS_DISCINT) {
     dwc2->gintsts = GINTSTS_DISCINT;
     _hcd_port_resetting = false;
-    channel_cleanup_on_disconnect(dwc2);
+    channel_cleanup_on_disconnect(dwc2, owner);
     hcd_event_device_remove(rhport, in_isr);
 
     // A fast replug can be visible without a pending connect-detect interrupt.
@@ -3916,39 +3944,25 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   // RxFIFO non-empty interrupt handling
   if (gintsts & GINTSTS_RXFLVL) {
     // RXFLVL bit is read-only
-    hcd_lock();
+    hcd_lock(owner);
     dwc2->gintmsk &= ~GINTSTS_RXFLVL; // disable RXFLVL interrupt while reading
-    hcd_unlock();
+    hcd_unlock(owner);
 
     do {
       handle_rxflvl_irq(rhport); // read all packets
     } while(dwc2->gintsts & GINTSTS_RXFLVL);
 
-    hcd_lock();
+    hcd_lock(owner);
     dwc2->gintmsk |= GINTSTS_RXFLVL;
-    hcd_unlock();
+    hcd_unlock(owner);
   }
 
+  // NPTX/PTX FIFO empty interrupts are read-only and cleared by hardware when the FIFO is written
   if (gintsts & GINTSTS_NPTX_FIFO_EMPTY) {
-    // NPTX FIFO empty interrupt, this is read-only and cleared by hardware when FIFO is written
-    hcd_lock(); // a task's write left pending meanwhile must keep the interrupt on
-    const bool more_nptxfe = handle_txfifo_empty(dwc2, false);
-    if (!more_nptxfe) {
-      // no more pending packet, disable interrupt
-      dwc2->gintmsk &= ~GINTSTS_NPTX_FIFO_EMPTY;
-    }
-    hcd_unlock();
+    txfifo_empty_irq(dwc2, false, owner);
   }
-
   if (gintsts & GINTSTS_PTX_FIFO_EMPTY) {
-    // PTX FIFO empty interrupt, this is read-only and cleared by hardware when FIFO is written
-    hcd_lock(); // a task's write left pending meanwhile must keep the interrupt on
-    const bool more_ptxfe = handle_txfifo_empty(dwc2, true);
-    if (!more_ptxfe) {
-      // no more pending packet, disable interrupt
-      dwc2->gintmsk &= ~GINTSTS_PTX_FIFO_EMPTY;
-    }
-    hcd_unlock();
+    txfifo_empty_irq(dwc2, true, owner);
   }
 #endif
 
