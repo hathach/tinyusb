@@ -59,37 +59,11 @@ const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end
   return p_desc;
 }
 
-static uint8_t open_fail_ep;     // the HCD refuses this endpoint, e.g. out of slots; 0 for none
-static uint8_t validate_fail_ep; // tu_edpt_validate() refuses this endpoint's size; 0 for none
-static uint8_t closed_ep[4];
-static uint8_t closed_count;
-
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   (void) daddr;
-  if (desc_ep->bEndpointAddress == open_fail_ep) {
-    return false;
-  }
   TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(opened_ep), opened_count);
   opened_ep[opened_count++] = desc_ep->bEndpointAddress;
   return true;
-}
-
-bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
-  (void) daddr;
-  TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(closed_ep), closed_count);
-  closed_ep[closed_count++] = ep_addr;
-  return true;
-}
-
-tusb_speed_t tuh_speed_get(uint8_t daddr) {
-  (void) daddr;
-  return TUSB_SPEED_HIGH;
-}
-
-// the size rules, tested in test_tu_edpt_validate
-bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
-  TEST_ASSERT_EQUAL(TUSB_SPEED_HIGH, speed);
-  return desc_ep->bEndpointAddress != validate_fail_ep;
 }
 
 static tuh_xfer_t ctrl_xfer;
@@ -337,9 +311,6 @@ void setUp(void) {
   now_ms          = 0;
   bulk_mps        = BULK_MPS;
   parse_fail      = false;
-  open_fail_ep    = 0;
-  validate_fail_ep = 0;
-  closed_count    = 0;
   msch_init();
   mount_bot_interface();
 }
@@ -480,35 +451,6 @@ void test_msc_host_open_pair_parse_refused_publishes_nothing(void) {
   check_open(9, 2, 7, 7, 0);
   parse_fail = false;
   TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
-}
-
-// tuh_edpt_open() refuses EP0 and a size tu_edpt_validate() rejects: both endpoints are checked before either opens,
-// so a refused IN leaves no OUT holding an HCD slot (MAX3421)
-void test_msc_host_open_refused_endpoint_opens_nothing(void) {
-  check_open(9, 2, 7, 7, 9 + 2 * 7);
-  open_expect(build_bot(9, 2, 7, EP_OUT, 7, 0x80), 0);
-  open_expect(build_bot(9, 2, 7, 0x00, 7, EP_IN), 0);
-
-  validate_fail_ep = EP_IN;
-  check_open(9, 2, 7, 7, 0);
-  validate_fail_ep = EP_OUT;
-  check_open(9, 2, 7, 7, 0);
-  TEST_ASSERT_EQUAL(0, closed_count);
-}
-
-// The HCD refusing IN after OUT opened (out of slots) closes OUT and leaves the interface unclaimed
-void test_msc_host_open_in_failure_closes_out(void) {
-  msch_close(DADDR);
-  open_fail_ep = EP_IN;
-  TEST_ASSERT_EQUAL(0, open_on_device(ITF_NUM, EP_OUT, EP_IN));
-  TEST_ASSERT_EQUAL(1, opened_count);
-  TEST_ASSERT_EQUAL_HEX8(EP_OUT, opened_ep[0]);
-  TEST_ASSERT_EQUAL(1, closed_count);
-  TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed_ep[0]);
-
-  open_fail_ep = 0;
-  TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
-  TEST_ASSERT_EQUAL(1, closed_count);
 }
 
 static void start_data_in_cb(tuh_msc_complete_cb_t complete_cb) {

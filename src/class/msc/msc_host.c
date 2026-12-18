@@ -11,7 +11,6 @@
 
 #include "host/usbh.h"
 #include "host/usbh_pvt.h"
-#include "host/hcd.h" // CFG_TUH_ENDPOINT_MAX
 
 #include "msc_host.h"
 
@@ -586,13 +585,6 @@ static void config_abort(uint8_t daddr) {
   usbh_driver_set_config_complete(daddr, get_itf(daddr)->itf_num);
 }
 
-// What tuh_edpt_open() refuses, checked for both endpoints before either opens: an HCD keeps the slot of an endpoint
-// opened for an interface that then fails (MAX3421), and not every HCD can close one
-static bool edpt_openable(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
-  const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
-  return epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX && tu_edpt_validate(desc_ep, tuh_speed_get(daddr));
-}
-
 uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
   (void) rhport;
   TU_VERIFY(dev_addr <= CFG_TUH_DEVICE_MAX, 0); // per-device arrays have no slot for hub addresses
@@ -617,14 +609,11 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
 
   // Bulk-In packets land in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
   const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
+  TU_ASSERT(ep_in_mps > 0, 0);
   TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
-  TU_ASSERT(edpt_openable(dev_addr, ep_out) && edpt_openable(dev_addr, ep_in), 0);
 
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_out), 0);
-  if (!tuh_edpt_open(dev_addr, ep_in)) {
-    (void) tuh_edpt_close(dev_addr, ep_out->bEndpointAddress); // the HCD is out of endpoints: free OUT's
-    return 0;
-  }
+  TU_ASSERT(tuh_edpt_open(dev_addr, ep_in), 0);
 
   p_msc->ep_in            = ep_in->bEndpointAddress;
   p_msc->ep_out           = ep_out->bEndpointAddress;
