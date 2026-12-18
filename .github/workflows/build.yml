@@ -478,7 +478,7 @@ jobs:
       - name: Install membrowse
         # this runner holds MEMBROWSE_API_KEY: wheel-only runs no sdist setup script,
         # pinned runs no new release unreviewed
-        run: 'pip install --only-binary :all: membrowse==1.2.17'
+        run: 'pip install --only-binary :all: membrowse==1.5.1'
 
       - name: Membrowse identical upload
         continue-on-error: true
