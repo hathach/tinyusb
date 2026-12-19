@@ -133,7 +133,7 @@ uint8_t const * tud_descriptor_device_cb(void) {
 }
 
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index) {
-  return desc_configuration;
+  return (index == 0) ? desc_configuration : NULL; // data_desc_device has one configuration
 }
 
 uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
@@ -2139,4 +2139,23 @@ void test_usbd_host_configuration_index_without_descriptor_is_not_asserted(void)
   TEST_ASSERT_FALSE(tud_mounted());
 
   desc_configuration = saved;
+}
+
+// A configured device asked for a configuration value it has no descriptor for answers a Request Error (USB 2.0
+// §9.4.7) and stays configured: no SOF, endpoint or driver teardown happens before the refusal (strict mocks)
+void test_usbd_set_configuration_unlisted_value_keeps_configuration(void) {
+  static const tusb_control_request_t set_config_2 = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2, .wIndex = 0, .wLength = 0
+  };
+  desc_device = (uint8_t const *) &data_desc_device;
+  bus_reset();
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_mounted());
+
+  expect_stalled_unasserted(&set_config_2);
+  TEST_ASSERT_TRUE(tud_mounted());
+
+  // the configuration is still the current one: selecting it again changes nothing
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_mounted());
 }

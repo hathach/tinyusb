@@ -1224,6 +1224,10 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
 
       // Only process if new configure is different
       if (_usbd_dev.cfg_num != cfg_num) {
+        // the host's value: one the application has no descriptor for is a Request Error (USB 2.0 §9.4.7), refused
+        // before the current configuration is torn down so the device state stays unchanged
+        TU_VERIFY(cfg_num == 0 || tud_descriptor_configuration_cb(cfg_num - 1) != NULL);
+
         if (_usbd_dev.cfg_num != 0) {
           // already configured: need to clear all endpoints and driver first
           TU_LOG_USBD("  Clear current Configuration (%u) before switching\r\n", _usbd_dev.cfg_num);
@@ -1254,8 +1258,8 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
           tud_umount_cb();
         } else {
           if (!process_set_config(rhport, cfg_num)) {
-            // the host asked for a configuration the application has no descriptor for: refused. Errors in the
-            // application's own descriptor assert in process_set_config()
+            // the configuration could not be opened: errors in the application's own descriptor assert in
+            // process_set_config()
             _usbd_dev.cfg_num = 0;
             return false;
           }
