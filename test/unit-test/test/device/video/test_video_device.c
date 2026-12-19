@@ -71,6 +71,20 @@ void test_video_iso_probe_before_set_interface_is_refused_not_asserted(void) {
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
+// The default interval comes from the application's own frame descriptor, used when the host gives none (here the
+// bulk stream opened with defaults): one below 1 ms is a firmware bug and asserts
+void test_video_app_frame_interval_below_1ms_asserted(void) {
+  static video_fixture_t bad;
+  bad                              = descriptor;
+  bad.frame.dwDefaultFrameInterval = 5000; // 0.5 ms
+  bad.frame.dwFrameInterval[0]     = 5000;
+  bad.frame.dwFrameInterval[1]     = 5000;
+  bad.frame.dwFrameInterval[2]     = 1;
+  videod_reset(0);
+  TEST_ASSERT_EQUAL(0, videod_open(0, &bad.vc, sizeof(bad)));
+  TEST_ASSERT_EQUAL(1, breakpoint_count);
+}
+
 void test_video_idle_recommit_does_not_notify_or_touch_endpoint(void) {
   commit();
   TEST_ASSERT_EQUAL(0, completed);

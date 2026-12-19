@@ -628,10 +628,11 @@ static bool _update_streaming_parameters(videod_streaming_interface_t const *stm
       return true;
     }
     interval = frm->uncompressed.dwFrameInterval[0];
+    TU_ASSERT(interval >= 10000); // the application's frame descriptor: an interval below 1 ms
     param->dwFrameInterval = interval;
   }
   uint_fast32_t interval_ms = interval / 10000;
-  TU_VERIFY(interval_ms != 0);
+  TU_VERIFY(interval_ms != 0); // the host's PROBE/COMMIT value: an interval below 1 ms
   uint_fast32_t payload_size = (frame_size + interval_ms - 1) / interval_ms + 2;
   if (CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE < payload_size) {
     payload_size = CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE;
