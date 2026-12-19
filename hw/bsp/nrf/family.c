@@ -344,8 +344,18 @@ int board_uart_write(void const* buf, int len) {
   if (nrfx_uarte_tx_in_progress(&_uart_id)) {
     return 0;
   }
-  nrfx_err_t err = nrfx_uarte_tx(&_uart_id, (uint8_t const*) buf, (size_t) len, 0);
-  return (NRFX_SUCCESS == err) ? len : 0;
+
+  nrfx_err_t err = nrfx_uarte_tx(
+      &_uart_id, (uint8_t const*) buf, (size_t) len, 0);
+
+  if (err != NRFX_SUCCESS) {
+    return 0;
+  }
+
+  while (nrfx_uarte_tx_in_progress(&_uart_id)) {
+  }
+
+  return len;
 #endif
 }
 
