@@ -39,6 +39,11 @@ static uint8_t  data[98304];
 
 static uint8_t opened_ep[4];
 static uint8_t opened_count;
+static uint8_t breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void msc_breakpoint_hook(void) {
+  breakpoint_count++;
+}
 static bool    parse_fail; // tu_edpt_pair_parse() refuses the pair
 
 // the common pair parse, tested in test_tu_edpt_pair_parse
@@ -59,9 +64,14 @@ const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end
   return p_desc;
 }
 
+static uint8_t edpt_open_refuse_at; // opened_count at which tuh_edpt_open() refuses, as usbh refuses a device's endpoint
+
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   (void) daddr;
   TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(opened_ep), opened_count);
+  if (opened_count == edpt_open_refuse_at) {
+    return false;
+  }
   opened_ep[opened_count++] = desc_ep->bEndpointAddress;
   return true;
 }
@@ -199,10 +209,12 @@ static uint16_t build_bot(uint8_t itf_len, uint8_t num_ep, uint8_t ep1_len, uint
 // Opens on a fresh device: an address that already has an interface refuses another one.
 static void open_expect_at(uint8_t daddr, uint16_t max_len, uint16_t expected) {
   msch_close(daddr);
-  opened_count = 0;
+  opened_count     = 0;
+  breakpoint_count = 0;
   TEST_ASSERT_EQUAL(expected, msch_open(0, daddr, (const tusb_desc_interface_t *) desc_buf, max_len));
   if (expected == 0) {
     TEST_ASSERT_EQUAL(0, opened_count);
+    TEST_ASSERT_EQUAL(0, breakpoint_count); // the descriptors are the device's: refused, not asserted
   } else {
     const tusb_desc_endpoint_t *ep1 = (const tusb_desc_endpoint_t *) tu_desc_next(desc_buf);
     const tusb_desc_endpoint_t *ep2 = (const tusb_desc_endpoint_t *) tu_desc_next(ep1);
@@ -311,6 +323,8 @@ void setUp(void) {
   now_ms          = 0;
   bulk_mps        = BULK_MPS;
   parse_fail      = false;
+  edpt_open_refuse_at = UINT8_MAX;
+  breakpoint_count    = 0;
   msch_init();
   mount_bot_interface();
 }
@@ -359,6 +373,28 @@ void test_msc_host_second_device_opens(void) {
 void test_msc_host_open_rejects_bad_num_endpoints(void) {
   check_open(9, 1, 7, 7, 0);
   check_open(9, 3, 7, 7, 0);
+}
+
+// The Bulk-In size and an endpoint usbh refuses are the device's: the interface is left unclaimed, not asserted
+void test_msc_host_open_refuses_device_endpoints(void) {
+  bulk_mps = 0;
+  check_open(9, 2, 7, 7, 0);
+  bulk_mps = TUH_EPSIZE_BULK_MAX * 2; // a Bulk-In packet the bounce buffer cannot hold
+  check_open(9, 2, 7, 7, 0);
+  bulk_mps = BULK_MPS;
+
+  edpt_open_refuse_at = 0; // OUT, opened first
+  check_open(9, 2, 7, 7, 0);
+
+  // IN, opened after OUT: OUT stays opened, its state goes when usbh closes the device
+  edpt_open_refuse_at = 1;
+  msch_close(DADDR);
+  opened_count     = 0;
+  breakpoint_count = 0;
+  const uint16_t len = build_bot(9, 2, 7, EP_OUT, 7, EP_IN);
+  TEST_ASSERT_EQUAL(0, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+  TEST_ASSERT_FALSE(msch_set_config(DADDR, ITF_NUM)); // nothing published: the interface was not opened
 }
 
 void test_msc_host_open_rejects_short_interface(void) {

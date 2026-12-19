@@ -35,6 +35,12 @@ static uint8_t    ctrl_count;
 static bool       ctrl_reject;
 static bool       interface_set_reject;
 
+static uint8_t breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void hub_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
 // the status endpoint open fails in hub_open()
 static bool    edpt_open_fail;
 static uint8_t edpt_open_count;
@@ -310,10 +316,13 @@ void setUp(void) {
   event_count    = 0;
   dev_mtt        = false;
   config_complete_count = 0;
+  breakpoint_count      = 0;
   hub_init();
 }
 
+// what a hub sends is not the firmware's to assert on (tusb_verify.h): a bad descriptor is refused
 void tearDown(void) {
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 //--------------------------------------------------------------------+
@@ -370,6 +379,19 @@ void test_open_walks_long_descriptors_by_length(void) {
   TEST_ASSERT_EQUAL(DESC_HUB_LONG_LEN, hub_open(0, HUB_A, itf, sizeof(desc_hub_long)));
   TEST_ASSERT_EQUAL(1, edpt_open_count);
   TEST_ASSERT_EQUAL(12, edpt_open_interval);
+}
+
+// a status endpoint of size 0 or larger than the status change buffer is the hub's: refused, nothing opened
+void test_open_rejects_status_endpoint_size(void) {
+  uint8_t desc[sizeof(desc_hub_long)];
+  const uint16_t sizes[] = {0, 8 + 1}; // hub.c's HUB_STATUS_CHANGE_BUFSIZE is 8
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(sizes); i++) {
+    memcpy(desc, desc_hub_long, sizeof(desc));
+    desc[12 + 4] = TU_U16_LOW(sizes[i]); // the status endpoint's wMaxPacketSize
+    desc[12 + 5] = TU_U16_HIGH(sizes[i]);
+    TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  }
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
 // a span ending inside or right after a descriptor: nothing past max_len is read or opened

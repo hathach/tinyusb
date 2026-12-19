@@ -381,6 +381,23 @@ void test_edpt_open_rejects_invalid_target(void) {
   TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
 }
 
+// a wMaxPacketSize the device got wrong is refused before the HCD sees it, not asserted (tearDown checks)
+void test_edpt_open_refuses_invalid_packet_size(void) {
+  tusb_desc_endpoint_t desc_ep = {
+    .bLength          = sizeof(tusb_desc_endpoint_t),
+    .bDescriptorType  = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = 0x81,
+    .bmAttributes     = {.xfer = TUSB_XFER_BULK},
+    .wMaxPacketSize   = 0,
+    .bInterval        = 0,
+  };
+  hcd_edpt_open_count = 0;
+  TEST_ASSERT_FALSE(tuh_edpt_open(DADDR, &desc_ep));
+  desc_ep.wMaxPacketSize = 24; // fullspeed bulk is a power of 2
+  TEST_ASSERT_FALSE(tuh_edpt_open(DADDR, &desc_ep));
+  TEST_ASSERT_EQUAL(0, hcd_edpt_open_count);
+}
+
 //--------------------------------------------------------------------+
 // Enumeration failures end the enumeration: the next attach is not held behind it
 //--------------------------------------------------------------------+

@@ -520,14 +520,14 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
 
   const uint8_t *desc_ep_first = p_desc;
   for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
-    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
-    TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
+    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
+    TU_VERIFY(TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
     p_desc = tu_desc_next(p_desc);
   }
 
   if (desc_hid == NULL) {
     // HID after endpoint
-    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
+    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
                 tu_desc_type(p_desc) == HID_DESC_TYPE_HID, 0);
     desc_hid = (const tusb_hid_descriptor_hid_t *) p_desc;
     p_desc   = tu_desc_next(p_desc);
@@ -546,18 +546,19 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
     const uint16_t mps = tu_edpt_packet_size(desc_ep);
 
-    if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
+    const bool is_in = (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN);
+    if (is_in && mps > CFG_TUH_HID_EPIN_BUFSIZE) {
       // every IN transfer is wMaxPacketSize long: leave an endpoint the buffer cannot hold unopened
-      if (mps > CFG_TUH_HID_EPIN_BUFSIZE) {
-        TU_LOG_DRV("  skip IN wMaxPacketSize %u > CFG_TUH_HID_EPIN_BUFSIZE\r\n", mps);
-      } else {
-        TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
-        p_hid->ep_in = desc_ep->bEndpointAddress;
-        p_hid->epin_size = mps;
-      }
+      TU_LOG_DRV("  skip IN wMaxPacketSize %u > CFG_TUH_HID_EPIN_BUFSIZE\r\n", mps);
+    } else if (!tuh_edpt_open(daddr, desc_ep)) {
+      // usbh calls no close for an interface it did not bind: release the slot this open took
+      tu_memclr(p_hid, sizeof(hidh_interface_t));
+      return 0;
+    } else if (is_in) {
+      p_hid->ep_in     = desc_ep->bEndpointAddress;
+      p_hid->epin_size = mps;
     } else {
-      TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
-      p_hid->ep_out = desc_ep->bEndpointAddress;
+      p_hid->ep_out     = desc_ep->bEndpointAddress;
       p_hid->epout_size = mps;
     }
 

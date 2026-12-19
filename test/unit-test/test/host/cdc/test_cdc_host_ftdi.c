@@ -53,11 +53,11 @@ const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end
   *ep_out = NULL;
   *ep_in  = NULL;
   for (uint8_t i = 0; i < ep_count; i++) {
-    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
+    TU_VERIFY(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
     const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
-    TU_ASSERT(*slot == NULL, NULL);
+    TU_VERIFY(*slot == NULL, NULL);
     *slot = desc_ep;
     do {
       p_desc = tu_desc_next(p_desc);
@@ -168,16 +168,20 @@ uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
 //--------------------------------------------------------------------+
 // Helpers
 //--------------------------------------------------------------------+
-static void complete_request(void) {
+static void complete_request_with(xfer_result_t result) {
   TEST_ASSERT_TRUE(pending);
   // A completion may queue another request, so keep this request on the stack.
   tusb_control_request_t setup = pending_setup;
   tuh_xfer_t xfer = pending_xfer;
   xfer.setup = &setup;
-  xfer.result = XFER_RESULT_SUCCESS;
+  xfer.result = result;
   xfer.actual_len = 0;
   pending = false;
   xfer.complete_cb(&xfer);
+}
+
+static void complete_request(void) {
+  complete_request_with(XFER_RESULT_SUCCESS);
 }
 
 static void open_ftdi_unconfigured(uint16_t version, uint8_t itf_num) {
@@ -246,6 +250,34 @@ void tearDown(void) {
   TEST_ASSERT_TRUE(cdch_deinit());
 }
 
+// What the adapter sends is not the firmware's to assert on (tusb_verify.h): an endpoint it got wrong and a request it
+// STALLs during configuration are refused, the interface left unopened or unmounted
+void test_ftdi_device_faults_refused_not_asserted(void) {
+  device_desc.idVendor = 0x0403;
+  device_desc.idProduct = 0x6001;
+  device_desc.bcdDevice = 0x0600;
+  uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0xff, 0xff, 0,
+    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  };
+  desc[9 + 4] = 0; // some FT232R/FT245R are programmed with endpoint size 0
+  TEST_ASSERT_EQUAL(0, cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  desc[9 + 4] = EP_SIZE;
+  desc[9 + 3] = TUSB_XFER_INTERRUPT; // not the bulk pair
+  TEST_ASSERT_EQUAL(0, cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+
+  open_ftdi_unconfigured(0x0600, 0);
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+  complete_request_with(XFER_RESULT_STALLED); // RESET
+  TEST_ASSERT_FALSE(pending);
+  TEST_ASSERT_EQUAL(1, configured_count); // configuration goes on without it
+  TEST_ASSERT_FALSE(tuh_cdc_mounted(0));
+
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
 // usbh does not close an interface it did not bind: a failed open releases the slot it reserved (CFG_TUH_CDC = 1)
 void test_failed_open_releases_slot(void) {
   device_desc.idVendor = 0x0403;
@@ -279,7 +311,7 @@ void test_open_rejects_same_direction_pair(void) {
   TEST_ASSERT_EQUAL(0, cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(0, opened_count);
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
-  TEST_ASSERT_EQUAL(1, breakpoint_count); // a malformed descriptor asserts once
+  TEST_ASSERT_EQUAL(0, breakpoint_count); // the device's malformed descriptor is refused, not asserted
 }
 
 // usbh offers alternate setting 1 after setting 0 is open: rejecting it before reserving a slot must not release the
