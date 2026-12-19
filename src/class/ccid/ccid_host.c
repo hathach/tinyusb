@@ -38,7 +38,7 @@
 #define TU_LOG_CCID_BYTEARRAY(_ccid, _length, _buffer_ptr, _offset, _preffix) \
   do { \
     for (size_t i = 0; i < _length; i++) { \
-      if (i % 16 == 0) { TU_LOG_CCID_NEWLINE(_ccid, _preffix "%02u:", i); } \
+      if (i % 16 == 0) { TU_LOG_CCID_NEWLINE(_ccid, _preffix "%03u:", i); } \
       TU_LOG_CCID_INLINE(_ccid, " %02x", ((uint8_t*) _buffer_ptr)[i + _offset]); \
       if (i % 16 == 15 || i == _length-1) { TU_LOG_CCID_INLINE(_ccid, "\r\n"); } \
     } \
@@ -54,8 +54,8 @@
 typedef struct {
   ccidh_process_rx_status_t process_status;
   uint8_t command_index;
-  uint8_t* command_buffer;
-  uint8_t* response_buffer;
+  ccid_command_header_t* command_buffer;
+  ccid_response_header_t* response_buffer;
 } process_rx_info_t ;
 
 // Container for a USB CCID command to a reader slot (to be transmitted via USB
@@ -293,8 +293,9 @@ static void advance_command_queue(ccidh_interface_t* p_ccid, uint8_t card) {
   // next command is ready
   TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] command pending, ready to advance", card);
   ccid_command_header_t* command_header = (ccid_command_header_t*) p_card->command_queue[next_command_index].command_buf;
-  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] apdu command xfer", card);
-  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_command_header_t) + command_header->dwLength, command_header, 0, "ADVANCE:          | ");
+  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] --- CCID COMMAND --------------------------------------", card);
+  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_command_header_t) + command_header->dwLength, command_header, 0, "ADVANCE: [slot X] ");
+  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] -------------------------------------------------------", card);
   // advancing:
   tu_edpt_stream_write(&p_ccid->stream.tx, command_header, sizeof(ccid_command_header_t) + command_header->dwLength);
   tu_edpt_stream_write_xfer(&p_ccid->stream.tx);
@@ -313,12 +314,12 @@ static void advance_command_queue(ccidh_interface_t* p_ccid, uint8_t card) {
 // Note that the corresponding request should still be pending in the
 // interface's command_queue.
 //
-// Returns a process_rx_info_t struct with a status, a command_index in the
+// Returns a tuh_ccid_r2p_cb_info struct with a status, a command_index in the
 // command_queue, a pointer to the command_buffer and a pointer to the
-// response_buffer. Returned process_rx_info_t may indicate that the response is
+// response_buffer. Returned tuh_ccid_r2p_cb_info may indicate that the response is
 // not complete (other Bulk-In should follow), was discarded (inconsistent with
 // the driver state), or has ben copied to the response_buffer and is ready to
-// be processed at the application level. See process_rx_info_t.
+// be processed at the application level. See tuh_ccid_r2p_cb_info.
 //
 // Decision of what to do with the response is taken by ccidh_xfer_cb() (which
 // calls this method), but received data may be discarded by this method.
@@ -347,8 +348,10 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // Peek at the CCID response header in the USB RX buffer.
   ccid_response_header_t header;
   tu_fifo_peek_n(&p_ccid->stream.rx.ff, &header, sizeof(ccid_response_header_t));
-  TU_LOG_CCID(p_ccid, "PROCESS: peeking at response header");
-  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_response_header_t), &header, 0, "PROCESS: | ");
+  TU_LOG_CCID(p_ccid, "PROCESS: peeking at CCID response header");
+  TU_LOG_CCID(p_ccid, "PROCESS: --- CCID RESPONSE HEADER ------------------------------");
+  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_response_header_t), &header, 0, "PROCESS: ");
+  TU_LOG_CCID(p_ccid, "PROCESS: -------------------------------------------------------");
 
   // Re-check available bytes in USB RX buffer. Should be at least long enough
   // to contain the complete CCID response (header size + data length declared
@@ -356,13 +359,13 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // wait for a following Bulk-In to fill up the USB RX buffer).
   size_t abData_size = header.dwLength;
   size_t tot_response_size = sizeof(ccid_response_header_t) + abData_size;
-  TU_LOG_CCID(p_ccid, "PROCESS: payload length is %u bytes (expected %u bytes total)", abData_size, tot_response_size);
+  TU_LOG_CCID_NEWLINE(p_ccid, "PROCESS: CCID payload length is %u bytes", abData_size, tot_response_size);
   if (available < tot_response_size) {
-    TU_LOG_CCID(p_ccid, "PROCESS: message is incomplete (%u/%u bytes available)", available, tot_response_size);
+    TU_LOG_CCID_INLINE(p_ccid, " (message is incomplete: %u/%u bytes available)\n", available, tot_response_size);
     info.process_status = PROCESS_RX_RESPONSE_INCOMPLETE;
     return info;
   }
-  TU_LOG_CCID(p_ccid, "PROCESS: message is complete (%u/%u bytes available)", available, tot_response_size);
+  TU_LOG_CCID_INLINE(p_ccid, " (message is complete: %u/%u bytes available)\n", available, tot_response_size);
 
   // Check that the CCID card/slot declared as origin of the response exists
   // in the driver. If not, discard the CCID message and return with
@@ -392,13 +395,8 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
     return info;
   }
 
-  // Pointer to the command from the command_queue that the CCID response
-  // being processed corresponds to.
-  ccidh_pending_command_t* p_command = &slot->command_queue[command_index];
-  TU_LOG_CCID(p_ccid, "PROCESS: corresponding command type was 0x%02x", p_command->command_buf[0]);
-
   uint8_t status = header.bStatus;
-  TU_LOG_CCID_NEWLINE(p_ccid, "PROCESS: CCID status 0x%02x ", status);
+  TU_LOG_CCID_NEWLINE(p_ccid, "PROCESS: CCID status 0x%02x", status);
   
   // If CCID response is a request for time extension, discard the CCID message
   // and return with PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION (driver will not
@@ -415,20 +413,28 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // response buffer (driver will hand over to application via callback;
   // error code will be available to application within the response header).
   if (status & (CCID_SLOT_STATUS_COMMAND_FAILED | CCID_SLOT_STATUS_ICC_NOT_PRESENT | CCID_SLOT_STATUS_ICC_PRESENT_INACTIVE)) {
-    TU_LOG_CCID_INLINE(p_ccid, " (error)\n");
+    TU_LOG_CCID_INLINE(p_ccid, " (error 0x%02x)\n", header.bError);
     info.process_status = PROCESS_RX_RESPONSE_CCID_ERROR;
   } else {
     TU_LOG_CCID_INLINE(p_ccid, " (ok)\n");
     info.process_status = PROCESS_RX_RESPONSE_COMPLETE;
   }
-  TU_LOG_CCID(p_ccid, "PROCESS: response is consistent with driver state", status);
+
+  // Pointer to the command from the command_queue that the CCID response
+  // being processed corresponds to.
+  ccidh_pending_command_t* p_command = &slot->command_queue[command_index];
+  TU_LOG_CCID(p_ccid, "PROCESS: corresponding command type was 0x%02x", p_command->command_buf[0]);
 
   TU_LOG_CCID(p_ccid, "PROCESS: storing %u-bytes response in corresponding command buffer", tot_response_size);
   tu_edpt_stream_read(&p_ccid->stream.rx, p_command->response_buf, tot_response_size);
   p_command->response_size = tot_response_size;
   
-  info.command_buffer = p_command->command_buf;
-  info.response_buffer = p_command->response_buf;
+  TU_LOG_CCID(p_ccid, "PROCESS: --- CCID RESPONSE -------------------------------------");
+  TU_LOG_CCID_BYTEARRAY(p_ccid, tot_response_size, p_command->response_buf, 0, "PROCESS: ");
+  TU_LOG_CCID(p_ccid, "PROCESS: -------------------------------------------------------");
+  
+  info.command_buffer = (ccid_command_header_t*) p_command->command_buf;
+  info.response_buffer = (ccid_response_header_t*) p_command->response_buf;
   return info;
 }
 
@@ -904,7 +910,7 @@ TU_ATTR_WEAK void tuh_ccid_umount_cb(uint8_t itf) {
   (void) itf;
 }
 
-TU_ATTR_WEAK void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, uint8_t command_index, uint8_t* command, uint8_t* response) {
+TU_ATTR_WEAK void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, uint8_t command_index, ccid_command_header_t* command, ccid_response_header_t* response) {
   (void) itf;
   (void) process_status;
   (void) command_index;
@@ -1001,18 +1007,16 @@ bool ccidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t
     // tu_edpt_stream_read_xfer_complete(), the CCID driver's RX buffer will
     // either contain a full CCID response, or a partial CCID response.
     tu_edpt_stream_read_xfer_complete(&p_ccid->stream.rx, xferred_bytes);
-    TU_LOG_CCID(p_ccid, "RX: appended %u bytes to FIFO", xferred_bytes);
+    TU_LOG_CCID(p_ccid, "RX: appended %u bytes to FIFO (FIFO is now at %lu/%lu)", xferred_bytes, tu_edpt_stream_read_available(&p_ccid->stream.rx), p_ccid->stream.rx.ff.depth);
 
     // Processing of the CCID driver's RX buffer is performed by
     // process_rx_xfer(). Returned info's process_status field will tell us what
     // happened (and we will decide what to do). The process_rx_xfer() method
     // takes care of reading/clearing the CCID driver's RX buffer.
     process_rx_info_t rx_info = process_rx_xfer(p_ccid);
-    uint8_t slot_index = ((ccid_response_header_t*) rx_info.command_buffer)->bSlot;
     
     switch (rx_info.process_status) {
       // CALLBACKS
-      case PROCESS_RX_RESPONSE_PENDING:
       case PROCESS_RX_RESPONSE_COMPLETE:
       case PROCESS_RX_RESPONSE_CCID_ERROR:
         TU_LOG_CCID(p_ccid, "RX: response ready; invoking application callback");
@@ -1048,20 +1052,21 @@ bool ccidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t
       // corresponding command queue slot.
       case PROCESS_RX_RESPONSE_COMPLETE:
       case PROCESS_RX_RESPONSE_CCID_ERROR:
-      case PROCESS_RX_RESPONSE_DRIVER_ERROR:
+        uint8_t slot_index = ((ccid_response_header_t*) rx_info.command_buffer)->bSlot;
         TU_LOG_CCID(p_ccid, "RX: clearing corresponding command buffer");
         clear_queued_command(p_ccid, slot_index, rx_info.command_index);
         TU_LOG_CCID(p_ccid, "RX: advancing command queue");
         advance_command_queue(p_ccid, slot_index);
-        // TODO: In case of PROCESS_RX_RESPONSE_DRIVER_ERROR, there may be cases
-        // where the command should be left pending as a future CCID response
-        // leading to a valid response may arrive.
         break;
+      case PROCESS_RX_RESPONSE_DRIVER_ERROR:
+      // TODO: In case of PROCESS_RX_RESPONSE_DRIVER_ERROR, there may be cases
+      // where the command should be left pending as a future CCID response
+      // leading to a valid response may arrive.
+      //
       // Response was not complete, keep the command in the command queue
       // such that the next corresponding response Bulk-In can be mapped
       // to the command.
       case PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION:
-      case PROCESS_RX_RESPONSE_PENDING:
       case PROCESS_RX_RESPONSE_INCOMPLETE:
         break;
     }

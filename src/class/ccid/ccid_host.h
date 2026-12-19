@@ -89,9 +89,6 @@ typedef enum {
   // notified by the CCID device (via bStatus)
   PROCESS_RX_RESPONSE_CCID_ERROR,
   // CCID response is incomplete, received message
-  // was complete but another message is expected
-  PROCESS_RX_RESPONSE_PENDING,
-  // CCID response is incomplete, received message
   // may be split across multiple Bulk-Ins,
   // another Bulk-In is pending
   PROCESS_RX_RESPONSE_INCOMPLETE,
@@ -166,9 +163,7 @@ uint8_t tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t 
 // Invoked when a new, complete CCID response is received and its status
 // indicates:
 //   - success (PROCESS_RX_RESPONSE_COMPLETE), or
-//   - a CCID error (PROCESS_RX_RESPONSE_CCID_ERROR), or
-//   - another CCID response corresponding to the same command will arrive
-//     (PROCESS_RX_RESPONSE_PENDING).
+//   - a CCID error (PROCESS_RX_RESPONSE_CCID_ERROR)
 //
 // The process_status helps distinguish above cases, but this information is
 // also directly available in the response itself.
@@ -176,13 +171,8 @@ uint8_t tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t 
 // The command and response pointers point to the buffers of size
 // TUH_CCID_COMMAND_BUFFER_SIZE, which contain the raw data for each (including
 // CCID headers). Implementation should use or copy these buffers, as they will
-// be cleared by the driver after the callback has returned (even for
-// PROCESS_RX_RESPONSE_PENDING).
-//
-// In case of PROCESS_RX_RESPONSE_PENDING, this callback will be called again,
-// and it is the responsibility of the implementation to reassemble the
-// messages.
-extern void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, uint8_t command_index, uint8_t* command, uint8_t* response);
+// be cleared by the driver after the callback has returned.
+extern void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, uint8_t command_index, ccid_command_header_t* command, ccid_response_header_t* response);
 
 // Invoked when a CCID response was complete but inconsistent with the driver
 // state.
