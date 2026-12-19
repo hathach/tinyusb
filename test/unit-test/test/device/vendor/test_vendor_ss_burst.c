@@ -91,6 +91,30 @@ void test_vendor_set_interface_tracks_low_byte_of_alt(void) {
   check_alt_switch(0x01, 0x0101);
 }
 
+static void check_set_interface_with_data(uint8_t request_type) {
+  host_set_config(1);
+  tusb_control_request_t req = {
+    .bmRequestType = request_type, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = 1, .wLength = 1
+  };
+  armed_burst = 0;
+  host_setup_stalled(&req);
+  TEST_ASSERT_EQUAL_UINT8(0, tud_vendor_alt());
+  TEST_ASSERT_EQUAL_UINT8(0, armed_burst);
+  TEST_ASSERT_EQUAL_UINT8(4, usbd_edpt_max_burst(EP_OUT));
+
+  // The standard fallback must not accept a malformed request for alternate zero either.
+  req.wValue = 0;
+  host_setup_stalled(&req);
+}
+
+void test_vendor_set_interface_stalls_with_out_data(void) {
+  check_set_interface_with_data(0x01);
+}
+
+void test_vendor_set_interface_stalls_with_in_data(void) {
+  check_set_interface_with_data(0x81);
+}
+
 void test_vendor_alt_updates_burst_before_rearming_bulk_out(void) {
   check_alt_switch(0x01, 1);
   tusb_control_request_t set_alt = { .bmRequestType = 0x01, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = 0 };
