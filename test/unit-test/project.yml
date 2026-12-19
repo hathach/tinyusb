@@ -353,6 +353,12 @@
     :test_usbd:
       - TUP_DCD_MEM_ALIGN=4 # a device controller that needs aligned buffers, for the alignment check tests
       - CFG_TUD_EDPT_XFER_FIFO=1
+    # this file only: count TU_ASSERT() hits in usbd.c, a host's request is refused, never asserted
+    :test_usbd.c:
+      - CFG_TUSB_DEBUG_BREAKPOINT=usbd_breakpoint_hook
+    # this file only (not test_video_device_default_cb): count TU_ASSERT() hits in video_device.c
+    :test_video_device.c:
+      - CFG_TUSB_DEBUG_BREAKPOINT=video_breakpoint_hook
     :test_usbh:
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0

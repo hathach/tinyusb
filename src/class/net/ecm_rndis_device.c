@@ -310,7 +310,7 @@ bool netd_control_xfer_cb (uint8_t rhport, uint8_t stage, tusb_control_request_t
           if (request->bmRequestType_bit.direction == TUSB_DIR_IN) {
             rndis_generic_msg_t* rndis_msg = (rndis_generic_msg_t*)((void*)_netd_epbuf.ctrl);
             uint32_t msglen = tu_le32toh(rndis_msg->MessageLength);
-            TU_ASSERT(msglen <= NETD_CONTROL_SIZE);
+            TU_VERIFY(msglen <= NETD_CONTROL_SIZE);
             tud_control_xfer(rhport, request, _netd_epbuf.ctrl, (uint16_t)msglen);
           } else {
             tud_control_xfer(rhport, request, _netd_epbuf.ctrl, NETD_CONTROL_SIZE);

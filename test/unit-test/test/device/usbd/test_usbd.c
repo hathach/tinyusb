@@ -118,6 +118,13 @@ tusb_control_request_t const req_vendor_out =
 uint8_t const* desc_device;
 uint8_t const* desc_configuration;
 
+static uint8_t breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void usbd_breakpoint_hook(void);
+void usbd_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
 //--------------------------------------------------------------------+
 //
 //--------------------------------------------------------------------+
@@ -2076,4 +2083,60 @@ void test_usbd_set_interface_wvalue_high_byte_is_stalled(void) {
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req, 1);
   tud_task();
   expect_itf_status(0, 0);
+}
+
+//--------------------------------------------------------------------+
+// A host's request is not the firmware's to assert on (tusb_verify.h): one usbd cannot serve is a Request Error,
+// stalled, and never breaks into an attached debugger
+//--------------------------------------------------------------------+
+static void expect_stalled_unasserted(const tusb_control_request_t *req) {
+  breakpoint_count = 0;
+  dcd_event_setup_received(rhport, (const uint8_t*) req, false);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+  tud_task();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+void test_usbd_host_request_errors_are_not_asserted(void) {
+  // reserved type (bmRequestType bits 6..5 = 3)
+  static const tusb_control_request_t reserved_type = {
+    .bmRequestType = 0x60, .bRequest = 0, .wValue = 0, .wIndex = 0, .wLength = 0
+  };
+  // standard device request with an undefined bRequest
+  static const tusb_control_request_t unknown_std_device = {
+    .bmRequestType = 0x80, .bRequest = 0x30, .wValue = 0, .wIndex = 0, .wLength = 2
+  };
+  // standard endpoint request with an undefined bRequest
+  static const tusb_control_request_t unknown_std_endpoint = {
+    .bmRequestType = 0x82, .bRequest = 0x30, .wValue = 0, .wIndex = 0x00, .wLength = 2
+  };
+  // recipient Other (3), which a device without one does not serve
+  static const tusb_control_request_t recipient_other = {
+    .bmRequestType = 0x83, .bRequest = TUSB_REQ_GET_STATUS, .wValue = 0, .wIndex = 0, .wLength = 2
+  };
+  desc_device = (uint8_t const *) &data_desc_device;
+  bus_reset();
+
+  expect_stalled_unasserted(&reserved_type);
+  expect_stalled_unasserted(&unknown_std_device);
+  expect_stalled_unasserted(&unknown_std_endpoint);
+  expect_stalled_unasserted(&recipient_other);
+}
+
+// The host picks the configuration index: the application returns NULL for one it does not have
+void test_usbd_host_configuration_index_without_descriptor_is_not_asserted(void) {
+  static const tusb_control_request_t set_config = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1, .wIndex = 0, .wLength = 0
+  };
+  uint8_t const *saved = desc_configuration;
+  desc_configuration   = NULL;
+  desc_device          = (uint8_t const *) &data_desc_device;
+  bus_reset();
+
+  expect_stalled_unasserted(&req_get_desc_configuration);
+  expect_stalled_unasserted(&set_config);
+  TEST_ASSERT_FALSE(tud_mounted());
+
+  desc_configuration = saved;
 }

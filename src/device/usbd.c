@@ -1113,7 +1113,7 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
   // Status Stage complete: ep_addr matches the resolved Status stage endpoint
   uint8_t const ep_status = status_stage_ep(&ctrl_xfer->request);
   if (ep_addr == ep_status) {
-    TU_ASSERT(0 == xferred_bytes);
+    TU_VERIFY(0 == xferred_bytes);
 
     // invoke optional dcd hook if available
     dcd_edpt0_status_complete(rhport, &ctrl_xfer->request);
@@ -1254,8 +1254,10 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
           tud_umount_cb();
         } else {
           if (!process_set_config(rhport, cfg_num)) {
+            // the host asked for a configuration the application has no descriptor for: refused. Errors in the
+            // application's own descriptor assert in process_set_config()
             _usbd_dev.cfg_num = 0;
-            TU_ASSERT(false);
+            return false;
           }
           tud_mount_cb();
         }
@@ -1382,7 +1384,6 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
     #endif
 
     default:
-      TU_BREAKPOINT();
       return false;
   }
 }
@@ -1423,7 +1424,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
   ctrl_xfer->complete_cb = NULL;
 
   p_request = &ctrl_xfer->request; // re-direct request pointer to internal copy (modifiable for hacking)
-  TU_ASSERT(p_request->bmRequestType_bit.type < TUSB_REQ_TYPE_INVALID);
+  TU_VERIFY(p_request->bmRequestType_bit.type < TUSB_REQ_TYPE_INVALID);
   // USB 2.0 9.3.1: the direction bit is ignored when wLength is 0, there is no data stage to misroute
   TU_VERIFY(!(TUSB_REQ_TYPE_STANDARD == p_request->bmRequestType_bit.type &&
               TUSB_DIR_OUT == p_request->bmRequestType_bit.direction && p_request->wLength != 0U &&
@@ -1460,7 +1461,6 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 
       if (TUSB_REQ_TYPE_STANDARD != p_request->bmRequestType_bit.type) {
         // Non-standard request is not supported
-        TU_BREAKPOINT();
         return false;
       }
 
@@ -1597,7 +1597,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
       uint8_t const ep_num  = tu_edpt_number(ep_addr);
       uint8_t const ep_dir  = tu_edpt_dir(ep_addr);
 
-      TU_ASSERT(ep_num < TU_ARRAY_SIZE(_usbd_dev.ep2drv) );
+      TU_VERIFY(ep_num < TU_ARRAY_SIZE(_usbd_dev.ep2drv) );
       usbd_class_driver_t const * driver = get_driver(_usbd_dev.ep2drv[ep_num][ep_dir]);
 
       if (TUSB_REQ_TYPE_STANDARD != p_request->bmRequestType_bit.type) {
@@ -1642,7 +1642,6 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 
           // Unknown/Unsupported request
           default:
-            TU_BREAKPOINT();
             return false;
         }
       }
@@ -1651,7 +1650,6 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 
     // Unknown recipient
     default:
-      TU_BREAKPOINT();
       return false;
   }
 
@@ -1664,7 +1662,8 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
   // index is cfg_num-1
   const tusb_desc_configuration_t *desc_cfg =
     (const tusb_desc_configuration_t *)tud_descriptor_configuration_cb(cfg_num - 1);
-  TU_ASSERT(desc_cfg != NULL && desc_cfg->bDescriptorType == TUSB_DESC_CONFIGURATION);
+  TU_VERIFY(desc_cfg != NULL); // the host's SET_CONFIGURATION value: no such configuration
+  TU_ASSERT(desc_cfg->bDescriptorType == TUSB_DESC_CONFIGURATION);
 
   // Parse configuration descriptor
   _usbd_dev.self_powered = (desc_cfg->bmAttributes & TUSB_DESC_CONFIG_ATT_SELF_POWERED) ? 1u : 0u;
@@ -1806,7 +1805,7 @@ static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const 
       if ( desc_type == TUSB_DESC_CONFIGURATION ) {
         TU_LOG_USBD(" Configuration[%u]\r\n", desc_index);
         desc_config = (uintptr_t) tud_descriptor_configuration_cb(desc_index);
-        TU_ASSERT(desc_config != 0);
+        TU_VERIFY(desc_config != 0);
       }else {
         // Host only request this after getting Device Qualifier descriptor
         TU_LOG_USBD(" Other Speed Configuration\r\n");

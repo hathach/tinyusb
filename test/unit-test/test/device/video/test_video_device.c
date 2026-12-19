@@ -16,11 +16,59 @@ void tud_video_frame_xfer_abort_cb(uint_fast8_t ctl, uint_fast8_t stream) {
   resubmit_from_callback();
 }
 
+static unsigned breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void video_breakpoint_hook(void);
+void video_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
 void setUp(void) {
+  breakpoint_count = 0;
   video_test_setup();
 }
 void tearDown(void) {
   video_test_teardown();
+}
+
+// PROBE/COMMIT values are the host's (tusb_verify.h): an index past the descriptors or an interval below 1 ms is
+// refused, never asserted
+void test_video_host_probe_values_are_refused_not_asserted(void) {
+  TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_PROBE, 5000)); // 0.5 ms
+
+  tusb_control_request_t request = {.bmRequestType = 0x21,
+                                    .bRequest      = VIDEO_REQUEST_SET_CUR,
+                                    .wValue        = (uint16_t)(VIDEO_VS_CTL_PROBE << 8),
+                                    .wIndex        = 1,
+                                    .wLength       = sizeof(video_probe_and_commit_control_t)};
+  const video_probe_and_commit_control_t bad[] = {
+    {.bFormatIndex = 9, .bFrameIndex = 1, .dwFrameInterval = 10000000},
+    {.bFormatIndex = 1, .bFrameIndex = 9, .dwFrameInterval = 10000000},
+  };
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(bad); i++) {
+    TEST_ASSERT_TRUE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+    memcpy(control_buffer, &bad[i], sizeof(bad[i]));
+    TEST_ASSERT_FALSE(videod_control_xfer_cb(0, CONTROL_STAGE_DATA, &request));
+  }
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// An isochronous stream has no current setting until the host's first SET_INTERFACE, and a host may PROBE first
+void test_video_iso_probe_before_set_interface_is_refused_not_asserted(void) {
+  videod_reset(0);
+  memcpy(iso_descriptor.head, &descriptor, sizeof(iso_descriptor.head));
+  ((tusb_desc_interface_t *)(iso_descriptor.head + offsetof(video_fixture_t, vs)))->bNumEndpoints = 0;
+  iso_descriptor.vs_alt1                   = descriptor.vs;
+  iso_descriptor.vs_alt1.bAlternateSetting = 1;
+  iso_descriptor.ep                        = descriptor.ep;
+  iso_descriptor.ep.bmAttributes.xfer      = TUSB_XFER_ISOCHRONOUS;
+  iso_descriptor.ep.bmAttributes.sync      = 1;
+  iso_descriptor.ep.bInterval              = 1;
+  TEST_ASSERT_EQUAL(sizeof(iso_descriptor),
+                    videod_open(0, (tusb_desc_interface_t const *)&iso_descriptor, sizeof(iso_descriptor)));
+
+  TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_PROBE, 10000000));
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 void test_video_idle_recommit_does_not_notify_or_touch_endpoint(void) {
