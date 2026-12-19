@@ -440,6 +440,45 @@ void test_open_mtt_walks_long_descriptors_by_length(void) {
   TEST_ASSERT_TRUE(hub_tt_multi(HUB_A));
 }
 
+// The state is per hub: a device repeating its hub interface is refused the second one before its status endpoint
+// opens, which would take another HCD pipe (a pool the HCD asserts on as a configuration limit) and overwrite the
+// first one's state
+void test_open_second_hub_interface_refused(void) {
+  open_hub(HUB_A);
+  TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, &desc_hub_itf.itf, sizeof(desc_hub_itf)));
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+
+  // a hub reporting single TT offers its alternate setting 1 as another interface
+  hub_close(HUB_A);
+  edpt_open_count = 0;
+  const uint16_t alt0_len = sizeof(tusb_desc_interface_t) + sizeof(tusb_desc_endpoint_t);
+  TEST_ASSERT_EQUAL(alt0_len, hub_open(0, HUB_A, &desc_mtt_hub.itf0, sizeof(desc_mtt_hub)));
+  TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, &desc_mtt_hub.itf1, sizeof(desc_mtt_hub) - alt0_len));
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+  TEST_ASSERT_FALSE(hub_tt_multi(HUB_A));
+
+  // a multi-TT hub keeps alt 1 after a repeated interface is refused
+  hub_close(HUB_A);
+  edpt_open_count = 0;
+  open_mtt_hub(HUB_A);
+  dev_mtt = true;
+  TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, &desc_mtt_hub.itf0, sizeof(desc_mtt_hub)));
+  dev_mtt = false;
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+  TEST_ASSERT_TRUE(hub_tt_multi(HUB_A));
+
+  // the first interface still configures: SET_INTERFACE to multi-TT first
+  TEST_ASSERT_TRUE(hub_set_config(HUB_A, 0));
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  TEST_ASSERT_EQUAL(TUSB_REQ_SET_INTERFACE, ctrl_reqs[0].setup.bRequest);
+
+  // re-enumeration at the address opens again once hub_close() cleared it
+  hub_close(HUB_A);
+  edpt_open_count = 0;
+  open_hub(HUB_A);
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+}
+
 //--------------------------------------------------------------------+
 // Port GET_STATUS callback and status
 //--------------------------------------------------------------------+

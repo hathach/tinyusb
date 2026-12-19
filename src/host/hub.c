@@ -204,6 +204,10 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
   TU_VERIFY(dev_addr > CFG_TUH_DEVICE_MAX, 0); // only a hub-class device gets a hub address
   TU_VERIFY(tu_desc_len_valid((const uint8_t *) itf_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(TUSB_CLASS_HUB == itf_desc->bInterfaceClass && 0 == itf_desc->bInterfaceSubClass, 0);
+  // the state is per hub: a repeated hub interface would take another HCD pipe for its status endpoint and overwrite
+  // this state. hub_close() clears it for the next device at this address
+  hub_interface_t *p_hub = get_hub_itf(dev_addr);
+  TU_VERIFY(p_hub->ep_in == 0, 0);
 
   // Descriptors longer than defined are valid and their extra bytes are skipped (USB 2.0 9.5): walk by bLength
   // within max_len. Alt setting 0 and its status endpoint
@@ -237,7 +241,6 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
   TU_VERIFY(tuh_edpt_open(dev_addr, desc_ep), 0);
 
   // set only once opened: hub_close() clears an opened hub
-  hub_interface_t *p_hub = get_hub_itf(dev_addr);
   p_hub->mtt       = mtt;
   p_hub->itf_num   = itf_desc->bInterfaceNumber;
   p_hub->ep_in     = desc_ep->bEndpointAddress;
