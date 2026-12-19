@@ -591,7 +591,10 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   const uint8_t *desc_end = (const uint8_t *) desc_itf + max_len;
 
   TU_VERIFY(tu_desc_len_valid((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
-  TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
+  // usbh offers every interface to every driver: the subclass and protocol codes mean SCSI/BOT only for Mass Storage
+  TU_VERIFY(TUSB_CLASS_MSC == desc_itf->bInterfaceClass && MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass &&
+              MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol,
+            0);
   TU_VERIFY(desc_itf->bNumEndpoints >= 2, 0);
 
   // the state is per device: a second Bulk-Only interface would overwrite the first one's, so leave it unclaimed

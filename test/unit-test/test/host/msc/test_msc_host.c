@@ -421,6 +421,29 @@ void test_msc_host_open_extra_endpoints(void) {
   TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[1]);
 }
 
+// usbh offers every interface to every driver: one of another class with the SCSI subclass and BOT protocol codes and a
+// bulk pair among more endpoints is not Mass Storage. It is left unclaimed, nothing opened, and the device's slot stays
+// free for a following Mass Storage interface
+void test_msc_host_open_rejects_other_class(void) {
+  const uint8_t eps[][2] = {
+    {EP_OUT, TUSB_XFER_BULK},
+    {EP_IN, TUSB_XFER_BULK},
+    {0x83, TUSB_XFER_INTERRUPT},
+  };
+  uint16_t len = build_bot_eps(eps, TU_ARRAY_SIZE(eps));
+  ((tusb_desc_interface_t *) desc_buf)->bInterfaceClass = TUSB_CLASS_VENDOR_SPECIFIC;
+  open_expect(len, 0);
+
+  // same device, not closed in between: a Mass Storage interface still opens
+  len = build_bot_eps(eps, TU_ARRAY_SIZE(eps));
+  opened_count = 0;
+  TEST_ASSERT_EQUAL(9 + 3 * 7, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, opened_ep[0]);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, opened_ep[1]);
+  TEST_ASSERT_TRUE(msch_set_config(DADDR, ITF_NUM));
+}
+
 // an interface without a Bulk-In or a Bulk-Out among its endpoints is not Bulk-Only: left unclaimed, nothing opened
 void test_msc_host_open_rejects_missing_bulk_direction(void) {
   const uint8_t no_in[][2]  = {{EP_OUT, TUSB_XFER_BULK}, {EP_IN, TUSB_XFER_INTERRUPT}};
