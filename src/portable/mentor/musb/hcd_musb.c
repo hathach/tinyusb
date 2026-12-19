@@ -699,7 +699,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
 bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const * ep_desc)
 {
   (void)rhport;
-  if (sizeof(_hcd.ctl_mps) <= dev_addr) return false;
+  TU_ASSERT(dev_addr < sizeof(_hcd.ctl_mps)); // usbh hands out addresses up to CFG_TUH_DEVICE_MAX + CFG_TUH_HUB
   unsigned const ep_addr = ep_desc->bEndpointAddress;
   unsigned const epn     = tu_edpt_number(ep_addr);
   if (0 == epn) {
@@ -719,7 +719,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
       break;
     }
   }
-  if (!pipenum) return false;
+  TU_ASSERT(pipenum); // every pipe in this direction is open: a configuration limit
 
   unsigned const xfer = ep_desc->bmAttributes.xfer;
   unsigned const mps  = tu_edpt_packet_size(ep_desc);
@@ -733,10 +733,10 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
   tuh_bus_info_t bus_info;
   tuh_bus_info_get(dev_addr, &bus_info);
   switch (bus_info.speed) {
-    default: return false;
     case TUSB_SPEED_LOW:  pipe_type |= USB_TXTYPE1_SPEED_LOW;  break;
     case TUSB_SPEED_FULL: pipe_type |= USB_TXTYPE1_SPEED_FULL; break;
     case TUSB_SPEED_HIGH: pipe_type |= USB_TXTYPE1_SPEED_HIGH; break;
+    default: TU_ASSERT(false); // usbh reports every enumerated device at one of these speeds
   }
   switch (xfer) {
     default: return false;

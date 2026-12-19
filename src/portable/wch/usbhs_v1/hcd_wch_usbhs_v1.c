@@ -935,6 +935,10 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *de
         break;
       }
     }
+    if (!ep) {
+      hcd_int_enable(rhport);
+      TU_ASSERT(false); // all CFG_TUH_WCH_USBHS_ENDPOINT_MAX endpoints are open: a configuration limit
+    }
   }
   if (ep) {
     tu_memclr(ep, sizeof(*ep));

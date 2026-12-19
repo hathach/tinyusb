@@ -2124,18 +2124,43 @@ void test_usbd_host_request_errors_are_not_asserted(void) {
   expect_stalled_unasserted(&recipient_other);
 }
 
-// The host picks the configuration index: the application returns NULL for one it does not have
-void test_usbd_host_configuration_index_without_descriptor_is_not_asserted(void) {
-  static const tusb_control_request_t set_config = {
+// A firmware error behind a request: stalled as well, after one TU_BREAKPOINT()
+static void expect_stalled_asserted(const tusb_control_request_t *req) {
+  breakpoint_count = 0;
+  dcd_event_setup_received(rhport, (const uint8_t*) req, false);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+  tud_task();
+  TEST_ASSERT_EQUAL(1, breakpoint_count);
+  breakpoint_count = 0;
+}
+
+// The host picks the configuration index: one from bNumConfigurations up has no descriptor and is refused, unasserted.
+// NULL for an index the device descriptor declares is the application's error: asserted, and refused all the same
+void test_usbd_configuration_index_without_descriptor(void) {
+  static const tusb_control_request_t get_config_1 = {
+    .bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_DESCRIPTOR, .wValue = (TUSB_DESC_CONFIGURATION << 8) | 1,
+    .wIndex = 0, .wLength = 256
+  };
+  static const tusb_control_request_t set_config_1 = {
     .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1, .wIndex = 0, .wLength = 0
   };
-  uint8_t const *saved = desc_configuration;
-  desc_configuration   = NULL;
-  desc_device          = (uint8_t const *) &data_desc_device;
+  static const tusb_control_request_t set_config_2 = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2, .wIndex = 0, .wLength = 0
+  };
+  desc_device = (uint8_t const *) &data_desc_device;
   bus_reset();
 
-  expect_stalled_unasserted(&req_get_desc_configuration);
-  expect_stalled_unasserted(&set_config);
+  // data_desc_device declares one configuration: index 1 (value 2) is the host's
+  expect_stalled_unasserted(&get_config_1);
+  expect_stalled_unasserted(&set_config_2);
+  TEST_ASSERT_FALSE(tud_mounted());
+
+  // index 0 (value 1) is declared
+  uint8_t const *saved = desc_configuration;
+  desc_configuration   = NULL;
+  expect_stalled_asserted(&req_get_desc_configuration);
+  expect_stalled_asserted(&set_config_1);
   TEST_ASSERT_FALSE(tud_mounted());
 
   desc_configuration = saved;
@@ -2158,4 +2183,34 @@ void test_usbd_set_configuration_unlisted_value_keeps_configuration(void) {
   // the configuration is still the current one: selecting it again changes nothing
   set_configuration(1, false);
   TEST_ASSERT_TRUE(tud_mounted());
+}
+
+// usbd queues a ZLP for the status stage. Data on an OUT status stage is the host's: refused, unasserted. A count on
+// an IN status stage can only be the DCD's: asserted. Neither completes the request (no status-complete hook call)
+void test_usbd_status_stage_with_data(void) {
+  static tusb_control_request_t set_config_1; // read during tud_task()
+  desc_device = (uint8_t const *) &data_desc_device;
+  bus_reset();
+
+  // GET_DESCRIPTOR(DEVICE): the host sends 2 bytes in its OUT status stage
+  breakpoint_count = 0;
+  dcd_event_setup_received(rhport, (uint8_t*) &req_get_desc_device, false);
+  dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_CTRL_IN, (uint8_t*) &data_desc_device, sizeof(tusb_desc_device_t),
+                                         sizeof(tusb_desc_device_t), false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, sizeof(tusb_desc_device_t), 0, false);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_OUT, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_OUT, 2, 0, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+
+  // SET_CONFIGURATION: the DCD reports 1 byte sent for the IN status ZLP
+  set_config_1        = req_set_configuration;
+  set_config_1.wValue = 1;
+  desc_configuration  = data_desc_configuration;
+  dcd_event_setup_received(rhport, (uint8_t*) &set_config_1, false);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 1, 0, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(1, breakpoint_count);
+  breakpoint_count = 0;
 }
