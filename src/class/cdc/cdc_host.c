@@ -1845,15 +1845,15 @@ static bool ch34x_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) 
       TU_LOG_CDC(p_cdc, "Chip Version = 0x%02x", version);
       // only versions >= 0x30 are tested, below 0x30 seems having other programming
       // see drivers from WCH vendor, Linux kernel and FreeBSD
-      if (version >= 0x30) {
-        // init CH34x with line coding
-        p_cdc->requested_line.coding = (cdc_line_coding_t) CFG_TUH_CDC_LINE_CODING_ON_ENUM_CH34X;
-        uint16_t const div_ps = ch34x_get_divisor_prescaler(p_cdc);
-        uint8_t const lcr = ch34x_get_lcr(p_cdc);
-        TU_ASSERT(div_ps != 0 && lcr != 0);
-        TU_ASSERT(ch34x_control_out(p_cdc, CH34X_REQ_SERIAL_INIT, tu_u16(lcr, 0x9c), div_ps,
-                                    cdch_process_set_config, CONFIG_CH34X_SPECIAL_REG_WRITE));
-      }
+      // the device's version: an older chip is refused, which completes set config as failed
+      TU_VERIFY(version >= 0x30);
+      // init CH34x with line coding
+      p_cdc->requested_line.coding = (cdc_line_coding_t) CFG_TUH_CDC_LINE_CODING_ON_ENUM_CH34X;
+      uint16_t const div_ps = ch34x_get_divisor_prescaler(p_cdc);
+      uint8_t const lcr = ch34x_get_lcr(p_cdc);
+      TU_ASSERT(div_ps != 0 && lcr != 0);
+      TU_ASSERT(ch34x_control_out(p_cdc, CH34X_REQ_SERIAL_INIT, tu_u16(lcr, 0x9c), div_ps,
+                                  cdch_process_set_config, CONFIG_CH34X_SPECIAL_REG_WRITE));
       break;
     }
 

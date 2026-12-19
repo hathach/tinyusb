@@ -278,6 +278,53 @@ void test_ftdi_device_faults_refused_not_asserted(void) {
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
+// CH34x: configuration starts by reading the chip version
+static void open_ch34x_read_version(void) {
+  device_desc.idVendor  = 0x1a86;
+  device_desc.idProduct = 0x7523;
+  const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 3, TUSB_CLASS_VENDOR_SPECIFIC, 1, 2, 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+    7, TUSB_DESC_ENDPOINT, EP_NOTIF, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 1,
+  };
+  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+  TEST_ASSERT_TRUE(pending);
+  TEST_ASSERT_EQUAL_HEX8(0xC0, pending_setup.bmRequestType); // vendor, device, IN
+  TEST_ASSERT_EQUAL_HEX8(0x5F, pending_setup.bRequest);      // CH34X_REQ_READ_VERSION
+  TEST_ASSERT_EQUAL(2, pending_setup.wLength);
+  TEST_ASSERT_NOT_NULL(pending_xfer.buffer);
+}
+
+// A chip version below 0x30 is the adapter's, not a firmware bug: it is refused and configuration goes on without the
+// interface, instead of leaving set config uncompleted and enumeration stalled until unplug
+void test_ch34x_old_chip_version_refused_completes_set_config(void) {
+  open_ch34x_read_version();
+  pending_xfer.buffer[0] = 0x27;
+  pending_xfer.buffer[1] = 0x00;
+  complete_request();
+
+  TEST_ASSERT_FALSE(pending);
+  TEST_ASSERT_EQUAL(1, configured_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
+// Version 0x30 and later go on with SERIAL_INIT
+void test_ch34x_chip_version_0x30_sends_serial_init(void) {
+  open_ch34x_read_version();
+  pending_xfer.buffer[0] = 0x30;
+  pending_xfer.buffer[1] = 0x00;
+  complete_request();
+
+  TEST_ASSERT_TRUE(pending);
+  TEST_ASSERT_EQUAL_HEX8(0x40, pending_setup.bmRequestType); // vendor, device, OUT
+  TEST_ASSERT_EQUAL_HEX8(0xA1, pending_setup.bRequest);      // CH34X_REQ_SERIAL_INIT
+  TEST_ASSERT_EQUAL(0, configured_count);
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+}
+
 // usbh does not close an interface it did not bind: a failed open releases the slot it reserved (CFG_TUH_CDC = 1)
 void test_failed_open_releases_slot(void) {
   device_desc.idVendor = 0x0403;
