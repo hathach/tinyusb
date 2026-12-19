@@ -86,7 +86,9 @@ must call.
 NCM can also keep the frame in place instead (zero-copy): call
 ``tud_network_recv_hold()`` inside the callback and pass its handle to
 ``tud_network_recv_release()`` once the frame is no longer referenced; the
-receive buffer stays valid until then.  It returns ``NULL`` when holding the
+receive buffer stays valid until then.  Call it before anything in the callback
+can run ``tud_task()``: a reception after a nested bus reset may replace the
+buffer it would hold.  It returns ``NULL`` when holding the
 frame could leave no buffer to receive into, every other one being held
 already; copy the frame in that case.  At least one buffer thus keeps cycling
 while the network stack holds frames, and with ``CFG_TUD_NCM_OUT_NTB_N`` = 1 it
