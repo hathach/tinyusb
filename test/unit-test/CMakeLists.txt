@@ -120,6 +120,11 @@ add_ceedling_test(
   "${CEEDLING_WORKDIR}/../../src/tusb.c;${CEEDLING_WORKDIR}/../../src/device/usbd.c;${CEEDLING_WORKDIR}/../../src/common/tusb_fifo.c"
   "${CEEDLING_BUILD_DIR}/test/mocks/test_usbd/mock_dcd.c;${CEEDLING_BUILD_DIR}/test/mocks/test_usbd/mock_msc_device.c"
   )
+target_compile_definitions(test_usbd PRIVATE  # project.yml :test_usbd: and :test_usbd.c:
+  TUP_DCD_MEM_ALIGN=4
+  CFG_TUD_EDPT_XFER_FIFO=1
+  CFG_TUSB_DEBUG_BREAKPOINT=usbd_breakpoint_hook
+  )
 
 add_ceedling_test(
   test_msc_device
