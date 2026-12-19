@@ -1233,12 +1233,13 @@ static bool invoke_class_control(uint8_t rhport, usbd_class_driver_t const * dri
   _usbd_dev.ctrl_xfer.complete_cb = driver->control_xfer_cb;
   TU_LOG_USBD("  %s control request\r\n", driver->name);
   #if USBD_TRACK_EP_BURSTS
-  if (link_is_superspeed() && _usbd_dev.cfg_num && request->bmRequestType == 0x01 &&
-      request->bRequest == TUSB_REQ_SET_INTERFACE && request->wLength == 0 && request->wValue <= UINT8_MAX) {
+  if (link_is_superspeed() && _usbd_dev.cfg_num && request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
+      request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_INTERFACE &&
+      request->bRequest == TUSB_REQ_SET_INTERFACE && request->wLength == 0) {
     const tusb_desc_configuration_t* config =
       (const tusb_desc_configuration_t*)tud_descriptor_configuration_cb(_usbd_dev.cfg_num - 1);
     usbd_ep_bursts_t next = {0};
-    read_ep_bursts(config, tu_u16_low(request->wIndex), (uint8_t)request->wValue, &next);
+    read_ep_bursts(config, tu_u16_low(request->wIndex), tu_u16_low(request->wValue), &next);
     const usbd_ep_bursts_t previous = _usbd_dev.ep_burst;
     // A class can rearm inside SET_INTERFACE. Publish a count safe under either setting until it returns.
     for (size_t ep = 1; ep < CFG_TUD_ENDPPOINT_MAX; ep++) {

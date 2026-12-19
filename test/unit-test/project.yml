@@ -168,6 +168,9 @@
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_MAX3421=1
       - TUP_MCU_MULTIPLE_CORE=1 # osal_none's mutexes: OSAL_MUTEX_REQUIRED
+    :test_dcd_wch_ss1:
+      - CFG_TUSB_MCU=OPT_MCU_CH569
+      - CFG_TUSB_DEBUG=0
     :test_hcd_wch_usbfs:
       - CFG_TUSB_MCU=OPT_MCU_CH32V20X
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
