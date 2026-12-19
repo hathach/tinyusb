@@ -317,3 +317,29 @@ void test_upload_in_dnload_idle_stalls(void) {
   TEST_ASSERT_FALSE(dfu_upload());
   TEST_ASSERT_EQUAL(-1, upload_alt);
 }
+
+// dfuIDLE has no download to end: DNLOAD with wLength = 0 must stall (DFU 1.1 A.2.3) rather than enter
+// dfuMANIFEST-SYNC, where the next GETSTATUS runs tud_dfu_manifest_cb() with no block downloaded.
+// dfu-util -D sends it first for an empty file.
+void test_zero_length_dnload_in_idle_stalls(void) {
+  const tusb_control_request_t req = {.bmRequestType = 0x21,
+                                      .bRequest      = DFU_REQUEST_DNLOAD,
+                                      .wIndex        = ITF_NUM_DFU,
+                                      .wLength       = 0};
+  TEST_ASSERT_FALSE(host_control(&req));
+  TEST_ASSERT_EQUAL(DFU_IDLE, dfu_getstate());
+}
+
+// After a block, DNLOAD with wLength = 0 from dfuDNLOAD-IDLE still ends the download (DFU 1.1 A.2.6)
+void test_zero_length_dnload_after_block_manifests(void) {
+  const tusb_control_request_t req = {.bmRequestType = 0x21,
+                                      .bRequest      = DFU_REQUEST_DNLOAD,
+                                      .wIndex        = ITF_NUM_DFU,
+                                      .wLength       = 0};
+  TEST_ASSERT_TRUE(dfu_dnload());
+  TEST_ASSERT_TRUE(dfu_getstatus()); // dfuDNBUSY: the block is flashed
+  TEST_ASSERT_TRUE(dfu_getstatus()); // dfuDNLOAD-IDLE
+  TEST_ASSERT_EQUAL(DFU_DNLOAD_IDLE, dfu_getstate());
+  TEST_ASSERT_TRUE(host_control(&req));
+  TEST_ASSERT_EQUAL(DFU_MANIFEST_SYNC, dfu_getstate());
+}
