@@ -1185,10 +1185,11 @@ void test_usbd_task_stop_last_event_of_run(void) {
 // tud_mount_cb() (#2973)
 //--------------------------------------------------------------------+
 static unsigned sof_cb_count;
+static uint32_t sof_cb_frame; // frame count given to the last callback
 static bool     sof_on_mount;
 
 void tud_sof_cb(uint32_t frame_count) {
-  (void) frame_count;
+  sof_cb_frame = frame_count;
   sof_cb_count++;
 }
 
@@ -1277,19 +1278,52 @@ void test_usbd_sof_cb_enabled_from_mount_cb_after_leaving_configuration(void) {
 }
 
 // Frames that start while the task is not run are merged into the SOF event already queued, rather than filling
-// the queue: one callback for them all, and the next frame after it queues again
+// the queue: one callback for them all, with the first frame's count, and the next frame after it queues again
 void test_usbd_sof_cb_merges_frames_while_task_not_run(void) {
+  const uint32_t first_frame = 100;
+  const uint32_t next_frame  = first_frame + 2 * CFG_TUD_TASK_QUEUE_SZ;
+
   bus_reset();
   dcd_sof_enable_Expect(rhport, true);
   tud_sof_cb_enable(true);
 
   const unsigned before = sof_cb_count;
-  for (unsigned i = 0; i < 2 * CFG_TUD_TASK_QUEUE_SZ; i++) {
-    dcd_event_sof(rhport, i, false);
+  for (uint32_t frame = first_frame; frame < next_frame; frame++) {
+    dcd_event_sof(rhport, frame, false);
   }
   drain_events();
   TEST_ASSERT_EQUAL(1, sof_cb_count - before);
-  TEST_ASSERT_EQUAL(1, sof_cb_after(1));
+  TEST_ASSERT_EQUAL_UINT32(first_frame, sof_cb_frame);
+
+  dcd_event_sof(rhport, next_frame, false);
+  drain_events();
+  TEST_ASSERT_EQUAL(2, sof_cb_count - before);
+  TEST_ASSERT_EQUAL_UINT32(next_frame, sof_cb_frame);
+
+  dcd_sof_enable_Expect(rhport, false);
+  tud_sof_cb_enable(false);
+}
+
+// An SOF event that the full queue drops is not left marked as queued: the next frame queues one
+void test_usbd_sof_cb_resumes_after_sof_dropped_by_full_queue(void) {
+  const uint32_t dropped_frame = 200;
+
+  bus_reset();
+  dcd_sof_enable_Expect(rhport, true);
+  tud_sof_cb_enable(true);
+
+  const unsigned before = sof_cb_count;
+  for (unsigned i = 0; i < CFG_TUD_TASK_QUEUE_SZ; i++) {
+    usbd_defer_func(count_call, &deferred_calls, false);
+  }
+  dcd_event_sof(rhport, dropped_frame, false);
+  drain_events();
+  TEST_ASSERT_EQUAL(0, sof_cb_count - before);
+
+  dcd_event_sof(rhport, dropped_frame + 1, false);
+  drain_events();
+  TEST_ASSERT_EQUAL(1, sof_cb_count - before);
+  TEST_ASSERT_EQUAL_UINT32(dropped_frame + 1, sof_cb_frame);
 
   dcd_sof_enable_Expect(rhport, false);
   tud_sof_cb_enable(false);
