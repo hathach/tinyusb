@@ -58,9 +58,17 @@ typedef struct {
 // buffers are sized to), a compliant bulk size (fullspeed any power of 2) and lowspeed interrupt at most 8.
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed);
 
-// Parse ep_count (1 or 2) xfer_type endpoints at p_desc, one per direction; returns the descriptor after them, or NULL.
-// A direction without an endpoint is NULL, outputs are valid only on success. Class-specific and companion descriptors
-// after an endpoint are skipped with it.
+// Walk ep_count endpoint descriptors at p_desc and take the first xfer_type endpoint of each direction, as a host takes
+// the first Bulk-In and Bulk-Out of a Bulk-Only interface (MSC BOT 4); endpoints of another type and later ones of a
+// taken direction are passed over. A direction without one is NULL. Returns the descriptor after the last endpoint, or
+// NULL if one is malformed, outputs then invalid. Class-specific and companion descriptors after an endpoint are skipped
+// with it.
+const uint8_t *tu_edpt_pair_find(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                 const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in);
+
+// Parse ep_count (1 or 2) xfer_type endpoints at p_desc, one per direction and nothing else; returns the descriptor
+// after them, or NULL. A direction without an endpoint is NULL, outputs are valid only on success. Class-specific and
+// companion descriptors after an endpoint are skipped with it.
 const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
                                   const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in);
 

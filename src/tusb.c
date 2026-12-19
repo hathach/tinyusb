@@ -277,24 +277,36 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return true;
 }
 
-const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
-                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
-  TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
+const uint8_t *tu_edpt_pair_find(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                 const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
   *ep_out = NULL;
   *ep_in  = NULL;
   for (uint8_t i = 0; i < ep_count; i++) {
     TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-    TU_VERIFY(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
-    const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
-    TU_VERIFY(*slot == NULL, NULL);
-    *slot = desc_ep;
+    TU_VERIFY(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType, NULL);
+    if (xfer_type == desc_ep->bmAttributes.xfer) {
+      const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
+      if (*slot == NULL) {
+        *slot = desc_ep;
+      }
+    }
     // class-specific and companion descriptors extend the endpoint they follow (USB 2.0 9.5, USB 3.2 9.6.7)
     do {
       p_desc = tu_desc_next(p_desc);
     } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
              TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
   }
+  return p_desc;
+}
+
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+  TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
+  p_desc = tu_edpt_pair_find(p_desc, desc_end, ep_count, xfer_type, ep_out, ep_in);
+  // every endpoint taken: none of another type, no second one in a direction
+  const uint8_t found = (uint8_t) ((*ep_out != NULL ? 1u : 0u) + (*ep_in != NULL ? 1u : 0u));
+  TU_VERIFY(p_desc != NULL && found == ep_count, NULL);
   return p_desc;
 }
 

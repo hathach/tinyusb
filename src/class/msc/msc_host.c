@@ -592,7 +592,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
 
   TU_VERIFY(tu_desc_len_valid((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
-  TU_VERIFY(2 == desc_itf->bNumEndpoints, 0);
+  TU_VERIFY(desc_itf->bNumEndpoints >= 2, 0);
 
   // the state is per device: a second Bulk-Only interface would overwrite the first one's, so leave it unclaimed
   msch_interface_t *p_msc = get_itf(dev_addr);
@@ -601,11 +601,12 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     return 0;
   }
 
+  // MSC BOT 4: a device may have endpoints besides its Bulk-In and Bulk-Out, the host uses the first of each
   const tusb_desc_endpoint_t *ep_in;
   const tusb_desc_endpoint_t *ep_out;
   const uint8_t              *p_desc =
-    tu_edpt_pair_parse(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
-  TU_VERIFY(p_desc, 0);
+    tu_edpt_pair_find(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
+  TU_VERIFY(p_desc != NULL && ep_out != NULL && ep_in != NULL, 0);
 
   // With MSCH_BOUNCE a Bulk-In packet lands in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
   const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
