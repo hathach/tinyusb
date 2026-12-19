@@ -1807,6 +1807,8 @@ enum {
 static uint16_t ch34x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
   // CH34x Interface includes 1 vendor interface + 2 bulk + 1 interrupt endpoints
   TU_VERIFY(itf_desc->bNumEndpoints == 3, 0);
+  // endpoints open as they are parsed: refuse a span too short for three minimum-size ones before opening any
+  TU_VERIFY(sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t) <= max_len, 0);
   const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
   const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
@@ -2141,6 +2143,8 @@ enum {
 static uint16_t pl2303_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
   // PL2303 Interface includes 1 vendor interface + 1 interrupt endpoints + 2 bulk
   TU_VERIFY(itf_desc->bNumEndpoints == 3, 0);
+  // endpoints open as they are parsed: refuse a span too short for three minimum-size ones before opening any
+  TU_VERIFY(sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t) <= max_len, 0);
   const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
   const uint8_t *p_desc   = tu_desc_next(itf_desc);
 

@@ -379,6 +379,37 @@ void test_ftdi_open_truncated_second_endpoint_opens_none(void) {
   TEST_ASSERT_EQUAL(0, opened_count);
 }
 
+#define VENDOR_ITF        9, TUSB_DESC_INTERFACE, 0, 0, 3, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0
+#define VENDOR_EP_OUT     7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0
+#define VENDOR_EP_IN      7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0
+#define VENDOR_EP_NOTIF   7, TUSB_DESC_ENDPOINT, EP_NOTIF, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 1
+
+// CH34x and PL2303 open each endpoint as they parse it: a span short of three minimum-size endpoints opens none
+void test_vendor_open_short_span_opens_none(void) {
+  static const struct {
+    uint16_t vid, pid;
+    uint8_t desc[9 + 3 * 7];
+  } vendor[] = {
+    {0x1a86, 0x7523, {VENDOR_ITF, VENDOR_EP_OUT, VENDOR_EP_IN, VENDOR_EP_NOTIF}}, // CH34x: bulk pair first
+    {0x067b, 0x2303, {VENDOR_ITF, VENDOR_EP_NOTIF, VENDOR_EP_OUT, VENDOR_EP_IN}}, // PL2303: notification first
+  };
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(vendor); i++) {
+    device_desc.idVendor  = vendor[i].vid;
+    device_desc.idProduct = vendor[i].pid;
+    const tusb_desc_interface_t *itf = (const tusb_desc_interface_t *) vendor[i].desc;
+    const uint16_t len = sizeof(vendor[i].desc);
+
+    opened_count = 0;
+    TEST_ASSERT_EQUAL(0, cdch_open(0, DEV_ADDR, itf, len - 7));
+    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+    TEST_ASSERT_EQUAL(0, opened_count);
+
+    TEST_ASSERT_EQUAL(len, cdch_open(0, DEV_ADDR, itf, len));
+    TEST_ASSERT_EQUAL(3, opened_count);
+    cdch_close(DEV_ADDR);
+  }
+}
+
 // usbh closes the drivers of a device whose configuration failed to parse: an interface the application never got
 // tuh_cdc_mount_cb() for gets no tuh_cdc_umount_cb()
 void test_close_unmounted_interface_skips_umount_cb(void) {

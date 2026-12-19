@@ -142,6 +142,8 @@
       - CFG_TUH_ENABLED=1
       - CFG_TUH_CDC=1
       - CFG_TUH_CDC_FTDI=1
+      - CFG_TUH_CDC_CH34X=1
+      - CFG_TUH_CDC_PL2303=1
       - CFG_TUSB_DEBUG=0
       - CFG_TUSB_DEBUG_BREAKPOINT=cdc_breakpoint_hook
     :test_audio_host:
