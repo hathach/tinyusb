@@ -450,7 +450,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                                               'espressif/idf:tinyusb bash -c'))
             self.assertEqual(log[1:4], ['git config --global --add safe.directory /project',
                                         'git config --global --add safe.directory /project/lib/agentrc',
-                                        'pip install --only-binary :all: membrowse==1.2.17'])
+                                        'pip install --only-binary :all: membrowse==1.5.1'])
             self.assertEqual(log[4], 'python [tools/code_size.py] [snapshot] [--symbols] [--build-outcome] [success] '
                                      '[-o] [code-size] [-b] [espressif_s3_devkitm] [$(touch] [pwned)] [;id]')
             self.assertEqual(run('stm32f4', toolchain='arm-gcc'),  # every other toolchain sizes on the runner
@@ -830,6 +830,18 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         self.assertIn('--expect-built', line)
         step = self.util[self.util.index('- name: Membrowse Upload'):]
         self.assertIn("if: ${{ !cancelled() && inputs.upload-membrowse }}", step.split('run: |')[0])
+
+    def test_the_esp_upload_trusts_the_mounted_checkout_before_membrowse_runs(self):
+        # the image's git refuses the runner-owned /project mount, so membrowse's git metadata needs it trusted
+        step = self.util[self.util.index('- name: Membrowse Upload'):]
+        step = step[:step.index('\n      - name: ')]
+        docker = [l for l in step.splitlines() if l.strip().startswith('docker run ')]
+        self.assertEqual(len(docker), 1)
+        inner = re.search(r'bash -c "([^"]*)"\s*$', docker[0])
+        self.assertIsNotNone(inner, docker[0])
+        self.assertTrue(inner.group(1).startswith('git config --global --add safe.directory /project && '
+                                                  'pip install --only-binary :all: membrowse==1.5.1 '),
+                        inner.group(1))
 
     def test_the_build_step_stays_scoped_by_the_pr_filter(self):
         # the fix above only touches the Membrowse Upload step - the Build step
