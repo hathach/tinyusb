@@ -430,12 +430,12 @@ void test_msc_host_open_rejects_other_class(void) {
     {EP_IN, TUSB_XFER_BULK},
     {0x83, TUSB_XFER_INTERRUPT},
   };
-  uint16_t len = build_bot_eps(eps, TU_ARRAY_SIZE(eps));
+  const uint16_t len = build_bot_eps(eps, TU_ARRAY_SIZE(eps));
   ((tusb_desc_interface_t *) desc_buf)->bInterfaceClass = TUSB_CLASS_VENDOR_SPECIFIC;
   open_expect(len, 0);
 
   // same device, not closed in between: a Mass Storage interface still opens
-  len = build_bot_eps(eps, TU_ARRAY_SIZE(eps));
+  ((tusb_desc_interface_t *) desc_buf)->bInterfaceClass = TUSB_CLASS_MSC;
   opened_count = 0;
   TEST_ASSERT_EQUAL(9 + 3 * 7, msch_open(0, DADDR, (const tusb_desc_interface_t *) desc_buf, len));
   TEST_ASSERT_EQUAL(2, opened_count);
