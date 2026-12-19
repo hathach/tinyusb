@@ -64,19 +64,36 @@ void setUp(void) {
 
 void tearDown(void) {}
 
-void test_vendor_alt_updates_burst_before_rearming_bulk_out(void) {
+static void check_alt_switch(uint8_t request_type, uint16_t value) {
   host_set_config(1);
   TEST_ASSERT_EQUAL_UINT8(4, armed_burst);
   TEST_ASSERT_EQUAL_UINT8(2, usbd_edpt_max_burst(EP_IN));
 
-  tusb_control_request_t set_alt = { .bmRequestType = 0x01, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = 1 };
+  tusb_control_request_t set_alt = { .bmRequestType = request_type, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = value };
   armed_burst = 0;
   host_no_data(&set_alt);
   TEST_ASSERT_EQUAL_UINT8(1, armed_burst);
   TEST_ASSERT_EQUAL_UINT8(1, usbd_edpt_max_burst(EP_IN));
   TEST_ASSERT_EQUAL_UINT8(3, usbd_edpt_max_burst(EP_ALT_IN));
 
-  set_alt.wValue = 0;
+  // The next OUT transfer must also use the new limit after the class callback returns.
+  armed_burst = 0;
+  dcd_event_xfer_complete(RHPORT, EP_OUT, 0, XFER_RESULT_SUCCESS, false);
+  tud_task();
+  TEST_ASSERT_EQUAL_UINT8(1, armed_burst);
+}
+
+void test_vendor_set_interface_ignores_direction_without_data(void) {
+  check_alt_switch(0x81, 1);
+}
+
+void test_vendor_set_interface_tracks_low_byte_of_alt(void) {
+  check_alt_switch(0x01, 0x0101);
+}
+
+void test_vendor_alt_updates_burst_before_rearming_bulk_out(void) {
+  check_alt_switch(0x01, 1);
+  tusb_control_request_t set_alt = { .bmRequestType = 0x01, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = 0 };
   armed_burst = 0;
   host_no_data(&set_alt);
   TEST_ASSERT_EQUAL_UINT8(1, armed_burst); // Until accepted, the transfer must fit both alternates.
