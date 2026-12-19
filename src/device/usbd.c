@@ -1235,7 +1235,7 @@ static bool invoke_class_control(uint8_t rhport, usbd_class_driver_t const * dri
   #if USBD_TRACK_EP_BURSTS
   if (link_is_superspeed() && _usbd_dev.cfg_num && request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
       request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_INTERFACE &&
-      request->bRequest == TUSB_REQ_SET_INTERFACE && request->wLength == 0) {
+      request->bRequest == TUSB_REQ_SET_INTERFACE) {
     const tusb_desc_configuration_t* config =
       (const tusb_desc_configuration_t*)tud_descriptor_configuration_cb(_usbd_dev.cfg_num - 1);
     usbd_ep_bursts_t next = {0};
@@ -1576,6 +1576,13 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 
       usbd_class_driver_t const * driver = get_driver(_usbd_dev.itf2drv[itf]);
       TU_VERIFY(driver);
+
+      #if USBD_TRACK_EP_BURSTS
+      // Reject a data stage before the class can change alternates or the fallback can accept alternate zero.
+      if (TUSB_REQ_TYPE_STANDARD == p_request->bmRequestType_bit.type && TUSB_REQ_SET_INTERFACE == p_request->bRequest) {
+        TU_VERIFY(p_request->wLength == 0);
+      }
+      #endif
 
       // all requests to Interface (STD or Class) is forwarded to class driver.
       // notable requests are: GET HID REPORT DESCRIPTOR, SET_INTERFACE, GET_INTERFACE
