@@ -2606,8 +2606,8 @@ def _died_row(board: Board, exitcode) -> tuple:
 
 class _BoardProcess:
     """A started board process and its result pipe, read without ever blocking: `frame` collects
-    what it wrote, `result` is the result that frame holds once the process ended (None for a
-    process that ended without a whole one)."""
+    what it wrote, `result` is the result that frame holds at pipe EOF or process exit (None
+    without a whole frame)."""
 
     def __init__(self, board: Board, lock, seed):
         self.board, self.frame, self.result = board, bytearray(), None
@@ -2617,7 +2617,7 @@ class _BoardProcess:
                                     name=f'board-{board["name"]}', daemon=True)
             self.proc.start()
         finally:
-            os.close(wfd)   # the process holds the only write end: its EOF is the process's end
+            os.close(wfd)   # only the board holds the write end: EOF can precede process exit
         os.set_blocking(self.fd, False)
 
     def waitables(self) -> list:
@@ -2690,12 +2690,21 @@ def _stop_boards(live: list, out: list) -> None:
                 if b.proc.exitcode is None:
                     b.proc.terminate()
             deadline = time.monotonic() + STOP_GRACE_S
-            while live and (left := deadline - time.monotonic()) > 0:
+            while live:
+                left = max(0, deadline - time.monotonic())   # one last non-blocking poll at the deadline
                 ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()], timeout=left)
-                for b in [b for b in live if b.ended(ready)]:
-                    live.remove(b)
-                    if b.result and b.result[0]:
-                        out.append(b.result[1])
+                for b in live[:]:
+                    if b.ended(ready):
+                        live.remove(b)
+                    elif left:
+                        continue
+                    # At the deadline a survivor may have sent its whole row, even before EOF.
+                    # Keep the row and leave the process in live so it is still reported below.
+                    result = b.result if b.fd is None else _frame_result(b.frame)
+                    if result and result[0]:
+                        out.append(result[1])
+                if not left:
+                    break
         finally:
             for b in live:
                 print(f'warning: {b.board["name"]} board process {b.proc.pid} still running '
