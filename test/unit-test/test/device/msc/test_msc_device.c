@@ -237,6 +237,9 @@ static uint32_t write10_accept;
 // tud_msc_write10_cb() answers TUD_MSC_RET_ASYNC, for a background write completed by tud_msc_async_io_done()
 static bool write10_async;
 
+// tud_msc_write10_cb() call (counted from 1) that fails with MEDIUM ERROR / WRITE ERROR (0: none)
+static uint32_t write10_fail_call;
+
 // calls of tud_msc_write10_cb(), with the lba, offset, bufsize and buffer contents of the last one
 static uint32_t write10_calls;
 static uint32_t write10_last_lba;
@@ -258,6 +261,11 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* 
   write10_last_bufsize = bufsize;
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(sizeof(write10_last_buf), bufsize);
   memcpy(write10_last_buf, buffer, bufsize);
+
+  if (write10_calls == write10_fail_call) {
+    (void) tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+    return TUD_MSC_RET_ERROR;
+  }
 
   if (write10_busy > 0) {
     write10_busy--;
@@ -365,6 +373,7 @@ void setUp(void)
   write10_async = false;
   write10_accept = 0;
   write10_calls = 0;
+  write10_fail_call = 0;
 }
 
 void tearDown(void)
@@ -1232,13 +1241,19 @@ static void host_request_sense(uint8_t sense_key, uint8_t asc, uint8_t ascq)
   dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &sense, sizeof(sense), sizeof(sense), false, true);
 }
 
-// No data moved before the failure, so the CSW reports the whole transfer as residue
-static void expect_failed_io_csw(void)
+// The failed CSW reports `residue`: the bytes of the transfer that were not processed
+static void expect_failed_io_csw_with_residue(uint32_t residue)
 {
   static msc_csw_t csw;
-  csw = csw_with_residue(cbw_io.total_bytes);
+  csw = csw_with_residue(residue);
   csw.status = MSC_CSW_STATUS_FAILED;
   dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &csw, sizeof(csw), sizeof(csw), false, true);
+}
+
+// Nothing was processed before the failure, so the CSW reports the whole transfer as residue
+static void expect_failed_io_csw(void)
+{
+  expect_failed_io_csw_with_residue(cbw_io.total_bytes);
 }
 
 static void check_read10_error_sense(uint32_t lba, uint16_t block_count, uint8_t sense_key, uint8_t asc, uint8_t ascq)
@@ -1265,7 +1280,57 @@ static void check_write10_error_sense(uint8_t sense_key, uint8_t asc, uint8_t as
   dcd_edpt_xfer_IgnoreArg_buffer();
   tud_task();
 
-  // the callback fails the data: Bulk-Out stalls and the failed CSW goes out at once
+  // the callback fails the last data: all of it has been received (case 12, Ho = Do), so the failed CSW goes out
+  // at once and Bulk-Out is not stalled
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  expect_failed_io_csw();
+  tud_task();
+
+  // the next CBW is received without a clear-halt
+  dcd_event_xfer_complete(rhport, EDPT_MSC_IN, sizeof(msc_csw_t), 0, true);
+  expect_cbw_xfer(&cbw_sense);
+  host_request_sense(sense_key, asc, ascq);
+  tud_task();
+}
+
+// The callback writes the first chunk of a 2-block WRITE10 and fails the last one: all the data has arrived (case 12,
+// Ho = Do), so Bulk-Out is not stalled, the failed CSW reports the unwritten chunk as residue, and the next CBW is
+// received without a clear-halt
+void test_msc_write10_error_on_last_chunk_after_progress(void)
+{
+  write10_fail_call = 2;
+  configure_and_send_io_cbw(SCSI_CMD_WRITE_10, 0, 2);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
+  // the first chunk is written and the second one requested
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
+  // the last chunk fails
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  expect_failed_io_csw_with_residue(DISK_BLOCK_SIZE);
+  tud_task();
+  TEST_ASSERT_EQUAL_UINT32(2, write10_calls);
+
+  dcd_event_xfer_complete(rhport, EDPT_MSC_IN, sizeof(msc_csw_t), 0, true);
+  expect_cbw_xfer(&cbw_sense);
+  host_request_sense(SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+  tud_task();
+}
+
+// The callback fails the first chunk of a 2-block WRITE10: the host still has data to send (case 11, Ho > Do), so
+// Bulk-Out stalls, the failed CSW goes out, and the next CBW waits for the clear-halt
+static void check_write10_error_before_last_chunk_stalls(uint8_t sense_key, uint8_t asc, uint8_t ascq)
+{
+  configure_and_send_io_cbw(SCSI_CMD_WRITE_10, 0, 2);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
   dcd_edpt_stall_Expect(rhport, EDPT_MSC_OUT);
   expect_failed_io_csw();
@@ -1280,6 +1345,18 @@ static void check_write10_error_sense(uint8_t sense_key, uint8_t asc, uint8_t as
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   host_request_sense(sense_key, asc, ascq);
   tud_task();
+}
+
+void test_msc_write10_error_before_last_chunk_stalls(void)
+{
+  io_mode = IO_ERROR_WITH_SENSE;
+  check_write10_error_before_last_chunk_stalls(SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x5A);
+}
+
+void test_msc_write10_error_before_last_chunk_stalls_default_sense(void)
+{
+  io_mode = IO_ERROR_NO_SENSE;
+  check_write10_error_before_last_chunk_stalls(SCSI_SENSE_NOT_READY, 0x3A, 0x00);
 }
 
 // A read10/write10 error keeps the sense the callback set instead of reporting MEDIUM NOT PRESENT
