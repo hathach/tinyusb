@@ -394,3 +394,5 @@ The following tools are provided freely to support the development of the TinyUS
 .. _Concurrency: docs/reference/concurrency.rst
 .. _Code of Conduct: CODE_OF_CONDUCT.rst
 .. _Porting: docs/porting.rst
+
+.. ci-ok selection proof, never merged
