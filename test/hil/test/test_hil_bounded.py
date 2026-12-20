@@ -1374,6 +1374,23 @@ class UsbtestRetryPolicy(unittest.TestCase):
     def test_a_transient_failure_is_retried(self):
         self.assertEqual(self._attempts(hil_test.TestFail('usbtest did not run')), 3)
 
+    def test_only_a_per_case_verdict_reports_final(self):
+        # the report's FINAL_CELL comes from this status: hil_report.sequence never infers it from '0/N'
+        for exc, want in ((hil_test.TestFail('29/30', metric='❌ 29/30', parsed=True), 'final'),
+                          (hil_test.TestFail('usbtest did not run', metric='❌ 0/30'), 'fail')):
+            with self.subTest(want):
+                self._patch(hil_flash, 'find_firmware', lambda *a, **k: Path('/nonexistent/fw.elf'))
+                self._patch(hil_test, 'skip_flash', True)
+                self._patch(hil_test, 'max_retry', 2)
+                self._patch(hil_test, 'log_line', lambda *a, **k: None)
+
+                def fake_test(board, exc=exc):
+                    raise exc
+                self._patch(hil_test, 'test_fake_example', fake_test)
+                got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': 'openocd'}},
+                                            'v', 'fake/example')
+                self.assertEqual(got, (1, want, exc.metric))
+
 
 class UsbtestOuterKillStaysRetryable(unittest.TestCase):
     """rc 124 is run_cmd's timer expiring, NOT proof the DUT is wedged -- a healthy
@@ -1558,6 +1575,16 @@ class WedgeVerdictReachesTheLatch(unittest.TestCase):
         self.assertFalse(self._run('{"cases": [{"num": 10, "status": "HUNG"', rc=124))
         self.assertIsInstance(self.raised, hil_test.TestFail)
         self.assertIn('usbtest did not run', str(self.raised))
+        self.assertEqual((self.raised.metric, self.raised.parsed), (hil_test.USBTEST_NOT_RUN, False))
+
+    def test_a_battery_that_ran_counts_its_own_tier(self):
+        """The denominator is the battery's own case count: 22 at tier 1, 30 at tier 4."""
+        for tier, total in ((1, 22), (4, 30)):
+            with self.subTest(tier=tier):
+                js = (f'{{"serial":"U","speed":"480","tier":{tier},"passed":{total - 1},"failed":1,"notrun":0,'
+                      f'"wedged":false,"cases":[{{"num":5,"status":"FAIL"}}]}}')
+                self._run(js)
+                self.assertEqual((self.raised.metric, self.raised.parsed), (f'❌ {total - 1}/{total}', True))
 
 
 class WedgedBoardCannotReportAPass(unittest.TestCase):
@@ -1973,8 +2000,8 @@ class ControllerCacheMerge(unittest.TestCase):
 
 
 class UsbtestAbsentDeviceVerdict(unittest.TestCase):
-    """An absent device fails before the battery is launched, and the cell needs the 0/30
-    denominator or the row reads as a bare failure."""
+    """An absent device fails before the battery is launched: the cell says the battery did not run, with no
+    count, since the device's tier sizes the battery (22 cases at tier 1, 30 at tier 4) and is never learned."""
 
     def setUp(self):
         self.addCleanup(setattr, hil_test, 'board_wedged', hil_test.board_wedged)
@@ -1990,12 +2017,14 @@ class UsbtestAbsentDeviceVerdict(unittest.TestCase):
             raise AssertionError('launched a battery for an absent device')
         hil_util.run_cmd = boom
 
-    def test_a_readable_bus_without_the_device_says_absent_with_a_denominator(self):
+    def test_a_readable_bus_without_the_device_says_absent_without_a_count(self):
         with self.assertRaises(hil_test.TestFail) as cm:
             hil_test.test_device_usbtest({'name': 'b', 'uid': 'NOPE',
                                           'flasher': {'name': 'stlink', 'uid': 'X'}})
         self.assertIn('no 0525:a4a0 device', str(cm.exception))
-        self.assertIn('0/30', cm.exception.metric)
+        self.assertEqual(cm.exception.metric, hil_test.USBTEST_NOT_RUN)
+        self.assertNotRegex(cm.exception.metric, r'\d')
+        self.assertFalse(cm.exception.parsed)   # retryable, and never the report's final-fail
 
 class UsbtestNeverCleansUp(unittest.TestCase):
     """main's finally writes nothing: a driver-wide unbind cut peer batteries and has wedged a

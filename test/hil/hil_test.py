@@ -309,7 +309,7 @@ class Board(TypedDict):
     # MAX3421_HOST=1), which is exactly what hil_report.board_variants() synthesises
     variant: NotRequired[list[VariantCfg]]
     logger: NotRequired[str]  # "rtt": console = the debug probe's RTT channel 0, not a VCOM (rtt skill)
-    toolchain: NotRequired[str]  # CI build bucket override, e.g. "riscv-gcc" (consumed by hil_ci_set_matrix.py)
+    toolchain: NotRequired[str]  # CI build bucket override, e.g. "riscv-gcc" (consumed by .github/scripts/hil_ci_set_matrix.py)
     uart_uid: NotRequired[str]   # console bridge serial when the flasher probe has no CDC (e.g. J-Trace)
     uart_if: NotRequired[int]    # console interface of a multi-port bridge (ESP-Prog's UART is 1)
 
@@ -347,6 +347,8 @@ USBTEST_OVERSHOOT = 120
 # Named, not a literal, so the unit tests can zero it: every test that drives
 # test_device_usbtest against a fake rig otherwise pays a real 3s (ten of them, 30s a run).
 USBTEST_SETTLE = 3
+# a battery that never ran: no count, which would claim a battery size it never learned (tier 1 runs 22 cases)
+USBTEST_NOT_RUN = f'{hil_report.REPORT_CELL["fail"]} not run'
 SERIAL_READ_TIMEOUT = hil_util.pos_float_env('HIL_SERIAL_READ_TIMEOUT', 5)
 SERIAL_WRITE_TIMEOUT = hil_util.pos_float_env('HIL_SERIAL_WRITE_TIMEOUT', 10)
 
@@ -1736,9 +1738,9 @@ def test_device_usbtest(board):
         time.sleep(0.2)
         seen = usbtest_enumerated()
     if not seen:
-        # 0/30 rather than a bare cell: the battery never ran (30 = standard case count)
+        # no count: the battery never ran, and the device's tier, which sizes it, is unknown
         raise TestFail(f'no {usbtest.VID}:{usbtest.PID} device with serial {uid}',
-                       metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
+                       metric=USBTEST_NOT_RUN)
     # the DUT is enumerated now, so learn its controller for the next run's dispatch order.
     # Dual-port parts (CH32V307 usbhs/usbfs variants) share one uid: the first port seen wins.
     if board_pci is None:
@@ -1814,8 +1816,7 @@ def test_device_usbtest(board):
         # in-band recovery is off (--skip-flash, a flasher failing convoy_safe, a terminal
         # wedge) that reflash is the only thing left to unpoison the DUT for the boards
         # that share its controller.
-        raise TestFail(f'usbtest did not run: {detail}',
-                       metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
+        raise TestFail(f'usbtest did not run: {detail}', metric=USBTEST_NOT_RUN)
 
     latch_usbtest_left(board, data.get('left_pending', {}))
     return _usbtest_verdict(board, data, out, passed, failed, recovery,
@@ -1941,7 +1942,8 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
     :param example: example name
     :return: (err_count, status, metric) where err_count is 0 on success/skip or
              1 on failure, status is one of 'pass'/'fail'/'skip' (a missing binary
-             counts as 'skip'), and metric is an optional string a test returns to
+             counts as 'skip'), or 'final' for a fail that is a parsed per-case verdict
+             (TestFail.parsed), and metric is an optional string a test returns to
              show in its report cell instead of the pass symbol (e.g. speed)
     """
     err_count = 0
@@ -2045,6 +2047,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                         # the whole battery to re-observe a number the JSON already
                         # reported. Only that case.
                         err_count += 1
+                        result_status = 'final'
                         metric = getattr(e, 'metric', None)
                         msg = f'{test_name}  {STATUS_FAILED}: {e}'
                         if last_detail:
@@ -2375,6 +2378,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
             if run_list[0] == prev_last:
                 run_list[0], run_list[-1] = run_list[-1], run_list[0]
         cells = {}
+        final_tests = []
         # beside a pending cleanup no park may flash; the loop below skips every test instead
         if run_list and run_list[0] == prev_last and not skip_flash and not cleanup_pending(board):
             # Same example (same PID) still repeats across the boundary (a one-test
@@ -2430,9 +2434,13 @@ def _board_battery(board: Board, parked: list) -> tuple:
                 continue
             ec, status, metric = test_example(board, vname, test)
             err_count += ec
-            cells[test] = metric if metric else status
+            cells[test] = metric if metric else ('fail' if status == 'final' else status)
+            if status == 'final':
+                final_tests.append(test)
             if ec > 0:
                 failed_tests.append(test)
+        if final_tests:
+            cells[hil_report.FINAL_CELL] = ','.join(final_tests)
         if board_wedged:
             log_line(f'{vname:40} SKIPPING the rest of this board: {board_wedged}; '
                      f'flashing through the poisoned node would add a stray per test')
