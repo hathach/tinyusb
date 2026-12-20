@@ -25,7 +25,7 @@ extern "C" {
   // while waiting for card/slot to process and
   // respond.
   //
-  // See ccidh_reader_slot_t->command_queue in
+  // See ccidh_reader_slot_t->pending_command in
   // class/ccid/ccid_host.c for details of how
   // this works.
   //
@@ -114,46 +114,37 @@ ccid_slot_parameters_t* tuh_ccid_get_card_parameters(uint8_t itf, uint8_t card);
 // cache the RDR_to_PC_SlotStatus/RDR_to_PC_Parameters responses or no.
 ccid_slot_status_t* tuh_ccid_get_card_status(uint8_t itf, uint8_t card);
 
-// Whether all commands on all cards/slots on the given CCID interface are
-// synchronized (all commands have a response).
+// Whether the commands of all cards/slots on the given CCID interface are
+// synchronized (all have been sent and have a response).
 bool tuh_ccid_is_reader_sync(uint8_t itf);
 
-// Whether all commands on the given card/slot of the given CCID interface are
-// synchronized (all commands have a response).
+// Whether the command on the given card/slot of the given CCID interface is
+// synchronized (has been sent and has a response).
 bool tuh_ccid_is_card_sync(uint8_t itf, uint8_t card);
-
-// Whether the command of the given command_index of the given card/slot of the
-// given CCID interface is synchronized (has a response).
-//
-// TODO: Decide wether this is a good mechanism to expose synchronization. It
-// may be the responsibility of the application to track responses, given it is
-// notified by the callbacks. If so, the method is still usefull internally for
-// the driver.
-bool tuh_ccid_is_command_sync(uint8_t itf, uint8_t card, uint8_t command_index);
 
 #if CFG_TUH_CCID_MAX_PENDING_COMMANDS >= 2
 // Request slot parameters and status on each card attached to the reader
 // (combines tuh_ccid_request_get_slot_status() and
 // tuh_ccid_request_get_parameters())
-uint8_t tuh_ccid_request_init_reader(uint8_t itf);
+bool tuh_ccid_request_init_reader(uint8_t itf);
 #endif
 
-uint8_t tuh_ccid_request_icc_power_on(uint8_t idx, uint8_t card, uint8_t bPowerSelect);
-uint8_t tuh_ccid_request_icc_power_off(uint8_t idx, uint8_t card);
-uint8_t tuh_ccid_request_get_slot_status(uint8_t idx, uint8_t card);
-uint8_t tuh_ccid_request_xfr_block(uint8_t idx, uint8_t card, uint8_t bBWI, uint16_t levelParameter, uint8_t* data, uint32_t length);
-uint8_t tuh_ccid_request_get_parameters(uint8_t idx, uint8_t card);
-uint8_t tuh_ccid_request_reset_parameters(uint8_t idx, uint8_t card);
-uint8_t tuh_ccid_request_set_parameters_t0(uint8_t idx, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST0, uint8_t bGuardTimeT0, uint8_t bWaitingIntegerT0, uint8_t bClockStop);
-uint8_t tuh_ccid_request_set_parameters_t1(uint8_t idx, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST1, uint8_t bGuardTimeT1, uint8_t bWaitingIntegerT1, uint8_t bClockStop, uint8_t bIFSC, uint8_t bNadValue);
-uint8_t tuh_ccid_request_escape(uint8_t idx, uint8_t card, uint8_t* data, uint32_t length);
-uint8_t tuh_ccid_request_icc_clock(uint8_t idx, uint8_t card, bool stop);
-uint8_t tuh_ccid_request_t0_apdu_set_envelope(uint8_t idx, uint8_t card, bool envelope);
-uint8_t tuh_ccid_request_t0_apdu_set_get_response(uint8_t idx, uint8_t card, bool get_response);
-uint8_t tuh_ccid_request_secure(uint8_t idx, uint8_t card, uint8_t BWI, uint16_t level_parameter, uint8_t* data, uint32_t length);
-uint8_t tuh_ccid_request_mechanical(uint8_t idx, uint8_t card, uint8_t function);
-uint8_t tuh_ccid_request_abort(uint8_t idx, uint8_t card);
-uint8_t tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t card, uint32_t clock_frequency, uint32_t data_rate);
+bool tuh_ccid_request_icc_power_on(uint8_t idx, uint8_t card, uint8_t bPowerSelect);
+bool tuh_ccid_request_icc_power_off(uint8_t idx, uint8_t card);
+bool tuh_ccid_request_get_slot_status(uint8_t idx, uint8_t card);
+bool tuh_ccid_request_xfr_block(uint8_t idx, uint8_t card, uint8_t bBWI, uint16_t levelParameter, uint8_t* data, uint32_t length);
+bool tuh_ccid_request_get_parameters(uint8_t idx, uint8_t card);
+bool tuh_ccid_request_reset_parameters(uint8_t idx, uint8_t card);
+bool tuh_ccid_request_set_parameters_t0(uint8_t idx, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST0, uint8_t bGuardTimeT0, uint8_t bWaitingIntegerT0, uint8_t bClockStop);
+bool tuh_ccid_request_set_parameters_t1(uint8_t idx, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST1, uint8_t bGuardTimeT1, uint8_t bWaitingIntegerT1, uint8_t bClockStop, uint8_t bIFSC, uint8_t bNadValue);
+bool tuh_ccid_request_escape(uint8_t idx, uint8_t card, uint8_t* data, uint32_t length);
+bool tuh_ccid_request_icc_clock(uint8_t idx, uint8_t card, bool stop);
+bool tuh_ccid_request_t0_apdu_set_envelope(uint8_t idx, uint8_t card, bool envelope);
+bool tuh_ccid_request_t0_apdu_set_get_response(uint8_t idx, uint8_t card, bool get_response);
+bool tuh_ccid_request_secure(uint8_t idx, uint8_t card, uint8_t BWI, uint16_t level_parameter, uint8_t* data, uint32_t length);
+bool tuh_ccid_request_mechanical(uint8_t idx, uint8_t card, uint8_t function);
+bool tuh_ccid_request_abort(uint8_t idx, uint8_t card);
+bool tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t card, uint32_t clock_frequency, uint32_t data_rate);
 
 
 //--------------------------------------------------------------------+
@@ -172,7 +163,7 @@ uint8_t tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t 
 // TUH_CCID_COMMAND_BUFFER_SIZE, which contain the raw data for each (including
 // CCID headers). Implementation should use or copy these buffers, as they will
 // be cleared by the driver after the callback has returned.
-extern void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, uint8_t command_index, ccid_command_header_t* command, ccid_response_header_t* response);
+extern void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, ccid_command_header_t* command, ccid_response_header_t* response);
 
 // Invoked when a CCID response was complete but inconsistent with the driver
 // state.

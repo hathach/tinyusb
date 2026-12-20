@@ -53,7 +53,6 @@
 
 typedef struct {
   ccidh_process_rx_status_t process_status;
-  uint8_t command_index;
   ccid_command_header_t* command_buffer;
   ccid_response_header_t* response_buffer;
 } process_rx_info_t ;
@@ -62,9 +61,8 @@ typedef struct {
 // Bulk-Out) and the corresponding USB CCID response from the reader slot (to be
 // received via USB Bulk-In).
 //
-// Command must be stored in the command_buf buffer and, then by sent to the
-// device by the driver's advance_command_queue(). The driver will send commands
-// according to the FIFO order of the reader's card's slot's command_queue.
+// Command must be stored in the command_buf buffer and, then be sent to the
+// device by the driver's send_pending_command().
 //
 // The driver will process Bulk-In responses from the CCID reader. When a
 // responses that corresponds to the command is received, it will be saved in
@@ -102,7 +100,7 @@ typedef struct {
   // will contain the same bSeq value, allowing paring of responses to commands.
   uint8_t next_bSeq;
 
-  // Storage array for commands pending on a slot.
+  // Storage struct for the pending command on a slot.
   //
   // Pending commands includes both command that were not sent to the
   // reader/slot/card yet, and command that have been sent but are waiting for a
@@ -110,15 +108,9 @@ typedef struct {
   //
   // Note that only one command can be sent to the reader/slot/card at once, and
   // the CCID host must wait for this command's response to be received before
-  // sending the next one. This storage array acts as a FIFO ring buffer, the
-  // next command to send to the device is known with the next_command_index
-  // parameter, and the first free command slot can be known by peeking into the
-  // queue (the get_next_free_command_index() method performs this peek).
-  ccidh_pending_command_t command_queue[CFG_TUH_CCID_MAX_PENDING_COMMANDS];
-
-  // Index in the command_queue for the next command to send to reader/slot/
-  // card. Must be advanced by one (modulus FIFO size) after a command is sent.
-  uint8_t next_command_index;
+  // sending the next one. The driver will not accept new commands if there is
+  // another one waiting to be sent or waiting for a response.
+  ccidh_pending_command_t pending_command;
 } ccidh_reader_slot_t;
 
 // Description and container for a USB CCID interface.
@@ -203,105 +195,48 @@ static uint8_t get_idx_by_daddr(uint8_t daddr, uint8_t itf_num) {
   return TUSB_INDEX_INVALID_8;
 }
 
-// Get the next free command storage buffer in a command_queue for a given
-// CCID interface and a given card/slot index; or TUSB_INDEX_INVALID_8 if the
-// queue is full. Inserts into the command_queue should rely on this method to
-// insert at the right place.
-static uint8_t get_next_free_command_index(ccidh_interface_t* p_ccid, uint8_t card) {
-  TU_VERIFY(p_ccid);
-  TU_LOG_CCID(p_ccid, "GETNEXT: [slot %u] searching next command index", card);
-  // Start the search from the next command to send to device. ie start at the ring FIFO queue head.
-  uint8_t next_command_index = p_ccid->smartcards[card].next_command_index;
-  for (uint8_t offset = 0; offset < CFG_TUH_CCID_MAX_PENDING_COMMANDS; offset++) {
-    uint8_t* p_command = p_ccid->smartcards[card].command_queue[next_command_index + offset].command_buf;
-    uint8_t bMessageType = p_command[0];
-    if (bMessageType == 0) {
-      TU_LOG_CCID(p_ccid, "GETNEXT: [slot %u] providing index %u/%u", card, next_command_index + offset, CFG_TUH_CCID_MAX_PENDING_COMMANDS-1);
-      return next_command_index;
-    }
-  }
-  TU_LOG_CCID(p_ccid, "GETNEXT: [slot %u] cannot provide next command index, queue is full", card);
-  return TUSB_INDEX_INVALID_8;
-}
-
-// Get the command from the command storage buffer in the command_queue of a
-// given CCID interface and a given card/slot index, that was marked with the
-// given bSeq; or TUSB_INDEX_INVALID_8 if the queue is full. Responses from the
-// card/slot can be mapped to their command with this bSeq value using this
-// method.
-static uint8_t get_bSeq_response_buffer(ccidh_interface_t* p_ccid, uint8_t card, uint8_t bSeq) {
-  for (uint8_t i = 0; i < CFG_TUH_CCID_MAX_PENDING_COMMANDS; i++) {
-    ccid_command_header_t* command = (ccid_command_header_t*) p_ccid->smartcards[card].command_queue[i].command_buf;
-    if (command->bSeq == bSeq)
-      return i;
-  }
-  return TUSB_INDEX_INVALID_8;
-}
-
-// Clears both the command and the response buffers at the command_index in the
-// command_queue of a given CCID interface and a given card/slot index.
+// Resets the pending_command of a given CCID interface and a given card/slot
+// index.
 //
-// Remind the command_queue works as a FIFO buffer, and insertion into the queue
-// relies on queue slots being cleared: the driver uses this method once the
-// application has been notified via callbacks that a response has been
-// received, to clear the corresponding command_queue slot.
+// The driver uses this method once the application has been notified via
+// callbacks that a response has been received, to clear the pending_command.
 //
 // Note this clears the buffers but also sets the response's bSeq to
-// TUSB_INDEX_INVALID_8, otherwise get_bSeq_response_buffer() will match empty
-// command slots.
-static void clear_queued_command(ccidh_interface_t* p_ccid, uint8_t card, uint8_t command_index) {
+// TUSB_INDEX_INVALID_8.
+static void clear_pending_command(ccidh_interface_t* p_ccid, uint8_t card) {
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  tu_memclr(&p_card->command_queue[command_index], sizeof(ccidh_pending_command_t));
-  ((ccid_response_header_t*) &p_card->command_queue[command_index].command_buf)->bSeq = TUSB_INDEX_INVALID_8;
-  TU_LOG_CCID(p_ccid, "CLEAR: [slot %u] cleared queued command %u/%u", card, command_index, CFG_TUH_CCID_MAX_PENDING_COMMANDS-1);
+  tu_memclr(&p_card->pending_command, sizeof(ccidh_pending_command_t));
+  ((ccid_response_header_t*) &p_card->pending_command.command_buf)->bSeq = TUSB_INDEX_INVALID_8;
+  TU_LOG_CCID(p_ccid, "CLEAR: [slot %u] cleared pending command", card);
 }
 
-// Sends the next queued command to the given CCID card/slot of the given CCID
-// interface, if the card/slot is ready to receive a command. Does nothing if
-// the CCID card/slot is busy or if there is no command in the queue.
+// Sends the pending command to the given CCID card/slot of the given CCID
+// interface. Does nothing if the CCID card/slot is busy or if there is no
+// command pending.
 //
 // Remind the card/slot can only receive one command at a time (as per
 // Specification for Integrated Circuit(s) Cards Interface Devices - Revision
 // 1.1 - April 22rd, 2005) and it is the responsibility of the host driver to
 // keep track of the card/slot busy status.
 //
-// Calling this method in a loop is safe from the USB/CCID perspective, but the
-// driver and application should ensure that responses have time to be
-// processed.
-//
-// This method is called by the driver whenever a response is received and the
-// application's callback has returned (to send the next command in the queue if
-// there is one), and whenever the application calls one of the
-// tuh_ccid_request_* methods (to send the newly enqueued command if there is
-// none other pending).
-static void advance_command_queue(ccidh_interface_t* p_ccid, uint8_t card) {
-  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] preparing to advance command queue", card);
-  uint8_t itf = get_idx_by_ep_addr(p_ccid->daddr, p_ccid->interrupt_ep_addr);
+// This method is called by the driver whenever whenever the application calls
+// one of the tuh_ccid_request_* methods, to send the newly pending command.
+static void send_pending_command(ccidh_interface_t* p_ccid, uint8_t card) {
+  TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] preparing to send pending command", card);
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t next_command_index = p_card->next_command_index;
-  uint8_t last_command_index = next_command_index == 0 ? (CFG_TUH_CCID_MAX_PENDING_COMMANDS - 1) : (next_command_index - 1);  // TODO: why modulo does not work here ?
-  if (!tuh_ccid_is_command_sync(itf, card, last_command_index)) {
-    TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] cannot advance command queue, busy with last command, keeping in queue", card);
-    return;
-  }
-  // last command has fully replied, nothing more expected
-  uint8_t command_type = p_card->command_queue[next_command_index].command_buf[0];
+  uint8_t command_type = p_card->pending_command.command_buf[0];
   if (command_type == 0) {
-    TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] cannot advance command queue, no command queued", card);
+    TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] cannot send command, no command pending", card);
     return;
   }
-  // next command is ready
-  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] command pending, ready to advance", card);
-  ccid_command_header_t* command_header = (ccid_command_header_t*) p_card->command_queue[next_command_index].command_buf;
-  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] --- CCID COMMAND --------------------------------------", card);
-  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_command_header_t) + command_header->dwLength, command_header, 0, "ADVANCE: [slot X] ");
-  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] -------------------------------------------------------", card);
+  ccid_command_header_t* command_header = (ccid_command_header_t*) p_card->pending_command.command_buf;
+  TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] --- CCID COMMAND --------------------------------------", card);
+  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_command_header_t) + command_header->dwLength, command_header, 0, "SEND COMMAND: [slot ^] ");
+  TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] -------------------------------------------------------", card);
   // advancing:
   tu_edpt_stream_write(&p_ccid->stream.tx, command_header, sizeof(ccid_command_header_t) + command_header->dwLength);
   tu_edpt_stream_write_xfer(&p_ccid->stream.tx);
-  p_card->next_command_index += 1;
-  p_card->next_command_index %= CFG_TUH_CCID_MAX_PENDING_COMMANDS;
-  TU_LOG_CCID(p_ccid, "ADVANCE: [slot %u] advanced command queue (now at %u/%u)", card, p_card->next_command_index, CFG_TUH_CCID_MAX_PENDING_COMMANDS-1);
+  TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] sent pending command", card);
 }
 
 // Process a USB Bulk-In that has already been validated as being successful and
@@ -312,14 +247,14 @@ static void advance_command_queue(ccidh_interface_t* p_ccid, uint8_t card) {
 // corresponding request.
 //
 // Note that the corresponding request should still be pending in the
-// interface's command_queue.
+// interface's pending_command.
 //
-// Returns a tuh_ccid_r2p_cb_info struct with a status, a command_index in the
-// command_queue, a pointer to the command_buffer and a pointer to the
-// response_buffer. Returned tuh_ccid_r2p_cb_info may indicate that the response is
-// not complete (other Bulk-In should follow), was discarded (inconsistent with
-// the driver state), or has ben copied to the response_buffer and is ready to
-// be processed at the application level. See tuh_ccid_r2p_cb_info.
+// Returns a process_rx_info_t struct with a status, a pointer to the
+// command_buffer and a pointer to the response_buffer. Returned
+// tuh_ccid_r2p_cb_info may indicate that the response is not complete (other
+// Bulk-In should follow), was discarded (inconsistent with the driver state),
+// or has ben copied to the response_buffer and is ready to be processed at the
+// application level. See tuh_ccid_r2p_cb_info.
 //
 // Decision of what to do with the response is taken by ccidh_xfer_cb() (which
 // calls this method), but received data may be discarded by this method.
@@ -329,7 +264,6 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // bad response that should be discarded.
   process_rx_info_t info = {
     .process_status = PROCESS_RX_RESPONSE_DRIVER_ERROR,
-    .command_index = TUSB_INDEX_INVALID_8,
     .command_buffer = NULL,
     .response_buffer = NULL
   };
@@ -351,6 +285,7 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   TU_LOG_CCID(p_ccid, "PROCESS: peeking at CCID response header");
   TU_LOG_CCID(p_ccid, "PROCESS: --- CCID RESPONSE HEADER ------------------------------");
   TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_response_header_t), &header, 0, "PROCESS: ");
+  TU_LOG_CCID(p_ccid, "PROCESS:      Ty ^LengthBE^^ Sl Sq St Er");
   TU_LOG_CCID(p_ccid, "PROCESS: -------------------------------------------------------");
 
   // Re-check available bytes in USB RX buffer. Should be at least long enough
@@ -381,15 +316,14 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   }
   ccidh_reader_slot_t* slot = &p_ccid->smartcards[slot_index];
 
-  // Check that the bSeq value if the response header corresponds to a bSeq
-  // value which is pending for a response. If not, discard the CCID message and
-  // return with PROCESS_RX_RESPONSE_DRIVER_ERROR.
-  size_t seq = header.bSeq;
-  TU_LOG_CCID(p_ccid, "PROCESS: CCID sequence number %u", seq);
-  uint8_t command_index = get_bSeq_response_buffer(p_ccid, slot_index, seq);
-  info.command_index = command_index;
-  if (command_index == TUSB_INDEX_INVALID_8) {
-    TU_LOG_CCID(p_ccid, "PROCESS: no pending command for sequence %u", seq);
+  // Check that the bSeq value if the response header corresponds to the bSeq in
+  // the pending_command. If not, discard the CCID message and return with
+  // PROCESS_RX_RESPONSE_DRIVER_ERROR.
+  size_t bSeq = header.bSeq;
+  TU_LOG_CCID(p_ccid, "PROCESS: CCID sequence number %u", bSeq);
+  uint8_t command_bSeq = ((ccid_command_header_t*) slot->pending_command.command_buf)->bSeq;
+  if (bSeq != command_bSeq) {
+    TU_LOG_CCID(p_ccid, "PROCESS: pending command has sequence %u, not %u", command_bSeq, bSeq);
     info.process_status = PROCESS_RX_RESPONSE_DRIVER_ERROR;
     tu_fifo_discard_n(&p_ccid->stream.rx.ff, tot_response_size);
     return info;
@@ -420,9 +354,9 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
     info.process_status = PROCESS_RX_RESPONSE_COMPLETE;
   }
 
-  // Pointer to the command from the command_queue that the CCID response
+  // Pointer to the command from the pending_command that the CCID response
   // being processed corresponds to.
-  ccidh_pending_command_t* p_command = &slot->command_queue[command_index];
+  ccidh_pending_command_t* p_command = &slot->pending_command;
   TU_LOG_CCID(p_ccid, "PROCESS: corresponding command type was 0x%02x", p_command->command_buf[0]);
 
   TU_LOG_CCID(p_ccid, "PROCESS: storing %u-bytes response in corresponding command buffer", tot_response_size);
@@ -430,6 +364,7 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   p_command->response_size = tot_response_size;
   
   TU_LOG_CCID(p_ccid, "PROCESS: --- CCID RESPONSE -------------------------------------");
+  TU_LOG_CCID(p_ccid, "PROCESS:     |           HEADER            |");
   TU_LOG_CCID_BYTEARRAY(p_ccid, tot_response_size, p_command->response_buf, 0, "PROCESS: ");
   TU_LOG_CCID(p_ccid, "PROCESS: -------------------------------------------------------");
   
@@ -481,53 +416,23 @@ bool tuh_ccid_is_reader_sync(uint8_t itf) {
 }
 
 bool tuh_ccid_is_card_sync(uint8_t itf, uint8_t card) {
-  bool are_all_synced = true;
-  for (size_t command_index = 0; command_index < CFG_TUH_CCID_MAX_PENDING_COMMANDS; command_index++) {
-    are_all_synced = are_all_synced && tuh_ccid_is_command_sync(itf, card, command_index);
-  }
-  return are_all_synced;
-}
-
-bool tuh_ccid_is_command_sync(uint8_t itf, uint8_t card, uint8_t command_index) {
   const ccidh_interface_t *p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_type = (&p_ccid->smartcards[card].command_queue[command_index])->command_buf[0];
-  uint8_t response_size = (&p_ccid->smartcards[card].command_queue[command_index])->response_size;
-  // TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] checking previous command at %u/%u : command_type 0x%02x with response size %u", card, command_index, CFG_TUH_CCID_MAX_PENDING_COMMANDS - 1, command_type, response_size);
+  uint8_t command_type = p_ccid->smartcards[card].pending_command.command_buf[0];
+  uint8_t response_size = p_ccid->smartcards[card].pending_command.response_size;
   if (command_type != 0 && response_size == 0) {
-    // TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] (pending or busy)", card);
     return false;
   }
-  // TU_LOG_CCID(p_ccid, "ISSYNC: [slot %u] (free or synced)", card);
   return true;
 }
 
-#if CFG_TUH_CCID_MAX_PENDING_COMMANDS >= 2
-// request slot parameters and status on each card attached to the reader (
-// combines tuh_ccid_request_get_slot_status() and tuh_ccid_request_get_parameters())
-uint8_t tuh_ccid_request_init_reader(uint8_t itf) {
-  uint8_t last_command_index;
-  ccidh_reader_descriptor_t* reader = tuh_ccid_get_reader_descriptor(itf);
-  for (size_t slot = 0; slot <= reader->bMaxSlotIndex && slot < CFG_TUH_CCID_MAX_CARDS_PER_READER; slot++) {
-    last_command_index = tuh_ccid_request_get_slot_status(itf, slot);
-    if (last_command_index == TUSB_INDEX_INVALID_8)
-      return TUSB_INDEX_INVALID_8;
-    last_command_index = tuh_ccid_request_get_parameters(itf, slot);
-    if (last_command_index == TUSB_INDEX_INVALID_8)
-      return TUSB_INDEX_INVALID_8;
-  }
-  return last_command_index;
-}
-#endif
-
-uint8_t tuh_ccid_request_icc_power_on(uint8_t itf, uint8_t card, uint8_t bPowerSelect) {
+bool tuh_ccid_request_icc_power_on(uint8_t itf, uint8_t card, uint8_t bPowerSelect) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_ICC_POWER_ON;
   command[1] = 0;
   command[2] = 0;
@@ -538,18 +443,17 @@ uint8_t tuh_ccid_request_icc_power_on(uint8_t itf, uint8_t card, uint8_t bPowerS
   command[7] = bPowerSelect;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_icc_power_off(uint8_t itf, uint8_t card) {
+bool tuh_ccid_request_icc_power_off(uint8_t itf, uint8_t card) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_ICC_POWER_OFF;
   command[1] = 0;
   command[2] = 0;
@@ -560,18 +464,17 @@ uint8_t tuh_ccid_request_icc_power_off(uint8_t itf, uint8_t card) {
   command[7] = 0;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_get_slot_status(uint8_t itf, uint8_t card) {
+bool tuh_ccid_request_get_slot_status(uint8_t itf, uint8_t card) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_GET_SLOT_STATUS;
   command[1] = 0;
   command[2] = 0;
@@ -582,18 +485,17 @@ uint8_t tuh_ccid_request_get_slot_status(uint8_t itf, uint8_t card) {
   command[7] = 0;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_xfr_block(uint8_t itf, uint8_t card, uint8_t bBWI, uint16_t levelParameter, uint8_t* data, uint32_t length) {
+bool tuh_ccid_request_xfr_block(uint8_t itf, uint8_t card, uint8_t bBWI, uint16_t levelParameter, uint8_t* data, uint32_t length) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command_header = p_card->command_queue[command_index].command_buf;
+  uint8_t* command_header = p_card->pending_command.command_buf;
   command_header[0] = CCID_MSG_P2R_XFR_BLOCK;
   command_header[1] = (length >> 0);
   command_header[2] = (length >> 8);
@@ -606,18 +508,17 @@ uint8_t tuh_ccid_request_xfr_block(uint8_t itf, uint8_t card, uint8_t bBWI, uint
   command_header[9] = (levelParameter >> 8);
   memcpy(command_header+10, data, length);
   // TODO this most likely won't work when data length is larger than FIFO
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_get_parameters(uint8_t itf, uint8_t card) {
+bool tuh_ccid_request_get_parameters(uint8_t itf, uint8_t card) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_GET_PARAMETERS;
   command[1] = 0;
   command[2] = 0;
@@ -628,18 +529,17 @@ uint8_t tuh_ccid_request_get_parameters(uint8_t itf, uint8_t card) {
   command[7] = 0;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_reset_parameters(uint8_t itf, uint8_t card) {
+bool tuh_ccid_request_reset_parameters(uint8_t itf, uint8_t card) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_RESET_PARAMETERS;
   command[1] = 0;
   command[2] = 0;
@@ -650,18 +550,17 @@ uint8_t tuh_ccid_request_reset_parameters(uint8_t itf, uint8_t card) {
   command[7] = 0;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_set_parameters_t0(uint8_t itf, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST0, uint8_t bGuardTimeT0, uint8_t bWaitingIntegerT0, uint8_t bClockStop) {
+bool tuh_ccid_request_set_parameters_t0(uint8_t itf, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST0, uint8_t bGuardTimeT0, uint8_t bWaitingIntegerT0, uint8_t bClockStop) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command_w_data = p_card->command_queue[command_index].command_buf;
+  uint8_t* command_w_data = p_card->pending_command.command_buf;
   command_w_data[0] = CCID_MSG_P2R_SET_PARAMETERS;
   command_w_data[1] = 0;
   command_w_data[2] = 0;
@@ -677,18 +576,17 @@ uint8_t tuh_ccid_request_set_parameters_t0(uint8_t itf, uint8_t card, uint8_t bm
   command_w_data[12] = bGuardTimeT0;
   command_w_data[13] = bWaitingIntegerT0;
   command_w_data[14] = bClockStop;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_set_parameters_t1(uint8_t itf, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST1, uint8_t bGuardTimeT1, uint8_t bWaitingIntegerT1, uint8_t bClockStop, uint8_t bIFSC, uint8_t bNadValue) {
+bool tuh_ccid_request_set_parameters_t1(uint8_t itf, uint8_t card, uint8_t bmFindexDindex, uint8_t bmTCCKST1, uint8_t bGuardTimeT1, uint8_t bWaitingIntegerT1, uint8_t bClockStop, uint8_t bIFSC, uint8_t bNadValue) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command_w_data = p_card->command_queue[command_index].command_buf;
+  uint8_t* command_w_data = p_card->pending_command.command_buf;
   command_w_data[0] = CCID_MSG_P2R_SET_PARAMETERS;
   command_w_data[1] = 0;
   command_w_data[2] = 0;
@@ -706,18 +604,17 @@ uint8_t tuh_ccid_request_set_parameters_t1(uint8_t itf, uint8_t card, uint8_t bm
   command_w_data[14] = bClockStop;
   command_w_data[15] = bIFSC;
   command_w_data[16] = bNadValue;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_escape(uint8_t itf, uint8_t card, uint8_t* data, uint32_t length) {
+bool tuh_ccid_request_escape(uint8_t itf, uint8_t card, uint8_t* data, uint32_t length) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command_header = p_card->command_queue[command_index].command_buf;
+  uint8_t* command_header = p_card->pending_command.command_buf;
   command_header[0] = CCID_MSG_P2R_ESCAPE;
   command_header[1] = (length >> 24);
   command_header[2] = (length >> 16);
@@ -730,18 +627,17 @@ uint8_t tuh_ccid_request_escape(uint8_t itf, uint8_t card, uint8_t* data, uint32
   command_header[9] = 0;
   memcpy(command_header+10, data, length);
   // TODO this most likely won't work when data length is larger than FIFO
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_icc_clock(uint8_t itf, uint8_t card, bool stop) {
+bool tuh_ccid_request_icc_clock(uint8_t itf, uint8_t card, bool stop) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_ICC_CLOCK;
   command[1] = 0;
   command[2] = 0;
@@ -752,18 +648,17 @@ uint8_t tuh_ccid_request_icc_clock(uint8_t itf, uint8_t card, bool stop) {
   command[7] = stop;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_t0_apdu_set_envelope(uint8_t itf, uint8_t card, bool envelope) {
+bool tuh_ccid_request_t0_apdu_set_envelope(uint8_t itf, uint8_t card, bool envelope) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_T0_APDU;
   command[1] = 0;
   command[2] = 0;
@@ -774,18 +669,17 @@ uint8_t tuh_ccid_request_t0_apdu_set_envelope(uint8_t itf, uint8_t card, bool en
   command[7] = 0b00000001;
   command[8] = envelope;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_t0_apdu_set_get_response(uint8_t itf, uint8_t card, bool get_response) {
+bool tuh_ccid_request_t0_apdu_set_get_response(uint8_t itf, uint8_t card, bool get_response) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_T0_APDU;
   command[1] = 0;
   command[2] = 0;
@@ -796,18 +690,17 @@ uint8_t tuh_ccid_request_t0_apdu_set_get_response(uint8_t itf, uint8_t card, boo
   command[7] = 0b00000010;
   command[8] = 0;
   command[9] = get_response;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_secure(uint8_t itf, uint8_t card, uint8_t BWI, uint16_t level_parameter, uint8_t* data, uint32_t length) {
+bool tuh_ccid_request_secure(uint8_t itf, uint8_t card, uint8_t BWI, uint16_t level_parameter, uint8_t* data, uint32_t length) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command_header = p_card->command_queue[command_index].command_buf;
+  uint8_t* command_header = p_card->pending_command.command_buf;
   command_header[0] = CCID_MSG_P2R_T0_APDU;
   command_header[1] = (length >> 24);
   command_header[2] = (length >> 16);
@@ -820,18 +713,17 @@ uint8_t tuh_ccid_request_secure(uint8_t itf, uint8_t card, uint8_t BWI, uint16_t
   command_header[9] = (level_parameter >> 0);
   memcpy(command_header+10, data, length);
   // TODO this most likely won't work when data length is larger than FIFO
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_mechanical(uint8_t itf, uint8_t card, uint8_t function) {
+bool tuh_ccid_request_mechanical(uint8_t itf, uint8_t card, uint8_t function) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_MECHANICAL;
   command[1] = 0;
   command[2] = 0;
@@ -842,18 +734,17 @@ uint8_t tuh_ccid_request_mechanical(uint8_t itf, uint8_t card, uint8_t function)
   command[7] = function;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_abort(uint8_t itf, uint8_t card) {
+bool tuh_ccid_request_abort(uint8_t itf, uint8_t card) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command = p_card->command_queue[command_index].command_buf;
+  uint8_t* command = p_card->pending_command.command_buf;
   command[0] = CCID_MSG_P2R_ABORT;
   command[1] = 0;
   command[2] = 0;
@@ -864,18 +755,17 @@ uint8_t tuh_ccid_request_abort(uint8_t itf, uint8_t card) {
   command[7] = 0;
   command[8] = 0;
   command[9] = 0;
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
-uint8_t tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t itf, uint8_t card, uint32_t clock_frequency, uint32_t data_rate) {
+bool tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t itf, uint8_t card, uint32_t clock_frequency, uint32_t data_rate) {
   ccidh_interface_t* p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
-  uint8_t command_index = get_next_free_command_index(p_ccid, card);
-  if (command_index == TUSB_INDEX_INVALID_8)
-    return TUSB_INDEX_INVALID_8;
+  if (!tuh_ccid_is_card_sync(itf, card))
+    return false;
   ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  uint8_t* command_w_data = p_card->command_queue[command_index].command_buf;
+  uint8_t* command_w_data = p_card->pending_command.command_buf;
   command_w_data[0] = CCID_MSG_P2R_SET_DATA_RATE_AND_CLOCK_FREQUENCY;
   command_w_data[1] = 0;
   command_w_data[2] = 0;
@@ -894,8 +784,8 @@ uint8_t tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t itf, uint8_t 
   command_w_data[15] = (data_rate >> 16);
   command_w_data[16] = (data_rate >> 8);
   command_w_data[17] = (data_rate >> 0);
-  advance_command_queue(p_ccid, card);
-  return command_index;
+  send_pending_command(p_ccid, card);
+  return true;
 }
 
 //--------------------------------------------------------------------+
@@ -910,10 +800,9 @@ TU_ATTR_WEAK void tuh_ccid_umount_cb(uint8_t itf) {
   (void) itf;
 }
 
-TU_ATTR_WEAK void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, uint8_t command_index, ccid_command_header_t* command, ccid_response_header_t* response) {
+TU_ATTR_WEAK void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, ccid_command_header_t* command, ccid_response_header_t* response) {
   (void) itf;
   (void) process_status;
-  (void) command_index;
   (void) command;
   (void) response;
 }
@@ -940,9 +829,7 @@ bool ccidh_init(void) {
     TU_ASSERT(tu_edpt_stream_init(&p_ccid->stream.rx, true, false, false, p_ccid->stream.rx_ff_buf,
                                   CFG_TUH_CCID_RX_BUFSIZE, p_epbuf->rx));
     for (size_t card = 0; card < CFG_TUH_CCID_MAX_CARDS_PER_READER; card++) {
-      for (size_t command_index = 0; command_index < CFG_TUH_CCID_MAX_PENDING_COMMANDS; command_index++) {
-        clear_queued_command(p_ccid, card, command_index);  // clears but also sets bSeq to TUSB_INDEX_INVALID_8
-      }
+      clear_pending_command(p_ccid, card);  // clears but also sets bSeq to TUSB_INDEX_INVALID_8
     }
   }
   return true;
@@ -1015,27 +902,40 @@ bool ccidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t
     // takes care of reading/clearing the CCID driver's RX buffer.
     process_rx_info_t rx_info = process_rx_xfer(p_ccid);
     
+    // Attention this can only be used with PROCESS_RX_RESPONSE_COMPLETE
+    // or PROCESS_RX_RESPONSE_CCID_ERROR response status.
+    uint8_t slot_index = rx_info.response_buffer != NULL ? ((ccid_response_header_t*) rx_info.response_buffer)->bSlot : 255;
+
     switch (rx_info.process_status) {
-      // CALLBACKS
       case PROCESS_RX_RESPONSE_COMPLETE:
+        if (((uint8_t*) rx_info.response_buffer)[0] == CCID_MSG_R2P_PARAMETERS) {
+          memcpy(&p_ccid->smartcards[slot_index].parameters, (uint8_t*) rx_info.response_buffer, sizeof(ccid_slot_parameters_t));
+        } else if (((uint8_t*) rx_info.response_buffer)[0] == CCID_MSG_R2P_SLOT_STATUS) {
+          memcpy(&p_ccid->smartcards[slot_index].status, (uint8_t*) rx_info.response_buffer, sizeof(ccid_slot_status_t));
+        }
+        TU_ATTR_FALLTHROUGH;
       case PROCESS_RX_RESPONSE_CCID_ERROR:
+        // Callback application
         TU_LOG_CCID(p_ccid, "RX: response ready; invoking application callback");
-        tuh_ccid_r2p_cb(itf, rx_info.process_status, rx_info.command_index, rx_info.command_buffer, rx_info.response_buffer);
+        tuh_ccid_r2p_cb(itf, rx_info.process_status, rx_info.command_buffer, rx_info.response_buffer);
         TU_LOG_CCID(p_ccid, "RX: callback executed");
-        // TODO: PROCESS_RX_RESPONSE_PENDING may lead to special handling, but
-        // application can see the flag when processing the response. Decide
-        // whether it is the application's responsibility to detect it or if
-        // another callback should be created.
+        // Clear pending command's buffers
+        TU_LOG_CCID(p_ccid, "RX: clearing corresponding command buffer");
+        clear_pending_command(p_ccid, slot_index);
         break;
       case PROCESS_RX_RESPONSE_DRIVER_ERROR:
+        // TODO: In case of PROCESS_RX_RESPONSE_DRIVER_ERROR, there may be cases
+        // where the command should be left pending as a future CCID response
+        // leading to a valid response may arrive.
         TU_LOG_CCID(p_ccid, "RX: driver error while parsing response; invoking application callback");
         tuh_ccid_r2p_driver_error_cb(itf);
         TU_LOG_CCID(p_ccid, "RX: callback executed");
         break;
-      // OTHERS
       case PROCESS_RX_RESPONSE_INCOMPLETE:
+        // Response was not complete, keep the command in the command pending
+        // such that the next corresponding response Bulk-In can be mapped
+        // to the command.
         TU_LOG_CCID(p_ccid, "RX: response is incomplete; stashing, next Bulk-IN should follow");
-        // do nothing (application callback will be called once response is received).
         break;
       case PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION:
         TU_LOG_CCID(p_ccid, "RX: response not ready, device requested time extention, next Bulk-In should follow");
@@ -1044,30 +944,6 @@ bool ccidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t
         // application via an callback, such that the application can decide how
         // to handle the wait (in case it is blocking, or the user is left
         // waiting, ...)
-        break;
-    }
-
-    switch (rx_info.process_status) {
-      // Response was complete, application callback has been called, clear
-      // corresponding command queue slot.
-      case PROCESS_RX_RESPONSE_COMPLETE:
-      case PROCESS_RX_RESPONSE_CCID_ERROR:
-        uint8_t slot_index = ((ccid_response_header_t*) rx_info.command_buffer)->bSlot;
-        TU_LOG_CCID(p_ccid, "RX: clearing corresponding command buffer");
-        clear_queued_command(p_ccid, slot_index, rx_info.command_index);
-        TU_LOG_CCID(p_ccid, "RX: advancing command queue");
-        advance_command_queue(p_ccid, slot_index);
-        break;
-      case PROCESS_RX_RESPONSE_DRIVER_ERROR:
-      // TODO: In case of PROCESS_RX_RESPONSE_DRIVER_ERROR, there may be cases
-      // where the command should be left pending as a future CCID response
-      // leading to a valid response may arrive.
-      //
-      // Response was not complete, keep the command in the command queue
-      // such that the next corresponding response Bulk-In can be mapped
-      // to the command.
-      case PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION:
-      case PROCESS_RX_RESPONSE_INCOMPLETE:
         break;
     }
 
