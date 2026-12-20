@@ -492,6 +492,23 @@ jobs:
           echo "$LEGS" | jq -r '.[]' |
             xargs -r -P 8 -L 1 python3 tools/build.py -s cmake --target examples-membrowse-upload -j 1
 
+  # The one check of this workflow the branch ruleset requires: red unless both selectors succeeded and no job
+  # in needs failed or was cancelled. With the selectors green a skipped build is their choice or the event's.
+  # Rig jobs and measurements stay out; any other new job joins needs.
+  ci-ok:
+    if: always()
+    needs: [ check-paths, set-matrix, cmake, cmake-required, build-os, hil-build, hil-build-esp, hfp-iar-build ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Required check
+        env:
+          SELECTORS: ${{ needs.check-paths.result }} ${{ needs.set-matrix.result }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "selectors: $SELECTORS"
+          [ "$SELECTORS" = 'success success' ]
+          jq -e '., all(. == "success" or . == "skipped")' <<<"$RESULTS"
+
   # ---------------------------------------
   # Hardware in the loop (HIL)
   # self-hosted on local VM, for attached hardware checkout HIL_JSON
