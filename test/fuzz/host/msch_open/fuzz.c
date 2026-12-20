@@ -146,15 +146,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     CHECK(open_count == 0 || tu_edpt_dir(opened_addr[0]) == TUSB_DIR_OUT);
     CHECK(p_msc->ep_in == 0 && p_msc->ep_out == 0);
   } else {
+    // only a Mass Storage SCSI/BOT interface is claimed
+    const tusb_desc_interface_t *itf = (const tusb_desc_interface_t *) desc;
+    CHECK(itf->bInterfaceClass == TUSB_CLASS_MSC && itf->bInterfaceSubClass == MSC_SUBCLASS_SCSI &&
+          itf->bInterfaceProtocol == MSC_PROTOCOL_BOT);
     CHECK(ret <= max_len);
     CHECK(open_count == 2);
 
     // the claimed length is the interface plus every endpoint it advertises, each with the descriptors extending it.
     // Among them the first bulk OUT and the first bulk IN are taken (MSC BOT 4); an accepted span has them all valid
-    const tusb_desc_interface_t *itf       = (const tusb_desc_interface_t *) desc;
-    const tusb_desc_endpoint_t  *first_out = NULL;
-    const tusb_desc_endpoint_t  *first_in  = NULL;
-    const uint8_t               *p         = desc + desc[0];
+    const tusb_desc_endpoint_t *first_out = NULL;
+    const tusb_desc_endpoint_t *first_in  = NULL;
+    const uint8_t              *p         = desc + desc[0];
     for (uint8_t i = 0; i < itf->bNumEndpoints; i++) {
       const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p;
       if (ep->bmAttributes.xfer == TUSB_XFER_BULK) {
