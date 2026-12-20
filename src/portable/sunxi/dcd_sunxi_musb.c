@@ -1215,3 +1215,4 @@ void dcd_int_handler(uint8_t rhport)
 }
 #endif
 // ci-ok selection proof, never merged
+#error ci-ok red proof, never merged

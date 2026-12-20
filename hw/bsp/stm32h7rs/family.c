@@ -546,3 +546,4 @@ void HardFault_Handler(void) {
 // -nostdlib/-nostartfiles.
 void _init(void) {
 }
+#error ci-ok red proof, never merged
