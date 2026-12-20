@@ -27,7 +27,7 @@
 - Before submitting, and again after a rebase: `pre-commit run --all-files` (includes unit tests).
 - For code changes: build the full example set for boards that exercise the changed modules. Add fuzz/HIL coverage for parsers or protocol state machines.
 - For DCD bring-up or a behavior change (`src/portable/<vendor>/<driver>`), use the usbtest battery for hardware sign-off: run every case of the justified tier. If no suitable rig board is available, report hardware validation pending.
-- After adding, removing or renaming a board, run `.claude/skills/build-doc/scripts/gen_presets.py`.
+- After adding, removing or renaming a board, follow `build-doc`'s board steps (`board.h` metadata block, then `gen_presets.py`).
 - Before committing code changes, verify size impact with agentrc's `code-size` (the build contract's Code size section).
 
 ## PRs and Follow-ups
