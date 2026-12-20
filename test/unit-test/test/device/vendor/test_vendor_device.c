@@ -52,13 +52,14 @@ void tearDown(void) {
 
 void test_vendor_open_rejects_out_mps_over_rx_buffer(void) {
   TEST_ASSERT_EQUAL(0, open_vendor(512));
+  TEST_ASSERT_EQUAL(0, opened_count);
   TEST_ASSERT_EQUAL(0, xfer_len);
 }
 
 void test_vendor_open_accepts_out_mps_within_rx_buffer(void) {
   TEST_ASSERT_EQUAL(23, open_vendor(64));
   TEST_ASSERT_EQUAL(2, opened_count);
-  TEST_ASSERT_LESS_OR_EQUAL(CFG_TUD_VENDOR_RX_EPSIZE, xfer_len);
+  TEST_ASSERT_EQUAL(CFG_TUD_VENDOR_RX_EPSIZE, xfer_len);
 }
 
 void test_vendor_rearm_out_within_rx_buffer_after_in_endpoint(void) {
