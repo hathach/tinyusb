@@ -122,8 +122,8 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
     the selector, ci_set_matrix and git stubbed."""
     BUDGET = 2000000
 
-    def _run_set_matrix(self, matrix, example_map, fork=False):
-        """Returns (config2.yml example-map default, generated job count, stdout)."""
+    def _generate(self, matrix, example_map, fork=False):
+        """Returns (the config2.yml the step wrote, stdout)."""
         with open(os.path.join(CIRCLECI, 'config.yml'), encoding='utf-8') as fh:
             config = fh.read()
         i = config.index('command: |\n', config.index('name: Set matrix')) + len('command: |\n')
@@ -159,11 +159,23 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(os.path.join(d, '.circleci', 'config2.yml'), encoding='utf-8') as fh:
-                config2 = fh.read()
+                return fh.read(), r.stdout
+
+    def _run_set_matrix(self, matrix, example_map, fork=False):
+        """Returns (config2.yml example-map default, generated job count, stdout)."""
+        config2, out = self._generate(matrix, example_map, fork)
         default = re.search(rf"default: '(.*)'  # {SENTINEL}$", config2, re.M).group(1)
         # jq pretty-prints each family list over several lines
         jobs = sum(len(json.loads(f)) for f in re.findall(r'^ {14}family: (\[.*?\])', config2, re.M | re.S))
-        return json.loads(default.replace("''", "'")), jobs, r.stdout
+        return json.loads(default.replace("''", "'")), jobs, out
+
+    def _gate(self, matrix):
+        """(the build aliases the generated workflow holds, those its last job ci-ok requires)."""
+        jobs, workflow = self._generate(matrix, {})[0].split('\nworkflows:\n')
+        self.assertRegex(jobs, r'(?m)^  ci-ok:$')
+        gate = re.search(r'^      - ci-ok:\n          requires: \[(.*)\]\n\Z', workflow, re.M)
+        self.assertTrue(gate, workflow[-300:])
+        return re.findall(r'^            alias: (\S+)$', workflow, re.M), re.findall(r'[^, ]+', gate.group(1))
 
     @staticmethod
     def _map_of(size):
@@ -199,6 +211,18 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
         kept, jobs, out = self._run_set_matrix({'arm-gcc': [], 'arm-clang': []}, example_map)
         self.assertEqual((kept, jobs), (example_map, 0))
         self.assertIn('example map: ', out)
+
+    def test_ci_ok_requires_every_generated_build(self):
+        # `ci/circleci: ci-ok` is the status the branch ruleset requires, and CircleCI starts a job only once the
+        # jobs it requires succeeded: a build left out of requires could fail under a green required status
+        built, required = self._gate({'arm-gcc': ['stm32f4'], 'arm-clang': [], 'riscv-gcc': ['ch32v30x']})
+        self.assertIn('build-cmake-arm-gcc', built)
+        self.assertIn('build-make-riscv-gcc', built)
+        self.assertNotIn('build-cmake-arm-clang', built)
+        self.assertEqual(required, built)
+
+    def test_ci_ok_runs_alone_when_no_family_is_selected(self):
+        self.assertEqual(self._gate({'arm-gcc': [], 'arm-clang': []}), ([], []))
 
 
 class TestWorkflowSelectionHandOff(unittest.TestCase):
