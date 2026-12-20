@@ -452,3 +452,27 @@ void test_video_recommit_abort_callback_may_submit(void) {
   TEST_ASSERT_TRUE(resubmitted);
   TEST_ASSERT_EQUAL(2, submitted);
 }
+
+// UVC 1.5 4.3.1.1.1: COMMIT stalls an unsupported state. A frame interval left to negotiate (here with a
+// continuous range to pick from) fails the COMMIT even with a usable dwMaxPayloadTransferSize.
+void test_video_commit_rejects_unresolved_parameters(void) {
+  in_commit = true;
+  TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_COMMIT, 0));
+  in_commit = false;
+
+  // the earlier COMMIT (100 ms frames) still sizes the payloads
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  TEST_ASSERT_EQUAL(8, payload_length);
+}
+
+// A zero-size frame resolves every field but sizes the payload to its header alone, which carries no frame data.
+void test_video_commit_rejects_payload_no_larger_than_header(void) {
+  static video_fixture_t empty_frame;
+  empty_frame              = descriptor;
+  empty_frame.frame.wWidth = 0;
+  videod_reset(0);
+  TEST_ASSERT_EQUAL(sizeof(empty_frame), videod_open(0, &empty_frame.vc, sizeof(empty_frame)));
+  in_commit = true;
+  TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_COMMIT, 1000000));
+  in_commit = false;
+}

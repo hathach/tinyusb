@@ -99,6 +99,9 @@ TU_VERIFY_STATIC(CFG_TUD_MTP_EP_BUFSIZE <= UINT16_MAX, "usbd_edpt_xfer() length 
 // buffer: the buffer has to be a whole number of bulk packets.
 TU_VERIFY_STATIC(CFG_TUD_MTP_EP_BUFSIZE % TUD_EPSIZE_BULK_MAX == 0,
                  "CFG_TUD_MTP_EP_BUFSIZE must be a multiple of the bulk max packet size");
+// the OUT ZLP test in mtpd_xfer_cb() masks with CFG_TUD_MTP_EP_BUFSIZE - 1
+TU_VERIFY_STATIC((CFG_TUD_MTP_EP_BUFSIZE & (CFG_TUD_MTP_EP_BUFSIZE - 1)) == 0,
+                 "CFG_TUD_MTP_EP_BUFSIZE must be a power of 2");
 
 typedef struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_MTP_EP_BUFSIZE);
