@@ -379,10 +379,22 @@ def get_alsa_capture_dev(id):
     return None
 
 
+def get_midi_dev(id):
+    """The card's midiC<N>D0 from its by-id link to controlC<N>; a link a re-enumeration dropped is skipped."""
+    for dev in glob.glob(f'/dev/snd/by-id/usb-*_{id}-*'):
+        try:
+            m = re.fullmatch(r'controlC(\d+)', os.path.basename(os.readlink(dev)))
+        except OSError:
+            continue
+        if m and os.path.exists(path := f'/dev/snd/midiC{m.group(1)}D0'):
+            return path
+    return None
+
+
 def open_serial_dev(port: str):
-    timeout = enum_timeout()
+    deadline = time.monotonic() + enum_timeout()
     ser = None
-    while timeout > 0:
+    while time.monotonic() < deadline:
         if os.path.exists(port):
             try:
                 # write_timeout: see serial_write_all
@@ -390,13 +402,10 @@ def open_serial_dev(port: str):
                                     write_timeout=SERIAL_WRITE_TIMEOUT)
                 break
             except serial.SerialException:
-                print(f'serial {port} not reaady {timeout} sec')
-                pass
+                print(f'serial {port} not ready {deadline - time.monotonic():.1f} sec')
         time.sleep(0.1)
-        timeout -= 0.1
 
-    assert timeout > 0, f'Cannot open port f{port}' if os.path.exists(port) else f'Port {port} not existed'
-    assert ser is not None
+    assert ser is not None, f'Cannot open port {port}' if os.path.exists(port) else f'Port {port} not existed'
     return ser
 
 
@@ -678,7 +687,8 @@ def open_printer_dev(id: str, vendor_str, product_str, ifnum: int) -> str:
 # Tests: dual
 # -------------------------------------------------------------
 MOUNT_NOTICE_RE = re.compile(r'(?:un)?mounted device \d+\r?\n')
-DEV_INFO_RE = re.compile(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (\w+)')
+# the serial is the rest of the line: \w+ would cut 'AB-1' to 'AB' and pass a board declaring 'AB'
+DEV_INFO_RE = re.compile(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (.+)$')
 
 
 def parse_dev_info_records(text: str) -> list[tuple[str, str]]:
@@ -705,21 +715,21 @@ def test_dual_host_info_to_device_cdc(board):
     declared = declared_devs(board)
     port = hil_util.get_serial_dev(uid, 'TinyUSB', "TinyUSB_Device", 0)
     ser = open_serial_dev(port)
-    ser.timeout = 0.1
-
-    data = b''
-    records = []
-    timeout = enum_timeout()
-    while timeout > 0:
-        new_data = ser.read(ser.in_waiting or 1)
-        if new_data:
-            data += new_data
-        records = parse_dev_info_records(data.decode('utf-8', errors='ignore'))
-        if set(declared).issubset({dev for _, dev in records}):
-            break
-        time.sleep(0.1)
-        timeout -= 0.1
-    ser.close()
+    try:
+        ser.timeout = 0.1
+        data = b''
+        records = []
+        deadline = time.monotonic() + enum_timeout()
+        while time.monotonic() < deadline:
+            new_data = ser.read(ser.in_waiting or 1)
+            if new_data:
+                data += new_data
+            records = parse_dev_info_records(data.decode('utf-8', errors='ignore'))
+            if set(declared).issubset({dev for _, dev in records}):
+                break
+            time.sleep(0.1)
+    finally:
+        ser.close()
 
     if len(data) == 0:
         assert False, 'No data from device'
@@ -745,8 +755,9 @@ def test_host_device_info(board):
     ser = open_console_reset(board)
     try:
         data = b''
-        timeout = enum_timeout()
-        while timeout > 0:
+        records = []
+        deadline = time.monotonic() + enum_timeout()
+        while time.monotonic() < deadline:
             # infra death is not a board failure: without this a dead JLinkExe/probe
             # would burn the whole timeout and report as 'No data from device'
             assert not getattr(ser, 'eof', False), \
@@ -754,15 +765,10 @@ def test_host_device_info(board):
             new_data = ser.read(ser.in_waiting or 1)
             if new_data:
                 data += new_data
-            enum_dev_sn = []
-            for l in data.decode('utf-8', errors='ignore').splitlines():
-                vid_pid_sn = DEV_INFO_RE.search(l)
-                if vid_pid_sn:
-                    enum_dev_sn.append(f'{vid_pid_sn.group(1)}_{vid_pid_sn.group(2)}_{vid_pid_sn.group(3)}')
-            if set(declared).issubset(set(enum_dev_sn)):
+            records = parse_dev_info_records(data.decode('utf-8', errors='ignore'))
+            if set(declared).issubset({dev for _, dev in records}):
                 break
             time.sleep(0.1)
-            timeout -= 0.1
     finally:
         ser.close()
 
@@ -778,11 +784,9 @@ def test_host_device_info(board):
         assert False, 'No data from device'
 
     enum_dev_sn = []
-    for l in lines:
-        vid_pid_sn = DEV_INFO_RE.search(l)
-        if vid_pid_sn:
-            print(f'\r\n  {l} ', end='')
-            enum_dev_sn.append(f'{vid_pid_sn.group(1)}_{vid_pid_sn.group(2)}_{vid_pid_sn.group(3)}')
+    for l, dev in records:
+        print(f'\r\n  {l} ', end='')
+        enum_dev_sn.append(dev)
 
     if set(declared) != set(enum_dev_sn):
         failed_msg = f'Expected {declared}, Enumerated {enum_dev_sn}'
@@ -791,30 +795,26 @@ def test_host_device_info(board):
     return 0
 
 
-def check_msc_info(lines, msc_devs):
-    """Print MSC info and verify block_count/block_size against config"""
+# msc_app.c's capacity line, terminated: a line still arriving may hold a truncated count. ESP-IDF's
+# console turns the example's "\r\n" into "\r\r\n".
+DISK_SIZE_RE = re.compile(r'Disk Size:\s+(\d+)\s+(\d+)-byte blocks: \d+ MB\r*\n')
+DISK_SIZE_RE_B = re.compile(DISK_SIZE_RE.pattern.encode())  # the wait loops' raw buffer, undecoded
+
+
+def check_msc_info(text, msc_devs):
+    """Print MSC info and verify every reported block_count/block_size pair against a declared device;
+    a field a device does not declare matches any value."""
+    disks = [(int(c), int(s)) for c, s in DISK_SIZE_RE.findall(text)]
+    assert disks, 'MSC Disk Size not reported as a complete "Disk Size: N S-byte blocks" line'
     inquiry = ''
-    disk_size = ''
-    for l in lines:
+    for l in text.splitlines():
         if re.match(r'^[A-Za-z].*\s+(rev\s+|[0-9])', l) and 'Disk Size' not in l:
             inquiry = l.strip()
-        if 'Disk Size' in l:
-            disk_size = l.strip()
-    if inquiry or disk_size:
-        print(f'\r\n  {inquiry} {disk_size} ', end='')
-    # Verify block_count and block_size from "Disk Size: COUNT SIZE-byte blocks: N MB"
-    if disk_size and msc_devs:
-        m = re.match(r'Disk Size:\s+(\d+)\s+(\d+)-byte blocks', disk_size)
-        if m:
-            actual_count = int(m.group(1))
-            actual_size = int(m.group(2))
-            for dev in msc_devs:
-                exp_count = dev.get('block_count')
-                exp_size = dev.get('block_size')
-                if exp_count and actual_count == exp_count:
-                    assert actual_size == exp_size, (
-                        f'MSC block_size mismatch: expected {exp_size}, got {actual_size}')
-                    break
+    print(f'\r\n  {inquiry} Disk Size: {disks[0][0]} {disks[0][1]}-byte blocks ', end='')
+    declared = [(d.get('block_count'), d.get('block_size')) for d in msc_devs]
+    for count, size in disks:
+        assert any(c in (None, count) and s in (None, size) for c, s in declared), (
+            f'MSC capacity mismatch: reported {count} {size}-byte blocks, declared (count, size) {declared}')
 
 
 def test_host_cdc_msc_hid(board):
@@ -829,10 +829,10 @@ def test_host_cdc_msc_hid(board):
     try:
 
         data = b''
-        timeout = enum_timeout()
+        deadline = time.monotonic() + enum_timeout()
         wait_cdc = len(cdc_devs) > 0
         wait_msc = len(msc_devs) > 0
-        while timeout > 0:
+        while time.monotonic() < deadline:
             # infra death is not a board failure: without this a dead JLinkExe/probe
             # would burn the whole timeout and report as a mount failure
             assert not getattr(ser, 'eof', False), \
@@ -841,11 +841,10 @@ def test_host_cdc_msc_hid(board):
             if new_data:
                 data += new_data
                 cdc_ok = (not wait_cdc) or (b'CDC Interface is mounted' in data)
-                msc_ok = (not wait_msc) or (b'Disk Size' in data)
+                msc_ok = (not wait_msc) or DISK_SIZE_RE_B.search(data)
                 if cdc_ok and msc_ok:
                     break
             time.sleep(0.1)
-            timeout -= 0.1
 
         vid_pid_name = {
             '0403:6001': 'FTDI', '0403:6010': 'FTDI', '0403:6011': 'FTDI', '0403:6014': 'FTDI',
@@ -855,7 +854,8 @@ def test_host_cdc_msc_hid(board):
             '1a86:55d3': 'CH9102', '1a86:55d4': 'CH9102',
         }
 
-        lines = data.decode('utf-8', errors='ignore').splitlines()
+        text = data.decode('utf-8', errors='ignore')
+        lines = text.splitlines()
 
         if cdc_devs:
             assert b'CDC Interface is mounted' in data, 'CDC device not mounted on host'
@@ -867,8 +867,7 @@ def test_host_cdc_msc_hid(board):
 
         if msc_devs:
             assert b'MassStorage device is mounted' in data, 'MSC device not mounted on host'
-            assert b'Disk Size' in data, 'MSC Disk Size not reported'
-            check_msc_info(lines, msc_devs)
+            check_msc_info(text, msc_devs)
 
         # CDC echo test via flasher serial
         if not cdc_devs:
@@ -952,8 +951,8 @@ def test_host_msc_file_explorer(board):
         rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
         data = b''
         boot = b''
-        timeout = enum_timeout()
-        while timeout > 0:
+        deadline = time.monotonic() + enum_timeout()
+        while time.monotonic() < deadline:
             # infra death is not a board failure: without this a dead JLinkExe/probe
             # would burn the whole timeout and report as a mount failure
             assert not getattr(ser, 'eof', False), \
@@ -962,13 +961,10 @@ def test_host_msc_file_explorer(board):
             if new_data:
                 data += new_data
                 boot = msc_explorer_boot(data, rebooted)
-                if b'Disk Size' in boot:
+                if DISK_SIZE_RE_B.search(boot):
                     break
             time.sleep(0.1)
-            timeout -= 0.1
-        assert b'Disk Size' in boot, 'MSC device not mounted'
-        lines = boot.decode('utf-8', errors='ignore').splitlines()
-        check_msc_info(lines, msc_devs)
+        check_msc_info(boot.decode('utf-8', errors='ignore'), msc_devs)
 
         # Send "cat README.TXT" and check response (optional — file may not exist on all drives)
         time.sleep(1)
@@ -1175,7 +1171,6 @@ def test_device_cdc_msc_throughput(board):
     msc_count = 2 if is_fs else 16    # bs=1M
     cdc_count = 16 if is_fs else 128  # bs=64K
 
-    tmp_file = f'/tmp/cdc_msc_tp_{uid}.bin'
     t_cdc, t_msc = dd_timeout(cdc_count / 16), dd_timeout(msc_count)
 
     rw = hil_util.run_cmd(f'timeout {t_cdc} dd if=/dev/zero of={tty} bs=64K count={cdc_count} 2>&1')
@@ -1186,21 +1181,22 @@ def test_device_cdc_msc_throughput(board):
     assert rr.returncode == 0, f'CDC dd read failed: {hil_util.cmd_stdout_text(rr.stdout)}'
     cdc_r = parse_speed(hil_util.cmd_stdout_text(rr.stdout))
 
-    # inner bound, like the CDC pair above: run_cmd's SIGKILL is merely QUEUED against a
-    # dd blocked in the block layer on a half-dead device, so without one the call rides
-    # CMD_TIMEOUT and is abandoned holding the disk and usbfs nodes.
-    rmr = hil_util.run_cmd(f'timeout {t_msc} dd if={dev} of={tmp_file} bs=1M count={msc_count} iflag=direct 2>&1')
-    assert rmr.returncode == 0, f'MSC dd read failed: {hil_util.cmd_stdout_text(rmr.stdout)}'
-    msc_r = parse_speed(hil_util.cmd_stdout_text(rmr.stdout))
-
-    rmw = hil_util.run_cmd(f'timeout {t_msc} dd if={tmp_file} of={dev} bs=1M count={msc_count} oflag=direct 2>&1')
-    assert rmw.returncode == 0, f'MSC dd write failed: {hil_util.cmd_stdout_text(rmw.stdout)}'
-    msc_w = parse_speed(hil_util.cmd_stdout_text(rmw.stdout))
-
+    # per attempt: an abandoned dd of an earlier attempt may still be writing its own file
+    fd, tmp_file = tempfile.mkstemp(prefix=f'cdc_msc_tp_{uid}-', suffix='.bin')
+    os.close(fd)
     try:
-        os.remove(tmp_file)
-    except OSError:
-        pass
+        # inner bound, like the CDC pair above: run_cmd's SIGKILL is merely QUEUED against a
+        # dd blocked in the block layer on a half-dead device, so without one the call rides
+        # CMD_TIMEOUT and is abandoned holding the disk and usbfs nodes.
+        rmr = hil_util.run_cmd(f'timeout {t_msc} dd if={dev} of={shlex.quote(tmp_file)} bs=1M count={msc_count} iflag=direct 2>&1')
+        assert rmr.returncode == 0, f'MSC dd read failed: {hil_util.cmd_stdout_text(rmr.stdout)}'
+        msc_r = parse_speed(hil_util.cmd_stdout_text(rmr.stdout))
+
+        rmw = hil_util.run_cmd(f'timeout {t_msc} dd if={shlex.quote(tmp_file)} of={dev} bs=1M count={msc_count} oflag=direct 2>&1')
+        assert rmw.returncode == 0, f'MSC dd write failed: {hil_util.cmd_stdout_text(rmw.stdout)}'
+        msc_w = parse_speed(hil_util.cmd_stdout_text(rmw.stdout))
+    finally:
+        os.unlink(tmp_file)
 
     print(f'  CDC read {cdc_r} write {cdc_w}, MSC read {msc_r} write {msc_w}  ', end='')
 
@@ -1564,21 +1560,7 @@ def test_device_msc_dual_lun(board):
 def test_device_midi_test(board):
     uid = board['uid']
 
-    timeout = enum_timeout()
-    midi_port = None
-    while timeout > 0:
-        pattern = f'/dev/snd/by-id/usb-*_{uid}-*'
-        devs = glob.glob(pattern)
-        if devs:
-            # by-id entry points to controlCX, derive card number for midiCXD0
-            link = os.path.basename(os.readlink(devs[0]))  # e.g. "controlC2"
-            card_num = link.replace('controlC', '')
-            midi_path = f'/dev/snd/midiC{card_num}D0'
-            if os.path.exists(midi_path):
-                midi_port = midi_path
-                break
-        time.sleep(1)
-        timeout -= 1
+    midi_port = wait_until(lambda: get_midi_dev(uid))
     assert midi_port is not None, f'MIDI device not found for {uid}'
 
     import select

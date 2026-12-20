@@ -20,6 +20,8 @@
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import signal
@@ -822,6 +824,80 @@ class ThroughputPayloadBound(unittest.TestCase):
         self.assertGreaterEqual(hil_test.dd_timeout(1), 30)  # setup + flush floor
         # still an INNER bound: run_cmd's own timeout must stay the outer one
         self.assertLess(hil_test.dd_timeout(16), hil_test.hil_util.CMD_TIMEOUT)
+
+
+class ThroughputScratchFile(unittest.TestCase):
+    """The MSC read-back file is private to its attempt and removed however the attempt ends."""
+
+    def setUp(self):
+        from helper import hil_util, usb_observe
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        node = str(Path(tmp.name) / 'node')
+        Path(node).touch()
+        usbtest_harness.patch(self, hil_test, 'get_disk_dev', lambda *a: node)
+        usbtest_harness.patch(self, hil_util, 'get_serial_dev', lambda *a: node)
+        usbtest_harness.patch(self, usb_observe, 'usb_scan', lambda **k: [])
+        usbtest_harness.patch(self, sys, 'stdout', usbtest_harness.Out())
+        # a space in the scratch dir makes the dd commands carry a shell-quoted path
+        spaced = Path(tmp.name) / 'tmp dir'
+        spaced.mkdir()
+        usbtest_harness.patch(self, hil_test.tempfile, 'tempdir', str(spaced))
+        self.cmds, self.fail = [], ''
+
+        def run_cmd(cmd, **k):
+            self.cmds.append(cmd)
+            rc = 1 if self.fail and self.dd_scratch(cmd, (f'{self.fail}=',)) else 0
+            return types.SimpleNamespace(returncode=rc, stdout=b'1048576 bytes copied, 1 s, 1.0 MB/s')
+        usbtest_harness.patch(self, hil_util, 'run_cmd', run_cmd)
+
+    @staticmethod
+    def dd_scratch(cmd, ops=('if=', 'of=')):
+        """The scratch path a dd command names in one of `ops`, decoded from its shell quoting."""
+        if not isinstance(cmd, str) or 'cdc_msc_tp_' not in cmd:
+            return None
+        return next((t.split('=', 1)[1] for t in shlex.split(cmd)
+                     if t.startswith(ops) and 'cdc_msc_tp_' in t), None)
+
+    def scratch(self):
+        return [p for p in map(self.dd_scratch, self.cmds) if p]
+
+    def test_each_attempt_gets_its_own_file_and_removes_it(self):
+        seen = set()
+        for fail in ('', 'of', 'if', ''):   # pass, failed read, failed write, pass
+            with self.subTest(fail=fail):
+                self.cmds, self.fail = [], fail
+                if fail:
+                    with self.assertRaisesRegex(AssertionError, 'MSC dd (read|write) failed'):
+                        hil_test.test_device_cdc_msc_throughput({'uid': 'U'})
+                else:
+                    hil_test.test_device_cdc_msc_throughput({'uid': 'U'})
+                path, = set(self.scratch())
+                self.assertFalse(os.path.exists(path))
+                seen.add(path)
+        self.assertEqual(len(seen), 4, "a later attempt reused an earlier one's file")
+
+
+class MidiDevice(unittest.TestCase):
+    """The by-id lookup survives a link that vanishes or names no control node."""
+
+    def lookup(self, links):
+        def readlink(path):
+            target = links[path]
+            if isinstance(target, Exception):
+                raise target
+            return target
+        usbtest_harness.patch(self, hil_test.glob, 'glob', lambda pattern: list(links))
+        usbtest_harness.patch(self, hil_test.os, 'readlink', readlink)
+        usbtest_harness.patch(self, hil_test.os.path, 'exists', lambda p: p == '/dev/snd/midiC3D0')
+        return hil_test.get_midi_dev('U')
+
+    def test_a_vanished_or_malformed_link_is_skipped(self):
+        self.assertEqual(self.lookup({'a': FileNotFoundError('gone'), 'b': '../controlC3'}), '/dev/snd/midiC3D0')
+        self.assertEqual(self.lookup({'a': '../pcmC3D0p', 'b': '../controlCx', 'c': '../controlC3'}),
+                         '/dev/snd/midiC3D0')
+        self.assertIsNone(self.lookup({'a': FileNotFoundError('gone')}))
+        self.assertIsNone(self.lookup({'a': '../controlC4'}))   # its midi node is not there yet
 
 
 class FindDeviceCache(unittest.TestCase):
