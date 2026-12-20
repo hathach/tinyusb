@@ -3078,7 +3078,7 @@ def main() -> None:
         # expressed as a single self-named variant (see the Board comment).
         msg = (f'"logger": "rtt" board has a variant without LOGGER=rtt in its defines '
                f'({", ".join(rtt_no_logger_def)})')
-        if args.build or os.environ.get('GITHUB_ACTIONS'):
+        if args.build or agentrc.ci():
             _config_abort(f'{msg} -- the firmware built for this run cannot serve the '
                               f'configured RTT console')
         print(f'warning: {msg} -- fine for prebuilt example sets, wrong for --build/CI '
