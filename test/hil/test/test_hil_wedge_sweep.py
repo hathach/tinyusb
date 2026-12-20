@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # The pre-flash sweep for a testusb a cancelled or SIGKILLed run left in D state on a board's
-# usbfs node (#4126): /proc, sysfs and the udev database are temp trees, flashers are fakes.
+# usbfs node (#4126), and for an MTP/USBTMC session child left alive holding it: /proc, sysfs and
+# the udev database are temp trees, flashers are fakes.
 # Run directly:
 #   python3 test/hil/test/test_hil_wedge_sweep.py
 import io
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -25,6 +28,11 @@ from helper import hil_lock, usb_observe   # noqa: E402
 
 NODE = '/dev/bus/usb/003/007'
 TESTUSB_ARGV = ['testusb', '-A', NODE, '-D', NODE, '-t', '11', '-c', '256']
+
+def session_argv(script, uid):
+    return ['python3', f'/hil/{script}', '--uid', uid, '--timeout', '16', '--pidfile', '/tmp/mtp-session-x']
+
+
 RESET_BOARD = {'name': 'b', 'uid': 'ABC123', 'flasher': {'name': 'jlink', 'uid': 'P'},
                'flasher_recover': {'name': 'openocd', 'args': '-f interface/jlink.cfg'}}
 
@@ -80,6 +88,52 @@ class StraysOnBoard(unittest.TestCase):
     def test_a_holder_of_a_gone_device_matches_nothing(self):
         self.rig.process(42)
         self.assertEqual(usbtest.strays_on('ABC123'), [])
+
+
+class SurvivingSessions(unittest.TestCase):
+    """An MTP/USBTMC session child an earlier run left alive, found from the --uid it was started with."""
+
+    def setUp(self):
+        self.rig = FakeRig(self)
+
+    def test_matches_this_boards_live_session_only(self):
+        self.rig.process(60, comm='python3', argv=session_argv('mtp_test.py', 'ABC123'))
+        self.rig.process(61, comm='python3', state='S', argv=session_argv('usbtmc_test.py', 'OTHER'))
+        self.rig.process(62, comm='python3', argv=['python3', '/hil/net_test.py', '--uid', 'ABC123'])
+        self.rig.process(63, comm='python3', state='Z', argv=session_argv('mtp_test.py', 'ABC123'))
+        self.rig.process(64, comm='python3', argv=['python3', '/hil/mtp_test.py', '--timeout', 'ABC123'])
+        self.assertEqual(hil_test._surviving_sessions('ABC123'), ['mtp_test.py pid 60'])
+        self.assertEqual(hil_test._surviving_sessions('OTHER'), ['usbtmc_test.py pid 61'])
+        self.assertEqual(hil_test._surviving_sessions('NOPE'), [])
+
+    def test_an_exited_leader_is_read_through_its_live_thread(self):
+        # the Z leader serves an empty cmdline; the thread still in its ioctl serves the session's
+        self.rig.process(70, comm='python3', state='Z', argv=[])
+        task = self.rig.root / 'proc' / '70' / 'task' / '71'
+        task.mkdir(parents=True)
+        (task / 'stat').write_text('71 (python3) D ' + ' '.join(['0'] * 18) + ' 4243 0 0\n')
+        (task / 'cmdline').write_bytes(b'\0'.join(a.encode() for a in session_argv('usbtmc_test.py', 'ABC123')))
+        self.assertEqual(hil_test._surviving_sessions('ABC123'), ['usbtmc_test.py pid 70'])
+
+
+class SurvivingSessionsOnProc(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+    def test_a_real_session_behind_an_exited_leader_is_found_until_reaped(self):
+        uid = f'SURVIVOR-{os.getpid()}'
+        child = ('import ctypes, threading, time\n'
+                 'threading.Thread(target=time.sleep, args=(30,)).start()\n'
+                 'ctypes.CDLL(None).pthread_exit(None)\n')
+        p = subprocess.Popen([sys.executable, '-c', child, 'mtp_test.py', '--uid', uid])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        deadline = time.monotonic() + 10
+        while (hil_test.session_child.proc_state_start(f'/proc/{p.pid}/stat') or ('',))[0] != 'Z':
+            self.assertLess(time.monotonic(), deadline, 'the leader never exited')
+            time.sleep(0.05)
+        self.assertEqual(hil_test._surviving_sessions(uid), [f'mtp_test.py pid {p.pid}'])
+        p.kill()
+        p.wait()
+        self.assertEqual(hil_test._surviving_sessions(uid), [], 'a reaped session holds nothing')
 
 
 class RecoverStrays(unittest.TestCase):
@@ -152,6 +206,7 @@ class TestBoardSweep(unittest.TestCase):
         self.ran = []
         p(hil_test, 'test_example', lambda board, v, ex: self.ran.append(ex) or (0, 'pass', None))
         p(usbtest, 'strays_on', lambda serial: [{'pid': 1, 'start': '1', 'node': NODE}])
+        p(hil_test, '_surviving_sessions', lambda uid: [])
         self.board = {'name': 'b', 'uid': 'ABC123', 'flasher': {'name': 'jlink', 'uid': 'P'},
                       'tests': {'only': ['device/cdc_msc']}}
 
@@ -168,6 +223,23 @@ class TestBoardSweep(unittest.TestCase):
         _, err, _, _, _ = hil_test.test_board(self.board)
         self.assertEqual(err, 0)
         self.assertEqual(self.ran, ['device/cdc_msc', 'device/board_test'])
+
+    def test_a_surviving_session_of_an_earlier_run_is_skipped_and_counted(self):
+        # the session outlived its SIGKILL, so that run withheld its park and ended; a freed stray changes nothing
+        usbtest_harness.patch(self, hil_test, '_surviving_sessions',
+                              lambda uid: ['mtp_test.py pid 7'] if uid == 'ABC123' else [])
+        usbtest_harness.patch(self, usbtest, 'recover_strays', lambda board, strays: '')
+        verdicts = []
+        give_verdict = hil_test._give_verdict
+        usbtest_harness.patch(self, hil_test, '_give_verdict', lambda task, board, parked, unrestored, exc: (
+            verdicts.append(unrestored), give_verdict(task, board, parked, unrestored, exc)))
+        name, err, failed, rows, _ = hil_test.test_board(self.board)
+        self.assertEqual(self.ran, [], 'no test and no park may flash into the held node')
+        self.assertEqual(err, 1, 'a board left wedged must fail the run')
+        self.assertIn(hil_test.hil_report.WEDGED_CELL, rows[0][1])
+        self.assertEqual(failed, [], 'the whole board re-runs')
+        self.assertEqual(len(verdicts), 1)
+        self.assertIn('mtp_test.py pid 7 of an earlier run holds the device', verdicts[0], 'the board is not restored')
 
     def test_a_stray_left_unswept_beside_a_pending_record_blocks_every_later_flash(self):
         # the earlier run's entry ends right after the stray check: the record reads '' from then on
@@ -203,6 +275,7 @@ class TestBoardSweep(unittest.TestCase):
     def test_skip_flash_runs_no_sweep(self):
         hil_test.skip_flash = True
         usbtest_harness.patch(self, usbtest, 'strays_on', lambda serial: self.fail('swept'))
+        usbtest_harness.patch(self, hil_test, '_surviving_sessions', lambda uid: self.fail('swept'))
         hil_test.test_board(self.board)
 
 

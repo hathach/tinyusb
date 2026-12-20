@@ -45,6 +45,7 @@ if sys.platform == 'win32':
 import usbtest_harness
 import hil_flash
 import hil_test
+import session_child
 
 
 def write_script(path: Path, body: str) -> None:
@@ -772,6 +773,7 @@ class _MtpFakeRig:
 
 
 @unittest.skipIf(sys.version_info < (3, 11), 'fake-pymtp steering needs PYTHONSAFEPATH')
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc: mtp_test.py --pidfile reads /proc/self/stat')
 class DeviceMtp(_MtpFakeRig, unittest.TestCase):
     """test_device_mtp end to end: the real mtp_test.py subprocess under run_cmd,
     with the scripted pymtp fake steered in via PYTHONPATH."""
@@ -799,14 +801,93 @@ class DeviceMtp(_MtpFakeRig, unittest.TestCase):
         self.assertTrue(finished)
         self.assertIsInstance(exc, AssertionError)
 
-    def test_hung_mtp_stack_cannot_hang_the_worker(self):
-        # in-process libmtp blocking in a usbfs ioctl (D state) hangs whatever thread
-        # made the call, forever — the session must be somewhere disposable
+    def _timed_out_session(self, alive):
+        """test_device_mtp over a session run_cmd times out, `alive` standing in for the survival check."""
+        self.addCleanup(setattr, hil_test, 'board_wedged', hil_test.board_wedged)
+        hil_test.board_wedged = ''
         os.environ['FAKE_PYMTP_MODE'] = 'hang'
         hil_test.MTP_SESSION_MARGIN = 3
+        recorded = []
+
+        def check(pidfile):
+            recorded.append(Path(pidfile).read_text().split())
+            return alive(pidfile)
+        usbtest_harness.patch(self, hil_test, '_session_alive', check)
         finished, exc = run_bounded(lambda: hil_test.test_device_mtp(self.board), 25)
-        self.assertTrue(finished, 'test_device_mtp hung on a wedged MTP stack')
+        self.assertTrue(finished)
         self.assertIsInstance(exc, AssertionError)
+        self.assertEqual([len(r) for r in recorded], [2], 'the child records "<pid> <starttime>" first')
+        return exc
+
+    def test_a_reaped_timeout_latches_no_wedge(self):
+        exc = self._timed_out_session(hil_test._session_alive)
+        self.assertIn('the session was reaped', str(exc))
+        self.assertEqual(hil_test.board_wedged, '')
+
+    def test_a_session_that_outlives_its_kill_latches_the_wedge(self):
+        # rc 124 alone is not the wedge: only a session still holding the device stops retries and the park
+        exc = self._timed_out_session(lambda pidfile: 'pid 4242')
+        self.assertIn('MTP session pid 4242 outlived SIGKILL', str(exc))
+        self.assertEqual(hil_test.board_wedged, 'fakeboard: MTP session pid 4242 outlived SIGKILL and holds the device')
+        self.assertFalse(hil_test._should_park(self.board, False), 'no park through the held node')
+
+
+
+class SessionPidfile(unittest.TestCase):
+    """session_child.write_pidfile's record, read back by hil_test._session_alive."""
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+    def test_the_record_round_trips_and_a_recycled_or_missing_pid_is_told_apart(self):
+        with TemporaryDirectory() as d:
+            pidfile = Path(d) / 'pid'
+            session_child.write_pidfile(str(pidfile))
+            self.assertEqual(hil_test._session_alive(str(pidfile)), f'pid {os.getpid()}')
+            pid, start = pidfile.read_text().split()
+            pidfile.write_text(f'{pid} {int(start) + 1}\n')
+            self.assertEqual(hil_test._session_alive(str(pidfile)), '', 'another starttime is a recycled pid')
+            pidfile.write_text('')
+            self.assertEqual(hil_test._session_alive(str(pidfile)), 'with an unrecorded pid')
+
+    def test_stat_fields_are_split_after_the_last_paren(self):
+        with TemporaryDirectory() as d:
+            stat = Path(d) / 'stat'
+            stat.write_text('42 (a) b) S ' + ' '.join(map(str, range(4, 22))) + ' 777 0\n')
+            self.assertEqual(session_child.proc_state_start(str(stat)), ('S', '777'))
+            stat.write_text('42 (a) S 1 2\n')
+            self.assertIsNone(session_child.proc_state_start(str(stat)), 'a short record')
+            stat.write_text('42 a S ' + ' '.join(map(str, range(4, 24))) + '\n')
+            self.assertIsNone(session_child.proc_state_start(str(stat)), 'a record without the comm parenthesis')
+            self.assertIsNone(session_child.proc_state_start(str(Path(d) / 'gone')))
+
+    def test_an_unreadable_identity_writes_no_record(self):
+        usbtest_harness.patch(self, session_child, 'proc_state_start', lambda path: None)
+        with TemporaryDirectory() as d:
+            pidfile = Path(d) / 'pid'
+            with self.assertRaises(RuntimeError):
+                session_child.write_pidfile(str(pidfile))
+            self.assertFalse(pidfile.exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+    def test_a_live_thread_behind_an_exited_leader_keeps_the_session_alive(self):
+        # defensive: a live non-leader thread behind an exited (Z) leader still counts as the session alive
+        child = ('import ctypes, sys, threading, time\n'
+                 'import session_child\n'
+                 'session_child.write_pidfile(sys.argv[1])\n'
+                 'threading.Thread(target=time.sleep, args=(30,)).start()\n'
+                 'ctypes.CDLL(None).pthread_exit(None)\n')
+        with TemporaryDirectory() as d:
+            pidfile = Path(d) / 'pid'
+            p = subprocess.Popen([sys.executable, '-c', child, str(pidfile)], cwd=os.path.dirname(TEST_DIR))
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            deadline = time.monotonic() + 10
+            while (session_child.proc_state_start(f'/proc/{p.pid}/stat') or ('',))[0] != 'Z':
+                self.assertLess(time.monotonic(), deadline, 'the leader never exited')
+                time.sleep(0.05)
+            self.assertEqual(hil_test._session_alive(str(pidfile)), f'pid {p.pid}')
+            p.kill()
+            p.wait()
+            self.assertEqual(hil_test._session_alive(str(pidfile)), '', 'a reaped session is not alive')
 
 
 class ThroughputPayloadBound(unittest.TestCase):
@@ -876,6 +957,22 @@ class ThroughputScratchFile(unittest.TestCase):
                 self.assertFalse(os.path.exists(path))
                 seen.add(path)
         self.assertEqual(len(seen), 4, "a later attempt reused an earlier one's file")
+
+
+class UsbtmcCell(unittest.TestCase):
+    """A session that exits 0 must have reported a case: an empty one is no pass."""
+
+    def cell(self, out):
+        usbtest_harness.patch(self, hil_test, '_run_session', lambda *a: (0, out))
+        return hil_test.test_device_usbtmc({'name': 'b', 'uid': 'U'})
+
+    def test_empty_output_fails_and_passes_and_skips_count(self):
+        for out in ('', 'found device U\n'):
+            with self.subTest(out=out), self.assertRaisesRegex(AssertionError, 'no case results'):
+                self.cell(out)
+        self.assertEqual(self.cell('PASS a\nPASS b\n'), '✅ 2/2')
+        self.assertEqual(self.cell('PASS a\nSKIP b (high speed)\n'), '✅ 1/2 (1 skipped)')
+        self.assertEqual(self.cell('SKIP b (high speed)\n'), '✅ 0/1 (1 skipped)')
 
 
 class MidiDevice(unittest.TestCase):
@@ -1168,6 +1265,7 @@ class UnidentifiedDeviceIsNotAHang(unittest.TestCase):
         self.assertIn('its serial read gave up', self._stderr(None, True))
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc: mtp_test.py --pidfile reads /proc/self/stat')
 class MtpGioOrdering(_MtpFakeRig, unittest.TestCase):
     """gio must not run until the device is READY.
 
