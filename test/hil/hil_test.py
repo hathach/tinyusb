@@ -2306,17 +2306,14 @@ def test_board(board: Board) -> tuple:
 def _give_verdict(task, board: Board, parked: list, unrestored: str, exc: BaseException | None) -> None:
     """The battery's cleanup verdict, the board task's collector (the HIL contract's Reservation).
     A battery that raised `exc` is restored when its final park still succeeded (the run itself
-    stays aborted by `exc`), failed with unrecheckable evidence for an openocd_esp interrupt that
-    may have landed after the provider's session ended pending but before it listed the receipt in
-    its pending record, and otherwise failed, the task naming `exc` after its detail."""
+    stays aborted by `exc`), and otherwise failed, the task naming `exc` after its detail. An
+    openocd_esp operation interrupted without its Operation is cleanup_pending's: the provider lists
+    each session and esptool child in its pending record before starting it."""
     if pending := cleanup_pending(board):
         task.failed(detail=pending, **pending_evidence(board, pending))
     elif exc is not None:
         if parked:
             task.restored(evidence='device/board_test park succeeded')
-        elif board['flasher']['name'].lower() == 'openocd_esp' and not isinstance(exc, Exception):
-            missing = 'openocd_esp interrupted; cleanup unproven, receipt missing'
-            task.failed(detail=missing, receipts=[{'unrecheckable': missing}])
         else:
             task.failed(detail='board battery aborted')    # board_task names `exc` after it
     elif unrestored:
@@ -2540,8 +2537,9 @@ class PoolGuardExpired(Exception):
     """The run's deadline passed with boards unfinished; what finished is in run_boards' `out`."""
 
 
-# seconds a stopped board process gets for its interrupt path before the run reports without it
-STOP_GRACE_S = 60
+# seconds a stopped board process gets for its interrupt path before the run reports without it; CI sets
+# it inside the runner's SIGINT window so the report is written before the step is killed
+STOP_GRACE_S = hil_util.pos_int_env('HIL_STOP_GRACE_S', 60)
 _left_running: list = []   # board processes still running past their stop grace (_exit_past_left_boards)
 
 
