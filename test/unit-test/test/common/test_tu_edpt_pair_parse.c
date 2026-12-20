@@ -67,9 +67,12 @@ static const uint8_t *find(const uint8_t *desc, size_t len, uint8_t ep_count, ui
   return tu_edpt_pair_find(desc, desc + len, ep_count, xfer_type, &out_desc, &in_desc);
 }
 
+// msch_open() passes uninitialized outputs: start them non-NULL so the NULL checks see tu_edpt_pair_find() clear them
+static const tusb_desc_endpoint_t stale_desc;
+
 void setUp(void) {
-  out_desc         = NULL;
-  in_desc          = NULL;
+  out_desc         = &stale_desc;
+  in_desc          = &stale_desc;
   breakpoint_count = 0;
 }
 
