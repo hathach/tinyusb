@@ -40,7 +40,8 @@ formats that the application actually implements:
      - What it controls
    * - ``CFG_TUD_MTP_EP_BUFSIZE``
      - Required
-     - Shared bulk data buffer and maximum data chunk, at most 65535 bytes.
+     - Shared bulk data buffer and maximum data chunk: a power of 2, a multiple of the bulk max packet size,
+       at most 32768 bytes.
        Larger values improve throughput but consume static RAM.
    * - ``CFG_TUD_MTP_EP_CONTROL_BUFSIZE``
      - Required
