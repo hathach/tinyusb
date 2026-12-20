@@ -132,8 +132,11 @@ uint8_t const * tud_descriptor_device_cb(void) {
   return desc_device;
 }
 
+static bool config_cb_ignores_index; // as examples/device/cdc_uac2's callback does
+
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index) {
-  return (index == 0) ? desc_configuration : NULL; // data_desc_device has one configuration
+  // data_desc_device has one configuration
+  return (index == 0 || config_cb_ignores_index) ? desc_configuration : NULL;
 }
 
 uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
@@ -174,6 +177,7 @@ void setUp(void) {
 }
 
 void tearDown(void) {
+  config_cb_ignores_index = false; // a failed assertion skips the test's own reset
 }
 
 // The stack is initialized once for all tests: a test that ends unplugged leaves SETUPs dropped until the next
@@ -2127,9 +2131,10 @@ void test_usbd_host_request_errors_are_not_asserted(void) {
   expect_stalled(&recipient_other, 0);
 }
 
-// The host picks the configuration index: one from bNumConfigurations up has no descriptor and is refused, unasserted.
-// NULL for an index the device descriptor declares is the application's error: asserted, and refused all the same
-void test_usbd_configuration_index_without_descriptor(void) {
+// The host picks the configuration: a value the application has no descriptor for is refused, unasserted, whether the
+// callback returns NULL for its index or ignores the index (examples/device/cdc_uac2) and returns a descriptor carrying
+// another bConfigurationValue (USB 2.0 §9.4.7)
+void test_usbd_configuration_value_without_descriptor(void) {
   static const tusb_control_request_t get_config_1 = {
     .bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_DESCRIPTOR, .wValue = (TUSB_DESC_CONFIGURATION << 8) | 1,
     .wIndex = 0, .wLength = 256
@@ -2137,22 +2142,28 @@ void test_usbd_configuration_index_without_descriptor(void) {
   static const tusb_control_request_t set_config_2 = {
     .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2, .wIndex = 0, .wLength = 0
   };
-  desc_device = (uint8_t const *) &data_desc_device;
+  desc_device        = (uint8_t const *) &data_desc_device;
+  desc_configuration = data_desc_configuration;
   bus_reset();
 
-  // data_desc_device declares one configuration: index 1 (value 2) is the host's
+  // the callback has no descriptor past index 0
   expect_stalled(&get_config_1, 0);
   expect_stalled(&set_config_2, 0);
   TEST_ASSERT_FALSE(tud_mounted());
 
-  // index 0 (value 1) is declared
-  uint8_t const *saved = desc_configuration;
-  desc_configuration   = NULL;
-  expect_stalled(&req_get_desc_configuration, 1);
-  expect_stalled(&req_set_configuration, 1);
+  // a callback that ignores its index returns configuration 1 for value 2
+  config_cb_ignores_index = true;
+  expect_stalled(&set_config_2, 0);
+  TEST_ASSERT_FALSE(tud_mounted());
+  config_cb_ignores_index = false;
+
+  // no configuration descriptor at all
+  desc_configuration = NULL;
+  expect_stalled(&req_get_desc_configuration, 0);
+  expect_stalled(&req_set_configuration, 0);
   TEST_ASSERT_FALSE(tud_mounted());
 
-  desc_configuration = saved;
+  desc_configuration = data_desc_configuration;
 }
 
 // A configured device asked for a configuration value it has no descriptor for answers a Request Error (USB 2.0

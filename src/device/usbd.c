@@ -469,7 +469,7 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
 static bool process_setup_received(uint8_t rhport, tusb_control_request_t const * p_request);
 static bool process_get_status(uint8_t rhport, tusb_control_request_t const * request, uint16_t status);
 static bool process_set_config(uint8_t rhport, uint8_t cfg_num);
-static const uint8_t *configuration_desc_get(uint8_t index);
+static const tusb_desc_configuration_t *configuration_desc_by_value(uint8_t cfg_num);
 static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const * p_request);
 
 // A SuperSpeed-capable build may run on a USB 2.0 fallback link, where SuperSpeed-only requests
@@ -1229,7 +1229,7 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
       if (_usbd_dev.cfg_num != cfg_num) {
         // the host's value: one the application has no descriptor for is a Request Error (USB 2.0 §9.4.7), refused
         // before the current configuration is torn down so the device state stays unchanged
-        TU_VERIFY(cfg_num == 0 || configuration_desc_get(cfg_num - 1) != NULL);
+        TU_VERIFY(cfg_num == 0 || configuration_desc_by_value(cfg_num) != NULL);
 
         if (_usbd_dev.cfg_num != 0) {
           // already configured: need to clear all endpoints and driver first
@@ -1663,25 +1663,23 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
   return true;
 }
 
-// The configuration descriptor at a host-chosen index. NULL from bNumConfigurations up is the host's index, refused by
-// the caller; NULL below it is the application missing a configuration its device descriptor declares
-static const uint8_t *configuration_desc_get(uint8_t index) {
-  const uint8_t *desc_cfg = tud_descriptor_configuration_cb(index);
-  if (desc_cfg == NULL) {
-    const tusb_desc_device_t *desc_dev = (const tusb_desc_device_t *)tud_descriptor_device_cb();
-    TU_ASSERT(desc_dev == NULL || index >= desc_dev->bNumConfigurations, NULL);
-  }
+// The configuration descriptor for a SET_CONFIGURATION value, NULL when the application has none for it. Index is
+// cfg_num - 1; the callback may ignore its index (examples/device/cdc_uac2 does), so the descriptor's own
+// bConfigurationValue decides
+static const tusb_desc_configuration_t *configuration_desc_by_value(uint8_t cfg_num) {
+  const tusb_desc_configuration_t *desc_cfg =
+    (const tusb_desc_configuration_t *)tud_descriptor_configuration_cb(cfg_num - 1);
+  TU_VERIFY(desc_cfg != NULL, NULL);
+  TU_ASSERT(desc_cfg->bDescriptorType == TUSB_DESC_CONFIGURATION, NULL); // the application's own descriptor
+  TU_VERIFY(desc_cfg->bConfigurationValue == cfg_num, NULL);
   return desc_cfg;
 }
 
 // Process Set Configure Request
 // This function parse configuration descriptor & open drivers accordingly
 static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
-  // index is cfg_num-1
-  const tusb_desc_configuration_t *desc_cfg =
-    (const tusb_desc_configuration_t *)configuration_desc_get(cfg_num - 1);
+  const tusb_desc_configuration_t *desc_cfg = configuration_desc_by_value(cfg_num);
   TU_VERIFY(desc_cfg != NULL); // the host's SET_CONFIGURATION value: no such configuration
-  TU_ASSERT(desc_cfg->bDescriptorType == TUSB_DESC_CONFIGURATION);
 
   // Parse configuration descriptor
   _usbd_dev.self_powered = (desc_cfg->bmAttributes & TUSB_DESC_CONFIG_ATT_SELF_POWERED) ? 1u : 0u;
@@ -1822,7 +1820,7 @@ static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const 
 
       if ( desc_type == TUSB_DESC_CONFIGURATION ) {
         TU_LOG_USBD(" Configuration[%u]\r\n", desc_index);
-        desc_config = (uintptr_t) configuration_desc_get(desc_index);
+        desc_config = (uintptr_t) tud_descriptor_configuration_cb(desc_index);
         TU_VERIFY(desc_config != 0);
       }else {
         // Host only request this after getting Device Qualifier descriptor
