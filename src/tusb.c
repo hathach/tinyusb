@@ -246,11 +246,16 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   const bool     above_fullspeed = (speed == TUSB_SPEED_HIGH) || is_superspeed;
   uint16_t       spec_max;
   bool           compliant = true;
+  bool           interval_ok = true;
+  // USB 2.0 Table 9-13: the exponent of a fullspeed/highspeed isochronous or highspeed interrupt interval
+  const bool     interval_exp = (desc_ep->bInterval >= 1 && desc_ep->bInterval <= 16);
   TU_LOG2("  Open EP %02X with Size = %u\r\n", desc_ep->bEndpointAddress, max_packet_size);
 
   switch (desc_ep->bmAttributes.xfer) {
     case TUSB_XFER_ISOCHRONOUS:
       spec_max = above_fullspeed ? 1024 : 1023;
+      // USB 2.0 §5.6.4: no lowspeed isochronous
+      interval_ok = (speed != TUSB_SPEED_LOW) && (is_superspeed || interval_exp);
       break;
 
     case TUSB_XFER_BULK:
@@ -263,6 +268,12 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
 
     case TUSB_XFER_INTERRUPT:
       spec_max = above_fullspeed ? 1024 : (speed == TUSB_SPEED_LOW ? 8 : 64);
+      // USB 2.0 Table 9-13: fullspeed/lowspeed 1..255 frames. A lowspeed one below 10 (§5.7.4) is the HCD's to raise
+      if (speed == TUSB_SPEED_HIGH) {
+        interval_ok = interval_exp;
+      } else if (!is_superspeed) {
+        interval_ok = (desc_ep->bInterval > 0);
+      }
       break;
 
     default:
@@ -271,6 +282,11 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
 
   if (max_packet_size == 0 || max_packet_size > spec_max || !compliant) {
     TU_LOG1("  EP %02X max packet size %u is invalid\r\n", desc_ep->bEndpointAddress, max_packet_size);
+    return false;
+  }
+
+  if (!interval_ok) {
+    TU_LOG1("  EP %02X bInterval %u is invalid\r\n", desc_ep->bEndpointAddress, desc_ep->bInterval);
     return false;
   }
 
