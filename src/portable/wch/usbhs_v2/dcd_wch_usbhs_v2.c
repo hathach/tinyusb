@@ -679,11 +679,11 @@ void dcd_int_handler(uint8_t rhport) {
     // The transfer interrupt is acknowledged by clearing the per-endpoint DONE bits above (matching
     // the vendor driver); do NOT also write INT_FG - RB_UDIF_RTX_ACT is read-only anyway.
   } else if (intflag & WCH_USBHS_V2_UDIF_RX_SOF) {
-    // RB_UDIF_RX_SOF is set every frame even with the SOF interrupt disabled, so this branch is reached
-    // on any interrupt that leaves no transfer pending: always clear it, and report it only when usbd
-    // asked (unasked SOF events overflowed usbd's event queue during enumeration). Left set, it would also
-    // short-circuit the chain, so the terminal else never cleared an enabled but unhandled flag and the ISR
-    // re-entered at once.
+    // RB_UDIF_RX_SOF is set every frame even with the SOF interrupt disabled, so this branch is reached on
+    // any interrupt that leaves no transfer pending: always clear it, and report it only when usbd asked
+    // (unasked SOF events overflowed usbd's event queue during enumeration). Left set, it would also
+    // short-circuit the chain, so the terminal else would never clear an enabled but unhandled flag and the
+    // ISR would re-enter at once.
     usbhs->INT_FG = WCH_USBHS_V2_UDIF_RX_SOF;
     if (sof_enabled) {
       // frame_count is in (micro)frames, the unit of an endpoint's bInterval: at high speed report the
