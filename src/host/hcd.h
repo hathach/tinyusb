@@ -137,7 +137,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr);
 // Endpoints API
 //--------------------------------------------------------------------+
 
-// Open an endpoint
+// Open an endpoint; a non-EP0 descriptor has passed tu_edpt_validate()
 // return true if successfully opened or endpoint is currently opened
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * ep_desc);
 
