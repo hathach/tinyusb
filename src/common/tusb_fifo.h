@@ -259,6 +259,32 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_remaining_local(uint16_t dept
 }
 
 //--------------------------------------------------------------------+
+// Index Ordering Helpers
+//--------------------------------------------------------------------+
+TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_load_acquire(const volatile uint16_t *p) {
+#if defined(__GNUC__) && !defined(__CC_ARM)
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+  uint16_t v = *p;
+  #ifdef TU_MEMORY_BARRIER
+  TU_MEMORY_BARRIER();
+  #endif
+  return v;
+#endif
+}
+
+TU_ATTR_ALWAYS_INLINE static inline void tu_ff_store_release(volatile uint16_t *p, uint16_t v) {
+#if defined(__GNUC__) && !defined(__CC_ARM)
+  __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
+  #ifdef TU_MEMORY_BARRIER
+  TU_MEMORY_BARRIER();
+  #endif
+  *p = v;
+#endif
+}
+
+//--------------------------------------------------------------------+
 // State API
 // Following functions are reentrant since they only access read/write indices once, therefore can be used in thread and
 // ISRs context without the need of mutexes
@@ -268,28 +294,28 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_fifo_depth(const tu_fifo_t *f) {
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool tu_fifo_empty(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return wr_idx == rd_idx;
 }
 
 // return number of items in fifo, capped to fifo's depth
 TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_fifo_count(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return tu_min16(tu_ff_overflow_count(f->depth, wr_idx, rd_idx), f->depth);
 }
 
 // check if fifo is full
 TU_ATTR_ALWAYS_INLINE static inline bool tu_fifo_full(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return tu_ff_overflow_count(f->depth, wr_idx, rd_idx) >= f->depth;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_fifo_remaining(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return tu_ff_remaining_local(f->depth, wr_idx, rd_idx);
 }
 
