@@ -106,12 +106,16 @@ uint8_t tuh_ccid_get_num_interfaces();
 // ccidh_interface_t struct).
 ccidh_reader_descriptor_t* tuh_ccid_get_reader_descriptor(uint8_t itf_num);
 
-// TODO: This is NOT populated by CCID responses. Decide whether the driver should really
-// cache the RDR_to_PC_SlotStatus/RDR_to_PC_Parameters responses or no.
+// Value of the last RDR_to_PC_Parameters response for the given interface
+// and the given card. Note that the pointer always point to the same location,
+// but its content may be stale (ie if there is no device attached, or if it
+// was removed).
 ccid_slot_parameters_t* tuh_ccid_get_card_parameters(uint8_t itf, uint8_t card);
 
-// TODO: This is NOT populated by CCID responses. Decide whether the driver should really
-// cache the RDR_to_PC_SlotStatus/RDR_to_PC_Parameters responses or no.
+// Value of the last RDR_to_PC_SlotStatus response for the given interface
+// and the given card. Note that the pointer always point to the same location,
+// but its content may be stale (ie if there is no device attached, or if it
+// was removed).
 ccid_slot_status_t* tuh_ccid_get_card_status(uint8_t itf, uint8_t card);
 
 // Whether the commands of all cards/slots on the given CCID interface are
