@@ -203,13 +203,14 @@ static inline void board_vbus_override_write(bool vbus_valid) {
 #define BOARD_VBUS_SYNC_SAMPLES 10
 
 void ADC1_IRQHandler(void) {
-  // Any OTG register access, even a read, made while a TX FIFO holds a packet one word short of complete zeroes that
-  // endpoint's DIEPTSIZ.XFRSIZ (seen on stm32u5a5nucleo OTG_HS): if this ISR preempts the stack's slave-mode FIFO push
-  // at that point, the IN endpoint NAKs forever. dcd_init() forces the override on at every (re)start, so the registers
-  // are read and corrected only for the first samples after it (the host does not enumerate, so no FIFO push, within
-  // 100 ms of connect); afterwards OTG_FS is touched only when VBUS changes, or while VBUS is absent: a
-  // tud_deinit()/tud_init() between two samples leaves the override forced on with no VBUS, and with no host attached
-  // there is no FIFO push to collide with.
+  // ES0499 2.25.2: a CSR access for another endpoint between the last two 32-bit pushes of a non-final packet of an IN
+  // transfer (slave mode, AHB SINGLE writes) zeroes DIEPTSIZ.XFRSIZ. On stm32u5a5nucleo OTG_HS any OTG register access,
+  // even a read, at that point was seen to leave the IN endpoint NAKing forever, so this ISR must not touch OTG
+  // registers while it may preempt the stack's slave-mode FIFO push. dcd_init() forces the override on at every
+  // (re)start, so the registers are read and corrected only in the first samples of each start (the host waits the
+  // 100 ms TATTDB after connect before enumerating, so no FIFO push); afterwards OTG_FS is touched only when VBUS
+  // changes, or while VBUS is absent: a tud_deinit()/tud_init() between two samples leaves the override forced on with
+  // no VBUS, and with no host attached nothing is pushed.
   static uint8_t sync_samples = BOARD_VBUS_SYNC_SAMPLES;
   static bool vbus_state;
 
