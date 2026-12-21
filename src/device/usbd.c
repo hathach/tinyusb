@@ -1254,6 +1254,8 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
           tud_umount_cb();
         } else {
           if (!process_set_config(rhport, cfg_num)) {
+            // Close endpoints the failed configuration already opened
+            dcd_edpt_close_all(rhport);
             _usbd_dev.cfg_num = 0;
             TU_ASSERT(false);
           }
@@ -2051,6 +2053,7 @@ bool usbd_defer_func_after_queue(osal_task_func_t func, void* param) {
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
   rhport = _usbd_rhport;
 
+  TU_ASSERT(tu_edpt_addr_valid(desc_ep->bEndpointAddress));
   TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
@@ -2300,6 +2303,7 @@ bool usbd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packe
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
   rhport = _usbd_rhport;
 
+  TU_ASSERT(tu_edpt_addr_valid(ep_addr));
   TU_ASSERT(tu_edpt_number(ep_addr) < CFG_TUD_ENDPPOINT_MAX);
   return dcd_edpt_iso_alloc(rhport, ep_addr, largest_packet_size);
 #else
@@ -2315,6 +2319,7 @@ bool usbd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep)
   uint8_t const epnum = tu_edpt_number(desc_ep->bEndpointAddress);
   uint8_t const dir = tu_edpt_dir(desc_ep->bEndpointAddress);
 
+  TU_ASSERT(tu_edpt_addr_valid(desc_ep->bEndpointAddress));
   TU_ASSERT(epnum < CFG_TUD_ENDPPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 

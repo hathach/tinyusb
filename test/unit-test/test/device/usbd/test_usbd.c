@@ -2077,3 +2077,29 @@ void test_usbd_set_interface_wvalue_high_byte_is_stalled(void) {
   tud_task();
   expect_itf_status(0, 0);
 }
+
+//--------------------------------------------------------------------+
+// Endpoint address validation
+//--------------------------------------------------------------------+
+
+// bEndpointAddress bits 6..4 are reserved and must be zero (USB 2.0 spec 9.6.6): usbd must reject
+// the endpoint before the DCD masks them off and mutates it to a low endpoint number
+void test_usbd_edpt_open_rejects_reserved_addr_bits(void) {
+  tusb_desc_endpoint_t desc_ep = {
+    .bLength          = sizeof(tusb_desc_endpoint_t),
+    .bDescriptorType  = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = 0x10, // EP0 OUT with reserved bits set
+    .bmAttributes     = { .xfer = TUSB_XFER_BULK },
+    .wMaxPacketSize   = 64,
+    .bInterval        = 0,
+  };
+
+  // Switch to full speed
+  bus_reset();
+
+  // no dcd_edpt_open expectation: CMock fails if the DCD is reached
+  TEST_ASSERT_FALSE(usbd_edpt_open(rhport, &desc_ep));
+
+  desc_ep.bEndpointAddress = 0x90; // EP0 IN with reserved bits set
+  TEST_ASSERT_FALSE(usbd_edpt_open(rhport, &desc_ep));
+}

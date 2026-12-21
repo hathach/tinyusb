@@ -87,8 +87,9 @@ typedef enum {
 } tusb_dir_t;
 
 enum {
-  TUSB_EPNUM_MASK  = 0x0F,
-  TUSB_DIR_IN_MASK = 0x80
+  TUSB_EPNUM_MASK      = 0x0F,
+  TUSB_EPADDR_RSV_MASK = 0x70,
+  TUSB_DIR_IN_MASK     = 0x80
 };
 
 enum {
@@ -609,6 +610,11 @@ TU_ATTR_ALWAYS_INLINE static inline tusb_dir_t tu_edpt_dir(uint8_t addr) {
 // Get Endpoint number from address
 TU_ATTR_ALWAYS_INLINE static inline uint8_t tu_edpt_number(uint8_t addr) {
   return (uint8_t) (addr & TUSB_EPNUM_MASK);
+}
+
+// Check if Endpoint address is valid: reserved bits 6..4 must be zero (USB 2.0 spec 9.6.6)
+TU_ATTR_ALWAYS_INLINE static inline bool tu_edpt_addr_valid(uint8_t addr) {
+  return (addr & TUSB_EPADDR_RSV_MASK) == 0;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline uint8_t tu_edpt_addr(uint8_t num, uint8_t dir) {
