@@ -348,6 +348,9 @@
     :test_usbd:
       - TUP_DCD_MEM_ALIGN=4 # a device controller that needs aligned buffers, for the alignment check tests
       - CFG_TUD_EDPT_XFER_FIFO=1
+    # this file only: runs a test's competitor inside a refused submission
+    :test_usbd.c:
+      - CFG_TUSB_DEBUG_BREAKPOINT=usbd_breakpoint_hook
     :test_usbh:
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0
@@ -370,6 +373,12 @@
       - CFG_TUH_DEVICE_MAX=2 # a second device, for EP0 aborts across devices
     # osal_none's real mutex, for _usbh_mutex's lifetime
     :test_usbh_mutex:
+      - TUP_MCU_MULTIPLE_CORE=1
+    # keys match by substring, so this also configures test_usbh_stream_mutex
+    :test_usbh_stream:
+      - TUP_HCD_MEM_ALIGN=4 # a host controller that needs aligned buffers, for the alignment rejection tests
+    # real osal_none mutex, so a submission that waits for the TX FIFO's write mutex hangs (caught by the watchdog)
+    :test_usbh_stream_mutex:
       - TUP_MCU_MULTIPLE_CORE=1
   :release: []
 
