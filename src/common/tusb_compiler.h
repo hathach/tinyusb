@@ -316,11 +316,7 @@
 
 // Order CPU memory accesses when handing uncached structures to/from DMA.
 // Drivers that need it check that it is defined for the compiler in use.
-#if defined(__GNUC__) && defined(__ARM926EJS__) && !defined(__thumb__)
-  // The F1C100S BSP runs in ARM state. Drain the write buffer inline because
-  // bare-metal ARMv5 toolchains can lower __sync_synchronize() to a missing libcall.
-  #define TU_MEMORY_BARRIER() __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(0) : "memory")
-#elif defined(__GNUC__)
+#if defined(__GNUC__)
   #define TU_MEMORY_BARRIER() __sync_synchronize()
 #elif defined(__ICCARM__)
   #define TU_MEMORY_BARRIER() __DMB()

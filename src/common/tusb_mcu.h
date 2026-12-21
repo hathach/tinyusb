@@ -587,6 +587,13 @@
   #define TUP_DCD_EDPT_CLOSE_API
   #define TUP_DCD_MEM_ALIGN    4 // dcd_sunxi_musb.c copies the FIFO by words, and ARMv5 has no unaligned word access
 
+  // ARM926EJ-S in ARM state can drain the write buffer inline. Bare-metal
+  // toolchains may otherwise lower __sync_synchronize() to a missing libcall.
+  #if defined(__GNUC__) && defined(__arm__) && !defined(__thumb__)
+    #undef TU_MEMORY_BARRIER
+    #define TU_MEMORY_BARRIER() __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(0) : "memory")
+  #endif
+
 //--------------------------------------------------------------------+
 // WCH
 //--------------------------------------------------------------------+
