@@ -644,7 +644,7 @@ bool tu_fifo_write(tu_fifo_t *f, const void *data) {
   } else {
     const uint16_t wr_ptr = idx2ptr(f->depth, wr_idx);
     memcpy(f->buffer + wr_ptr, data, 1);
-    tu_ff_store_release(&f->wr_idx, advance_write_index(f->depth, wr_idx, rd_idx, 1));
+    tu_ff_store_release(&f->wr_idx, advance_write_index(f->depth, wr_idx, tu_ff_load_acquire(&f->rd_idx), 1));
     ret       = true;
   }
 
