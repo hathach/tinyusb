@@ -104,7 +104,7 @@ repos:
   # a Windows venv has no python3.exe, so python3 would be the system interpreter.
   - id: hil-test
     name: hil-test
-    files: ^(test/hil/|examples/device/mtp/src/|\.claude/skills/hil-contract/scripts/hil_remote\.py$|\.github/workflows/pr_comment\.yml$)
+    files: ^(test/hil/|examples/device/mtp/src/|\.claude/skills/hil-contract/scripts/hil_remote\.py$|\.github/workflows/(build|pr_comment)\.yml$)
     entry: python -m unittest discover -s test/hil/test -p 'test_hil*.py'
     pass_filenames: false
     language: python

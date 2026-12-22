@@ -192,6 +192,8 @@ jobs:
       hfp: ${{ steps.test.outputs.hfp }}
     env:
       HIL_JSON: test/hil/${{ matrix.display }}
+      # as build.yml's: a cancelled run's report is written before the runner's kill
+      HIL_STOP_GRACE_S: '5'
     steps:
       # RUNNER_TEMP is emptied for every job: a re-run repeats the whole selection
       - name: Set HIL report dir
@@ -253,7 +255,14 @@ jobs:
             exit $rc
           fi
           echo "$(basename "$HIL_JSON" .json)=true" >> "$GITHUB_OUTPUT"
-          python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
+          exec python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
+
+      # build.yml's hil_wait_boards: the boards a cancel or a stop left end their cleanup before the job does
+      - name: Wait for stopped HIL boards
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 test/hil/helper/wait_job_processes.py --timeout 120
 
       - name: Prepare HIL report
         if: always()

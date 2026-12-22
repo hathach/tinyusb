@@ -296,12 +296,15 @@ class Admit(unittest.TestCase):
 class Workflows(unittest.TestCase):
     """A fork's code never gets a self-hosted runner; its firmware gets one only under the default branch."""
 
-    def jobs(self, name):
+    def workflow(self, name):
         try:
             import yaml
         except ImportError:
             self.skipTest('PyYAML is not installed')
-        return yaml.safe_load((REPO / '.github/workflows' / name).read_text(encoding='utf-8'))['jobs']
+        return yaml.safe_load((REPO / '.github/workflows' / name).read_text(encoding='utf-8'))
+
+    def jobs(self, name):
+        return self.workflow(name)['jobs']
 
     def test_no_fork_reaches_a_rig_in_build(self):
         guards = ("github.event_name != 'pull_request' || "
@@ -335,6 +338,27 @@ class Workflows(unittest.TestCase):
         for step in job['steps']:
             for expr in re.findall(r'\$\{\{(.*?)\}\}', step.get('run', '')):
                 self.assertEqual(expr.strip(), 'github.workspace', 'nothing of the fork in a script')
+
+    def test_every_rig_job_ends_a_cancelled_run_alike(self):
+        """The runner signals the step's own process alone: hil_test.py must be it, end its report inside the runner's
+        kill window, and leave its boards' cleanup to the next step."""
+        waits = {}
+        for name in ('build.yml', 'pr_comment.yml'):
+            flow = self.workflow(name)
+            for job_name, job in flow['jobs'].items():
+                if 'self-hosted' not in str(job.get('runs-on')) + str(job.get('strategy')):
+                    continue
+                with self.subTest(job_name):
+                    self.assertEqual({**flow.get('env', {}), **job.get('env', {})}.get('HIL_STOP_GRACE_S'), '5')
+                    i, = (i for i, s in enumerate(job['steps']) if 'python3 test/hil/hil_test.py' in s.get('run', ''))
+                    self.assertTrue(job['steps'][i]['run'].splitlines()[-1]
+                                    .startswith('exec python3 test/hil/hil_test.py '))
+                    waits[job_name] = job['steps'][i + 1]
+        self.assertEqual(sorted(waits), ['hil-fork', 'hil-hfp-iar', 'hil-tinyusb', 'hil-tinyusb-esp'])
+        for job_name, step in waits.items():
+            self.assertEqual(step, waits['hil-tinyusb'], job_name)
+        self.assertEqual((step['if'], step['timeout-minutes'], step['run']),
+                         ('always()', 3, 'python3 test/hil/helper/wait_job_processes.py --timeout 120'))
 
     def test_hosted_jobs_alone_set_the_status_of_the_forks_commit(self):
         jobs = self.jobs('pr_comment.yml')

@@ -7,10 +7,15 @@
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -28,6 +33,28 @@ cat "$GH_PAGES"
 '''
 
 
+# hil_test.py on a cancel: a board process outlives it, in its cleanup until the test has seen it waited for
+HARNESS_STUB = '''import pathlib, signal, subprocess, sys, time
+def stop(*_):
+    pathlib.Path('report').write_text('interrupted')
+    subprocess.Popen([sys.executable, 'board.py'], start_new_session=True, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    sys.exit(130)
+signal.signal(signal.SIGINT, stop)
+pathlib.Path('running').touch()
+time.sleep(10)
+'''
+# bounded, so a failed test leaves no process
+BOARD_STUB = '''import pathlib, time
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    if pathlib.Path('waited-for').exists():
+        pathlib.Path('parked').touch()
+        break
+    time.sleep(0.02)
+'''
+
+
 def job_step(name, job='hil-comment'):
     """The text of the step `name` of `job`, up to the next step."""
     text = WORKFLOW.read_text(encoding='utf-8')
@@ -40,6 +67,8 @@ def job_step(name, job='hil-comment'):
 
 def step_script(name, job='hil-comment'):
     block = job_step(name, job)
+    if one := re.search(r'^        run: ([^|\s].*\n)', block, re.M):
+        return one[1]
     body = block[block.index('        run: |\n') + len('        run: |\n'):]
     lines = []
     for line in body.splitlines():
@@ -385,6 +414,55 @@ class TestHilReportSteps(unittest.TestCase):
         self.assertRegex(block, r'\n        timeout-minutes: \d+\n')
         self.assertIn('\n        continue-on-error: true\n', block)
         self.assertNotIn('\n        if:', block)
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+class TestForkRunCancel(unittest.TestCase):
+    def test_a_cancel_reaches_the_harness_and_its_boards_are_waited_for(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        python = shlex.quote(sys.executable)
+        (d / 'harness.py').write_text(HARNESS_STUB)
+        (d / 'board.py').write_text(BOARD_STUB)
+        (d / 'python3').write_text(f'''#!/bin/bash
+case "$1" in
+  */hil_fork.py) echo "-b a" ;;
+  */hil_test.py) exec {python} harness.py ;;
+  *) script=$1; shift; exec {python} {shlex.quote(str(REPO))}/"$script" "$@" ;;
+esac
+''')
+        (d / 'python3').chmod(0o755)
+        env = {**os.environ, 'PATH': f'{d}{os.pathsep}{os.environ["PATH"]}', 'RUNNER_TEMP': str(d),
+               'GITHUB_OUTPUT': str(d / 'out'), 'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': str(d),
+               'RUNNER_TRACKING_ID': f'test-{uuid.uuid4()}'}
+
+        def start(step):
+            # from a file, as the runner does: `bash -c` execs its last command by itself
+            (d / 'step.sh').write_text(step_script(step, 'hil-fork'))
+            return subprocess.Popen(['bash', '-e', 'step.sh'], cwd=d, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+        run = start('Test on actual hardware')
+        self.addCleanup(run.stdout.close)
+        deadline = time.monotonic() + 10
+        while not (d / 'running').exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((d / 'running').exists(), 'the harness did not start')
+        run.send_signal(signal.SIGINT)   # to the step's own process alone, as the runner
+        try:
+            rc = run.wait(5)
+        except subprocess.TimeoutExpired:
+            os.killpg(run.pid, signal.SIGKILL)
+            run.wait()
+            self.fail('the cancel did not reach the harness')
+        self.assertEqual((rc, (d / 'report').read_text()), (130, 'interrupted'))
+        wait = start('Wait for stopped HIL boards')
+        seen = wait.stdout.readline()   # its first line names what it waits for, or none came: it has ended
+        (d / 'waited-for').touch()
+        out, _ = wait.communicate(timeout=20)
+        self.assertRegex(seen, r'^waiting up to 120s for: \d+ .*board\.py')
+        self.assertEqual((wait.returncode, out), (0, 'all ended\n'))
+        self.assertTrue((d / 'parked').exists())
 
 
 if __name__ == '__main__':
