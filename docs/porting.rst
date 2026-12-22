@@ -276,8 +276,7 @@ What the stack already does:
 * EP0 max packet size is fixed at 512 (USB 3.2 §9.6.1), ``TUSB_EPSIZE_CTRL_SS``; ``CFG_TUD_ENDPOINT0_SIZE`` stays the
   USB2 link's. ``CFG_TUD_ENDPOINT0_BUFSIZE`` defaults to 512, and a SuperSpeed build rejects one that is not a multiple
   of it.
-* ``tu_edpt_validate()`` rejects a SuperSpeed max packet size of zero or above 1024, and warns on a bulk size other
-  than 1024.
+* ``tu_edpt_validate()`` rejects a SuperSpeed max packet size of zero or above 1024, and a bulk size other than 1024.
 * The class drivers that support SuperSpeed skip the endpoint companion that follows every endpoint descriptor
   (``usbd_skip_ss_ep_companion()``) and include its bytes in the length ``open()`` returns; a class driver gaining
   SuperSpeed support must do both.

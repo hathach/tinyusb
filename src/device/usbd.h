@@ -201,7 +201,8 @@ void tud_resume_cb(void);
 // Invoked when there is a new usb event, which need to be processed by tud_task()/tud_task_ext()
 void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr);
 
-// Invoked when a new (micro) frame started, while enabled by tud_sof_cb_enable()
+// Invoked when a new (micro) frame started, while enabled by tud_sof_cb_enable(). frame_count is in frames at full
+// speed, microframes at high speed and above; it wraps, and some ports skip counts, see dcd_event_sof()
 void tud_sof_cb(uint32_t frame_count);
 
 // Invoked when received control request with VENDOR TYPE

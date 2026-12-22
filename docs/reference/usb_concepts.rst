@@ -73,7 +73,7 @@ Used for large amounts of data that don't require guaranteed timing.
 **Characteristics**:
 - Unidirectional (separate IN and OUT endpoints)
 - Guaranteed delivery with error detection
-- Large packet sizes (up to 512 bytes for High Speed)
+- Large packet sizes (up to 64 bytes at Full Speed, 512 at High Speed, 1024 at SuperSpeed)
 - Uses available bandwidth when no other transfers are active
 
 **Usage**: File transfers, large data communication, CDC serial data
