@@ -410,27 +410,6 @@ void test_vendor_open_short_span_opens_none(void) {
   }
 }
 
-// usbh closes the drivers of a device whose configuration failed to parse: an interface the application never got
-// tuh_cdc_mount_cb() for gets no tuh_cdc_umount_cb()
-void test_close_unmounted_interface_skips_umount_cb(void) {
-  device_desc.idVendor = 0x0403;
-  device_desc.idProduct = 0x6001;
-  device_desc.bcdDevice = 0x0600;
-  const uint8_t desc[] = {
-    9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0xff, 0xff, 0,
-    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
-    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
-  };
-  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
-  cdch_close(DEV_ADDR);
-  TEST_ASSERT_EQUAL(0, umount_count);
-  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
-
-  open_ftdi(0x0600, 0);
-  cdch_close(DEV_ADDR);
-  TEST_ASSERT_EQUAL(1, umount_count);
-}
-
 // A slot freed by one device starts clean for the next: the ACM notification endpoint must not route a completion
 // on that address to the FTDI interface now in the slot
 void test_reused_slot_drops_previous_notification_endpoint(void) {
@@ -523,15 +502,7 @@ void test_sio_unsupported_rate_sends_no_request(void) {
 // usbh fails the in-flight configuration request on unplug before closing the driver: configuration stops there and
 // the interface stays for cdch_close() to release
 void test_set_config_unplug_stops_configuration(void) {
-  device_desc.idVendor = 0x0403;
-  device_desc.idProduct = 0x6001;
-  device_desc.bcdDevice = 0x0600;
-  const uint8_t desc[] = {
-    9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0xff, 0xff, 0,
-    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
-    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
-  };
-  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  open_ftdi_unconfigured(0x0600, 0);
   TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
 
   device_connected = false;

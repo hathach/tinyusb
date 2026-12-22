@@ -21,7 +21,7 @@ TEST_SOURCE_FILE("cdc_device.c")
 #include "mock_dcd.h"
 
 #if !CFG_TUD_SPEED_SUPER
-#error "test_cdc_device needs a SuperSpeed build (no CFG_TUD_SPEED_SUPER=0 in project.yml)"
+#error "test_cdc_device needs a SuperSpeed build (CFG_TUD_SPEED_SUPER=1 in project.yml)"
 #endif
 
 enum { RHPORT = 0, EP_NOTIF = 0x81, EP_OUT = 0x02, EP_IN = 0x82 };

@@ -73,14 +73,6 @@
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
 
-// Enable SuperSpeed code paths for testing; tusb_option.h sizes the EP0 buffer to 512 for it and keeps high speed. A
-// suite sets CFG_TUD_SPEED_SUPER=0 or CFG_TUD_MAX_SPEED (project.yml per-test :defines: matcher) to build the FS/HS
-// shape instead - the one every shipping port runs, whose #else branches would otherwise never be compiled at all (see
-// test_usbd_fshs.c).
-#if !defined(CFG_TUD_SPEED_SUPER) && !defined(CFG_TUD_MAX_SPEED)
-  #define CFG_TUD_SPEED_SUPER 1
-#endif
-
 #define CFG_TUD_TASK_QUEUE_SZ    100
 
 //------------- CLASS -------------//
