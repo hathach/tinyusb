@@ -382,6 +382,9 @@
     :compile:
       :test_mtp_fs_example: # bsp/board_api.h for the example it compiles in place
         - -I../../hw
+      :test_osal_none_queue: # as an integrator may build: the queue copy must not need -fno-strict-aliasing
+        - -O2
+        - -fstrict-aliasing
 # :flags:
 #   :release:
 #     :compile:         # Add '-Wall' and '--02' to compilation of all files in release target
