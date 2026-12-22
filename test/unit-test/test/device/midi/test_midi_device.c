@@ -52,6 +52,7 @@ static bool stub_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t* desc, int
 
 void setUp(void) {
   ep0_test_init();
+  dcd_edpt_open_StopIgnore(); // else a test that opens nothing fails: the ignored call counts as expected
   dcd_edpt_open_Stub(stub_edpt_open);
   dcd_edpt_xfer_fifo_IgnoreAndReturn(true);
   opened_count = 0;
@@ -107,13 +108,61 @@ void test_open_endpoint_without_cs_endpoint_keeps_next_endpoint(void) {
   expect_open(TUSB_SPEED_FULL, desc, sizeof(desc), sizeof(desc));
 }
 
-void test_open_single_direction(void) {
-  uint8_t desc[] = { MIDI_HEAD, AUDIO_EP(EP_IN, 64), CS_EP(3), NEXT_ITF };
+// declare one endpoint in the MIDIStreaming interface of a descriptor that starts with MIDI_HEAD
+static void set_single_endpoint(uint8_t* desc) {
   tusb_desc_interface_t* desc_midi = (tusb_desc_interface_t*) &desc[2 * ITF_LEN]; // after the audio control interface
   TEST_ASSERT_EQUAL(AUDIO_SUBCLASS_MIDI_STREAMING, desc_midi->bInterfaceSubClass);
   desc_midi->bNumEndpoints = 1;
+}
+
+void test_open_single_direction(void) {
+  uint8_t desc[] = { MIDI_HEAD, AUDIO_EP(EP_IN, 64), CS_EP(3), NEXT_ITF };
+  set_single_endpoint(desc);
   dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
   tud_task();
   TEST_ASSERT_EQUAL(sizeof(desc) - ITF_LEN, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(1, opened_count);
+}
+
+// a declared endpoint that is missing fails the open: the next interface's is not taken for it
+void test_open_missing_endpoint_leaves_following_interface(void) {
+  uint8_t desc[] = { MIDI_HEAD, NEXT_ITF, AUDIO_EP(EP_IN, 64) };
+  set_single_endpoint(desc);
+  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+void test_open_missing_endpoint_leaves_following_association(void) {
+  uint8_t desc[] = { MIDI_HEAD, 8, TUSB_DESC_INTERFACE_ASSOCIATION, 2, 1, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+                     AUDIO_EP(EP_IN, 64) };
+  set_single_endpoint(desc);
+  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+// an interface with one direction keeps its slot when the next one opens
+static void expect_two_single_direction(uint8_t ep1, uint8_t ep2) {
+  uint8_t desc1[] = { MIDI_HEAD, AUDIO_EP(ep1, 64), CS_EP(3) };
+  uint8_t desc2[] = { MIDI_HEAD, AUDIO_EP(ep2, 64), CS_EP(3) };
+  set_single_endpoint(desc1);
+  set_single_endpoint(desc2);
+  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(sizeof(desc1), midid_open(RHPORT, (const tusb_desc_interface_t*) desc1, sizeof(desc1)));
+  TEST_ASSERT_EQUAL(sizeof(desc2), midid_open(RHPORT, (const tusb_desc_interface_t*) desc2, sizeof(desc2)));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_TRUE(midid_xfer_cb(RHPORT, ep1, XFER_RESULT_SUCCESS, 4));
+  TEST_ASSERT_TRUE(midid_xfer_cb(RHPORT, ep2, XFER_RESULT_SUCCESS, 4));
+}
+
+void test_open_two_in_only_interfaces(void) {
+  expect_two_single_direction(0x81, 0x82);
+}
+
+void test_open_two_out_only_interfaces(void) {
+  expect_two_single_direction(0x01, 0x02);
 }
