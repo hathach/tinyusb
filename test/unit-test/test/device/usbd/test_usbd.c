@@ -118,6 +118,13 @@ tusb_control_request_t const req_vendor_out =
 uint8_t const* desc_device;
 uint8_t const* desc_configuration;
 
+static uint8_t breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void usbd_breakpoint_hook(void);
+void usbd_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
 //--------------------------------------------------------------------+
 //
 //--------------------------------------------------------------------+
@@ -125,8 +132,11 @@ uint8_t const * tud_descriptor_device_cb(void) {
   return desc_device;
 }
 
+static bool config_cb_ignores_index; // as examples/device/cdc_uac2's callback does
+
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index) {
-  return desc_configuration;
+  // data_desc_device has one configuration
+  return (index == 0 || config_cb_ignores_index) ? desc_configuration : NULL;
 }
 
 uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
@@ -167,6 +177,7 @@ void setUp(void) {
 }
 
 void tearDown(void) {
+  config_cb_ignores_index = false; // a failed assertion skips the test's own reset
 }
 
 // The stack is initialized once for all tests: a test that ends unplugged leaves SETUPs dropped until the next
@@ -2076,4 +2087,127 @@ void test_usbd_set_interface_wvalue_high_byte_is_stalled(void) {
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req, 1);
   tud_task();
   expect_itf_status(0, 0);
+}
+
+//--------------------------------------------------------------------+
+// A host's request is not the firmware's to assert on (tusb_verify.h): one usbd cannot serve is a Request Error,
+// stalled, and never breaks into an attached debugger
+//--------------------------------------------------------------------+
+// The request is stalled after exactly expected_breakpoints TU_BREAKPOINT() hits: 0 for the host's invalid request
+// (TU_VERIFY), 1 for a firmware error behind it (TU_ASSERT)
+static void expect_stalled(const tusb_control_request_t *req, uint8_t expected_breakpoints) {
+  breakpoint_count = 0;
+  dcd_event_setup_received(rhport, (const uint8_t*) req, false);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+  tud_task();
+  TEST_ASSERT_EQUAL(expected_breakpoints, breakpoint_count);
+  breakpoint_count = 0;
+}
+
+void test_usbd_host_request_errors_are_not_asserted(void) {
+  // reserved type (bmRequestType bits 6..5 = 3)
+  static const tusb_control_request_t reserved_type = {
+    .bmRequestType = 0x60, .bRequest = 0, .wValue = 0, .wIndex = 0, .wLength = 0
+  };
+  // standard device request with an undefined bRequest
+  static const tusb_control_request_t unknown_std_device = {
+    .bmRequestType = 0x80, .bRequest = 0x30, .wValue = 0, .wIndex = 0, .wLength = 2
+  };
+  // standard endpoint request with an undefined bRequest
+  static const tusb_control_request_t unknown_std_endpoint = {
+    .bmRequestType = 0x82, .bRequest = 0x30, .wValue = 0, .wIndex = 0x00, .wLength = 2
+  };
+  // recipient Other (3), which a device without one does not serve
+  static const tusb_control_request_t recipient_other = {
+    .bmRequestType = 0x83, .bRequest = TUSB_REQ_GET_STATUS, .wValue = 0, .wIndex = 0, .wLength = 2
+  };
+  desc_device = (uint8_t const *) &data_desc_device;
+  bus_reset();
+
+  expect_stalled(&reserved_type, 0);
+  expect_stalled(&unknown_std_device, 0);
+  expect_stalled(&unknown_std_endpoint, 0);
+  expect_stalled(&recipient_other, 0);
+}
+
+// The host picks the configuration: a value the application has no descriptor for is refused, unasserted, whether the
+// callback returns NULL for its index or ignores the index (examples/device/cdc_uac2) and returns a descriptor carrying
+// another bConfigurationValue (USB 2.0 §9.4.7)
+void test_usbd_configuration_value_without_descriptor(void) {
+  static const tusb_control_request_t get_config_1 = {
+    .bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_DESCRIPTOR, .wValue = (TUSB_DESC_CONFIGURATION << 8) | 1,
+    .wIndex = 0, .wLength = 256
+  };
+  static const tusb_control_request_t set_config_2 = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2, .wIndex = 0, .wLength = 0
+  };
+  desc_device        = (uint8_t const *) &data_desc_device;
+  desc_configuration = data_desc_configuration;
+  bus_reset();
+
+  // the callback has no descriptor past index 0
+  expect_stalled(&get_config_1, 0);
+  expect_stalled(&set_config_2, 0);
+  TEST_ASSERT_FALSE(tud_mounted());
+
+  // a callback that ignores its index returns configuration 1 for value 2
+  config_cb_ignores_index = true;
+  expect_stalled(&set_config_2, 0);
+  TEST_ASSERT_FALSE(tud_mounted());
+  config_cb_ignores_index = false;
+
+  // no configuration descriptor at all
+  desc_configuration = NULL;
+  expect_stalled(&req_get_desc_configuration, 0);
+  expect_stalled(&req_set_configuration, 0);
+  TEST_ASSERT_FALSE(tud_mounted());
+
+  desc_configuration = data_desc_configuration;
+}
+
+// A configured device asked for a configuration value it has no descriptor for answers a Request Error (USB 2.0
+// §9.4.7) and stays configured: no SOF, endpoint or driver teardown happens before the refusal (strict mocks)
+void test_usbd_set_configuration_unlisted_value_keeps_configuration(void) {
+  static const tusb_control_request_t set_config_2 = {
+    .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2, .wIndex = 0, .wLength = 0
+  };
+  desc_device = (uint8_t const *) &data_desc_device;
+  bus_reset();
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_mounted());
+
+  expect_stalled(&set_config_2, 0);
+  TEST_ASSERT_TRUE(tud_mounted());
+
+  // the configuration is still the current one: selecting it again changes nothing
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_mounted());
+}
+
+// usbd queues a ZLP for the status stage. Data on an OUT status stage is the host's: refused, unasserted. A count on
+// an IN status stage can only be the DCD's: asserted. Neither completes the request (no status-complete hook call)
+void test_usbd_status_stage_with_data(void) {
+  desc_device = (uint8_t const *) &data_desc_device;
+  bus_reset();
+
+  // GET_DESCRIPTOR(DEVICE): the host sends 2 bytes in its OUT status stage
+  breakpoint_count = 0;
+  dcd_event_setup_received(rhport, (uint8_t*) &req_get_desc_device, false);
+  dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_CTRL_IN, (uint8_t*) &data_desc_device, sizeof(tusb_desc_device_t),
+                                         sizeof(tusb_desc_device_t), false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, sizeof(tusb_desc_device_t), 0, false);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_OUT, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_OUT, 2, 0, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
+
+  // SET_CONFIGURATION: the DCD reports 1 byte sent for the IN status ZLP
+  desc_configuration = data_desc_configuration;
+  dcd_event_setup_received(rhport, (uint8_t*) &req_set_configuration, false);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 1, 0, false);
+  tud_task();
+  TEST_ASSERT_EQUAL(1, breakpoint_count);
+  breakpoint_count = 0;
 }

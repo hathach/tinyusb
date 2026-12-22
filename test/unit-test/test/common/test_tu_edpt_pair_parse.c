@@ -4,6 +4,7 @@
  */
 
 // tu_edpt_pair_parse(): ep_count endpoints of one transfer type, one per direction, each with its extending descriptors
+// tu_edpt_pair_find(): the first endpoint of one transfer type in each direction among ep_count endpoints
 
 #include "unity.h"
 
@@ -52,17 +53,32 @@ enum {
 
 static const tusb_desc_endpoint_t *out_desc;
 static const tusb_desc_endpoint_t *in_desc;
+static uint8_t                     breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void pair_parse_breakpoint_hook(void) {
+  breakpoint_count++;
+}
 
 static const uint8_t *parse(const uint8_t *desc, size_t len, uint8_t ep_count, uint8_t xfer_type) {
   return tu_edpt_pair_parse(desc, desc + len, ep_count, xfer_type, &out_desc, &in_desc);
 }
 
-void setUp(void) {
-  out_desc = NULL;
-  in_desc  = NULL;
+static const uint8_t *find(const uint8_t *desc, size_t len, uint8_t ep_count, uint8_t xfer_type) {
+  return tu_edpt_pair_find(desc, desc + len, ep_count, xfer_type, &out_desc, &in_desc);
 }
 
+// msch_open() passes uninitialized outputs: start them non-NULL so the NULL checks see tu_edpt_pair_find() clear them
+static const tusb_desc_endpoint_t stale_desc;
+
+void setUp(void) {
+  out_desc         = &stale_desc;
+  in_desc          = &stale_desc;
+  breakpoint_count = 0;
+}
+
+// the descriptors are a device's: a malformed one is refused, never asserted (tusb_verify.h)
 void tearDown(void) {
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 //--------------------------------------------------------------------+
@@ -164,4 +180,61 @@ void test_invalid_ep_count(void) {
                           EP_DESC(0x83, TUSB_XFER_BULK)};
   TEST_ASSERT_NULL(parse(desc, sizeof(desc), 0, TUSB_XFER_BULK));
   TEST_ASSERT_NULL(parse(desc, sizeof(desc), 3, TUSB_XFER_BULK));
+  TEST_ASSERT_EQUAL(2, breakpoint_count); // ep_count is the caller's: its bug asserts
+  breakpoint_count = 0;
+}
+
+//--------------------------------------------------------------------+
+// tu_edpt_pair_find()
+//--------------------------------------------------------------------+
+
+// MSC BOT 4: additional endpoints are allowed, the host uses the first Bulk-In and Bulk-Out
+void test_find_first_of_each_direction(void) {
+  const uint8_t desc[] = {EP_DESC(0x83, TUSB_XFER_INTERRUPT), EP_DESC(EP_OUT, TUSB_XFER_BULK),
+                          EP_DESC(EP_IN, TUSB_XFER_BULK),     EP_DESC(0x02, TUSB_XFER_BULK),
+                          EP_DESC(0x84, TUSB_XFER_BULK),      ITF_DESC};
+  TEST_ASSERT_EQUAL_PTR(desc + 5 * 7, find(desc, sizeof(desc), 5, TUSB_XFER_BULK));
+  TEST_ASSERT_EQUAL_PTR(desc + 7, out_desc);
+  TEST_ASSERT_EQUAL_PTR(desc + 14, in_desc);
+}
+
+// a passed-over endpoint still takes the descriptors extending it
+void test_find_skips_extensions_of_passed_endpoint(void) {
+  const uint8_t desc[] = {
+    EP_DESC(0x83, TUSB_XFER_ISOCHRONOUS), 4, TUSB_DESC_CS_ENDPOINT, 0x01, 0x00,
+    EP_DESC(EP_IN, TUSB_XFER_BULK),       EP_DESC(EP_OUT, TUSB_XFER_BULK),
+    ITF_DESC,
+  };
+  TEST_ASSERT_EQUAL_PTR(desc + 7 + 4 + 2 * 7, find(desc, sizeof(desc), 3, TUSB_XFER_BULK));
+  TEST_ASSERT_EQUAL_PTR(desc + 7 + 4, in_desc);
+  TEST_ASSERT_EQUAL_PTR(desc + 7 + 4 + 7, out_desc);
+}
+
+// a direction without an endpoint of the type is NULL, the walk still succeeds: the caller decides what it needs
+void test_find_missing_direction(void) {
+  const uint8_t desc[] = {EP_DESC(EP_OUT, TUSB_XFER_BULK), EP_DESC(EP_IN, TUSB_XFER_INTERRUPT)};
+  TEST_ASSERT_EQUAL_PTR(desc + sizeof(desc), find(desc, sizeof(desc), 2, TUSB_XFER_BULK));
+  TEST_ASSERT_EQUAL_PTR(desc, out_desc);
+  TEST_ASSERT_NULL(in_desc);
+}
+
+void test_find_no_endpoint(void) {
+  const uint8_t desc[] = {ITF_DESC};
+  TEST_ASSERT_EQUAL_PTR(desc, find(desc, sizeof(desc), 0, TUSB_XFER_BULK));
+  TEST_ASSERT_NULL(out_desc);
+  TEST_ASSERT_NULL(in_desc);
+}
+
+// every advertised endpoint is checked, also after both directions are taken
+void test_find_malformed_extra_endpoint(void) {
+  uint8_t desc[] = {EP_DESC(EP_OUT, TUSB_XFER_BULK), EP_DESC(EP_IN, TUSB_XFER_BULK), EP_DESC(0x83, TUSB_XFER_BULK)};
+  TEST_ASSERT_NULL(find(desc, sizeof(desc) - 1, 3, TUSB_XFER_BULK)); // truncated
+  desc[14] = 6; // shorter than its struct
+  TEST_ASSERT_NULL(find(desc, sizeof(desc), 3, TUSB_XFER_BULK));
+}
+
+// bNumEndpoints larger than the endpoints present: the walk reaches the next interface and refuses it as an endpoint
+void test_find_fewer_endpoints_than_count(void) {
+  const uint8_t desc[] = {EP_DESC(EP_OUT, TUSB_XFER_BULK), EP_DESC(EP_IN, TUSB_XFER_BULK), ITF_DESC};
+  TEST_ASSERT_NULL(find(desc, sizeof(desc), 3, TUSB_XFER_BULK));
 }

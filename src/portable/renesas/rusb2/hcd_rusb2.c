@@ -629,7 +629,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
     return false;
   }
   const unsigned num = find_pipe(xfer);
-  if (!num) return false;
+  TU_ASSERT(num); // every pipe of this transfer type is open: a configuration limit
 
   _hcd.pipe[num].dev = dev_addr;
   _hcd.pipe[num].ep  = ep_addr;

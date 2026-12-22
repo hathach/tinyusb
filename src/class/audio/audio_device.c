@@ -1377,7 +1377,6 @@ static bool audiod_control_complete(uint8_t rhport, tusb_control_request_t const
       } break;
       // Unknown/Unsupported recipient
       default:
-        TU_BREAKPOINT();
         return false;
     }
   }
@@ -1403,7 +1402,6 @@ static bool audiod_control_request(uint8_t rhport, tusb_control_request_t const 
 
       // Unknown/Unsupported request
       default:
-        TU_BREAKPOINT();
         return false;
     }
   }
@@ -1453,7 +1451,6 @@ static bool audiod_control_request(uint8_t rhport, tusb_control_request_t const 
       // Unknown/Unsupported recipient
       default:
         TU_LOG2("  Unsupported recipient: %d\r\n", p_request->bmRequestType_bit.recipient);
-        TU_BREAKPOINT();
         return false;
     }
 
@@ -1463,7 +1460,6 @@ static bool audiod_control_request(uint8_t rhport, tusb_control_request_t const 
   }
 
   // There went something wrong - unsupported control request type
-  TU_BREAKPOINT();
   return false;
 }
 
@@ -1743,7 +1739,6 @@ bool tud_audio_buffer_and_schedule_control_xfer(uint8_t rhport, tusb_control_req
     // Unknown/Unsupported recipient
     default:
       TU_LOG2("  Unsupported recipient: %d\r\n", p_request->bmRequestType_bit.recipient);
-      TU_BREAKPOINT();
       return false;
   }
 

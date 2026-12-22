@@ -533,9 +533,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
 
   // configure the pipe
   pipe = samd_configure_pipe(dev_addr, ep_addr);
-  if (pipe >= USB_PIPE_NUM) {
-    return false;
-  }
+  TU_ASSERT(pipe < USB_PIPE_NUM); // every pipe is open: a configuration limit
 
   // initial configuration
   pipe_status = &usb_pipe_status_table[pipe];
