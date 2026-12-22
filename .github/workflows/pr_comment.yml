@@ -145,7 +145,7 @@ jobs:
         run: |
           case "$RIG_RESULT" in
             success)
-              # a leg without a board passes: no pass when that is all of them
+              # a leg that tested nothing passes: no pass when that is all of them
               if [ -n "$TESTED" ]; then
                 state=success; text='The rig jobs passed'
                 # what the pass does not cover, within the 140 characters of a description
@@ -156,7 +156,10 @@ jobs:
                 if [ -n "$STALE" ]; then text+='; a rig ran none, superseded'; fi
               elif [ -n "$STALE" ]; then
                 state=error; text='Not tested: a newer push or Build attempt superseded this one'
-              else state=error; text='No rig had a board to test'; fi ;;
+              else
+                state=error
+                text='Nothing was tested: no rig had a board to test, or every test was skipped (see the PR comment)'
+              fi ;;
             failure) state=failure; text='A rig job failed' ;;
             cancelled) state=error; text='A rig job was cancelled' ;;
             *) state=error; text="The rig jobs did not run${REFUSED:+: $REFUSED}" ;;
@@ -198,10 +201,10 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # `true` from a rig that had a board to test; a name per rig, as the legs would overwrite a shared one
+    # `true` from a rig where a test passed; a name per rig, as the legs would overwrite a shared one
     outputs:
-      tinyusb: ${{ steps.test.outputs.tinyusb }}
-      hfp: ${{ steps.test.outputs.hfp }}
+      tinyusb: ${{ steps.tested.outputs.tinyusb }}
+      hfp: ${{ steps.tested.outputs.hfp }}
       # how many boards' firmware was refused, unset for none
       tinyusb_refused: ${{ steps.test.outputs.tinyusb_refused }}
       hfp_refused: ${{ steps.test.outputs.hfp_refused }}
@@ -300,7 +303,6 @@ jobs:
             python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" "$none" --report-dir "$HIL_REPORT_DIR"
             exit $rc
           fi
-          echo "$(basename "$HIL_JSON" .json)=true" >> "$GITHUB_OUTPUT"
           exec python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
 
       # build.yml's hil_wait_boards: the boards a cancel or a stop left end their cleanup before the job does
@@ -309,6 +311,11 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python3 test/hil/helper/wait_job_processes.py --timeout 120
+
+      # hil_test.py exits 0 when every test was skipped. After a success alone: a failed leg's status is its failure
+      - name: Check a test passed
+        id: tested
+        run: python3 test/hil/helper/hil_fork.py tested "$HIL_JSON" >> "$GITHUB_OUTPUT"
 
       - name: Prepare HIL report
         if: always()

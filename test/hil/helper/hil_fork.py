@@ -9,6 +9,8 @@ agentrc `hil` skill, Fork pull requests). What it reads from the fork is data, n
                      the artifacts pass a limit or are no plain zips, or each board they have firmware for was refused,
                      or it is for none of the board's tests. Boards whose firmware was refused are counted in the step
                      output `<CONFIG's stem>_refused`, unset for none
+  tested CONFIG      the step output `<CONFIG's stem>=true` when a test passed in $HIL_REPORT_DIR's report; prints
+                     nothing when every test was skipped or no board ran
   fresh ARGS         gh_pr_comment.py's `fresh` and its arguments, asked of the API with $GH_TOKEN but no gh; a stale
                      run exits 4, not 1
   changed FILE       the note's line for the pull request's changed files, one per line in FILE, that the rig did not
@@ -143,6 +145,11 @@ def admit(src, config, dest) -> tuple:
     return boards, refused
 
 
+def tested(report) -> bool:
+    return any(hil_report.cell_state(v) == 'pass' for row in report['rows']
+               for v in hil_report._result_cells(row['cells']).values())
+
+
 def github(path, paginate_key=None):
     """gh_pr_comment.py's `api` for a GET, over HTTPS: the rig hosts have no gh."""
     api_error = agentrc.load_file('skills/hil/scripts/gh_pr_comment.py').ApiError
@@ -200,6 +207,8 @@ def main(argv=None) -> int:
     p = sub.add_parser('admit')
     p.add_argument('src')
     p.add_argument('config')
+    p = sub.add_parser('tested')
+    p.add_argument('config')
     p = sub.add_parser('changed')
     p.add_argument('file')
     args = parser.parse_args(argv)
@@ -207,10 +216,14 @@ def main(argv=None) -> int:
         line = changed_line(Path(args.file).read_text(encoding='utf-8').splitlines())
         print(line, end='\n' if line else '')
         return 0
+    report_dir = Path(os.environ['HIL_REPORT_DIR'])
+    if args.cmd == 'tested':
+        if tested(json.loads((report_dir / hil_report.REPORT_JSON).read_text(encoding='utf-8'))):
+            print(f'{Path(args.config).stem}=true')
+        return 0
     dest = ROOT / 'cmake-build'
     if dest.exists():
         parser.error(f'{dest} exists: the admitted firmware must be all it holds')
-    report_dir = Path(os.environ['HIL_REPORT_DIR'])
     boards, refused = [], {}
     try:
         # beside SRC, on the runner's disk: /tmp may be in memory

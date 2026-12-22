@@ -331,8 +331,10 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertEqual([c.startswith(call.format(s)) for c, s in zip(calls, states, strict=True)], [True] * 6, calls)
         self.assertTrue(calls[-1].endswith('did not run: too big'), calls[-1])
 
+    NOTHING_TESTED = 'Nothing was tested: no rig had a board to test, or every test was skipped (see the PR comment)'
+
     def test_legs_that_tested_nothing_are_no_pass(self):
-        for result, state, text in (('success', 'error', 'No rig had a board to test'),
+        for result, state, text in (('success', 'error', self.NOTHING_TESTED),
                                     ('failure', 'failure', 'A rig job failed')):
             with self.subTest(result):
                 self.run_step('Set the final status', 'hil-fork-status', **self.status_env(), RIG_RESULT=result,
@@ -405,7 +407,33 @@ class TestHilReportLayout(unittest.TestCase):
                 self.run_step('Test on actual hardware', 'hil-fork', rc=admit_rc,
                               **{**env, 'ADMIT_RC': str(admit_rc), 'BOARDS_OUT': boards})
                 self.assertIn(last, self.gh_calls()[-1])
-                self.assertEqual((self.d / 'out').read_text(), 'rig=true\n' if boards else '')
+                self.assertEqual((self.d / 'out').read_text(), '', 'no result yet')
+
+    def test_a_run_that_skipped_every_test_is_no_pass(self):
+        """hil_test.py exits 0 on it: from its report to the status."""
+        for d in ('test', 'tools'):
+            (self.d / d).symlink_to(REPO / d)
+        (self.d / 'bin' / 'python3').write_text(f'''#!/bin/bash
+case "$1 $2" in
+  */hil_fork.py\\ admit) echo '-b a' ;;
+  */hil_test.py*) mkdir -p report; echo "$REPORT" > report/hil_report.json ;;
+  *) exec {shlex.quote(sys.executable)} "$@" ;;
+esac
+''')
+        (self.d / 'bin' / 'python3').chmod(0o755)
+        for other, state, text in (('skip', 'error', self.NOTHING_TESTED), ('pass', 'success', 'The rig jobs passed')):
+            with self.subTest(other):
+                (self.d / 'out').write_text('')
+                cells = {'device/hid_composite_freertos': 'skip', 'device/cdc_msc': other}
+                rig = {'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': 'report',
+                       'REPORT': json.dumps({'rows': [{'board': 'a', 'cells': cells}]})}
+                self.run_step('Test on actual hardware', 'hil-fork', **rig)
+                self.assertEqual((self.d / 'out').read_text(), '', 'the harness has run, not passed a test')
+                self.run_step('Check a test passed', 'hil-fork', **rig)
+                self.run_step('Set the final status', 'hil-fork-status', **self.status_env(), RIG_RESULT='success',
+                              TESTED=(self.d / 'out').read_text().strip().removeprefix('rig='))
+                self.assertTrue(self.gh_calls()[-1].endswith(f'description={text}'), self.gh_calls()[-1])
+                self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
 
     def test_files_it_cannot_name_are_left_with_a_warning(self):
         cases = {'none listed': ([['sysview-x']], {}),

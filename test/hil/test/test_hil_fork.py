@@ -305,6 +305,22 @@ class Admit(unittest.TestCase):
     def test_nothing_built_prints_no_board(self):
         self.assertEqual(self.main('admit', str(self.src), str(self.config)), '\n')
 
+    def test_only_a_passed_test_counts_as_tested(self):
+        report = self.tmp / 'report'
+        report.mkdir()
+        skipped = {'device/hid_composite_freertos': 'skip', 'device/mtp': '⚪ board wedged'}
+        for rows, want in (([], ''), ([{}], ''), ([skipped, skipped], ''),
+                           ([{**skipped, hil_fork.hil_report.PREVIOUS_CLEANUP_CELL: 'a notice'}], ''),
+                           ([skipped, {**skipped, 'device/cdc_msc': 'pass'}], 'rig=true\n'),
+                           ([{'device/cdc_msc_throughput': '480.0 MBps'}], 'rig=true\n')):
+            with self.subTest(rows):
+                (report / 'hil_report.json').write_text(json.dumps(
+                    {'rows': [{'board': f'b{i}', 'cells': cells} for i, cells in enumerate(rows)]}))
+                self.assertEqual(self.main('tested', str(self.config)), want)
+        (report / 'hil_report.json').unlink()
+        with self.assertRaises(FileNotFoundError):   # no report is no "every test skipped"
+            self.main('tested', str(self.config))
+
     def test_names_the_changed_harness_files(self):
         listed = self.tmp / 'changed'
         listed.write_text('src/tusb.c\ntest/hil/test/test_hil_args.py\ndocs/test/hil/x\n')
@@ -474,10 +490,11 @@ class Workflows(unittest.TestCase):
         self.assertEqual(sorted(final['needs']), ['hil-fork', 'hil-fork-pending', 'pr_number'])
         self.assertEqual(final['if'], "always() && needs.hil-fork-pending.result != 'skipped'")
         self.assertEqual(final['steps'][0]['env']['RIG_RESULT'], '${{ needs.hil-fork.result }}')
-        # an output per rig, named as its leg's test step writes it, and every one read
+        # an output per rig, named as its leg's steps write it, and every one read
         rigs = [Path(leg['display']).stem for leg in jobs['hil-fork']['strategy']['matrix']['include']]
         self.assertEqual(jobs['hil-fork']['outputs'],
-                         {**{o: f'${{{{ steps.test.outputs.{o} }}}}' for r in rigs for o in (r, f'{r}_refused')},
+                         {**{r: f'${{{{ steps.tested.outputs.{r} }}}}' for r in rigs},
+                          **{f'{r}_refused': f'${{{{ steps.test.outputs.{r}_refused }}}}' for r in rigs},
                           'stale': '${{ steps.fresh.outputs.stale }}'})
         env = final['steps'][0]['env']
         self.assertEqual({k: v for k, v in env.items() if k == 'STALE' or k.endswith('_REFUSED')},
@@ -485,20 +502,21 @@ class Workflows(unittest.TestCase):
                           **{f'{r.upper()}_REFUSED': f'${{{{ needs.hil-fork.outputs.{r}_refused }}}}' for r in rigs}})
         self.assertEqual(final['steps'][0]['env']['TESTED'],
                          '${{ ' + ' || '.join(f'needs.hil-fork.outputs.{r}' for r in rigs) + ' }}')
-        test, = (s for s in jobs['hil-fork']['steps'] if s.get('id') == 'test')
-        self.assertIn('hil_test.py', test['run'])
+        steps = {s.get('id'): s for s in jobs['hil-fork']['steps']}
+        self.assertIn('hil_test.py', steps['test']['run'])
+        self.assertIn('hil_fork.py tested ', steps['tested']['run'])
 
     def test_a_superseded_run_takes_nothing_and_still_reports(self):
         steps = self.jobs('pr_comment.yml')['hil-fork']['steps']
         i, = (i for i, s in enumerate(steps) if s.get('id') == 'fresh')
         self.assertEqual(steps[i - 1]['name'], 'Get agentrc')
         # before the download: a Build re-run replaces the artifacts, whose loss would read as a rig failure
-        self.assertEqual([(s['name'], s['if']) for s in steps[i + 1:]],
+        self.assertEqual([(s['name'], s.get('if')) for s in steps[i + 1:]],
                          [(name, "steps.fresh.outputs.stale != 'true'") for name in (
                              "Download the fork's firmware", 'Check every sized artifact downloaded',
                              'Test on actual hardware')] +
-                         [(name, 'always()') for name in (
-                             'Wait for stopped HIL boards', 'Prepare HIL report', 'Upload HIL report')])
+                         [('Wait for stopped HIL boards', 'always()'), ('Check a test passed', None),
+                          ('Prepare HIL report', 'always()'), ('Upload HIL report', 'always()')])
         self.assertIn('GH_TOKEN', steps[i]['env'])
         self.assertNotIn('GH_TOKEN', steps[i + 3].get('env', {}), 'the harness holds no token')
 
