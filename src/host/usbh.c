@@ -1400,19 +1400,32 @@ static void control_xfer_cancel_pending(const usbh_pending_ctrl_t* pending, xfer
   }
 }
 
-// Under _usbh_mutex: find the oldest queued request of daddr, and take it off the FIFO when out is not NULL; the others
-// keep their order
-static bool control_xfer_find_queued(uint8_t daddr, usbh_pending_ctrl_t* out) {
+// Under _usbh_mutex, from any task: the FIFO is only read, since the usbh task checks it without the mutex and must not
+// find it empty while a request is queued
+static bool control_xfer_is_queued(uint8_t daddr) {
+  tu_fifo_buffer_info_t info;
+  tu_fifo_get_read_info(&_usbh_pending_ctrl_q, &info);
+  const uint16_t total = (uint16_t) (info.linear.len + info.wrapped.len);
+  // an entry never straddles the wrap: the FIFO's depth is a multiple of its size
+  for (uint16_t i = 0; i < total; i = (uint16_t) (i + sizeof(usbh_pending_ctrl_t))) {
+    const uint8_t* entry = (i < info.linear.len) ? &info.linear.ptr[i] : &info.wrapped.ptr[i - info.linear.len];
+    if (entry[offsetof(usbh_pending_ctrl_t, daddr)] == daddr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Under _usbh_mutex, usbh task only: take daddr's oldest queued request off the FIFO; the others keep their order
+static bool control_xfer_take_queued(uint8_t daddr, usbh_pending_ctrl_t* out) {
   bool found = false;
   for (uint16_t count = control_xfer_pending_count(); count > 0; count--) {
     usbh_pending_ctrl_t entry;
     (void) tu_fifo_read_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry));
     if (!found && entry.daddr == daddr) {
       found = true;
-      if (out != NULL) {
-        *out = entry;
-        continue;
-      }
+      *out  = entry;
+      continue;
     }
     (void) tu_fifo_write_n(&_usbh_pending_ctrl_q, &entry, sizeof(entry)); // fits: one entry was just read
   }
@@ -1436,7 +1449,7 @@ static void control_xfer_cancel_device(uint8_t daddr) {
     if (_usbh_data.ctrl_abort_daddr == daddr) {
       _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
     }
-    const bool found = control_xfer_find_queued(daddr, &pending);
+    const bool found = control_xfer_take_queued(daddr, &pending);
     (void) osal_mutex_unlock(_usbh_mutex);
     if (!found) {
       break;
@@ -1474,7 +1487,7 @@ static bool control_xfer_abort_device(uint8_t daddr) {
     _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
   }
   const bool in_slot = control_xfer_in_slot(daddr);
-  const bool queued  = (!in_slot && control_xfer_find_queued(daddr, &pending));
+  const bool queued  = (!in_slot && control_xfer_take_queued(daddr, &pending));
   (void) osal_mutex_unlock(_usbh_mutex);
 
   if (in_slot) {
@@ -1537,7 +1550,7 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
     (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr;
     const bool    recorded       = ((recorded_daddr == TUSB_INDEX_INVALID_8 || recorded_daddr == daddr) &&
-                                    (control_xfer_in_slot(daddr) || control_xfer_find_queued(daddr, NULL)));
+                                    (control_xfer_in_slot(daddr) || control_xfer_is_queued(daddr)));
     if (recorded) {
       _usbh_data.ctrl_abort_daddr = daddr;
     }
