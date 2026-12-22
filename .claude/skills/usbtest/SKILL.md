@@ -152,7 +152,7 @@ Escalate in order:
 2. usbmon (`usb-kernel-debug`): URB-level truth. It cannot show data toggles or NAKs, so a toggle
    desync and a dead endpoint look the same (Submits without Completes); tell them apart on the
    target.
-3. Target-side evidence: `target-debug` (`esp-target-debug` on Espressif) on the failing case.
+3. Target-side evidence: `target-debug` on the failing case.
 4. The reference manual and errata (`read-doc`) before changing any register-level code: DCD
    comments have been wrong about what the hardware can do.
 5. **Prove or refute "it's the silicon" with a vendor-stack A/B.** Build the vendor's reference
