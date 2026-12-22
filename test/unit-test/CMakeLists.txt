@@ -120,6 +120,11 @@ add_ceedling_test(
   "${CEEDLING_WORKDIR}/../../src/tusb.c;${CEEDLING_WORKDIR}/../../src/device/usbd.c;${CEEDLING_WORKDIR}/../../src/common/tusb_fifo.c"
   "${CEEDLING_BUILD_DIR}/test/mocks/test_usbd/mock_dcd.c;${CEEDLING_BUILD_DIR}/test/mocks/test_usbd/mock_msc_device.c"
   )
+target_compile_definitions(test_usbd PRIVATE  # project.yml :test_usbd: and :test_usbd.c:
+  TUP_DCD_MEM_ALIGN=4
+  CFG_TUD_EDPT_XFER_FIFO=1
+  CFG_TUD_SPEED_SUPER=1
+  )
 
 add_ceedling_test(
   test_msc_device
@@ -129,7 +134,6 @@ add_ceedling_test(
   )
 target_compile_definitions(test_msc_device PRIVATE  # project.yml :test_msc_device:
   CFG_TUSB_SYSVIEW=4
-  CFG_TUD_SPEED_SUPER=0
   CFG_TUD_MSC_PAD_SHORT_REPLY=1
   )
 target_include_directories(test_msc_device PRIVATE ${CEEDLING_WORKDIR}/test/support/fake_vendor)

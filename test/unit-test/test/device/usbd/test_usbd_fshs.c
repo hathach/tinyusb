@@ -22,11 +22,8 @@
  * THE SOFTWARE.
  */
 
-// Second build of usbd.c in the default full/high-speed shape (EP0 = 64) - what every shipping
-// port compiles. test_usbd.c builds the SuperSpeed shape (EP0 buffer = 512) instead, which selects the
-// other side of every `#if CFG_TUD_SPEED_SUPER`, so without this suite the FS/HS branches are never
-// compiled at all. project.yml sets
-// CFG_TUD_SPEED_SUPER=0 for this test executable only (:defines: per-test matcher).
+// Second build of usbd.c, in the full/high-speed shape most ports ship (EP0 = 64). test_usbd.c builds the SuperSpeed
+// shape (EP0 buffer = 512), which selects the other side of every `#if CFG_TUD_SPEED_SUPER`.
 
 #include "unity.h"
 
@@ -43,7 +40,7 @@ TEST_SOURCE_FILE("usbd.c")
 #include "mock_msc_device.h"
 
 #if CFG_TUD_SPEED_SUPER
-#error "test_usbd_fshs must build the non-SuperSpeed shape: set CFG_TUD_SPEED_SUPER=0 in project.yml :defines:"
+#error "test_usbd_fshs must build the full/high-speed shape: leave CFG_TUD_SPEED_SUPER at its default"
 #endif
 
 //--------------------------------------------------------------------+
