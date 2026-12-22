@@ -4,6 +4,7 @@
 #   python3 test/hil/test/test_hil_fork.py
 import contextlib
 import errno
+import http.server
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import shutil
 import struct
 import sys
+import threading
 import unittest
 import warnings
 import zipfile
@@ -264,7 +266,8 @@ class Admit(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(hil_fork, 'ROOT', self.tmp / 'root'), contextlib.redirect_stdout(out), \
                 mock.patch.object(hil_fork.change_impact, 'rev', return_value='0123456789abcdef'), \
-                mock.patch.dict(os.environ, {'HIL_REPORT_DIR': str(self.tmp / 'report')}):
+                mock.patch.dict(os.environ, {'HIL_REPORT_DIR': str(self.tmp / 'report'),
+                                             'GITHUB_OUTPUT': str(self.tmp / 'out')}):
             self.assertEqual(hil_fork.main(list(argv)), rc)
         return out.getvalue()
 
@@ -279,6 +282,26 @@ class Admit(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.main('admit', got, str(self.config))   # cmake-build/ is there already
 
+    def test_only_refused_firmware_is_counted_for_the_status(self):
+        def outputs():
+            out = self.tmp / 'out'
+            text = out.read_text() if out.exists() else ''
+            out.unlink(missing_ok=True)
+            for d in ('root', 'fork-firmware'):
+                shutil.rmtree(self.tmp / d)
+            return text
+
+        self.elf()
+        self.esp(flash_args='bad')
+        self.main('admit', str(self.zips()), str(self.config))
+        self.assertEqual(outputs(), 'rig_refused=1\n')
+        self.esp()
+        self.main('admit', str(self.zips()), str(self.config))
+        self.assertEqual(outputs(), '', 'every board admitted')
+        (self.src / 'cmake-build-elf/device/cdc_msc/cdc_msc.elf').unlink()
+        self.assertEqual(self.main('admit', str(self.zips()), str(self.config)), '-b esp\n')
+        self.assertEqual(outputs(), '', 'a board with no test built was refused nothing')
+
     def test_nothing_built_prints_no_board(self):
         self.assertEqual(self.main('admit', str(self.src), str(self.config)), '\n')
 
@@ -291,6 +314,79 @@ class Admit(unittest.TestCase):
         line = self.main('changed', str(listed))
         self.assertIn('`test/hil/hil_test.py`, ``test/hil/a`b.py``, `.github/workflows/build.yml`', line)
         self.assertTrue(line.endswith(' and 2 more\n'), line)
+
+
+class Fresh(unittest.TestCase):
+    """`fresh` against a local API: the rig hosts have no gh."""
+    ARGS = ('fresh', '--repo', 'o/r', '--pr', '7', '--run-id', '42', '--attempt', '1', '--head-sha', 'abc1234',
+            '--workflow', 'build.yml')
+
+    def setUp(self):
+        test = self
+        self.asked = []
+        head = {'sha': 'abc1234', 'ref': 'b', 'repo': {'full_name': 'f/r'}}
+        self.head = head
+        self.runs = [[self.run_of(41, 1)], [self.run_of(42, 2)]]   # a page each
+        self.attempt = 1
+
+        class Api(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.asked.append((self.path, self.headers['Authorization']))
+                path, _, query = self.path.partition('?')
+                page = 1 if query.endswith('&page=2') else 0
+                body = {'/repos/o/r/pulls/7': {'head': head},
+                        '/repos/o/r/actions/workflows/build.yml/runs': {'workflow_runs': test.runs[page]},
+                        '/repos/o/r/actions/runs/42': {'run_attempt': test.attempt}}.get(path)
+                self.send_response(200 if body else 403)
+                if path.endswith('/runs') and page == 0:
+                    self.send_header('Link', f'<{test.url}{self.path}&page=2>; rel="next", <{test.url}/x>; rel="last"')
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Api)
+        self.url = f'http://127.0.0.1:{server.server_port}'
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+
+    @staticmethod
+    def run_of(run_id, number):
+        return {'id': run_id, 'run_number': number, 'head_branch': 'b', 'head_repository': {'full_name': 'f/r'}}
+
+    def fresh(self, **env):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), mock.patch.dict(
+                os.environ, {'GITHUB_API_URL': self.url, 'GH_TOKEN': 'tok', 'no_proxy': '*', **env}):
+            return hil_fork.main(list(self.ARGS)), out.getvalue()
+
+    def test_the_latest_run_is_fresh(self):
+        self.assertEqual(self.fresh(), (0, 'current\n'))
+        self.assertEqual({auth for _, auth in self.asked}, {'Bearer tok'})
+        self.assertTrue(any(path.endswith('&page=2') for path, _ in self.asked), 'every page is read')
+
+    def test_a_superseded_run_is_stale(self):
+        self.runs[0] = [self.run_of(43, 3)]
+        rc, text = self.fresh()
+        self.assertEqual((rc, text), (hil_fork.STALE, 'stale: run 43 is newer than run 42 for abc1234\n'))
+        self.runs[0], self.attempt = [], 2
+        self.assertEqual(self.fresh()[0], hil_fork.STALE)
+        self.head['sha'] = 'def5678'
+        rc, text = self.fresh()
+        self.assertEqual(rc, hil_fork.STALE)
+        self.assertIn('PR #7 head moved to def5678', text)
+
+    def test_an_api_that_cannot_tell_is_neither(self):
+        self.assertNotIn(hil_fork.STALE, (0, 1, 2), 'a crash exits 1')
+        self.runs = [{'x': 1}, []]
+        self.assertEqual(self.fresh()[0], 2)
+        for url in (f'{self.url}/refused', 'http://127.0.0.1:1'):
+            with self.subTest(url):
+                rc, text = self.fresh(GITHUB_API_URL=url)
+                self.assertEqual(rc, 2)
+                self.assertRegex(text, '^unknown: ')
 
 
 class Workflows(unittest.TestCase):
@@ -380,11 +476,31 @@ class Workflows(unittest.TestCase):
         self.assertEqual(final['steps'][0]['env']['RIG_RESULT'], '${{ needs.hil-fork.result }}')
         # an output per rig, named as its leg's test step writes it, and every one read
         rigs = [Path(leg['display']).stem for leg in jobs['hil-fork']['strategy']['matrix']['include']]
-        self.assertEqual(jobs['hil-fork']['outputs'], {r: f'${{{{ steps.test.outputs.{r} }}}}' for r in rigs})
+        self.assertEqual(jobs['hil-fork']['outputs'],
+                         {**{o: f'${{{{ steps.test.outputs.{o} }}}}' for r in rigs for o in (r, f'{r}_refused')},
+                          'stale': '${{ steps.fresh.outputs.stale }}'})
+        env = final['steps'][0]['env']
+        self.assertEqual({k: v for k, v in env.items() if k == 'STALE' or k.endswith('_REFUSED')},
+                         {'STALE': '${{ needs.hil-fork.outputs.stale }}',
+                          **{f'{r.upper()}_REFUSED': f'${{{{ needs.hil-fork.outputs.{r}_refused }}}}' for r in rigs}})
         self.assertEqual(final['steps'][0]['env']['TESTED'],
                          '${{ ' + ' || '.join(f'needs.hil-fork.outputs.{r}' for r in rigs) + ' }}')
         test, = (s for s in jobs['hil-fork']['steps'] if s.get('id') == 'test')
         self.assertIn('hil_test.py', test['run'])
+
+    def test_a_superseded_run_takes_nothing_and_still_reports(self):
+        steps = self.jobs('pr_comment.yml')['hil-fork']['steps']
+        i, = (i for i, s in enumerate(steps) if s.get('id') == 'fresh')
+        self.assertEqual(steps[i - 1]['name'], 'Get agentrc')
+        # before the download: a Build re-run replaces the artifacts, whose loss would read as a rig failure
+        self.assertEqual([(s['name'], s['if']) for s in steps[i + 1:]],
+                         [(name, "steps.fresh.outputs.stale != 'true'") for name in (
+                             "Download the fork's firmware", 'Check every sized artifact downloaded',
+                             'Test on actual hardware')] +
+                         [(name, 'always()') for name in (
+                             'Wait for stopped HIL boards', 'Prepare HIL report', 'Upload HIL report')])
+        self.assertIn('GH_TOKEN', steps[i]['env'])
+        self.assertNotIn('GH_TOKEN', steps[i + 3].get('env', {}), 'the harness holds no token')
 
     def test_a_forks_report_comes_from_this_run(self):
         job = self.jobs('pr_comment.yml')['hil-comment']

@@ -340,6 +340,42 @@ class TestHilReportLayout(unittest.TestCase):
                 self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
                 self.assertTrue(self.gh_calls()[-1].endswith(f'description={text}'), self.gh_calls()[-1])
 
+    def test_a_pass_says_what_did_not_run(self):
+        partly = 'The rig jobs passed; boards not run, firmware refused:{} (see the PR comment)'
+        skipped = '; a rig ran none, superseded'
+        stale = 'Not tested: a newer push or Build attempt superseded this one'
+        for env, state, text in (
+                ({'TINYUSB_REFUSED': '12'}, 'success', partly.format(' tinyusb 12')),
+                ({'HFP_REFUSED': '1'}, 'success', partly.format(' hfp 1')),
+                ({'TINYUSB_REFUSED': '12', 'HFP_REFUSED': '10', 'STALE': 'true'}, 'success',
+                 partly.format(' tinyusb 12 hfp 10') + skipped),
+                ({'STALE': 'true'}, 'success', 'The rig jobs passed' + skipped),
+                ({'STALE': 'true', 'TESTED': ''}, 'error', stale),
+                ({'TINYUSB_REFUSED': '3', 'RIG_RESULT': 'failure'}, 'failure', 'A rig job failed')):
+            with self.subTest(env):
+                self.run_step('Set the final status', 'hil-fork-status',
+                              **{**self.status_env(), 'RIG_RESULT': 'success', 'TESTED': 'true', **env})
+                self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
+                self.assertEqual(self.gh_calls()[-1].partition('description=')[2], text)
+                self.assertLessEqual(len(text), 140, "GitHub's limit")
+
+    def test_a_superseded_run_leaves_the_rig_with_a_report(self):
+        (self.d / 'bin' / 'python3').write_text('#!/bin/bash\necho "$*" >> "$GH_LOG"\n'
+                                                '[ "$2" != fresh ] || exit "$FRESH_RC"\n')
+        (self.d / 'bin' / 'python3').chmod(0o755)
+        env = {'PR': '7', 'ATTEMPT': '1', 'HEAD_SHA': 'abc', 'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': 'report'}
+        for rc, stale, warns in ((0, False, False), (4, True, True), (2, False, True), (1, False, True)):
+            with self.subTest(rc=rc):
+                (self.d / 'out').write_text('')
+                (self.d / 'gh.log').unlink(missing_ok=True)
+                r = self.run_step("Check the firmware is still the PR's latest", 'hil-fork', **env, FRESH_RC=str(rc))
+                self.assertEqual((self.d / 'out').read_text(), 'stale=true\n' if stale else '')
+                self.assertEqual('::warning::' in r.stdout, warns, r.stdout)
+                check, *reports = self.gh_calls()
+                self.assertTrue(check.endswith('hil_fork.py fresh --repo x/y --pr 7 --run-id 42 --attempt 1 '
+                                               '--head-sha abc --workflow build.yml'), check)
+                self.assertEqual([' no-selection rig.json _Not tested: ' in c for c in reports], [True] * stale)
+
     def test_a_download_short_of_the_sized_artifacts_fails_the_rig_job(self):
         step = 'Check every sized artifact downloaded'
         self.assertIn('\n          ARTIFACTS: ${{ needs.pr_number.outputs.fork_artifacts }}\n', job_step(step, 'hil-fork'))

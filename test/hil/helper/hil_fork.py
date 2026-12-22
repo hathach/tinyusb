@@ -7,16 +7,21 @@ agentrc `hil` skill, Fork pull requests). What it reads from the fork is data, n
                      files hil_test.py flashes for CONFIG's boards; write the report's note to $HIL_REPORT_DIR and
                      print hil_test.py's `-b` arguments, empty when the fork built for none of them. Exit 3, no board:
                      the artifacts pass a limit or are no plain zips, or each board they have firmware for was refused,
-                     or it is for none of the board's tests
+                     or it is for none of the board's tests. Boards whose firmware was refused are counted in the step
+                     output `<CONFIG's stem>_refused`, unset for none
+  fresh ARGS         gh_pr_comment.py's `fresh` and its arguments, asked of the API with $GH_TOKEN but no gh; a stale
+                     run exits 4, not 1
   changed FILE       the note's line for the pull request's changed files, one per line in FILE, that the rig did not
                      run; prints nothing when there is none
 """
 import argparse
 import errno
+import http.client
 import json
 import os
 import re
 import sys
+import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
@@ -39,6 +44,7 @@ MAX_ENTRIES = 10000
 MAX_UNPACKED = 2 << 30   # bytes
 BUILD_FILE = re.compile(r'cmake-build-[^/]+(/[^/]+){1,5}')   # its depth bounds the directories an entry creates
 REFUSED = 3   # exit code
+STALE = 4   # exit code; gh_pr_comment.py's 1 is a crash's too
 UNTESTED = 'it has firmware for none of its tests'
 HARNESS = re.compile(r'test/hil/(?!test/)|tools/change_impact\.py$|\.github/workflows/(build|pr_comment)\.yml$')
 
@@ -137,6 +143,33 @@ def admit(src, config, dest) -> tuple:
     return boards, refused
 
 
+def github(path, paginate_key=None):
+    """gh_pr_comment.py's `api` for a GET, over HTTPS: the rig hosts have no gh."""
+    api_error = agentrc.load_file('skills/hil/scripts/gh_pr_comment.py').ApiError
+    url, items = f'{os.environ.get("GITHUB_API_URL", "https://api.github.com")}/{path}', []
+    try:
+        while url:
+            request = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json'})
+            request.add_unredirected_header('Authorization', f'Bearer {os.environ["GH_TOKEN"]}')
+            with urllib.request.urlopen(request, timeout=60) as reply:
+                answer, link = json.load(reply), reply.headers.get('Link', '')
+            if not paginate_key:
+                return answer
+            if not isinstance(answer[paginate_key], list):
+                raise TypeError(f'{paginate_key} is no list')
+            items += answer[paginate_key]
+            more = re.search(r'<([^>]+)>; rel="next"', link)
+            url = more and more[1]
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
+        raise api_error(f'{path}: {type(e).__name__}: {e}') from None
+    return items
+
+
+def fresh(argv) -> int:
+    rc = agentrc.load_file('skills/hil/scripts/gh_pr_comment.py').main(argv, api=github)
+    return STALE if rc == 1 else rc
+
+
 def literal(text) -> str:
     return agentrc.load_file('skills/hil/scripts/gh_pr_comment.py').literal(text)
 
@@ -158,6 +191,9 @@ def changed_line(paths) -> str:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['fresh']:
+        return fresh(argv)
     parser = argparse.ArgumentParser(prog='hil_fork.py', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -175,7 +211,7 @@ def main(argv=None) -> int:
     if dest.exists():
         parser.error(f'{dest} exists: the admitted firmware must be all it holds')
     report_dir = Path(os.environ['HIL_REPORT_DIR'])
-    boards = []
+    boards, refused = [], {}
     try:
         # beside SRC, on the runner's disk: /tmp may be in memory
         with TemporaryDirectory(dir=Path(args.src).parent) as tree:
@@ -186,6 +222,10 @@ def main(argv=None) -> int:
         text, rc = f'_No board ran, the firmware of the fork was refused:_ {literal(str(e))}\n', REFUSED
     report_dir.mkdir(parents=True, exist_ok=True)
     (report_dir / NOTE).write_text(text, encoding='utf-8')
+    count = sum(why != UNTESTED for why in refused.values())
+    if count and (outputs := os.environ.get('GITHUB_OUTPUT')):
+        with open(outputs, 'a', encoding='utf-8') as f:
+            f.write(f'{Path(args.config).stem}_refused={count}\n')
     print(' '.join(f'-b {b}' for b in boards))
     return rc
 
