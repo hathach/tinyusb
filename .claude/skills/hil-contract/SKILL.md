@@ -139,7 +139,7 @@ than the checkout, which rsync cannot name, and snapshots receipt-pinned firmwar
 `.hil-remote/`. The Windows path is not yet proved end to end on a rig.
 
 One invocation per board is wrong here, not merely slow: each run `rm -rf`s `REMOTE_DIR`
-and rewrites the report, so only the last board's rows survive. A second run sharing
+and rewrites the report, so the current report holds only the last board's rows. A second run sharing
 `REMOTE_DIR` is refused, before the wipe, while the first holds `<REMOTE_DIR>.lock`. The rig
 needs `flock`; setup fails without it.
 
@@ -263,10 +263,8 @@ name, and lock contention is a cell rather than a phrase, so any of it re-derive
 out wrong before. What it cannot show is in Limits; where Verdicts needs it, it is read from
 the run's output (`Skip (no binary)` and `Skipped` lines; each red usbtest row's last
 `device/usbtest` failure line and, in full failure output, usbtest's per-case JSON), never from
-the reply, which stays the JSON the operator returns: the launcher keeps the operator's transcript,
-and, until #4226, the operator copies the first attempt's report directory aside (`mktemp -d`) before a retry,
-saying where in that transcript. `testedHead` for a
-review row is the build receipt's head (Build), or HEAD of the tree a local run built.
+the reply, which stays the JSON the operator returns: the launcher keeps the operator's transcript.
+`testedHead` for a review row is the build receipt's head (Build), or HEAD of the tree a local run built.
 `hil_test.py` exits with its failure count (capped at 125); `hil_report.py` exits 0 whenever it
 wrote its JSON, a failing one included: read `pass`, never its exit. It exits 1 without JSON when
 the report is missing or of an unknown schema or version: the sidecar carries agentrc's
