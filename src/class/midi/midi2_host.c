@@ -253,7 +253,7 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
                     (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
                      (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))),
                   NULL);
-        TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep), NULL);
+        TU_VERIFY(tuh_edpt_open(p_midi->daddr, p_ep), NULL);
         // kept as opened, after tuh_edpt_open() which can rewrite a bulk size, to restore it (midih2_alt0_reopen)
         p_midi->alt0_ep[tu_edpt_dir(p_ep->bEndpointAddress)] = *p_ep;
         if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_IN) {
@@ -340,7 +340,7 @@ static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_de
     TU_VERIFY(midih2_alt1_reopen_desc_fit(p_midi->daddr, &alt1_ep->desc));
     alt1_ep->kind = MIDIH2_ALT1_EP_REOPEN;
   } else {
-    TU_ASSERT(tuh_edpt_open(p_midi->daddr, &alt1_ep->desc));
+    TU_VERIFY(tuh_edpt_open(p_midi->daddr, &alt1_ep->desc));
     // after tuh_edpt_open(), which can rewrite a bulk size: the transfer length follows it into _midi2_epbuf
     if (tu_edpt_packet_size(&alt1_ep->desc) > TUH_EPSIZE_BULK_MAX) {
       (void) tuh_edpt_close(p_midi->daddr, ep_addr);

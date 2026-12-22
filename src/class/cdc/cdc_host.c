@@ -731,20 +731,20 @@ bool cdch_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t 
 // Enumeration
 //--------------------------------------------------------------------+
 
-// Open the two bulk endpoints at p_desc, OUT then IN; returns the descriptor after them, or NULL.
-// Every failure asserts here, so callers use TU_VERIFY. Same for open_ep_notif().
+// Open the two bulk endpoints at p_desc, OUT then IN; returns the descriptor after them, or NULL. The device's
+// descriptors and an endpoint tuh_edpt_open() refuses are refused, never asserted. Same for open_ep_notif().
 static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
   const tusb_desc_endpoint_t *ep_out;
   const tusb_desc_endpoint_t *ep_in;
   p_desc = tu_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in);
-  TU_VERIFY(p_desc, NULL); // the parser asserted
+  TU_VERIFY(p_desc, NULL); // the parser refused the descriptors
 
   // fits the endpoint buffer: tuh_edpt_open() bounds a bulk size to TUH_EPSIZE_BULK_MAX, see TU_VERIFY_STATIC above
-  TU_ASSERT(tuh_edpt_open(p_cdc->daddr, ep_out), NULL);
+  TU_VERIFY(tuh_edpt_open(p_cdc->daddr, ep_out), NULL);
   tu_edpt_stream_open(&p_cdc->stream.tx, p_cdc->daddr, ep_out, tu_edpt_packet_size(ep_out));
   tu_edpt_stream_clear(&p_cdc->stream.tx);
 
-  TU_ASSERT(tuh_edpt_open(p_cdc->daddr, ep_in), NULL);
+  TU_VERIFY(tuh_edpt_open(p_cdc->daddr, ep_in), NULL);
   tu_edpt_stream_open(&p_cdc->stream.rx, p_cdc->daddr, ep_in, tu_edpt_packet_size(ep_in));
   tu_edpt_stream_clear(&p_cdc->stream.rx);
 
@@ -753,11 +753,11 @@ static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t
 
 // Open the interrupt notification endpoint at p_desc; returns the descriptor after it, or NULL.
 static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
-  TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
               TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
   const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-  TU_ASSERT(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
-  TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep), NULL);
+  TU_VERIFY(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
+  TU_VERIFY(tuh_edpt_open(p_cdc->daddr, desc_ep), NULL);
   p_cdc->ep_notif = desc_ep->bEndpointAddress;
   return tu_desc_next(p_desc);
 }
@@ -1107,7 +1107,7 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
     const tusb_desc_interface_t *data_itf = (const tusb_desc_interface_t *)p_desc;
     if (data_itf->bInterfaceClass == TUSB_CLASS_CDC_DATA) {
       // open_ep_stream_pair consumes exactly two endpoints
-      TU_ASSERT(TUH_VALIDATE_BASIC(data_itf->bNumEndpoints == 2), 0);
+      TU_VERIFY(TUH_VALIDATE_BASIC(data_itf->bNumEndpoints == 2), 0);
       p_desc = open_ep_stream_pair(p_cdc, tu_desc_next(p_desc), desc_end);
       TU_VERIFY(p_desc, 0);
     }
@@ -1117,7 +1117,7 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
 }
 
 static bool acm_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
-  TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS);
+  TU_VERIFY(xfer->result == XFER_RESULT_SUCCESS);
   (void) p_cdc;
   const uintptr_t state = xfer->user_data;
 
@@ -1257,7 +1257,7 @@ static uint16_t ftdi_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, 
   /* NOTE: Some users have programmed FT232R/FT245R devices
    * with an endpoint size of 0 !!! */
   TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
-  TU_ASSERT(((const tusb_desc_endpoint_t *)p_desc)->wMaxPacketSize != 0, 0);
+  TU_VERIFY(((const tusb_desc_endpoint_t *)p_desc)->wMaxPacketSize != 0, 0);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
@@ -1272,13 +1272,13 @@ static uint16_t ftdi_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, 
 }
 
 static bool ftdi_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
-  TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS);
+  TU_VERIFY(xfer->result == XFER_RESULT_SUCCESS);
   const uintptr_t state = xfer->user_data;
   switch (state) {
     // from here sequence overtaken from Linux Kernel function ftdi_port_probe()
     case CONFIG_FTDI_DETERMINE_TYPE:
       // determine type
-      TU_ASSERT(ftdi_determine_type(p_cdc));
+      TU_VERIFY(ftdi_determine_type(p_cdc));
       TU_ATTR_FALLTHROUGH;
 
     case CONFIG_FTDI_WRITE_LATENCY:
@@ -1653,7 +1653,7 @@ static uint16_t cp210x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc
 }
 
 static bool cp210x_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
-  TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS);
+  TU_VERIFY(xfer->result == XFER_RESULT_SUCCESS);
   const uintptr_t state = xfer->user_data;
 
     switch (state) {
@@ -1829,7 +1829,7 @@ static uint16_t ch34x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc,
 }
 
 static bool ch34x_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
-  TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS);
+  TU_VERIFY(xfer->result == XFER_RESULT_SUCCESS);
   const uintptr_t state = xfer->user_data;
 
   switch (state) {
@@ -1845,15 +1845,15 @@ static bool ch34x_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) 
       TU_LOG_CDC(p_cdc, "Chip Version = 0x%02x", version);
       // only versions >= 0x30 are tested, below 0x30 seems having other programming
       // see drivers from WCH vendor, Linux kernel and FreeBSD
-      if (version >= 0x30) {
-        // init CH34x with line coding
-        p_cdc->requested_line.coding = (cdc_line_coding_t) CFG_TUH_CDC_LINE_CODING_ON_ENUM_CH34X;
-        uint16_t const div_ps = ch34x_get_divisor_prescaler(p_cdc);
-        uint8_t const lcr = ch34x_get_lcr(p_cdc);
-        TU_ASSERT(div_ps != 0 && lcr != 0);
-        TU_ASSERT(ch34x_control_out(p_cdc, CH34X_REQ_SERIAL_INIT, tu_u16(lcr, 0x9c), div_ps,
-                                    cdch_process_set_config, CONFIG_CH34X_SPECIAL_REG_WRITE));
-      }
+      // the device's version: an older chip is refused, which completes set config as failed
+      TU_VERIFY(version >= 0x30);
+      // init CH34x with line coding
+      p_cdc->requested_line.coding = (cdc_line_coding_t) CFG_TUH_CDC_LINE_CODING_ON_ENUM_CH34X;
+      uint16_t const div_ps = ch34x_get_divisor_prescaler(p_cdc);
+      uint8_t const lcr = ch34x_get_lcr(p_cdc);
+      TU_ASSERT(div_ps != 0 && lcr != 0);
+      TU_ASSERT(ch34x_control_out(p_cdc, CH34X_REQ_SERIAL_INIT, tu_u16(lcr, 0x9c), div_ps,
+                                  cdch_process_set_config, CONFIG_CH34X_SPECIAL_REG_WRITE));
       break;
     }
 
@@ -2167,7 +2167,7 @@ static uint16_t pl2303_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc
 static bool pl2303_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
   // state CONFIG_PL2303_READ1 may have no success due to expected stall by pl2303_supports_hx_status()
   const uintptr_t state = xfer->user_data;
-  TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS || state == CONFIG_PL2303_READ1);
+  TU_VERIFY(xfer->result == XFER_RESULT_SUCCESS || state == CONFIG_PL2303_READ1);
   pl2303_type_t type;
 
   switch (state) {
@@ -2175,7 +2175,7 @@ static bool pl2303_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer)
     case CONFIG_PL2303_DETECT_TYPE:
       // get type and quirks (step 1)
       type = pl2303_detect_type(p_cdc, 1);
-      TU_ASSERT(type != PL2303_TYPE_UNKNOWN);
+      TU_VERIFY(type != PL2303_TYPE_UNKNOWN);
       if (type == PL2303_TYPE_NEED_SUPPORTS_HX_STATUS) {
         TU_ASSERT(pl2303_supports_hx_status(p_cdc, cdch_process_set_config, CONFIG_PL2303_READ1));
         break;
@@ -2190,7 +2190,7 @@ static bool pl2303_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer)
         p_cdc->pl2303.supports_hx_status = true;
       }
       type = pl2303_detect_type(p_cdc, 2); // step 2 now with supports_hx_status
-      TU_ASSERT(type != PL2303_TYPE_UNKNOWN);
+      TU_VERIFY(type != PL2303_TYPE_UNKNOWN);
       TU_LOG_DRV("  PL2303 type detected: %u\r\n", type);
 
       p_cdc->pl2303.type = type;

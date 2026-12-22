@@ -542,9 +542,12 @@ static inline void const *_find_desc_frame(void const *beg, void const *end, uin
 static bool _update_streaming_parameters(videod_streaming_interface_t const *stm,
                                          video_probe_and_commit_control_t *param)
 {
+  // no setting is current before the host's first SET_INTERFACE on an isochronous stream, which a host may probe first;
+  // bFormatIndex, bFrameIndex and dwFrameInterval come from its PROBE/COMMIT: both refused, not asserted
   tusb_desc_vs_itf_t const *vs = _get_desc_vs(stm);
+  TU_VERIFY(vs);
   uint_fast8_t fmtnum = param->bFormatIndex;
-  TU_ASSERT(vs && fmtnum <= vs->stm.bNumFormats);
+  TU_VERIFY(fmtnum <= vs->stm.bNumFormats);
   if (0 == fmtnum) {
     if (1 < vs->stm.bNumFormats) {
       return true; /* Need to negotiate all variables. */
@@ -585,7 +588,7 @@ static bool _update_streaming_parameters(videod_streaming_interface_t const *stm
   }
 
   uint_fast8_t frmnum = param->bFrameIndex;
-  TU_ASSERT(frmnum <= fmt->bNumFrameDescriptors);
+  TU_VERIFY(frmnum <= fmt->bNumFrameDescriptors);
   if (0 == frmnum) {
     if (1 < fmt->bNumFrameDescriptors) {
       return true;
@@ -625,10 +628,11 @@ static bool _update_streaming_parameters(videod_streaming_interface_t const *stm
       return true;
     }
     interval = frm->uncompressed.dwFrameInterval[0];
+    TU_ASSERT(interval >= 10000); // the application's frame descriptor: an interval below 1 ms
     param->dwFrameInterval = interval;
   }
   uint_fast32_t interval_ms = interval / 10000;
-  TU_ASSERT(interval_ms != 0);
+  TU_VERIFY(interval_ms != 0); // the host's PROBE/COMMIT value: an interval below 1 ms
   uint_fast32_t payload_size = (frame_size + interval_ms - 1) / interval_ms + 2;
   if (CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE < payload_size) {
     payload_size = CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE;
@@ -682,7 +686,7 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
   uint_fast8_t frmnum = param->bFrameIndex;
   if (0 == frmnum) {
     tusb_desc_vs_itf_t const *vs = _get_desc_vs(stm);
-    TU_ASSERT(vs);
+    TU_VERIFY(vs); // see _update_streaming_parameters()
     void const *end = _end_of_streaming_descriptor(vs);
     tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(_next_desc(vs, end), end, fmtnum);
     TU_VERIFY(fmt != end);
@@ -740,7 +744,7 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
 
   if (0 == param->dwFrameInterval) {
     tusb_desc_vs_itf_t const *vs = _get_desc_vs(stm);
-    TU_ASSERT(vs);
+    TU_VERIFY(vs); // see _update_streaming_parameters()
     void const *end = _end_of_streaming_descriptor(vs);
     tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(_next_desc(vs, end), end, fmtnum);
     TU_VERIFY(fmt != end);
@@ -1031,7 +1035,6 @@ static int handle_video_ctl_std_req(uint8_t rhport, uint8_t stage,
       return VIDEO_ERROR_NONE;
 
     default: /* Unknown/Unsupported request */
-      TU_BREAKPOINT();
       return VIDEO_ERROR_INVALID_REQUEST;
   }
 }
@@ -1098,7 +1101,6 @@ static int handle_video_ctl_cs_req(uint8_t rhport, uint8_t stage,
   }
 
   /* Unknown/Unsupported request */
-  TU_BREAKPOINT();
   return VIDEO_ERROR_INVALID_REQUEST;
 }
 
@@ -1153,7 +1155,6 @@ static int handle_video_stm_std_req(uint8_t rhport, uint8_t stage,
       return VIDEO_ERROR_NONE;
 
     default: /* Unknown/Unsupported request */
-      TU_BREAKPOINT();
       return VIDEO_ERROR_INVALID_REQUEST;
   }
 }
@@ -1372,7 +1373,6 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
   }
 
   /* Unknown/Unsupported request */
-  TU_BREAKPOINT();
   return VIDEO_ERROR_INVALID_REQUEST;
 }
 

@@ -508,7 +508,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
   if (dev_addr || ep_addr) {
     p += 2;
     for (; p < end && (p->dev_addr || p->ep_addr); ++p) ;
-    if (p == end) return false;
+    TU_ASSERT(p != end); // every pipe is open: a configuration limit, see CFG_TUH_ENDPOINT_MAX
   }
   p->dev_addr        = dev_addr;
   p->ep_addr         = ep_addr;

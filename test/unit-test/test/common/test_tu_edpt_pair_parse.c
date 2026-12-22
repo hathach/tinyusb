@@ -52,17 +52,25 @@ enum {
 
 static const tusb_desc_endpoint_t *out_desc;
 static const tusb_desc_endpoint_t *in_desc;
+static uint8_t                     breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void pair_parse_breakpoint_hook(void) {
+  breakpoint_count++;
+}
 
 static const uint8_t *parse(const uint8_t *desc, size_t len, uint8_t ep_count, uint8_t xfer_type) {
   return tu_edpt_pair_parse(desc, desc + len, ep_count, xfer_type, &out_desc, &in_desc);
 }
 
 void setUp(void) {
-  out_desc = NULL;
-  in_desc  = NULL;
+  out_desc         = NULL;
+  in_desc          = NULL;
+  breakpoint_count = 0;
 }
 
+// the descriptors are a device's: a malformed one is refused, never asserted (tusb_verify.h)
 void tearDown(void) {
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 //--------------------------------------------------------------------+
@@ -164,4 +172,6 @@ void test_invalid_ep_count(void) {
                           EP_DESC(0x83, TUSB_XFER_BULK)};
   TEST_ASSERT_NULL(parse(desc, sizeof(desc), 0, TUSB_XFER_BULK));
   TEST_ASSERT_NULL(parse(desc, sizeof(desc), 3, TUSB_XFER_BULK));
+  TEST_ASSERT_EQUAL(2, breakpoint_count); // ep_count is the caller's: its bug asserts
+  breakpoint_count = 0;
 }

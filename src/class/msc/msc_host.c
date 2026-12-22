@@ -616,11 +616,11 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
 
   // With MSCH_BOUNCE a Bulk-In packet lands in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
   const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
-  TU_ASSERT(ep_in_mps > 0, 0);
-  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
+  TU_VERIFY(ep_in_mps > 0, 0);
+  TU_VERIFY(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
 
-  TU_ASSERT(tuh_edpt_open(dev_addr, ep_out), 0);
-  TU_ASSERT(tuh_edpt_open(dev_addr, ep_in), 0);
+  TU_VERIFY(tuh_edpt_open(dev_addr, ep_out), 0);
+  TU_VERIFY(tuh_edpt_open(dev_addr, ep_in), 0);
 
   p_msc->ep_in            = ep_in->bEndpointAddress;
   p_msc->ep_out           = ep_out->bEndpointAddress;

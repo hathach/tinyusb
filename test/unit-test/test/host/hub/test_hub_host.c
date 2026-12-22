@@ -35,6 +35,12 @@ static uint8_t    ctrl_count;
 static bool       ctrl_reject;
 static bool       interface_set_reject;
 
+static uint8_t breakpoint_count; // TU_BREAKPOINT() hits, see CFG_TUSB_DEBUG_BREAKPOINT in project.yml
+
+void hub_breakpoint_hook(void) {
+  breakpoint_count++;
+}
+
 // the status endpoint open fails in hub_open()
 static bool    edpt_open_fail;
 static uint8_t edpt_open_count;
@@ -310,10 +316,13 @@ void setUp(void) {
   event_count    = 0;
   dev_mtt        = false;
   config_complete_count = 0;
+  breakpoint_count      = 0;
   hub_init();
 }
 
+// what a hub sends is not the firmware's to assert on (tusb_verify.h): a bad descriptor is refused
 void tearDown(void) {
+  TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
 //--------------------------------------------------------------------+
@@ -372,6 +381,19 @@ void test_open_walks_long_descriptors_by_length(void) {
   TEST_ASSERT_EQUAL(12, edpt_open_interval);
 }
 
+// a status endpoint of size 0 or larger than the status change buffer is the hub's: refused, nothing opened
+void test_open_rejects_status_endpoint_size(void) {
+  uint8_t desc[sizeof(desc_hub_long)];
+  const uint16_t sizes[] = {0, 8 + 1}; // hub.c's HUB_STATUS_CHANGE_BUFSIZE is 8
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(sizes); i++) {
+    memcpy(desc, desc_hub_long, sizeof(desc));
+    desc[12 + 4] = TU_U16_LOW(sizes[i]); // the status endpoint's wMaxPacketSize
+    desc[12 + 5] = TU_U16_HIGH(sizes[i]);
+    TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  }
+  TEST_ASSERT_EQUAL(0, edpt_open_count);
+}
+
 // a span ending inside or right after a descriptor: nothing past max_len is read or opened
 void test_open_bounded_by_max_len(void) {
   const tusb_desc_interface_t *itf = (const tusb_desc_interface_t *) desc_hub_long;
@@ -416,6 +438,45 @@ void test_open_mtt_walks_long_descriptors_by_length(void) {
   TEST_ASSERT_EQUAL(1, edpt_open_count);
   TEST_ASSERT_EQUAL(4, edpt_open_interval);
   TEST_ASSERT_TRUE(hub_tt_multi(HUB_A));
+}
+
+// The state is per hub: a device repeating its hub interface is refused the second one before its status endpoint
+// opens, which would take another HCD pipe (a pool the HCD asserts on as a configuration limit) and overwrite the
+// first one's state
+void test_open_second_hub_interface_refused(void) {
+  open_hub(HUB_A);
+  TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, &desc_hub_itf.itf, sizeof(desc_hub_itf)));
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+
+  // a hub reporting single TT offers its alternate setting 1 as another interface
+  hub_close(HUB_A);
+  edpt_open_count = 0;
+  const uint16_t alt0_len = sizeof(tusb_desc_interface_t) + sizeof(tusb_desc_endpoint_t);
+  TEST_ASSERT_EQUAL(alt0_len, hub_open(0, HUB_A, &desc_mtt_hub.itf0, sizeof(desc_mtt_hub)));
+  TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, &desc_mtt_hub.itf1, sizeof(desc_mtt_hub) - alt0_len));
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+  TEST_ASSERT_FALSE(hub_tt_multi(HUB_A));
+
+  // a multi-TT hub keeps alt 1 after a repeated interface is refused
+  hub_close(HUB_A);
+  edpt_open_count = 0;
+  open_mtt_hub(HUB_A);
+  dev_mtt = true;
+  TEST_ASSERT_EQUAL(0, hub_open(0, HUB_A, &desc_mtt_hub.itf0, sizeof(desc_mtt_hub)));
+  dev_mtt = false;
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+  TEST_ASSERT_TRUE(hub_tt_multi(HUB_A));
+
+  // the first interface still configures: SET_INTERFACE to multi-TT first
+  TEST_ASSERT_TRUE(hub_set_config(HUB_A, 0));
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  TEST_ASSERT_EQUAL(TUSB_REQ_SET_INTERFACE, ctrl_reqs[0].setup.bRequest);
+
+  // re-enumeration at the address opens again once hub_close() cleared it
+  hub_close(HUB_A);
+  edpt_open_count = 0;
+  open_hub(HUB_A);
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
 }
 
 //--------------------------------------------------------------------+
