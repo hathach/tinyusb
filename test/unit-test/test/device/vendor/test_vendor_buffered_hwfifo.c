@@ -54,6 +54,10 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
   return false;
 }
 
+bool usbd_edpt_xfer_keep_claim(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr) {
+  return usbd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
+}
+
 bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t total_bytes, bool is_isr) {
   (void) rhport;
   (void) ff;
