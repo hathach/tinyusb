@@ -60,7 +60,11 @@
 #if CFG_TUH_ENABLED && CFG_TUH_WCH_USBIP_USBHS && CFG_TUH_WCH_USBIP_USBFS
   #error "Select one WCH host controller"
 #endif
-// USBHS runs device and host on one controller (switched at run time, examples/dual/dynamic_switch);
+// USBHS is one controller: both roles only where the build marks an example that switches them (dual/dynamic_switch)
+#if CFG_TUD_ENABLED && CFG_TUH_ENABLED && CFG_TUD_WCH_USBIP_USBHS && CFG_TUH_WCH_USBIP_USBHS && \
+    !defined(BOARD_DUAL_ROLE_SINGLE_PORT)
+  #error "Device and host both on USBHS: change SPEED or WCH_HOST_USBIP so that one of them uses USBFS"
+#endif
 // USBFS has no device deinit to switch with
 #if CFG_TUD_ENABLED && CFG_TUH_ENABLED && CFG_TUD_WCH_USBIP_USBFS && CFG_TUH_WCH_USBIP_USBFS
   #error "WCH USBFS cannot run host and device on the same controller"

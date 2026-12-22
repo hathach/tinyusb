@@ -204,23 +204,23 @@ static usb_phy_handle_t phy_hdl;
 bool usb_init(uint8_t rhport, bool is_host) {
   (void) rhport;
   // Configure USB PHY
-  usb_phy_config_t phy_conf = {
-    .controller = USB_PHY_CTRL_OTG,
 #if defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
   #if CONFIG_IDF_TARGET_ESP32P4
-    .target = (rhport == 1) ? USB_PHY_TARGET_UTMI : USB_PHY_TARGET_INT, // port0 is OTG FS on the internal FSLS PHY
+  const bool is_utmi = (rhport == 1); // port0 is OTG FS on the internal FSLS PHY
   #else
-    .target = USB_PHY_TARGET_UTMI,
+  const bool is_utmi = true;
   #endif
 #else
-    .target = USB_PHY_TARGET_INT,
+  const bool is_utmi = false;
 #endif
 
+  usb_phy_config_t phy_conf = {
+    .controller = USB_PHY_CTRL_OTG,
+    .target = is_utmi ? USB_PHY_TARGET_UTMI : USB_PHY_TARGET_INT,
     // maybe we can use USB_OTG_MODE_DEFAULT and switch using dwc2 driver
     .otg_mode = is_host ? USB_OTG_MODE_HOST : USB_OTG_MODE_DEVICE,
-    // https://github.com/hathach/tinyusb/issues/2943#issuecomment-2601888322
-    // Set speed to undefined (auto-detect) to avoid timinng/racing issue with S3 with host such as macOS
-    .otg_speed = USB_PHY_SPEED_UNDEFINED,
+    // the PHY's speed: on ESP32-P4 in device role, usb_new_phy() replaces the internal PHY with UTMI unless it is full
+    .otg_speed = is_utmi ? USB_PHY_SPEED_HIGH : USB_PHY_SPEED_FULL,
   };
 
   esp_err_t const err = usb_new_phy(&phy_conf, &phy_hdl);
