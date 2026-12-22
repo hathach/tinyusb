@@ -111,6 +111,12 @@ typedef struct {
   usbd_control_xfer_cb_t complete_cb;
 } usbd_control_xfer_t;
 
+#if USBD_TRACK_EP_BURSTS
+typedef struct {
+  uint8_t packets[CFG_TUD_ENDPPOINT_MAX][2];
+} usbd_ep_bursts_t;
+#endif
+
 typedef struct {
   usbd_control_xfer_t ctrl_xfer;
 
@@ -132,6 +138,10 @@ typedef struct {
   uint8_t          cfg_num; // current active configuration (0x00 is not configured)
   uint8_t          speed;
   volatile uint8_t sof_consumer;
+
+  #if USBD_TRACK_EP_BURSTS
+  volatile usbd_ep_bursts_t ep_burst; // also read when a class submits a transfer from an interrupt
+  #endif
 
   #if CFG_TUD_SPEED_SUPER
   // Configuration descriptor's REMOTE_WAKEUP attribute, reported as D0 Function Remote Wake
@@ -470,6 +480,56 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
 static bool process_get_status(uint8_t rhport, tusb_control_request_t const * request, uint16_t status);
 static bool process_set_config(uint8_t rhport, uint8_t cfg_num);
 static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const * p_request);
+
+#if USBD_TRACK_EP_BURSTS
+// USB 3.2 §9.6.6: only endpoints with 1024-byte packets can burst.
+static uint8_t ep_burst_packets(const tusb_desc_endpoint_t* ep, const uint8_t* end) {
+  const uint8_t* next = tu_desc_next(ep);
+  const tusb_desc_ss_ep_companion_t* comp = (const tusb_desc_ss_ep_companion_t*)next;
+  if (tu_edpt_packet_size(ep) == 1024 && (size_t)(end - next) >= sizeof(*comp) &&
+      comp->bDescriptorType == TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION && comp->bLength == sizeof(*comp) &&
+      comp->bMaxBurst < 16) {
+    return (uint8_t)(comp->bMaxBurst + 1);
+  }
+  return 1;
+}
+
+// Read the companions for the selected alternate. SET_CONFIGURATION selects alternate zero on every interface.
+static void read_ep_bursts(const tusb_desc_configuration_t* config, uint8_t itf, uint8_t alt,
+                           usbd_ep_bursts_t* bursts) {
+  TU_VERIFY(config != NULL && config->bDescriptorType == TUSB_DESC_CONFIGURATION, );
+  const uint8_t* p = (const uint8_t*)config;
+  const uint8_t* end = p + tu_le16toh(config->wTotalLength);
+  bool match_itf = false;
+  bool selected = false;
+  while ((size_t)(end - p) >= 2 && p[0] >= 2 && p[0] <= (size_t)(end - p)) {
+    if (tu_desc_type(p) == TUSB_DESC_INTERFACE) {
+      const tusb_desc_interface_t* desc = (const tusb_desc_interface_t*)p;
+      match_itf = p[0] >= sizeof(*desc) && (itf == TUSB_INDEX_INVALID_8 || desc->bInterfaceNumber == itf);
+      selected = match_itf && desc->bAlternateSetting == alt;
+    } else if (match_itf && tu_desc_type(p) == TUSB_DESC_ENDPOINT && p[0] >= sizeof(tusb_desc_endpoint_t)) {
+      const tusb_desc_endpoint_t* ep = (const tusb_desc_endpoint_t*)p;
+      const uint8_t num = tu_edpt_number(ep->bEndpointAddress);
+      if (num != 0 && num < CFG_TUD_ENDPPOINT_MAX) {
+        uint8_t* packets = &bursts->packets[num][tu_edpt_dir(ep->bEndpointAddress)];
+        if (selected) {
+          *packets = ep_burst_packets(ep, end);
+        } else if (*packets == 0) {
+          *packets = 1; // retire addresses absent from the selected alternate
+        }
+      }
+    }
+    p = tu_desc_next(p);
+  }
+}
+
+uint8_t usbd_edpt_max_burst(uint8_t ep_addr) {
+  const uint8_t ep = tu_edpt_number(ep_addr);
+  const uint8_t dir = tu_edpt_dir(ep_addr);
+  TU_VERIFY(ep < CFG_TUD_ENDPPOINT_MAX && _usbd_dev.cfg_num != 0, 1);
+  return tu_max8(1, _usbd_dev.ep_burst.packets[ep][dir]);
+}
+#endif
 
 // A SuperSpeed-capable build may run on a USB 2.0 fallback link, where SuperSpeed-only requests
 // are undefined and must be a Request Error (USB 2.0 §9.4).
@@ -1172,6 +1232,31 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
 static bool invoke_class_control(uint8_t rhport, usbd_class_driver_t const * driver, tusb_control_request_t const * request) {
   _usbd_dev.ctrl_xfer.complete_cb = driver->control_xfer_cb;
   TU_LOG_USBD("  %s control request\r\n", driver->name);
+  #if USBD_TRACK_EP_BURSTS
+  if (link_is_superspeed() && _usbd_dev.cfg_num && request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
+      request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_INTERFACE &&
+      request->bRequest == TUSB_REQ_SET_INTERFACE) {
+    const tusb_desc_configuration_t* config =
+      (const tusb_desc_configuration_t*)tud_descriptor_configuration_cb(_usbd_dev.cfg_num - 1);
+    usbd_ep_bursts_t next = {0};
+    read_ep_bursts(config, tu_u16_low(request->wIndex), tu_u16_low(request->wValue), &next);
+    const usbd_ep_bursts_t previous = _usbd_dev.ep_burst;
+    // A class can rearm inside SET_INTERFACE. Publish a count safe under either setting until it returns.
+    for (size_t ep = 1; ep < CFG_TUD_ENDPPOINT_MAX; ep++) {
+      for (size_t dir = 0; dir < 2; dir++) {
+        if (next.packets[ep][dir]) {
+          _usbd_dev.ep_burst.packets[ep][dir] = tu_min8(tu_max8(1, previous.packets[ep][dir]), next.packets[ep][dir]);
+        } else {
+          next.packets[ep][dir] = previous.packets[ep][dir];
+        }
+      }
+    }
+    const bool handled = driver->control_xfer_cb(rhport, CONTROL_STAGE_SETUP, request);
+    // The standard fallback accepts alternate zero for a class with no SET_INTERFACE handler.
+    _usbd_dev.ep_burst = (handled || request->wValue == 0) ? next : previous;
+    return handled;
+  }
+  #endif
   return driver->control_xfer_cb(rhport, CONTROL_STAGE_SETUP, request);
 }
 
@@ -1492,6 +1577,13 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
       usbd_class_driver_t const * driver = get_driver(_usbd_dev.itf2drv[itf]);
       TU_VERIFY(driver);
 
+      #if USBD_TRACK_EP_BURSTS
+      // Reject a data stage before the class can change alternates or the fallback can accept alternate zero.
+      if (TUSB_REQ_TYPE_STANDARD == p_request->bmRequestType_bit.type && TUSB_REQ_SET_INTERFACE == p_request->bRequest) {
+        TU_VERIFY(p_request->wLength == 0);
+      }
+      #endif
+
       // all requests to Interface (STD or Class) is forwarded to class driver.
       // notable requests are: GET HID REPORT DESCRIPTOR, SET_INTERFACE, GET_INTERFACE
       if (invoke_class_control(rhport, driver, p_request)) {
@@ -1668,6 +1760,13 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
 
   // Parse configuration descriptor
   _usbd_dev.self_powered = (desc_cfg->bmAttributes & TUSB_DESC_CONFIG_ATT_SELF_POWERED) ? 1u : 0u;
+  #if USBD_TRACK_EP_BURSTS
+  if (link_is_superspeed()) {
+    usbd_ep_bursts_t initial = {0};
+    read_ep_bursts(desc_cfg, TUSB_INDEX_INVALID_8, 0, &initial);
+    _usbd_dev.ep_burst = initial;
+  }
+  #endif
   #if CFG_TUD_SPEED_SUPER
   _usbd_dev.remote_wakeup_support = (desc_cfg->bmAttributes & TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP) ? 1u : 0u;
   #endif
