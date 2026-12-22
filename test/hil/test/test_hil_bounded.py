@@ -34,6 +34,7 @@ import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 # the modules under test live in the parent dir (test/hil), not here
@@ -1564,6 +1565,22 @@ class UsbtestRetryPolicy(unittest.TestCase):
                 got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': 'openocd'}},
                                             'v', 'fake/example')
                 self.assertEqual(got, (1, want, exc.metric))
+
+
+class UnwrittenTest(unittest.TestCase):
+    def test_a_stub_is_a_skip_not_a_pass(self):
+        """device/hid_composite_freertos asserts nothing yet: a good flash alone is no pass."""
+        flashed = subprocess.CompletedProcess(args='flash', returncode=0, stdout='')
+        with mock.patch.object(hil_flash, 'find_firmware', return_value=Path('/nonexistent/fw.elf')), \
+                mock.patch.object(hil_flash, 'flash_primitive', return_value=lambda *a: flashed) as flash, \
+                mock.patch.object(hil_test, 'reset_dut_tt', return_value=True), \
+                mock.patch.object(hil_test, 'skip_flash', False), \
+                mock.patch.object(hil_test, 'max_retry', 1, create=True), \
+                mock.patch.object(hil_test, 'log_line'):
+            got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': 'openocd'}}, 'v',
+                                        'device/hid_composite_freertos')
+        flash.assert_called_once()
+        self.assertEqual(got, (0, 'skip', None))
 
 
 class UsbtestOuterKillStaysRetryable(unittest.TestCase):
