@@ -191,6 +191,13 @@ bool tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t car
 // be cleared by the driver after the callback has returned.
 extern void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, ccid_command_header_t* command, ccid_response_header_t* response);
 
+// Invoked when a newly received CCID response asks for a time extension.
+// 
+// The normal application callback (tuh_ccid_r2p_cb()) will be called when the
+// response is completed. The driver handles the waiting. Implementations may
+// want to notify users and/or abort the command.
+extern void tuh_ccid_r2p_time_extension_request_cb(uint8_t itf, uint8_t slot_index);
+
 // Invoked when a CCID response was complete but inconsistent with the driver
 // state.
 //

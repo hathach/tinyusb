@@ -329,11 +329,15 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
     info.process_status = PROCESS_RX_RESPONSE_DRIVER_ERROR;
     tu_fifo_discard_n(&p_ccid->stream.rx.ff, tot_response_size);
     return info;
-  } else if (header.bMessageType == CCID_MSG_R2P_PARAMETERS || header.bMessageType == CCID_MSG_R2P_SLOT_STATUS) {
-    info.declared_slot_index = slot_index;
-    // always pass
-  } else if (p_ccid->smartcards[slot_index].parameters.bMessageType != CCID_MSG_R2P_PARAMETERS || p_ccid->smartcards[slot_index].status.bMessageType != CCID_MSG_R2P_SLOT_STATUS) {
-    TU_LOG_CCID(p_ccid, "PROCESS: error: slot with index %u is empty or not initialized", slot_index);
+  }
+
+  info.declared_slot_index = slot_index;
+
+  bool is_initializing_response = (header.bMessageType == CCID_MSG_R2P_PARAMETERS || header.bMessageType == CCID_MSG_R2P_SLOT_STATUS);
+  bool is_slot_already_initialized = (p_ccid->smartcards[slot_index].parameters.bMessageType == CCID_MSG_R2P_PARAMETERS && p_ccid->smartcards[slot_index].status.bMessageType == CCID_MSG_R2P_SLOT_STATUS);
+  
+  if (!(is_initializing_response || is_slot_already_initialized)) {
+    TU_LOG_CCID(p_ccid, "PROCESS: error: slot with index %u is empty or not initialized, cannot accept 0x%02x responses", slot_index, header.bMessageType);
     info.declared_slot_index = slot_index;
     info.process_status = PROCESS_RX_RESPONSE_DRIVER_ERROR;
     tu_fifo_discard_n(&p_ccid->stream.rx.ff, tot_response_size);
@@ -862,6 +866,11 @@ TU_ATTR_WEAK void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process
   (void) response;
 }
 
+TU_ATTR_WEAK extern void tuh_ccid_r2p_time_extension_request_cb(uint8_t itf, uint8_t slot_index) {
+  (void) itf;
+  (void) slot_index;
+}
+
 TU_ATTR_WEAK extern void tuh_ccid_r2p_driver_error_cb(uint8_t itf) {
   (void) itf;
 }
@@ -1000,11 +1009,9 @@ bool ccidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t
         break;
       case PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION:
         TU_LOG_CCID(p_ccid, "RX: response not ready, device requested time extention, next Bulk-In should follow");
-        // do nothing (application callback will be called once response is received)
-        // TODO: PROCESS_RX_RESPONSE_REQUEST_TIME_EXTENSION should notify the
-        // application via an callback, such that the application can decide how
-        // to handle the wait (in case it is blocking, or the user is left
-        // waiting, ...)
+        // Notify application of time extension request; normal application
+        // callback will be called once response is received.
+        tuh_ccid_r2p_time_extension_request_cb(itf, slot_index);
         break;
     }
 
