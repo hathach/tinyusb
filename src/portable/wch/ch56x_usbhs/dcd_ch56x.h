@@ -14,13 +14,15 @@
 // CH565/CH569 USB2.0 and USB3.0 controllers DMA only from/to RAMX (CH569 datasheet 2.2.2 Note 2), 16-byte
 // aligned. The BSP linker script places the NOLOAD ".dmadata" section in RAMX.
 #define CH56X_RAMX_ADDR   0x20020000UL
+#define CH56X_RAMX_END    0x20038000UL // of the largest configuration, 96 KB
 
 #ifndef CFG_TUD_WCH_DMA_SECTION
   #define CFG_TUD_WCH_DMA_SECTION TU_ATTR_SECTION(".dmadata")
 #endif
 
 TU_ATTR_ALWAYS_INLINE static inline bool ch56x_is_dma_capable(const void *buf) {
-  return ((uint32_t)(uintptr_t)buf >= CH56X_RAMX_ADDR) && (((uint32_t)(uintptr_t)buf & 15u) == 0);
+  const uint32_t addr = (uint32_t)(uintptr_t)buf;
+  return (addr >= CH56X_RAMX_ADDR) && (addr < CH56X_RAMX_END) && ((addr & 15u) == 0);
 }
 
 // With TUP_USBIP_WCH_USBHS_CH56X_FALLBACK the USB3 dcd (wch_ss1) owns the dcd_* API and hands rhport 0 to the
