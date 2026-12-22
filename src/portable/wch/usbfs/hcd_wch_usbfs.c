@@ -54,9 +54,9 @@
 // the same total as max3421: control plus six data endpoints for the first device, four more
 // records for each further device. Each hub adds the two it uses: control and status IN
 #ifndef CFG_TUH_WCH_USBFS_ENDPOINT_MAX
-  #define CFG_TUH_WCH_USBFS_ENDPOINT_MAX (8 + 4 * (CFG_TUH_DEVICE_MAX - 1) + 2 * CFG_TUH_HUB)
+  #define CFG_TUH_WCH_USBFS_ENDPOINT_MAX TU_MIN(8 + 4 * (CFG_TUH_DEVICE_MAX - 1) + 2 * CFG_TUH_HUB, INT8_MAX)
 #endif
-TU_VERIFY_STATIC(CFG_TUH_WCH_USBFS_ENDPOINT_MAX <= 127, "ep[] index is int8_t");
+TU_VERIFY_STATIC(CFG_TUH_WCH_USBFS_ENDPOINT_MAX <= INT8_MAX, "ep[] index is int8_t");
 
 enum {
   // NAKs per control/bulk endpoint and frame before it waits for the next frame, to save CPU

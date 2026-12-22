@@ -554,6 +554,9 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
   data.xfer[ep][dir].max_size = tu_edpt_packet_size(desc_ep);
 
   if (ep != 0) {
+    // a transfer armed before a bus reset or SET_CONFIGURATION survives to here (no dcd close on this port): drop it,
+    // or a clear-halt re-arms its buffer
+    data.xfer[ep][dir].valid = false;
     // Opening clears the toggle to DATA0 (ep_*_ctrl_set writes the toggle bit clear since v has no
     // R/T_TOG); a CH32_USBFS_EP4_MANUAL_TOG EP4 has no AUTO_TOG, so the ISR owns its toggling.
     if (dir == TUSB_DIR_OUT) {
