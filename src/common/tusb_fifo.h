@@ -261,11 +261,14 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_remaining_local(uint16_t dept
 //--------------------------------------------------------------------+
 // Index Ordering Helpers
 //--------------------------------------------------------------------+
-// Only multicore MCUs need to order FIFO data across cores. Keep the
-// existing volatile index accesses on single-core targets.
+// A task and an ISR on the same core still need compiler ordering around
+// the data copy. For cross-core use, TUP_MCU_MULTIPLE_CORE must be set
+// consistently for the FIFO and the OSAL.
 TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_load_acquire(const volatile uint16_t *p) {
-#if !TUP_MCU_MULTIPLE_CORE
-  return *p;
+#if !TUP_MCU_MULTIPLE_CORE && defined(__GNUC__) && !defined(__CC_ARM)
+  const uint16_t v = *p;
+  __atomic_signal_fence(__ATOMIC_ACQUIRE);
+  return v;
 #elif defined(__GNUC__) && !defined(__CC_ARM) && \
       defined(__GCC_ATOMIC_SHORT_LOCK_FREE) && (__GCC_ATOMIC_SHORT_LOCK_FREE == 2)
   return __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -282,7 +285,8 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_load_acquire(const volatile u
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void tu_ff_store_release(volatile uint16_t *p, uint16_t v) {
-#if !TUP_MCU_MULTIPLE_CORE
+#if !TUP_MCU_MULTIPLE_CORE && defined(__GNUC__) && !defined(__CC_ARM)
+  __atomic_signal_fence(__ATOMIC_RELEASE);
   *p = v;
 #elif defined(__GNUC__) && !defined(__CC_ARM) && \
       defined(__GCC_ATOMIC_SHORT_LOCK_FREE) && (__GCC_ATOMIC_SHORT_LOCK_FREE == 2)

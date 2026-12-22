@@ -4,7 +4,8 @@
  */
 
 // tu_edpt_validate() wMaxPacketSize rules, the same in every build: zero, above the spec maximum (endpoint buffers are
-// sized to it) or non-compliant is rejected, except a fullspeed bulk power of 2 below 8 (e.g. USB-MIDI 4).
+// sized to it) or non-compliant is rejected, except a fullspeed bulk power of 2 below 8 (e.g. USB-MIDI 4). A periodic
+// bInterval outside USB 2.0 Table 9-13 is rejected too.
 
 #include "unity.h"
 
@@ -50,7 +51,7 @@ static void set_endpoint(uint8_t ep_addr, uint8_t xfer, uint16_t max_packet_size
   desc_ep.bEndpointAddress       = ep_addr;
   desc_ep.bmAttributes.xfer      = xfer;
   desc_ep.wMaxPacketSize         = tu_htole16(max_packet_size);
-  desc_ep.bInterval              = 0;
+  desc_ep.bInterval              = 1;
 }
 
 void setUp(void) {
@@ -178,4 +179,33 @@ void test_interrupt_isochronous_superspeed_bounded(void) {
   TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 1025, TUSB_SPEED_SUPER));
   TEST_ASSERT_TRUE(validate(TUSB_XFER_ISOCHRONOUS, 1024, TUSB_SPEED_SUPER));
   TEST_ASSERT_FALSE(validate(TUSB_XFER_ISOCHRONOUS, 1025, TUSB_SPEED_SUPER));
+}
+
+//--------------------------------------------------------------------+
+// bInterval
+//--------------------------------------------------------------------+
+
+// a zero fullspeed interrupt interval reached a modulo by zero in dwc2's periodic_xfer_countdown()
+void test_periodic_interval(void) {
+  const struct {
+    tusb_speed_t speed;
+    uint8_t      xfer, binterval;
+    bool         ok;
+  } cases[] = {
+      {TUSB_SPEED_FULL, TUSB_XFER_INTERRUPT, 0, false},     {TUSB_SPEED_FULL, TUSB_XFER_INTERRUPT, 1, true},
+      {TUSB_SPEED_FULL, TUSB_XFER_INTERRUPT, 255, true},    {TUSB_SPEED_HIGH, TUSB_XFER_INTERRUPT, 0, false},
+      {TUSB_SPEED_HIGH, TUSB_XFER_INTERRUPT, 1, true},      {TUSB_SPEED_HIGH, TUSB_XFER_INTERRUPT, 16, true},
+      {TUSB_SPEED_HIGH, TUSB_XFER_INTERRUPT, 17, false},    {TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 0, false},
+      {TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 1, true},    {TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 17, false},
+      {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 0, false},   {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 16, true},
+      {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 255, false}, {TUSB_SPEED_LOW, TUSB_XFER_ISOCHRONOUS, 1, false},
+      {TUSB_SPEED_LOW, TUSB_XFER_ISOCHRONOUS, 4, false},    {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 0, false},
+      {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 1, true},       {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 255, true},
+      {TUSB_SPEED_FULL, TUSB_XFER_BULK, 0, true},
+  };
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(cases); i++) {
+    set_endpoint(0x81, cases[i].xfer, cases[i].speed == TUSB_SPEED_LOW ? 8 : 64);
+    desc_ep.bInterval = cases[i].binterval;
+    TEST_ASSERT_EQUAL_MESSAGE(cases[i].ok, tu_edpt_validate(&desc_ep, cases[i].speed), "bInterval verdict");
+  }
 }
