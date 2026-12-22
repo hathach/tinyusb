@@ -1062,11 +1062,12 @@ bool midi2d_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint3
     }
     tu_edpt_stream_read_xfer(ep_rx);
   } else if (ep_addr == ep_tx->ep_addr && result == XFER_RESULT_SUCCESS) {
-    // Completed transfer freed FIFO room: flush discovery replies still pending.
+    uint16_t queued = _tx_start_xfer(p_midi);
+    // _tx_start_xfer just drained the FIFO into ep_buf: flush discovery replies still pending
+    // now, before the application refills it.
     if (p_midi->alt_setting == 1) {
       _nego_send_pending(p_midi);
     }
-    uint16_t queued = _tx_start_xfer(p_midi);
     // Send ZLP if no more data is queued but the last transfer was exactly mps
     if (queued == 0 && tu_fifo_count(&ep_tx->ff) == 0 && xferred_bytes > 0 &&
         (0 == (xferred_bytes & (ep_tx->mps - 1)))) {

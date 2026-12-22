@@ -252,6 +252,9 @@
     # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
     :test_midi2_device_zlp:
       - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
+    # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
+    :test_midi2_device_nego_ram:
+      - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
     # MTP suites model FS/HS bulk only; under SuperSpeed their 512-byte buffer is not a whole packet
     :test_mtp_device:
       - CFG_TUD_MSC=0
