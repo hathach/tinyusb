@@ -247,7 +247,7 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   uint16_t       spec_max;
   bool           compliant = true;
   bool           interval_ok = true;
-  // USB 2.0 Table 9-13: the exponent of a fullspeed/highspeed isochronous or highspeed interrupt interval
+  // USB 2.0 Table 9-13, USB 3.2 §9.6.6: the exponent of an isochronous, or a highspeed/superspeed interrupt, interval
   const bool     interval_exp = (desc_ep->bInterval >= 1 && desc_ep->bInterval <= 16);
   TU_LOG2("  Open EP %02X with Size = %u\r\n", desc_ep->bEndpointAddress, max_packet_size);
 
@@ -255,7 +255,7 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
     case TUSB_XFER_ISOCHRONOUS:
       spec_max = above_fullspeed ? 1024 : 1023;
       // USB 2.0 §5.6.4: no lowspeed isochronous
-      interval_ok = (speed != TUSB_SPEED_LOW) && (is_superspeed || interval_exp);
+      interval_ok = (speed != TUSB_SPEED_LOW && interval_exp);
       break;
 
     case TUSB_XFER_BULK:
@@ -269,11 +269,7 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
     case TUSB_XFER_INTERRUPT:
       spec_max = above_fullspeed ? 1024 : (speed == TUSB_SPEED_LOW ? 8 : 64);
       // USB 2.0 Table 9-13: fullspeed/lowspeed 1..255 frames. A lowspeed one below 10 (§5.7.4) is the HCD's to raise
-      if (speed == TUSB_SPEED_HIGH) {
-        interval_ok = interval_exp;
-      } else if (!is_superspeed) {
-        interval_ok = (desc_ep->bInterval > 0);
-      }
+      interval_ok = above_fullspeed ? interval_exp : (desc_ep->bInterval > 0);
       break;
 
     default:
