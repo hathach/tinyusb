@@ -130,6 +130,7 @@ endfunction()
 # Device and host both on USBHS, port 0, switched at run time: the USBHS vector dispatches on the controller's
 # mode (family.c), the DCD and HCD each deinit the controller for the other
 function(family_configure_dual_role_example TARGET RTOS)
+  target_compile_definitions(${TARGET} PUBLIC BOARD_DUAL_ROLE_SINGLE_PORT)
   family_configure_wch_example(${TARGET} ${RTOS} usbhs high 0)
 endfunction()
 
