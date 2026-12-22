@@ -351,8 +351,11 @@ whole-fleet table with a one-row table. A usbtest battery that ran every case is
 never retried, its FAIL, NOTRUN or HUNG cases go to the `usbtest` skill for diagnosis. One that
 stopped early (BUDGET cases) is retried like any other failure, under the same gate.
 The spec still lists a final battery: before the retry, drop `device/usbtest` from that board's
-`-bt`, or the board's `-b` and `-bt` both when it lists nothing else. With no board left there is
-no retry: a bare `--accumulate` runs every board.
+`-bt`, or the board's `-b` and `-bt` both when it lists nothing else. `-bt` is per board, so this
+also drops the battery of a variant of that board that stopped early: report that variant's BUDGET
+cases as not run. A board the spec lists with no `-bt` and whose battery is final is dropped too:
+reported, never retried. With no board left there is no retry: a bare `--accumulate` runs every
+board.
 If a board or fixture stops enumerating, or a tool of
 yours hangs in D state, that is a wedge: save `dmesg | tail -50` as an artifact beside the
 report (never into the report's rows) and name the board in `wedged`, without recovering it.
