@@ -388,7 +388,7 @@ board, its busport, the rung ceiling, the budget and the reservation. Follow `us
 from its triage up to that ceiling and never above it, holding the rig-wide reservation (Reservation) for every rig-wide rung.
 The skill is the installed agentrc's: `"${AGENTRC_DIR:-$HOME/.claude}"/skills/usb-kernel-recover/SKILL.md`, its script
 `"${AGENTRC_DIR:-$HOME/.claude}"/skills/usb-kernel-recover/scripts/usb_recover.sh` run under `sudo` by that path,
-quoted as shown, except a root-port cycle, a hub reconfigure or a controller operation, which runs as
+quoted as shown, except a root-port cycle, a hub power cycle, a hub reconfigure or a controller operation, which runs as
 Reservation says, through its `hil_reserve.py run`; a host without that install, `tusb` so far, has no shared
 recovery until it has one.
 Rung 1 resets through the board's recovery flasher (`flasher_recover`, else `flasher`); one that
