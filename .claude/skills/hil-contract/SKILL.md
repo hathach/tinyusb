@@ -21,8 +21,20 @@ Default to **local**. Use **remote** only when on a dev PC and the request or ta
 
 htpc, a dev PC, also carries TinyUF2's rig, `test/hil/local.json` in that checkout (its contract's Hosts/rosters): a rig-wide operation there holds that roster's lock names too (Reservation).
 
-`tusb` (ssh alias `hifiphile`) is an external rig (hosted by maintainer hifiphile), exercised by the
-GitHub CI `hil-tinyusb (hfp.json)` and `hil-fork (hfp.json)` matrix jobs — **never run HIL against it unless the user explicitly asks.**
+`ci`'s boards are shared with other projects, whose firmware can enumerate with a serial only their roster has. A
+rig-wide operation on `ci` (Reservation) takes `test/hil/tinyusb.json` and the current `test/hil/ci.json` of each of
+these, from the default branch unless one is named; a copy of the file will do where the rig has no checkout:
+
+- `adafruit/tinyuf2`
+- `adafruit/Adafruit_nRF52_Bootloader`
+- `adafruit/Adafruit_TinyUSB_Arduino`
+- `adafruit/Adafruit_SPIFlash`
+- `adafruit/ArduinoCore-samd`
+- `adafruit/Adafruit_nRF52_Arduino`
+- `adafruit/arduino-esp32`, branch `hathach/agent-master`
+
+`tusb` (ssh alias `hifiphile`) is HiFiPhile's rig: **a session of another account operates nothing on it, asked or
+not** (`hil` Rig owners). GitHub CI runs `hil-tinyusb (hfp.json)`, `hil-hfp-iar` and `hil-fork (hfp.json)` there.
 
 A roster lists `boards` and parked `boards-skip`. Common entry fields: `name` (the board's lock name unless the entry has `probe`: then the lock is agentrc's registry `name` for that probe, `hil_util.lock_name`), `uid` (the serial TinyUSB firmware reports), `probe`, `tests`, and optional `variant`, `logger`, `toolchain`, `uart_uid`, `note`; `test/hil/hil_test.py`'s `Board` type is the full shape. A board's `flasher {name, uid, args, vid_pid, verify}` and optional `flasher_recover` are agentrc's, from its board registry (`skills/hil/boards.json` of the agentrc `test/hil/helper/agentrc.py` selects, `hil` Board registry) by `probe`, the serial of the debug probe the board is wired to, never the roster's: a rig board's wiring changes by an agentrc commit, installed where the harness runs and bumped in CI's pin `test/hil/agentrc.json`. The registry holds only the `ci` farm's boards: `hfp.json`, the contributor rig, keeps each board's own `flasher` (and `flasher_recover`) in the roster, without `probe`. Every reader of a flasher resolves the entry through `hil_util.hil_boards()`. A review may add or enable a `local.json` entry on a dev PC: name, board uid, tests, a flashable example to run on it, and `probe` when the registry holds the board's probe, else the board's own `flasher`.
 
@@ -41,13 +53,17 @@ The launcher for the `hil` skill's Farm check is `test/hil/helper/hil_farm_check
 to the full matrix). Manual use:
 
 ```bash
-SEL=$(python3 tools/change_impact.py --base master test/hil/tinyusb.json)
-FULL=$(printf '%s' "$SEL" | python3 -c "import json,sys; print(json.load(sys.stdin)['full'])")
-ARGS=$(printf '%s' "$SEL" | python3 -c "import json,sys; print(json.load(sys.stdin)['args']['tinyusb.json'])")
-if [ "$FULL" = "True" ] || [ -n "$ARGS" ]; then
-  python3 test/hil/hil_test.py $ARGS test/hil/tinyusb.json   # $ARGS empty when full: run everything
+if SEL=$(python3 tools/change_impact.py --base master test/hil/tinyusb.json) &&
+   FULL=$(printf '%s' "$SEL" | python3 -c "import json,sys; print(json.load(sys.stdin)['full'])") &&
+   ARGS=$(printf '%s' "$SEL" | python3 -c "import json,sys; print(json.load(sys.stdin)['args']['tinyusb.json'])"); then
+  if [ "$FULL" = "True" ] || [ -n "$ARGS" ]; then
+    python3 test/hil/hil_test.py $ARGS test/hil/tinyusb.json   # $ARGS empty when full: run everything
+  else
+    echo "diff affects nothing on this rig - skip HIL"
+  fi
 else
-  echo "diff affects nothing on this rig - skip HIL"
+  echo "selector failed - no selection: not a skip, not a full run; fix it and select again" >&2
+  false
 fi
 ```
 
@@ -161,8 +177,7 @@ Env overrides: `REMOTE`, `REMOTE_DIR`, `CONFIG`, `ROOT_DIR`.
 ### Timing
 
 Runs take 2-5 min per board, but a stuck fleet runs to `HIL_POOL_TIMEOUT` — 60 min
-unless the env pins it — and in CI a worker the kernel will not let die (D state) holds the job
-until its `timeout-minutes`. The run logs its guard in the startup line; never declare a run
+unless the env pins it. The run logs its guard in the startup line; never declare a run
 stuck before THAT value has elapsed.
 The Bash tool caps a foreground timeout at 10 min, so **run it in the background** --
 never a foreground timeout, which would kill the run before its own guard can write a
@@ -242,9 +257,9 @@ python3 test/hil/helper/hil_lock.py release "$LOCK"
 - A hold refused by another holder: `hil_lock.py status` gives the holder and reason to report. A holder reason of `hil_test.py` is a battery run, on `ci` usually a CI job mid-test; waiting and the budget follow `hil` Board locks; a `role: cleanup-holder` holder is reported as a recovery blocker, released only through the owning project's recovery procedure, and `hil_lock.py release` refuses to kill it.
 
 - A manual session on a dev-bench board with no entry in this host's HIL config locks it by an agreed board name, with no config: `hil_lock.py hold BOARD --reason "..."` only reserves that name, so verify the probe serial and board identity yourself. A named-board lock needs no config; config-driven tools (`hil_test.py`, `hil_lock.py hold --all`) still need this host's config, and a farm check off `ci` and `tusb` refuses without one.
-- Rig-wide operations affect every board, so they hold every board on the host first (`hil` Board locks). Every `hil_reserve.py run` needs every project on the host to load agentrc at or after 2dec666, whose `hil_lock` checks the reservation's host fence (here the `test/hil/agentrc.json` pin CI runs and the rig's installed agentrc, which `python3 test/hil/helper/agentrc.py check` on the rig names; TinyUF2's the same), and the farm setup that exempts the lock directory from `/tmp` cleanup; until then no reservation runs. A root-port cycle (`usb_recover.sh root-cycle`, rung 2 of `usb-kernel-recover`) runs only through agentrc's `hil_reserve.py`, with every roster on this host: on `ci`, `python3 "${AGENTRC_DIR:-$HOME/.claude}"/skills/hil/scripts/hil_reserve.py run root-cycle <busport> --roster test/hil/tinyusb.json --roster <tinyuf2 checkout>/test/hil/ci.json --reason "..."`; on htpc, `test/hil/local.json` and TinyUF2's `test/hil/local.json`. It refuses when a device under that root port is not explained by those rosters, holds every board of every roster in one process around the cycle, and releases every lock when it ends unless a descendant of its command survives or its host fence cannot be cleared, which keeps the host; its BLOCKER line says `holding` or `released` and how to release (`hil` Board locks). Unless the cycle ended clean with every device back, the blocker and unproven receipts are logged on every board; the next task reports them. Other rig-wide operations (a leaf hub's `uhubctl` power cycle) take `hil_lock.py hold --all --reason "..."` (this host's config as the farm check picks it, else `test/hil/local.json`; it refuses when that is missing and no `--config` names one) plus a separate `hil_lock.py hold <names> --reason "..."` for the other project's lock names on a shared host (its contract's Reservation names them), and proceed only when every hold succeeded; on a refusal, `hil_lock.py release` a name of each hold you took, never `release --all`, then wait within the budget or return the holder (`hil` Board locks). A hub reconfigure (`usb-kernel-recover` section 3a, one hub's children failing enumeration) runs through `hil_reserve.py run hub-authorize <hub busport> --hub-id <vid:pid> --hub-board <lock> ...`, with the same rosters and `--reason` as a root-port cycle, but for section 3a's exception (a hub a released blocker left at `authorized` 0, restored under the hold above); it stays refused until the rig's installed `usb_recover` is refreshed by `hil-farm-setup`, and section 3a and its `--help` have the declarations. A controller operation (`usb-kernel-recover`'s `pci-rebind`, `pci-bind`, for a dead controller) runs only through `hil_reserve.py run pci-rebind <pciaddr>` (`pci-bind <pciaddr>` for a controller left driverless), with the same rosters and `--reason` as a root-port cycle; its `--help` has what it checks, holds and judges. It also stays refused until the rig's installed `usb_recover` is refreshed by `hil-farm-setup`.
+- Rig-wide operations affect every board, so they hold every board on the host first (`hil` Board locks). Every `hil_reserve.py run` needs every project on the host to load agentrc at or after 2dec666, whose `hil_lock` checks the reservation's host fence (here the `test/hil/agentrc.json` pin CI runs and the rig's installed agentrc, which `python3 test/hil/helper/agentrc.py check` on the rig names; every other project's pin the same), and the farm setup that exempts the lock directory from `/tmp` cleanup; until then no reservation runs. A root-port cycle (`usb_recover.sh root-cycle`, rung 2 of `usb-kernel-recover`) runs only through agentrc's `hil_reserve.py`, with one `--roster` per roster of this host (Hosts/rosters): `python3 "${AGENTRC_DIR:-$HOME/.claude}"/skills/hil/scripts/hil_reserve.py run root-cycle <busport> --roster <roster> --roster <roster> ... --reason "..."`. It refuses when a device under that root port is not explained by those rosters, holds every board of every roster in one process around the cycle, and releases every lock when it ends unless a descendant of its command survives or its host fence cannot be cleared, which keeps the host; its BLOCKER line says `holding` or `released` and how to release (`hil` Board locks). Unless the cycle ended clean with every device back, the blocker and unproven receipts are logged on every board; the next task reports them. A hub power cycle is of one leaf's port and runs only through `hil_reserve.py run hub-cycle <busport>`, the leaf's busport, with the same rosters and `--reason`; `usb-kernel-recover` says which leaf may be cycled. A rig-wide step that `hil_reserve.py run` has no verb for (section 3a's exception below, `usb-kernel-recover` section 5's `uhubctl ... -a on`, and its sysrq and hypervisor rungs once the user approved them) takes a manual hold, never a step that has a verb: `hil_lock.py hold --all --reason "..."` (this host's config as the farm check picks it, else `test/hil/local.json`; it refuses when that is missing and no `--config` names one) plus, when the host's other rosters (Hosts/rosters) have lock names that config lacks, one `hil_lock.py hold <names> --reason "..."` for those names alone (a name the first hold took refuses the second). Proceed only when every hold succeeded; on a refusal, `hil_lock.py release` a name of each hold you took, never `release --all`, then wait within the budget or return the holder (`hil` Board locks). A hub reconfigure (`usb-kernel-recover` section 3a, one hub's children failing enumeration) runs through `hil_reserve.py run hub-authorize <hub busport> --hub-id <vid:pid> --hub-board <lock> ...`, with the same rosters and `--reason` as a root-port cycle, but for section 3a's exception (a hub a released blocker left at `authorized` 0, restored under the hold above); it stays refused until the rig's installed `usb_recover` is refreshed by `hil-farm-setup`, and section 3a and its `--help` have the declarations. A controller operation (`usb-kernel-recover`'s `pci-rebind`, `pci-bind`, for a dead controller) runs only through `hil_reserve.py run pci-rebind <pciaddr>` (`pci-bind <pciaddr>` for a controller left driverless), with the same rosters and `--reason` as a root-port cycle; its `--help` has what it checks, holds and judges. It also stays refused until the rig's installed `usb_recover` is refreshed by `hil-farm-setup`.
 - `hil_lock.py status` lists holders. Locks auto-release when the holder process dies (kernel flock); `/tmp` clears on reboot.
-- Forcing past a lock: `HIL_NO_BOARD_LOCK=1 python3 test/hil/hil_test.py ...` bypasses the guard without killing the holder. It risks colliding with whatever holds it. The busy check still runs and a failed cleanup is still logged, while a restoration resolves nothing; `run_case.py` and `wedge_drill.py` ignore the variable.
+- Forcing past a lock, only when `hil` Board locks allows it for that board: `HIL_NO_BOARD_LOCK=1 python3 test/hil/hil_test.py -b <that board> ...` bypasses the guard without killing the holder. It bypasses every board the run selects, so name no other; set it on that one command, never exported, since `hil_remote.py` forwards `HIL_*` to the rig. It risks colliding with whatever holds it. The busy check still runs and a failed cleanup is still logged, while a restoration resolves nothing; `run_case.py` and `wedge_drill.py` ignore the variable.
 
 ## Results
 
@@ -281,7 +296,8 @@ record (`HIL report unavailable` notice) that blocks the sequence. Each row's `w
 is the report's own verdict (a `board-wedged` cell: a confirmed hang, or one the battery could
 not rule out) and is copied with the row; the
 top-level `wedged` names requested boards, never a variant row name.
-A run refused with `board(s) not in <config>` is re-run without the unknown names only while
+A run refused with `board(s) not in <config>` (`hil_test.py`) or `not in the config: ...`
+(`hil_remote.py`) is re-run without the unknown names only while
 a known name remains — an empty `-b` list runs every configured board — keeping the full
 requested list on the `hil_report.py` call, which emits a `ran: false` row for each unknown
 board. When no run started (a missing config, every name unknown, a refused hold with no
@@ -331,9 +347,16 @@ lists locked and wedged boards too, and an accumulated retry would clear a cavea
 must keep. Retry from the `<config>.failed` spec the run just wrote, which
 already begins with `--accumulate` and restricts each board to its failed tests. A hand-scoped
 `-b <board>` retry MUST pass `--accumulate` too: a fresh run unlinks the report, replacing the
-whole-fleet table with a one-row table. A usbtest battery that produced per-case verdicts is not
-auto-retried; its result already stands, and its FAIL, NOTRUN or HUNG cases go to the `usbtest`
-skill for diagnosis. If a board or fixture stops enumerating, or a tool of
+whole-fleet table with a one-row table. A usbtest battery that ran every case is final:
+never retried, its FAIL, NOTRUN or HUNG cases go to the `usbtest` skill for diagnosis. One that
+stopped early (BUDGET cases) is retried like any other failure, under the same gate.
+The spec still lists a final battery: before the retry, drop `device/usbtest` from that board's
+`-bt`, or the board's `-b` and `-bt` both when it lists nothing else. `-bt` is per board, so this
+also drops the battery of a variant of that board that stopped early: report that variant's BUDGET
+cases as not run. A board the spec lists with no `-bt` and whose battery is final is dropped too:
+reported, never retried. With no board left there is no retry: a bare `--accumulate` runs every
+board.
+If a board or fixture stops enumerating, or a tool of
 yours hangs in D state, that is a wedge: save `dmesg | tail -50` as an artifact beside the
 report (never into the report's rows) and name the board in `wedged`, without recovering it.
 If a retry is still not enough, an interactive
@@ -371,7 +394,7 @@ board, its busport, the rung ceiling, the budget and the reservation. Follow `us
 from its triage up to that ceiling and never above it, holding the rig-wide reservation (Reservation) for every rig-wide rung.
 The skill is the installed agentrc's: `"${AGENTRC_DIR:-$HOME/.claude}"/skills/usb-kernel-recover/SKILL.md`, its script
 `"${AGENTRC_DIR:-$HOME/.claude}"/skills/usb-kernel-recover/scripts/usb_recover.sh` run under `sudo` by that path,
-quoted as shown, except a root-port cycle, a hub reconfigure or a controller operation, which runs as
+quoted as shown, except a root-port cycle, a hub power cycle, a hub reconfigure or a controller operation, which runs as
 Reservation says, through its `hil_reserve.py run`; a host without that install, `tusb` so far, has no shared
 recovery until it has one.
 Rung 1 resets through the board's recovery flasher (`flasher_recover`, else `flasher`); one that
@@ -398,7 +421,7 @@ changed row's earlier cells in the sidecar's `history`, oldest first, which `sum
 A pool-guard or abort report written over an unreadable sidecar keeps the earlier Markdown below its
 table as labelled legacy text: those rows are in no JSON, and no verdict is read from them.
 
-A board whose flasher probe has no VCOM (or whose BSP has no UART) uses RTT as its console — "No serial device found for /dev/serial/by-id/…" on every host test is the symptom. Config: `"logger": "rtt"` (jlink flashers only) plus a self-named variant carrying the define — `"variant": [{"name": "<board>", "defines": ["LOGGER=rtt"]}]` — and prebuilt example sets must carry the same `-DLOGGER=rtt`. Caveat: the cdc/msc-fixture host tests don't speak RTT yet, so such a board cannot carry `is_cdc`/`is_msc` fixtures (the config loader rejects it). Details: the `rtt` skill.
+A board whose flasher probe has no VCOM (or whose BSP has no UART) uses RTT as its console — "No serial device found for /dev/serial/by-id/…" on every host test is the symptom. Config: `"logger": "rtt"` (jlink flashers only) plus a self-named variant carrying the define — `"variant": [{"name": "<board>", "defines": ["LOGGER=rtt"]}]` — and prebuilt example sets must carry the same `-DLOGGER=rtt`. Details: the `rtt` skill.
 
 ## Harness tests
 
