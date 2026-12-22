@@ -352,6 +352,17 @@ def board_options(board: dict, repo_root: str) -> set:
     return out
 
 
+def builds_port(board: dict, port: str, repo_root: str) -> bool:
+    """Whether a roster board's build compiles a port: its family does for every board
+    (FAMILY_OPTION_ONLY_PORTS aside), or the board turns on an option gating the port, which its
+    family file never names (e.g. MAX3421_HOST=1 from the roster on metro_m4_express, or from
+    its own board.cmake)."""
+    if board_family(board['name'], repo_root) in \
+            port_families(port, repo_root) - FAMILY_OPTION_ONLY_PORTS.get(port, set()):
+        return True
+    return bool(board_options(board, repo_root) & port_option_gates(repo_root).get(port, set()))
+
+
 @functools.lru_cache(maxsize=None)
 def path_families(rel_dir: str, repo_root: str) -> set:
     """Board families whose family.cmake (or espressif component CMakeLists)
@@ -800,14 +811,9 @@ def _classify_one(path, repo_root, roster_boards, extras: set, s: _Sel,
             s.reasons.append(f'{path}: port {port} maps to no board family, no contribution')
             return
         s.families.update(fams)
-        # a board can also pull the port in through a build option (e.g. MAX3421_HOST=1
-        # from the roster on metro_m4_express, or from its own board.cmake), which its
-        # family file never names
         gates = port_option_gates(repo_root).get(port, set())
         native = fams - FAMILY_OPTION_ONLY_PORTS.get(port, set())
-        boards = [b['name'] for b in roster_boards
-                  if (board_family(b['name'], repo_root) in native or
-                      (gates and board_options(b, repo_root) & gates)) and (board_roles(b) & roles)]
+        boards = [b['name'] for b in roster_boards if builds_port(b, port, repo_root) and (board_roles(b) & roles)]
         tests = role_tests(roles, extras)
         s.roles.update(roles)
         why = f'{path}: port {port} -> families {sorted(fams)}'

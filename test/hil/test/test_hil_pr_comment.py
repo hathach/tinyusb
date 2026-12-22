@@ -7,10 +7,15 @@
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -28,6 +33,28 @@ cat "$GH_PAGES"
 '''
 
 
+# hil_test.py on a cancel: a board process outlives it, in its cleanup until the test has seen it waited for
+HARNESS_STUB = '''import pathlib, signal, subprocess, sys, time
+def stop(*_):
+    pathlib.Path('report').write_text('interrupted')
+    subprocess.Popen([sys.executable, 'board.py'], start_new_session=True, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    sys.exit(130)
+signal.signal(signal.SIGINT, stop)
+pathlib.Path('running').touch()
+time.sleep(10)
+'''
+# bounded, so a failed test leaves no process
+BOARD_STUB = '''import pathlib, time
+end = time.monotonic() + 30
+while time.monotonic() < end:
+    if pathlib.Path('waited-for').exists():
+        pathlib.Path('parked').touch()
+        break
+    time.sleep(0.02)
+'''
+
+
 def job_step(name, job='hil-comment'):
     """The text of the step `name` of `job`, up to the next step."""
     text = WORKFLOW.read_text(encoding='utf-8')
@@ -40,6 +67,8 @@ def job_step(name, job='hil-comment'):
 
 def step_script(name, job='hil-comment'):
     block = job_step(name, job)
+    if one := re.search(r'^        run: ([^|\s].*\n)', block, re.M):
+        return one[1]
     body = block[block.index('        run: |\n') + len('        run: |\n'):]
     lines = []
     for line in body.splitlines():
@@ -302,14 +331,52 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertEqual([c.startswith(call.format(s)) for c, s in zip(calls, states, strict=True)], [True] * 6, calls)
         self.assertTrue(calls[-1].endswith('did not run: too big'), calls[-1])
 
+    NOTHING_TESTED = 'Nothing was tested: no rig had a board to test, or every test was skipped (see the PR comment)'
+
     def test_legs_that_tested_nothing_are_no_pass(self):
-        for result, state, text in (('success', 'error', 'No rig had a board to test'),
+        for result, state, text in (('success', 'error', self.NOTHING_TESTED),
                                     ('failure', 'failure', 'A rig job failed')):
             with self.subTest(result):
                 self.run_step('Set the final status', 'hil-fork-status', **self.status_env(), RIG_RESULT=result,
                               TESTED='')
                 self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
                 self.assertTrue(self.gh_calls()[-1].endswith(f'description={text}'), self.gh_calls()[-1])
+
+    def test_a_pass_says_what_did_not_run(self):
+        partly = 'The rig jobs passed; boards not run, firmware refused:{} (see the PR comment)'
+        skipped = '; a rig ran none, superseded'
+        stale = 'Not tested: a newer push or Build attempt superseded this one'
+        for env, state, text in (
+                ({'TINYUSB_REFUSED': '12'}, 'success', partly.format(' tinyusb 12')),
+                ({'HFP_REFUSED': '1'}, 'success', partly.format(' hfp 1')),
+                ({'TINYUSB_REFUSED': '12', 'HFP_REFUSED': '10', 'STALE': 'true'}, 'success',
+                 partly.format(' tinyusb 12 hfp 10') + skipped),
+                ({'STALE': 'true'}, 'success', 'The rig jobs passed' + skipped),
+                ({'STALE': 'true', 'TESTED': ''}, 'error', stale),
+                ({'TINYUSB_REFUSED': '3', 'RIG_RESULT': 'failure'}, 'failure', 'A rig job failed')):
+            with self.subTest(env):
+                self.run_step('Set the final status', 'hil-fork-status',
+                              **{**self.status_env(), 'RIG_RESULT': 'success', 'TESTED': 'true', **env})
+                self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
+                self.assertEqual(self.gh_calls()[-1].partition('description=')[2], text)
+                self.assertLessEqual(len(text), 140, "GitHub's limit")
+
+    def test_a_superseded_run_leaves_the_rig_with_a_report(self):
+        (self.d / 'bin' / 'python3').write_text('#!/bin/bash\necho "$*" >> "$GH_LOG"\n'
+                                                '[ "$2" != fresh ] || exit "$FRESH_RC"\n')
+        (self.d / 'bin' / 'python3').chmod(0o755)
+        env = {'PR': '7', 'ATTEMPT': '1', 'HEAD_SHA': 'abc', 'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': 'report'}
+        for rc, stale, warns in ((0, False, False), (4, True, True), (2, False, True), (1, False, True)):
+            with self.subTest(rc=rc):
+                (self.d / 'out').write_text('')
+                (self.d / 'gh.log').unlink(missing_ok=True)
+                r = self.run_step("Check the firmware is still the PR's latest", 'hil-fork', **env, FRESH_RC=str(rc))
+                self.assertEqual((self.d / 'out').read_text(), 'stale=true\n' if stale else '')
+                self.assertEqual('::warning::' in r.stdout, warns, r.stdout)
+                check, *reports = self.gh_calls()
+                self.assertTrue(check.endswith('hil_fork.py fresh --repo x/y --pr 7 --run-id 42 --attempt 1 '
+                                               '--head-sha abc --workflow build.yml'), check)
+                self.assertEqual([' no-selection rig.json _Not tested: ' in c for c in reports], [True] * stale)
 
     def test_a_download_short_of_the_sized_artifacts_fails_the_rig_job(self):
         step = 'Check every sized artifact downloaded'
@@ -340,7 +407,33 @@ class TestHilReportLayout(unittest.TestCase):
                 self.run_step('Test on actual hardware', 'hil-fork', rc=admit_rc,
                               **{**env, 'ADMIT_RC': str(admit_rc), 'BOARDS_OUT': boards})
                 self.assertIn(last, self.gh_calls()[-1])
-                self.assertEqual((self.d / 'out').read_text(), 'rig=true\n' if boards else '')
+                self.assertEqual((self.d / 'out').read_text(), '', 'no result yet')
+
+    def test_a_run_that_skipped_every_test_is_no_pass(self):
+        """hil_test.py exits 0 on it: from its report to the status."""
+        for d in ('test', 'tools'):
+            (self.d / d).symlink_to(REPO / d)
+        (self.d / 'bin' / 'python3').write_text(f'''#!/bin/bash
+case "$1 $2" in
+  */hil_fork.py\\ admit) echo '-b a' ;;
+  */hil_test.py*) mkdir -p report; echo "$REPORT" > report/hil_report.json ;;
+  *) exec {shlex.quote(sys.executable)} "$@" ;;
+esac
+''')
+        (self.d / 'bin' / 'python3').chmod(0o755)
+        for other, state, text in (('skip', 'error', self.NOTHING_TESTED), ('pass', 'success', 'The rig jobs passed')):
+            with self.subTest(other):
+                (self.d / 'out').write_text('')
+                cells = {'device/hid_composite_freertos': 'skip', 'device/cdc_msc': other}
+                rig = {'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': 'report',
+                       'REPORT': json.dumps({'rows': [{'board': 'a', 'cells': cells}]})}
+                self.run_step('Test on actual hardware', 'hil-fork', **rig)
+                self.assertEqual((self.d / 'out').read_text(), '', 'the harness has run, not passed a test')
+                self.run_step('Check a test passed', 'hil-fork', **rig)
+                self.run_step('Set the final status', 'hil-fork-status', **self.status_env(), RIG_RESULT='success',
+                              TESTED=(self.d / 'out').read_text().strip().removeprefix('rig='))
+                self.assertTrue(self.gh_calls()[-1].endswith(f'description={text}'), self.gh_calls()[-1])
+                self.assertIn(f' -f state={state} ', self.gh_calls()[-1])
 
     def test_files_it_cannot_name_are_left_with_a_warning(self):
         cases = {'none listed': ([['sysview-x']], {}),
@@ -385,6 +478,55 @@ class TestHilReportSteps(unittest.TestCase):
         self.assertRegex(block, r'\n        timeout-minutes: \d+\n')
         self.assertIn('\n        continue-on-error: true\n', block)
         self.assertNotIn('\n        if:', block)
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+class TestForkRunCancel(unittest.TestCase):
+    def test_a_cancel_reaches_the_harness_and_its_boards_are_waited_for(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        python = shlex.quote(sys.executable)
+        (d / 'harness.py').write_text(HARNESS_STUB)
+        (d / 'board.py').write_text(BOARD_STUB)
+        (d / 'python3').write_text(f'''#!/bin/bash
+case "$1" in
+  */hil_fork.py) echo "-b a" ;;
+  */hil_test.py) exec {python} harness.py ;;
+  *) script=$1; shift; exec {python} {shlex.quote(str(REPO))}/"$script" "$@" ;;
+esac
+''')
+        (d / 'python3').chmod(0o755)
+        env = {**os.environ, 'PATH': f'{d}{os.pathsep}{os.environ["PATH"]}', 'RUNNER_TEMP': str(d),
+               'GITHUB_OUTPUT': str(d / 'out'), 'HIL_JSON': 'rig.json', 'HIL_REPORT_DIR': str(d),
+               'RUNNER_TRACKING_ID': f'test-{uuid.uuid4()}'}
+
+        def start(step):
+            # from a file, as the runner does: `bash -c` execs its last command by itself
+            (d / 'step.sh').write_text(step_script(step, 'hil-fork'))
+            return subprocess.Popen(['bash', '-e', 'step.sh'], cwd=d, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+        run = start('Test on actual hardware')
+        self.addCleanup(run.stdout.close)
+        deadline = time.monotonic() + 10
+        while not (d / 'running').exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((d / 'running').exists(), 'the harness did not start')
+        run.send_signal(signal.SIGINT)   # to the step's own process alone, as the runner
+        try:
+            rc = run.wait(5)
+        except subprocess.TimeoutExpired:
+            os.killpg(run.pid, signal.SIGKILL)
+            run.wait()
+            self.fail('the cancel did not reach the harness')
+        self.assertEqual((rc, (d / 'report').read_text()), (130, 'interrupted'))
+        wait = start('Wait for stopped HIL boards')
+        seen = wait.stdout.readline()   # its first line names what it waits for, or none came: it has ended
+        (d / 'waited-for').touch()
+        out, _ = wait.communicate(timeout=20)
+        self.assertRegex(seen, r'^waiting up to 120s for: \d+ .*board\.py')
+        self.assertEqual((wait.returncode, out), (0, 'all ended\n'))
+        self.assertTrue((d / 'parked').exists())
 
 
 if __name__ == '__main__':

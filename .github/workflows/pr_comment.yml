@@ -139,12 +139,27 @@ jobs:
           RIG_RESULT: ${{ needs.hil-fork.result }}
           REFUSED: ${{ needs.pr_number.outputs.fork_refused }}
           TESTED: ${{ needs.hil-fork.outputs.tinyusb || needs.hil-fork.outputs.hfp }}
+          TINYUSB_REFUSED: ${{ needs.hil-fork.outputs.tinyusb_refused }}
+          HFP_REFUSED: ${{ needs.hil-fork.outputs.hfp_refused }}
+          STALE: ${{ needs.hil-fork.outputs.stale }}
         run: |
           case "$RIG_RESULT" in
             success)
-              # a leg without a board passes: no pass when that is all of them
-              if [ -n "$TESTED" ]; then state=success; text='The rig jobs passed'
-              else state=error; text='No rig had a board to test'; fi ;;
+              # a leg that tested nothing passes: no pass when that is all of them
+              if [ -n "$TESTED" ]; then
+                state=success; text='The rig jobs passed'
+                # what the pass does not cover, within the 140 characters of a description
+                refused="${TINYUSB_REFUSED:+ tinyusb $TINYUSB_REFUSED}${HFP_REFUSED:+ hfp $HFP_REFUSED}"
+                if [ -n "$refused" ]; then
+                  text+="; boards not run, firmware refused:$refused (see the PR comment)"
+                fi
+                if [ -n "$STALE" ]; then text+='; a rig ran none, superseded'; fi
+              elif [ -n "$STALE" ]; then
+                state=error; text='Not tested: a newer push or Build attempt superseded this one'
+              else
+                state=error
+                text='Nothing was tested: no rig had a board to test, or every test was skipped (see the PR comment)'
+              fi ;;
             failure) state=failure; text='A rig job failed' ;;
             cancelled) state=error; text='A rig job was cancelled' ;;
             *) state=error; text="The rig jobs did not run${REFUSED:+: $REFUSED}" ;;
@@ -186,12 +201,19 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # `true` from a rig that had a board to test; a name per rig, as the legs would overwrite a shared one
+    # `true` from a rig where a test passed; a name per rig, as the legs would overwrite a shared one
     outputs:
-      tinyusb: ${{ steps.test.outputs.tinyusb }}
-      hfp: ${{ steps.test.outputs.hfp }}
+      tinyusb: ${{ steps.tested.outputs.tinyusb }}
+      hfp: ${{ steps.tested.outputs.hfp }}
+      # how many boards' firmware was refused, unset for none
+      tinyusb_refused: ${{ steps.test.outputs.tinyusb_refused }}
+      hfp_refused: ${{ steps.test.outputs.hfp_refused }}
+      # `true` from any leg that tested nothing for a superseded run; an empty output overwrites none
+      stale: ${{ steps.fresh.outputs.stale }}
     env:
       HIL_JSON: test/hil/${{ matrix.display }}
+      # as build.yml's: a cancelled run's report is written before the runner's kill
+      HIL_STOP_GRACE_S: '5'
     steps:
       # RUNNER_TEMP is emptied for every job: a re-run repeats the whole selection
       - name: Set HIL report dir
@@ -211,10 +233,37 @@ jobs:
       - name: Get agentrc
         run: python3 test/hil/helper/agentrc.py fetch
 
+      # the wait for the rig can outlast the push: a superseded run's result would only be discarded. Before the
+      # download, which falls short once a Build re-run replaced the artifacts; a step of its own, so the harness never
+      # holds the token
+      - name: Check the firmware is still the PR's latest
+        id: fresh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.pr_number.outputs.number }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          rc=0
+          python3 test/hil/helper/hil_fork.py fresh --repo "$REPO" --pr "$PR" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" --workflow build.yml || rc=$?
+          case $rc in
+            0) ;;
+            4) echo "::warning::Not tested: a newer push or Build attempt superseded run $RUN_ID"
+               echo "stale=true" >> "$GITHUB_OUTPUT"
+               python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" \
+                 '_Not tested: a newer push or Build attempt superseded this one._' --report-dir "$HIL_REPORT_DIR" ;;
+            # hil-comment checks again before it posts, so testing a stale run costs rig time alone
+            *) echo "::warning::cannot tell whether run $RUN_ID is still the PR's latest (exit $rc): testing it" ;;
+          esac
+
       # outside the checkout and left zipped: hil_fork.py unpacks within its limits, then copies in only the files the
       # harness flashes. By id: a re-run of the Build run since may have uploaded others, never sized. Not merged: each
       # archive in its own directory, so none overwrites another
       - name: Download the fork's firmware
+        if: steps.fresh.outputs.stale != 'true'
         timeout-minutes: 5
         uses: actions/download-artifact@v8
         with:
@@ -226,6 +275,7 @@ jobs:
 
       # download-artifact only warns about an id that a re-run of the Build run superseded: never test the rest alone
       - name: Check every sized artifact downloaded
+        if: steps.fresh.outputs.stale != 'true'
         env:
           ARTIFACTS: ${{ needs.pr_number.outputs.fork_artifacts }}
         run: |
@@ -239,6 +289,7 @@ jobs:
 
       - name: Test on actual hardware
         id: test
+        if: steps.fresh.outputs.stale != 'true'
         run: |
           rc=0
           BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON") || rc=$?
@@ -252,8 +303,19 @@ jobs:
             python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" "$none" --report-dir "$HIL_REPORT_DIR"
             exit $rc
           fi
-          echo "$(basename "$HIL_JSON" .json)=true" >> "$GITHUB_OUTPUT"
-          python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
+          exec python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
+
+      # build.yml's hil_wait_boards: the boards a cancel or a stop left end their cleanup before the job does
+      - name: Wait for stopped HIL boards
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 test/hil/helper/wait_job_processes.py --timeout 120
+
+      # hil_test.py exits 0 when every test was skipped. After a success alone: a failed leg's status is its failure
+      - name: Check a test passed
+        id: tested
+        run: python3 test/hil/helper/hil_fork.py tested "$HIL_JSON" >> "$GITHUB_OUTPUT"
 
       - name: Prepare HIL report
         if: always()

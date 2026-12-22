@@ -1307,7 +1307,7 @@ def test_device_hid_boot_interface(board):
 
 def test_device_hid_composite_freertos(id):
     # TODO implement later
-    pass
+    return 'skipped'
 
 
 def test_device_printer_to_cdc(board):
