@@ -274,10 +274,12 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_load_acquire(const volatile u
   return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 #else
   /* Targets without lock-free 16-bit atomics (e.g., Clang ARMv6-M) or non-GNU
-   * compilers fall back to volatile access plus TU_MEMORY_BARRIER(). Note:
-   * toolchains without TU_MEMORY_BARRIER (such as CCRX) remain plain volatile. */
+   * compilers use volatile access. Single-core IAR needs only a compiler fence.
+   * Toolchains without TU_MEMORY_BARRIER (such as CCRX) remain plain volatile. */
   uint16_t v = *p;
-  #ifdef TU_MEMORY_BARRIER
+  #if !TUP_MCU_MULTIPLE_CORE && defined(__ICCARM__)
+  __asm volatile("" ::: "memory");
+  #elif defined(TU_MEMORY_BARRIER)
   TU_MEMORY_BARRIER();
   #endif
   return v;
@@ -292,7 +294,9 @@ TU_ATTR_ALWAYS_INLINE static inline void tu_ff_store_release(volatile uint16_t *
       defined(__GCC_ATOMIC_SHORT_LOCK_FREE) && (__GCC_ATOMIC_SHORT_LOCK_FREE == 2)
   __atomic_store_n(p, v, __ATOMIC_RELEASE);
 #else
-  #ifdef TU_MEMORY_BARRIER
+  #if !TUP_MCU_MULTIPLE_CORE && defined(__ICCARM__)
+  __asm volatile("" ::: "memory");
+  #elif defined(TU_MEMORY_BARRIER)
   TU_MEMORY_BARRIER();
   #endif
   *p = v;
