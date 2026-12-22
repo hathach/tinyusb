@@ -118,8 +118,7 @@ static void set_single_endpoint(uint8_t* desc) {
 void test_open_single_direction(void) {
   uint8_t desc[] = { MIDI_HEAD, AUDIO_EP(EP_IN, 64), CS_EP(3), NEXT_ITF };
   set_single_endpoint(desc);
-  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
-  tud_task();
+  host_bus_reset();
   TEST_ASSERT_EQUAL(sizeof(desc) - ITF_LEN, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(1, opened_count);
 }
@@ -128,8 +127,7 @@ void test_open_single_direction(void) {
 void test_open_missing_endpoint_leaves_following_interface(void) {
   uint8_t desc[] = { MIDI_HEAD, NEXT_ITF, AUDIO_EP(EP_IN, 64) };
   set_single_endpoint(desc);
-  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
-  tud_task();
+  host_bus_reset();
   TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(0, opened_count);
 }
@@ -138,8 +136,7 @@ void test_open_missing_endpoint_leaves_following_association(void) {
   uint8_t desc[] = { MIDI_HEAD, 8, TUSB_DESC_INTERFACE_ASSOCIATION, 2, 1, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
                      AUDIO_EP(EP_IN, 64) };
   set_single_endpoint(desc);
-  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
-  tud_task();
+  host_bus_reset();
   TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(0, opened_count);
 }
@@ -150,8 +147,7 @@ static void expect_two_single_direction(uint8_t ep1, uint8_t ep2) {
   uint8_t desc2[] = { MIDI_HEAD, AUDIO_EP(ep2, 64), CS_EP(3) };
   set_single_endpoint(desc1);
   set_single_endpoint(desc2);
-  dcd_event_bus_reset(RHPORT, TUSB_SPEED_FULL, false);
-  tud_task();
+  host_bus_reset();
   TEST_ASSERT_EQUAL(sizeof(desc1), midid_open(RHPORT, (const tusb_desc_interface_t*) desc1, sizeof(desc1)));
   TEST_ASSERT_EQUAL(sizeof(desc2), midid_open(RHPORT, (const tusb_desc_interface_t*) desc2, sizeof(desc2)));
   TEST_ASSERT_EQUAL(2, opened_count);
