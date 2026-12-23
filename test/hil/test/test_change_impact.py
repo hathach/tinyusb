@@ -99,6 +99,14 @@ ROSTER = [
 ]
 ROSTERS = [('test/hil/tinyusb.json', ROSTER)]
 
+# an example no shared list names, so only a rule that reads the roster's only-lists (extras) selects
+# it; the host test keeps a device-side selection from collapsing to 'all'
+ONLY_LIST_TEST = 'device/hid_composite_freertos'
+ONLY_LIST_ROSTERS = [('test/hil/only.json', [
+    {'name': 'espressif_s3_devkitm', 'uid': 'e1', 'flasher': {'name': 'esptool'},
+     'tests': {'only': ['device/cdc_msc_freertos', ONLY_LIST_TEST, 'host/device_info']}},
+])]
+
 
 def sel(files):
     return change_impact.classify(files, REPO, ROSTERS)
@@ -663,14 +671,16 @@ class TestPortFamiliesCoverage(unittest.TestCase):
 
 
 class TestRealRosterOnlyListTests(unittest.TestCase):
-    """Regression for roster-only-list tests (e.g. espressif's hid_composite_freertos)
-    being invisible to the selector because it only knew the shared hil_util lists."""
+    """Regression for roster-only-list tests (ONLY_LIST_TEST, in no shared hil_util list)
+    being invisible to the selector because it only knew those lists."""
+    def test_only_list_test_is_in_no_shared_list(self):
+        for role, pool in change_impact.ALL_TESTS.items():
+            self.assertNotIn(ONLY_LIST_TEST, pool, f'{role}: ONLY_LIST_TEST no longer tests extras, pick another')
+
     def test_only_list_example_change_selects_it(self):
-        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
-        s = change_impact.classify(['examples/device/hid_composite_freertos/src/main.c'], REPO, real_rosters())
+        s = change_impact.classify([f'examples/{ONLY_LIST_TEST}/src/main.c'], REPO, ONLY_LIST_ROSTERS)
         self.assertFalse(s['full'])
-        for board in boards:
-            self.assertEqual(s['boards'][board], ['device/hid_composite_freertos'])
+        self.assertEqual(s['boards'], {'espressif_s3_devkitm': [ONLY_LIST_TEST]})
 
     def test_dual_mode_example_change_selects_only_list_boards(self):
         # cdc_msc_throughput is not a *_freertos example: espressif builds it only via
@@ -683,52 +693,37 @@ class TestRealRosterOnlyListTests(unittest.TestCase):
         self.assertIn('espressif', change_impact.classify_build(
             ['examples/device/cdc_msc_throughput/src/main.c'], REPO)['families'])
 
-    def test_class_change_includes_only_list_boards(self):
-        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
-        s = change_impact.classify(['src/class/hid/hid_device.c'], REPO, real_rosters())
+    def test_class_change_includes_only_list_test(self):
+        s = change_impact.classify(['src/class/hid/hid_device.c'], REPO, ONLY_LIST_ROSTERS)
         self.assertFalse(s['full'])
-        for board in boards:
-            self.assertIn(board, s['boards'])
+        self.assertEqual(s['boards'], {'espressif_s3_devkitm': [ONLY_LIST_TEST]})
+
+    def test_no_roster_board_selects_a_stub(self):
+        # device/hid_composite_freertos only reports skipped: a board that selects it alone can never pass
+        for path, boards in real_rosters():
+            for b in boards:
+                self.assertNotIn('device/hid_composite_freertos', b['tests'].get('only', []), f"{path}: {b['name']}")
 
 
 class TestPortAndCoreRoleUseExtras(unittest.TestCase):
     """Regression: the port rule and core-role rule must thread the roster-only
     test universe (extras) the same way the class rule already does, so a DCD
-    or device-stack change doesn't silently drop espressif's only-list tests
-    (e.g. hid_composite_freertos) that aren't in the shared device_tests list."""
+    or device-stack change doesn't silently drop an only-list test that no shared
+    list names (ONLY_LIST_TEST)."""
     def test_dcd_change_includes_only_list_test(self):
-        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
-        s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, real_rosters())
+        s = change_impact.classify(['src/portable/synopsys/dwc2/dcd_dwc2.c'], REPO, ONLY_LIST_ROSTERS)
         self.assertFalse(s['full'])
-        for board in boards:
-            tests = s['boards'][board]
-            if tests == 'all':
-                continue  # a board whose whole allowed set is selected collapses to 'all'
-            self.assertIn('device/hid_composite_freertos', tests)
-            self.assertIn('device/cdc_msc_freertos', tests)
-            self.assertIn('device/audio_test_freertos', tests)
-            self.assertIn('device/usbtest', tests)
+        self.assertEqual(s['boards'], {'espressif_s3_devkitm': ['device/cdc_msc_freertos', ONLY_LIST_TEST]})
 
     def test_core_device_change_includes_only_list_test(self):
-        boards = on_roster(self, 'adafruit_metro_esp32s3', 'espressif_p4_function_ev')
-        s = change_impact.classify(['src/device/usbd.c'], REPO, real_rosters())
+        s = change_impact.classify(['src/device/usbd.c'], REPO, ONLY_LIST_ROSTERS)
         self.assertFalse(s['full'])
-        for board in boards:
-            tests = s['boards'][board]
-            if tests == 'all':
-                continue  # a board whose whole allowed set is selected collapses to 'all'
-            self.assertIn('device/hid_composite_freertos', tests)
-            self.assertIn('device/cdc_msc_freertos', tests)
-            self.assertIn('device/audio_test_freertos', tests)
-            self.assertIn('device/usbtest', tests)
+        self.assertEqual(s['boards'], {'espressif_s3_devkitm': ['device/cdc_msc_freertos', ONLY_LIST_TEST]})
 
     def test_host_change_does_not_leak_device_only_list_test(self):
-        s = change_impact.classify(['src/host/usbh.c'], REPO, real_rosters())
+        s = change_impact.classify(['src/host/usbh.c'], REPO, ONLY_LIST_ROSTERS)
         self.assertFalse(s['full'])
-        for board, tests in s['boards'].items():
-            if tests == 'all':
-                continue
-            self.assertNotIn('device/hid_composite_freertos', tests, board)
+        self.assertEqual(s['boards'], {'espressif_s3_devkitm': ['host/device_info']})
 
 
 class TestFamilies(unittest.TestCase):
@@ -3874,7 +3869,9 @@ class TestGetDepsExistingDirectory(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from unittest import mock
         import get_deps
-        env = {k: v for k, v in os.environ.items() if k not in get_deps.GIT_REPO_ENV}
+        # no caller config, inherited (git -c) or global: its core.hooksPath would run hooks on the commit below
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+               'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
 
         def git(path, *args):
             return subprocess.run(['git', '-C', str(path), '-c', 'user.name=t', '-c', 'user.email=t@t',
