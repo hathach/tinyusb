@@ -228,6 +228,11 @@ void board_init(void) {
   nrfx_uarte_rx(&_uart_id, rx_dma_buf, sizeof(rx_dma_buf));
 #endif
 
+#ifdef HIL_TS3USB30_MODE_PIN
+  nrf_gpio_pin_write(HIL_TS3USB30_MODE_PIN, CFG_TUD_ENABLED ? HIL_TS3USB30_MODE_DEVICE : (1 - HIL_TS3USB30_MODE_DEVICE));
+  nrf_gpio_cfg_output(HIL_TS3USB30_MODE_PIN);
+#endif
+
   //------------- USB -------------//
 #if (CFG_TUD_ENABLED || CFG_TUH_ENABLED)
 

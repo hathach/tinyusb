@@ -468,13 +468,18 @@
             "name": "nrf54lm20dk",
             "uid": "899C3DE5B0F4D5CA",
             "probe": "1051856258",
+            "uart_if": 2,
             "tests": {
                 "device": true,
-                "host": false,
+                "host": true,
                 "dual": false,
                 "skip": ["device/audio_test_freertos"],
-                "note": "board new to HIL: audio_test_freertos never reaches dcd_init (FreeRTOS itself runs; cdc_msc_freertos and usbtest pass) - example-level issue on nRF54L, fix separately"
-            }
+                "note": "one HS port, TS3USB30 on P1.00: high = PC, low = powered hub; audio_test_freertos skipped: wrong samples at high speed, on master too"
+            },
+            "variant": [
+                { "name": "nrf54lm20dk", "flags": "" },
+                { "name": "nrf54lm20dk-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
         },
         {
             "name": "nrf5340dk",
