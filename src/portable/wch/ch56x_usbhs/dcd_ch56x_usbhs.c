@@ -200,17 +200,17 @@ static void queue_out_packet(uint8_t ep_num, xfer_ctl_t *xfer) {
   }
 }
 
-static void update_in(uint8_t rhport, uint8_t ep_num, bool force) {
+static void update_in(uint8_t rhport, uint8_t ep_num) {
   xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_IN);
   if (!xfer->valid) {
     return;
   }
 
-  if (!force && ep_num != 0 && !xfer->is_iso) {
+  if (ep_num != 0 && !xfer->is_iso) {
     ep_data_tog[ep_num][TUSB_DIR_IN] = !ep_data_tog[ep_num][TUSB_DIR_IN];
   }
 
-  if (force || (xfer->total_len > xfer->queued_len)) {
+  if (xfer->total_len > xfer->queued_len) {
     queue_in_packet(ep_num, xfer);
   } else {
     xfer->valid = false;
@@ -400,6 +400,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
 
   xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, dir);
   xfer->max_size = tu_edpt_packet_size(desc_edpt);
+  xfer->valid = false; // a stale completion may have made the class re-arm after the bus reset dropped every transfer
   ep_data_tog[ep_num][dir] = false;
 
   xfer->is_iso = (desc_edpt->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS);
@@ -503,7 +504,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   usbd_spin_unlock(false);
 }
 
-static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint8_t *buffer, uint16_t total_bytes) {
+static bool edpt_xfer_start(uint8_t ep_num, tusb_dir_t dir, uint8_t *buffer, uint16_t total_bytes) {
   xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, dir);
   xfer->buffer     = buffer;
   xfer->total_len  = total_bytes;
@@ -524,7 +525,7 @@ static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint
   }
 
   if (dir == TUSB_DIR_IN) {
-    update_in(rhport, ep_num, true);
+    queue_in_packet(ep_num, xfer);
   } else {
     queue_out_packet(ep_num, xfer);
   }
@@ -533,12 +534,13 @@ static bool edpt_xfer_start(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir, uint
 }
 
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
+  (void)rhport;
   (void)is_isr;
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
 
   if (ep_num != 0) {
-    return edpt_xfer_start(rhport, ep_num, dir, buffer, total_bytes);
+    return edpt_xfer_start(ep_num, dir, buffer, total_bytes);
   }
 
   // the SETUP ISR must not land between the check and the arm; a superseded stage is dropped, not
@@ -546,7 +548,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   bool ret = true;
   usbd_spin_lock(false);
   if (!ep0_superseded()) {
-    ret = edpt_xfer_start(rhport, ep_num, dir, buffer, total_bytes);
+    ret = edpt_xfer_start(ep_num, dir, buffer, total_bytes);
   }
   usbd_spin_unlock(false);
   return ret;
@@ -591,7 +593,7 @@ void dcd_int_handler(uint8_t rhport) {
         update_out(rhport, ep_num, len);
       }
     } else if (token == UIS_TOKEN_IN) {
-      update_in(rhport, ep_num, false);
+      update_in(rhport, ep_num);
     }
     R8_USB_INT_FG = RB_USB_IF_TRANSFER;
   } else if (int_flag & RB_USB_IF_SETUOACT) {

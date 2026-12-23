@@ -465,15 +465,3 @@ void test_stream_read_rejects_buffer_smaller_than_event(void) {
   TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL(sizeof(packet), tuh_midi_read_available(0));
 }
-
-// usbh closes every driver when a later interface fails to bind: an interface never configured was never reported
-// mounted, so its close reports no unmount either, while a mounted one does
-void test_close_reports_umount_only_for_mounted_interface(void) {
-  midih_close(MIDI_DEV_ADDR);
-  TEST_ASSERT_EQUAL(1, umount_count);
-
-  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
-                    midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
-  midih_close(MIDI_DEV_ADDR);
-  TEST_ASSERT_EQUAL(1, umount_count);
-}

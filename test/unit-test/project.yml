@@ -178,6 +178,26 @@
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_DEVICE_MAX=1 # the default endpoint table: one device, no hub
       - CFG_TUH_HUB=0
+    :test_dcd_wch_usbfs:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V20X
+      - CFG_TUD_WCH_USBIP_USBFS=1
+      - CFG_TUSB_DEBUG=0
+    :test_dcd_ch56x_usbhs:
+      - CFG_TUSB_MCU=OPT_MCU_CH569
+      - CFG_TUD_WCH_USBIP_USBHS=1
+      - CFG_TUSB_DEBUG=0
+    :test_dcd_wch_ss2:
+      - CFG_TUSB_MCU=OPT_MCU_CH32H417
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
+    # not named test_hcd_wch_usbfs_*, which the matcher above would also match
+    :test_wch_usbfs_device31:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V20X
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - CFG_TUH_DEVICE_MAX=31
+      - CFG_TUH_HUB=0
     :test_osal_none_queue_mc:
       - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
@@ -186,6 +206,7 @@
     :test_cdc_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_CDC=1
+      - CFG_TUD_SPEED_SUPER=1
       # SuperSpeed bulk must be 1024 (tu_edpt_validate): the RX FIFO must hold one packet to arm it
       - CFG_TUD_CDC_RX_BUFSIZE=1024
     :test_hid_host:
@@ -197,6 +218,13 @@
       - CFG_TUH_HID=1
       - CFG_TUSB_DEBUG=0
       - CFG_TUSB_DEBUG_BREAKPOINT=hid_breakpoint_hook
+    :test_midi_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_MIDI=2 # two interfaces, each needs its own slot
+      - CFG_TUD_MIDI_RX_BUFSIZE=1024
+      - CFG_TUD_MIDI_TX_BUFSIZE=1024
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     :test_midi_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_MIDI=1
@@ -252,22 +280,19 @@
     # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
     :test_midi2_device_zlp:
       - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
-    # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
     :test_midi2_device_nego_ram:
       - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
-    # MTP suites model FS/HS bulk only; under SuperSpeed their 512-byte buffer is not a whole packet
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
-      - CFG_TUD_SPEED_SUPER=0
     :test_mtp_fs_example:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
-      - CFG_TUD_SPEED_SUPER=0
     # SuperSpeed MTP, with a 2048-byte buffer; not named test_mtp_device_*, which the matcher above would also match
     :test_mtp_ss_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
+      - CFG_TUD_SPEED_SUPER=1
       - CFG_TUSB_CONFIG_FILE=<tusb_config_mtp_ss.h>
     # tusb.c's SystemView body (and the TU_SYSVIEW_ISR_ENTER/EXIT declarations it needs) only
     # compile in when CFG_TUSB_SYSVIEW is nonzero with a stack enabled; every other test
@@ -338,8 +363,6 @@
     # every level, so each test also checks that every SystemView CALL is closed by its RET
     :test_msc_device:
       - CFG_TUSB_SYSVIEW=4
-      # the suite models FS/HS bulk: under SuperSpeed its 512-byte buffer is not a whole packet
-      - CFG_TUD_SPEED_SUPER=0
       - CFG_TUD_MSC_PAD_SHORT_REPLY=1
     # full speed: the 64-byte Bulk-In lets a partial READ10 chunk end on a packet boundary
     :test_msc_nopad_device:
@@ -351,6 +374,11 @@
     :test_usbd:
       - TUP_DCD_MEM_ALIGN=4 # a device controller that needs aligned buffers, for the alignment check tests
       - CFG_TUD_EDPT_XFER_FIFO=1
+    # this file only: test_usbd_fshs builds it a second time at the full/high-speed default
+    :test_usbd.c:
+      - CFG_TUD_SPEED_SUPER=1
+    :test_usbd_ss_companion:
+      - CFG_TUD_SPEED_SUPER=1
     :test_usbh:
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0
@@ -360,12 +388,9 @@
       - CFG_TUSB_DEBUG_BREAKPOINT=usbh_breakpoint_hook
     :test_usbh_task_ready:
       - CFG_TUH_HUB=1
-    # test_usbd_fshs is test_usbd built a second time in the default full/high-speed shape
-    # (EP0 = 64), so the non-SuperSpeed branches of usbd.c keep compile + test coverage.
-    :test_usbd_fshs:
-      - CFG_TUD_SPEED_SUPER=0
     # a SuperSpeed build with an 8-byte USB2 EP0: the first device descriptor is cut to one packet only on USB2
     :test_usbd_ss_ep0_8:
+      - CFG_TUD_SPEED_SUPER=1
       - CFG_TUD_ENDPOINT0_SIZE=8
     # tasks and mutex hooked in the test: the paths a preemptive RTOS reaches, on osal_none
     :test_usbh_scheduler:
@@ -385,6 +410,9 @@
     :compile:
       :test_mtp_fs_example: # bsp/board_api.h for the example it compiles in place
         - -I../../hw
+      :test_osal_none_queue: # as an integrator may build: the queue copy must not need -fno-strict-aliasing
+        - -O2
+        - -fstrict-aliasing
 # :flags:
 #   :release:
 #     :compile:         # Add '-Wall' and '--02' to compilation of all files in release target

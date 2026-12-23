@@ -8,7 +8,9 @@
 #ifndef CFG_TUH_MAX_SPEED
   #define CFG_TUH_MAX_SPEED OPT_MODE_HIGH_SPEED
 #endif
-#define CFG_TUH_DEVICE_MAX 4
+#ifndef CFG_TUH_DEVICE_MAX
+  #define CFG_TUH_DEVICE_MAX 4
+#endif
 #ifndef CFG_TUH_HUB
   #define CFG_TUH_HUB 1
 #endif

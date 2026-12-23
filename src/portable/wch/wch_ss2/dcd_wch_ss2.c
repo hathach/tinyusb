@@ -216,6 +216,8 @@ static bool usbss_device_init(bool enable) {
     USBSSD->LINK_CFG = LINK_RX_EQ_EN | LINK_TX_DEEMPH_MASK | LINK_PHY_RESET;
     USBSSD->LINK_CTRL = LINK_P2_MODE | LINK_GO_DISABLED;
     USBSSD->LINK_CFG = LINK_RX_EQ_EN | LINK_TX_DEEMPH_MASK | LINK_LTSSM_MODE | LINK_TOUT_MODE;
+    // an upstream port in U1 sends Ping.LFPS (USB 3.2 7.5.7.1), without it the host port enters Rx.Detect in 300 ms
+    USBSSD->LINK_CFG |= LINK_U1_PING_EN;
     USBSSD->LINK_LPM_CR |= LINK_LPM_EN;
     USBSSD->LINK_CFG |= LINK_RX_TERM_EN;
     USBSSD->LINK_INT_CTRL = LINK_IE_TX_LMP | LINK_IE_RX_LMP | LINK_IE_RX_LMP_TOUT | LINK_IE_STATE_CHG |
@@ -910,11 +912,15 @@ bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
 // At the status stage, i.e. only for requests usbd accepted. The LTSSM answers LGO_U1/LGO_U2 with LXU (deny) unless
 // the matching ALLOW bit is set (RM 27.2.6.2, reset 0), so track the host's U1/U2 enable here.
 static void ep0_status_apply(const tusb_control_request_t *request) {
-  if (request->bmRequestType == 0 && request->bRequest == TUSB_REQ_SET_ISOCH_DELAY) {
+  // not bmRequestType == 0: with wLength 0 the direction bit is ignored (USB 3.2 9.3.1)
+  if (request->bmRequestType_bit.recipient != TUSB_REQ_RCPT_DEVICE ||
+      request->bmRequestType_bit.type != TUSB_REQ_TYPE_STANDARD) {
+    return;
+  }
+  if (request->bRequest == TUSB_REQ_SET_ISOCH_DELAY) {
     // the engine times iso DPs off LINK_ISO_DLY (RM 27.2.6.11: ns units, lower 3 bits ignored, reset 40 ns)
     USBSSD->LINK_ISO_DLY = request->wValue;
-  } else if (request->bmRequestType == 0 &&
-             (request->bRequest == TUSB_REQ_SET_FEATURE || request->bRequest == TUSB_REQ_CLEAR_FEATURE)) {
+  } else if (request->bRequest == TUSB_REQ_SET_FEATURE || request->bRequest == TUSB_REQ_CLEAR_FEATURE) {
     uint32_t allow = 0;
     if (request->wValue == TUSB_REQ_FEATURE_U1_ENABLE) {
       allow = LINK_U1_ALLOW;
@@ -954,6 +960,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
 
   xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, dir);
   xfer->max_size = tu_edpt_packet_size(desc_edpt);
+  xfer->valid = false; // a stale completion may have made the class re-arm after the bus reset dropped every transfer
   TU_ASSERT(xfer->max_size <= 1024); // rx_bounce rows are 1024 B (SS caps wMaxPacketSize at 1024)
   const bool is_iso = (desc_edpt->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS);
 

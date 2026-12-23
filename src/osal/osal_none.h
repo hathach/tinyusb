@@ -165,17 +165,28 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hd
 // before: the publish order above has no memory barrier. The mask acts on the calling core only, so the
 // USB ISR and the task must run on the same core; use an RTOS or OPT_OS_PICO to split them.
 //
-// Items are copied as pointer-sized elements: an item type must be a whole number of intptr_t and
-// intptr_t aligned (event types are; they hold pointers or 32-bit fields and are not packed), which
-// OSAL_QUEUE_DEF checks. Wrap a packed or byte type in a union with an intptr_t to queue it. Callers pass
-// objects of the queue's type, so their alignment is the type's.
+// Items are copied in units of osal_queue_copy_unit_t: an item type must be a whole number of them and aligned
+// like them (event types are; they hold pointers or 32-bit fields and are not packed), which OSAL_QUEUE_DEF
+// checks. Wrap a packed or byte type in a union with an intptr_t to queue it. Callers pass objects of the
+// queue's type, so their alignment is the type's.
 //
 // Indexes run to twice the depth, so full and empty differ without a spare slot or a shared count. The
 // writer moves only wr_idx and the reader only rd_idx.
+
+// may_alias: under strict aliasing GCC and Clang otherwise discard the copied data. Compilers without it copy bytes,
+// Arm Compiler 5 in GNU mode included. Exact width: MSP430 -mlarge intptr_t holds 20 bits in 32.
+#if !defined(__GNUC__) || defined(__CC_ARM)
+typedef uint8_t osal_queue_copy_unit_t;
+#elif UINTPTR_MAX > 0xFFFFu
+typedef uint32_t __attribute__((__may_alias__)) osal_queue_copy_unit_t;
+#else
+typedef uint16_t __attribute__((__may_alias__)) osal_queue_copy_unit_t;
+#endif
+
 typedef struct {
   void (* interrupt_set)(bool enabled);
-  intptr_t* buffer;
-  uint16_t item_len; // item size in intptr_t elements
+  osal_queue_copy_unit_t* buffer;
+  uint16_t item_len; // item size in copy units
   uint16_t depth;
   volatile uint16_t wr_idx;
   volatile uint16_t rd_idx;
@@ -191,31 +202,30 @@ typedef osal_queue_def_t* osal_queue_t;
 // one macro expansion would collide. Depth is 1..0x8000 so the indexes, which run to 2 * depth, fit uint16_t.
 #define OSAL_QUEUE_DEF(_int_set, _name, _depth, _type)                                                 \
   TU_VERIFY_STATIC((_depth) > 0 && (_depth) <= 0x8000 &&                                               \
-                   sizeof(_type) % sizeof(intptr_t) == 0 &&                                            \
-                   OSAL_QUEUE_ALIGNOF_(_type) % sizeof(intptr_t) == 0,                                 \
-                   "queue depth must be 1..0x8000 and item whole, aligned intptr_t elements");         \
-  intptr_t         _name##_buf[(_depth) * (sizeof(_type) / sizeof(intptr_t))];                         \
+                   sizeof(_type) % sizeof(osal_queue_copy_unit_t) == 0 &&                              \
+                   OSAL_QUEUE_ALIGNOF_(_type) % sizeof(osal_queue_copy_unit_t) == 0,                   \
+                   "queue depth must be 1..0x8000 and item whole, aligned copy units");                \
+  osal_queue_copy_unit_t _name##_buf[(_depth) * (sizeof(_type) / sizeof(osal_queue_copy_unit_t))];     \
   osal_queue_def_t _name = {.interrupt_set = _int_set,                                                 \
                             .buffer        = _name##_buf,                                              \
-                            .item_len      = sizeof(_type) / sizeof(intptr_t),                         \
+                            .item_len      = sizeof(_type) / sizeof(osal_queue_copy_unit_t),           \
                             .depth         = _depth}
 
 TU_ATTR_ALWAYS_INLINE static inline uint16_t osal_queue_next_(osal_queue_def_t const* q, uint16_t idx) {
   return (uint16_t) ((idx + 1u == 2u * q->depth) ? 0u : idx + 1u);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline intptr_t* osal_queue_item_(osal_queue_def_t const* q, uint16_t idx) {
+TU_ATTR_ALWAYS_INLINE static inline osal_queue_copy_unit_t* osal_queue_item_(osal_queue_def_t const* q, uint16_t idx) {
   uint32_t const slot = (uint32_t) (idx >= q->depth ? idx - q->depth : idx);
   return q->buffer + slot * q->item_len;
 }
 
 // Copy one item between the queue storage and the caller's object
 TU_ATTR_ALWAYS_INLINE static inline void osal_queue_copy_(osal_queue_def_t const* q, void* dst, void const* src) {
-  // The item is accessed as intptr_t elements: like the rest of TinyUSB this needs -fno-strict-aliasing
-  // (TinyUSB's build sets it). volatile keeps the element accesses in order with the volatile indexes,
-  // which the lock-free publish relies on, and keeps compilers from turning the loop into a memcpy call.
-  volatile intptr_t* d = (volatile intptr_t*) dst;
-  volatile intptr_t const* s = (volatile intptr_t const*) src;
+  // volatile keeps the copy unit accesses in order with the volatile indexes, which the lock-free publish
+  // relies on, and keeps compilers from turning the loop into a memcpy call.
+  volatile osal_queue_copy_unit_t* d = (volatile osal_queue_copy_unit_t*) dst;
+  volatile osal_queue_copy_unit_t const* s = (volatile osal_queue_copy_unit_t const*) src;
   uint32_t const len = q->item_len;
   for (uint32_t i = 0; i < len; i++) {
     d[i] = s[i];

@@ -5,7 +5,7 @@
 
 // tu_edpt_validate() wMaxPacketSize rules, the same in every build: zero, above the spec maximum (endpoint buffers are
 // sized to it) or non-compliant is rejected, except a fullspeed bulk power of 2 below 8 (e.g. USB-MIDI 4). A periodic
-// bInterval outside USB 2.0 Table 9-13 is rejected too.
+// bInterval outside USB 2.0 Table 9-13, or 1..16 at SuperSpeed (USB 3.2 9.6.6), is rejected too.
 
 #include "unity.h"
 
@@ -201,6 +201,11 @@ void test_periodic_interval(void) {
       {TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 255, false}, {TUSB_SPEED_LOW, TUSB_XFER_ISOCHRONOUS, 1, false},
       {TUSB_SPEED_LOW, TUSB_XFER_ISOCHRONOUS, 4, false},    {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 0, false},
       {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 1, true},       {TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 255, true},
+      {TUSB_SPEED_SUPER, TUSB_XFER_INTERRUPT, 0, false},    {TUSB_SPEED_SUPER, TUSB_XFER_INTERRUPT, 1, true},
+      {TUSB_SPEED_SUPER, TUSB_XFER_INTERRUPT, 16, true},    {TUSB_SPEED_SUPER, TUSB_XFER_INTERRUPT, 17, false},
+      {TUSB_SPEED_SUPER, TUSB_XFER_INTERRUPT, 255, false},  {TUSB_SPEED_SUPER, TUSB_XFER_ISOCHRONOUS, 0, false},
+      {TUSB_SPEED_SUPER, TUSB_XFER_ISOCHRONOUS, 1, true},   {TUSB_SPEED_SUPER, TUSB_XFER_ISOCHRONOUS, 16, true},
+      {TUSB_SPEED_SUPER, TUSB_XFER_ISOCHRONOUS, 17, false}, {TUSB_SPEED_SUPER, TUSB_XFER_ISOCHRONOUS, 255, false},
       {TUSB_SPEED_FULL, TUSB_XFER_BULK, 0, true},
   };
   for (unsigned i = 0; i < TU_ARRAY_SIZE(cases); i++) {

@@ -1178,12 +1178,9 @@ static bool invoke_class_control(uint8_t rhport, usbd_class_driver_t const * dri
 #if CFG_TUD_SPEED_SUPER
 // SET/CLEAR_FEATURE(U1_ENABLE/U2_ENABLE): U1/U2 entry is managed by the link layer/dcd; track the
 // host's enable for GET_STATUS(Device) bits 2/3 (USB 3.2 §9.4.5). §9.4.9: Configured state only,
-// wIndex zero, host-to-device with wLength zero - a spoofed IN would arm the status stage on the
-// wrong EP0 direction.
+// wIndex and wLength zero.
 static bool process_u_state_feature(uint8_t rhport, tusb_control_request_t const * p_request, bool enable) {
-  TU_VERIFY(link_is_superspeed() && _usbd_dev.cfg_num > 0 &&
-            p_request->bmRequestType_bit.direction == TUSB_DIR_OUT &&
-            0 == p_request->wIndex && 0 == p_request->wLength);
+  TU_VERIFY(link_is_superspeed() && _usbd_dev.cfg_num > 0 && 0 == p_request->wIndex && 0 == p_request->wLength);
   if (TUSB_REQ_FEATURE_U1_ENABLE == p_request->wValue) {
     _usbd_dev.u1_enable = enable ? 1u : 0u;
   } else {
@@ -1373,10 +1370,8 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
 
     case TUSB_REQ_SET_ISOCH_DELAY:
       // wValue = isochronous delay in ns, no data stage: just ACK.
-      // Reject a mis-directed (IN) or malformed wIndex/wLength request, and the whole request on
-      // a USB 2.0 link where it is undefined.
-      TU_VERIFY(link_is_superspeed() && p_request->bmRequestType_bit.direction == TUSB_DIR_OUT &&
-                0u == p_request->wIndex && 0u == p_request->wLength);
+      // Reject a malformed wIndex/wLength, and the whole request on a USB 2.0 link where it is undefined.
+      TU_VERIFY(link_is_superspeed() && 0u == p_request->wIndex && 0u == p_request->wLength);
       tud_control_status(rhport, p_request);
       return true;
     #endif
@@ -1540,14 +1535,13 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
             // USB 3.2 9.4.5 Figure 9-5: D0 Function Remote Wake Capable, D1 Function Remote
             // Wakeup. 9.2.5.4 makes this the host's discovery mechanism, so a device whose
             // configuration advertises remote wakeup must not report itself incapable.
-            if (link_is_superspeed()) {
-              // D1 is the FUNCTION's state: report it for any interface of that function
-              const uint8_t func_itf = func_wakeup_itf(itf);
-              const uint8_t itf_mask = (uint8_t) (1u << (func_itf % 8));
+            // Both are the function's state, reported by its first interface: any other returns zero.
+            if (link_is_superspeed() && itf == func_wakeup_itf(itf)) {
+              const uint8_t itf_mask = (uint8_t) (1u << (itf % 8));
               if (_usbd_dev.remote_wakeup_support) {
                 status |= 0x0001;
               }
-              if (_usbd_dev.func_wakeup_bm[func_itf / 8] & itf_mask) {
+              if (_usbd_dev.func_wakeup_bm[itf / 8] & itf_mask) {
                 status |= 0x0002;
               }
             }
@@ -1563,11 +1557,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
             // remote wake enable (USB 3.2 §9.4.9 Table 9-9). Linux sends this to every SuperSpeed
             // device before autosuspend; stalling it aborts the host's port suspend entirely.
             // USB 2.0 defines no standard interface feature: stall it on a USB 2.0 link.
-            // §9.4.9: bmRequestType shall be 00000001B (host-to-device) with wLength zero; reject
-            // a spoofed IN or non-zero wLength, which would arm the status stage on the wrong
-            // EP0 direction.
-            TU_VERIFY(link_is_superspeed() && p_request->bmRequestType_bit.direction == TUSB_DIR_OUT &&
-                      0 == p_request->wValue && 0 == p_request->wLength);
+            TU_VERIFY(link_is_superspeed() && 0 == p_request->wValue && 0 == p_request->wLength);
             // §9.4.9 addresses this to the function's first interface; resolve anyway so a host
             // that names another interface of the same function arms the bit SetInterface resets
             const uint8_t func_itf = func_wakeup_itf(itf);

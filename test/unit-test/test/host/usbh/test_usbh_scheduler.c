@@ -17,6 +17,7 @@ static bool test_mutex_lock(void);
 static bool test_mutex_unlock(void);
 static bool test_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec);
 static void test_task_delay(uint32_t msec);
+static void test_fifo_get_read_info(tu_fifo_t *f, tu_fifo_buffer_info_t *info);
 bool test_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr);
 bool test_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buffer, uint16_t buflen);
 
@@ -27,6 +28,7 @@ bool test_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t 
 #define osal_mutex_unlock(_mutex_hdl) test_mutex_unlock()
 #define osal_queue_receive(_qhdl, _data, _msec) test_queue_receive(_qhdl, _data, _msec)
 #define osal_task_delay(_msec) test_task_delay(_msec)
+#define tu_fifo_get_read_info(_f, _info) test_fifo_get_read_info(_f, _info)
 #define hcd_edpt_abort_xfer test_hcd_edpt_abort_xfer
 #define hcd_edpt_xfer test_hcd_edpt_xfer
 
@@ -52,6 +54,7 @@ static void (*unlock_hook)(void); // runs once, as another task, at the next mut
 static void (*lock_hook)(void);   // runs once, as another task, right before the next mutex take
 static void (*receive_hook)(void); // runs once, as another task, when the next queue wait returns
 static void (*send_hook)(void);   // runs once, as another task, while the next SETUP is sent: its head left the queue
+static void (*fifo_hook)(void);   // runs once, as another task, inside the next scan of the request queue
 static unsigned delay_count;
 static bool delay_runs_task; // a waiting task's delay lets the usbh task run, as a preemptive scheduler would
 static uint32_t receive_wait_ms; // the last queue wait asked for
@@ -108,6 +111,11 @@ static bool test_mutex_unlock(void) {
   mutex_held = false;
   run_hook_once(&unlock_hook);
   return true;
+}
+
+static void test_fifo_get_read_info(tu_fifo_t *f, tu_fifo_buffer_info_t *info) {
+  run_hook_once(&fifo_hook);
+  (tu_fifo_get_read_info)(f, info);
 }
 
 static void run_usbh_task(void);
@@ -251,6 +259,7 @@ void setUp(void) {
   _usbh_data.task_hdl  = USBH_TASK;
   current_task         = APP_TASK;
   unlock_hook          = NULL;
+  fifo_hook            = NULL;
   send_hook            = NULL;
   delay_count          = 0;
   delay_runs_task      = false;
@@ -1306,6 +1315,56 @@ void test_ep0_abort_in_task_keeps_other_device_record(void) {
   TEST_ASSERT_EQUAL(1, hcd_abort_count);
   TEST_ASSERT_EQUAL(1, setup_send_count);
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+}
+
+static bool usbh_task_waits_mutex;
+
+// The usbh task preempts another task's queue access: a request it sees makes it wait for the mutex, else it consumes
+// the request's wake and blocks
+static void usbh_task_preempts(void) {
+  usbh_task_waits_mutex = control_xfer_startable();
+  if (!usbh_task_waits_mutex) {
+    run_usbh_task_for(UINT32_MAX);
+    run_usbh_task_for(UINT32_MAX);
+  }
+}
+
+// an abort that finds no request of its device never hides another device's queued one from the usbh task, whose wake
+// may already be spent
+void test_ep0_abort_without_request_keeps_other_device_queued(void) {
+  connect_device(DADDR_2);
+  reset_completions();
+  TEST_ASSERT_TRUE(submit_tagged_to(DADDR_2, 2));
+  usbh_task_waits_mutex = false;
+  fifo_hook             = usbh_task_preempts;
+
+  TEST_ASSERT_FALSE(abort_from_app_task(DADDR));
+  TEST_ASSERT_NULL(fifo_hook); // preempted inside the search
+  if (usbh_task_waits_mutex) {
+    run_usbh_task_for(UINT32_MAX);
+  }
+
+  TEST_ASSERT_EQUAL(1, setup_send_count);
+  TEST_ASSERT_EQUAL(DADDR_2, _usbh_data.ctrl_xfer_info.daddr);
+}
+
+// the search sees every queued request, wherever the queue wraps, and leaves the queue as it is
+void test_ep0_abort_finds_queued_request_at_any_queue_offset(void) {
+  connect_device(DADDR_2);
+  for (uint16_t i = 0; i <= CFG_TUH_CONTROL_PENDING_QUEUE_SZ; i++) {
+    tu_fifo_clear(&_usbh_pending_ctrl_q);
+    tu_fifo_advance_write_pointer(&_usbh_pending_ctrl_q, (uint16_t) (i * sizeof(usbh_pending_ctrl_t)));
+    tu_fifo_advance_read_pointer(&_usbh_pending_ctrl_q, (uint16_t) (i * sizeof(usbh_pending_ctrl_t)));
+    _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
+    TEST_ASSERT_TRUE(submit_tagged_to(DADDR_2, 1));
+    TEST_ASSERT_TRUE(submit_tagged(2));
+    const uint16_t rd_idx = _usbh_pending_ctrl_q.rd_idx;
+
+    TEST_ASSERT_TRUE(abort_from_app_task(DADDR));
+    TEST_ASSERT_EQUAL(DADDR, _usbh_data.ctrl_abort_daddr);
+    TEST_ASSERT_EQUAL(2, control_xfer_pending_count());
+    TEST_ASSERT_EQUAL(rd_idx, _usbh_pending_ctrl_q.rd_idx);
+  }
 }
 
 // one record at a time: another device's abort is refused while it stands, the same device's coalesces

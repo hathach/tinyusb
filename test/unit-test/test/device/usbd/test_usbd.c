@@ -1433,7 +1433,7 @@ void test_usbd_set_sel_malformed(void)
 {
   switch_to_superspeed(); // these requests are SuperSpeed-only: do not inherit a leaked speed
   tusb_control_request_t const req_set_sel_in = {
-    .bmRequestType = 0x80, // IN (spoofed) - must be OUT
+    .bmRequestType = 0x80, // IN (spoofed) - has a data stage, must be OUT
     .bRequest = TUSB_REQ_SET_SEL,
     .wValue = 0,
     .wIndex = 0,
@@ -1446,6 +1446,27 @@ void test_usbd_set_sel_malformed(void)
   dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
 
   tud_task();
+}
+
+// USB 3.2 9.3.1: the direction bit is ignored when wLength is 0, so an IN request is ACKed as the OUT one, with the IN
+// status ZLP
+static void expect_zero_data_request_acked(uint8_t recipient, uint8_t bRequest, uint16_t wValue, uint16_t wIndex) {
+  for (uint8_t dir = 0; dir < 2; dir++) {
+    tusb_control_request_t const req = {
+      .bmRequestType = (uint8_t) ((dir << 7) | recipient), .bRequest = bRequest, .wValue = wValue, .wIndex = wIndex,
+      .wLength = 0
+    };
+    dcd_event_setup_received(rhport, (uint8_t const*) &req, false);
+    dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+    dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
+    dcd_edpt0_status_complete_ExpectWithArray(rhport, &req, 1);
+    tud_task();
+  }
+}
+
+void test_usbd_set_isoch_delay_ignores_direction(void) {
+  switch_to_superspeed();
+  expect_zero_data_request_acked(TUSB_REQ_RCPT_DEVICE, TUSB_REQ_SET_ISOCH_DELAY, 1000, 0);
 }
 
 // SET_ISOCH_DELAY carries no data stage; a non-zero wLength is malformed and must stall.
@@ -1545,6 +1566,15 @@ void test_usbd_get_status_u1_enable(void)
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_get_status, 1);
 
   tud_task();
+}
+
+void test_usbd_u1_u2_feature_ignores_direction(void) {
+  switch_to_superspeed();
+  switch_to_configured();
+  expect_zero_data_request_acked(TUSB_REQ_RCPT_DEVICE, TUSB_REQ_SET_FEATURE, TUSB_REQ_FEATURE_U1_ENABLE, 0);
+  expect_zero_data_request_acked(TUSB_REQ_RCPT_DEVICE, TUSB_REQ_SET_FEATURE, TUSB_REQ_FEATURE_U2_ENABLE, 0);
+  expect_zero_data_request_acked(TUSB_REQ_RCPT_DEVICE, TUSB_REQ_CLEAR_FEATURE, TUSB_REQ_FEATURE_U1_ENABLE, 0);
+  expect_zero_data_request_acked(TUSB_REQ_RCPT_DEVICE, TUSB_REQ_CLEAR_FEATURE, TUSB_REQ_FEATURE_U2_ENABLE, 0);
 }
 
 //--------------------------------------------------------------------+
@@ -1704,9 +1734,14 @@ static void switch_to_configured_two_itf(uint16_t claimed_len) {
   tud_task();
 }
 
-// Probe the function's wake bit through interface GET_STATUS (_usbd_dev is file-static): D1 is
-// the per-function bit, D0 stays set because the configuration advertises remote wakeup.
-static void expect_itf_status(uint8_t itf, uint8_t d1_set) {
+// Interface GET_STATUS (USB 3.2 9.4.5 Figure 9-5) of a wake-capable function's first interface; its later ones are 0
+enum {
+  WAKE_CAPABLE = 0x01,
+  WAKE_ARMED   = 0x03, // capable | enabled
+};
+
+// _usbd_dev is file-static: probe the function's wake bit through interface GET_STATUS
+static void expect_itf_status(uint8_t itf, uint8_t status) {
   tusb_control_request_t const req_get_status_itf = {
     .bmRequestType = 0x81,
     .bRequest = TUSB_REQ_GET_STATUS,
@@ -1714,7 +1749,7 @@ static void expect_itf_status(uint8_t itf, uint8_t d1_set) {
     .wIndex = itf,
     .wLength = 2
   };
-  uint8_t const expected[2] = { (uint8_t) (0x01 | (d1_set ? 0x02 : 0x00)), 0x00 };
+  uint8_t const expected[2] = { status, 0x00 };
 
   dcd_event_setup_received(rhport, (uint8_t*) &req_get_status_itf, false);
   mscd_control_xfer_cb_IgnoreAndReturn(false);
@@ -1726,16 +1761,17 @@ static void expect_itf_status(uint8_t itf, uint8_t d1_set) {
   tud_task();
 }
 
-// GetStatus of the SECOND interface must report the wake state armed on the first: they are one
-// function, so reporting them separately tells the host D1=0 for a function it just armed.
-void test_usbd_function_wakeup_reported_for_every_interface_of_function(void)
+// USB 3.2 9.4.5: only the function's first interface reports its wake state, any other one returns all zeros
+void test_usbd_function_wakeup_reported_for_first_interface_only(void)
 {
   switch_to_superspeed();
   switch_to_configured_two_itf(18);
-  enable_function_remote_wake(0); // FUNCTION_SUSPEND(wake) on interface 0
+  expect_itf_status(0, WAKE_CAPABLE);
+  expect_itf_status(1, 0);
 
-  expect_itf_status(0, 1);
-  expect_itf_status(1, 1);
+  enable_function_remote_wake(0); // FUNCTION_SUSPEND(wake) on interface 0
+  expect_itf_status(0, WAKE_ARMED);
+  expect_itf_status(1, 0);
 }
 
 // FUNCTION_SUSPEND with Suspend Options bit 1 clear revokes the function's remote wake (§9.4.9)
@@ -1744,10 +1780,19 @@ void test_usbd_function_suspend_without_wake_clears_function_wakeup(void)
   switch_to_superspeed();
   switch_to_configured_one_itf();
   enable_function_remote_wake(0);
-  expect_itf_status(0, 1);
+  expect_itf_status(0, WAKE_ARMED);
 
   function_suspend(0, 0x00);
-  expect_itf_status(0, 0);
+  expect_itf_status(0, WAKE_CAPABLE);
+}
+
+void test_usbd_function_suspend_ignores_direction(void)
+{
+  switch_to_superspeed();
+  switch_to_configured_one_itf();
+  mscd_control_xfer_cb_IgnoreAndReturn(false);
+  expect_zero_data_request_acked(TUSB_REQ_RCPT_INTERFACE, TUSB_REQ_SET_FEATURE, 0, 0x0200); // wake enable
+  expect_itf_status(0, WAKE_ARMED);
 }
 
 // USB 3.2 Table 9-10: SetInterface resets FUNCTION REMOTE WAKEUP for that FUNCTION. Addressed to
@@ -1758,7 +1803,7 @@ void test_usbd_set_interface_clears_wakeup_of_whole_function(void)
   switch_to_superspeed();
   switch_to_configured_two_itf(18);
   enable_function_remote_wake(0); // FUNCTION_SUSPEND(wake) on interface 0
-  expect_itf_status(1, 1);
+  expect_itf_status(0, WAKE_ARMED);
 
   tusb_control_request_t const req_set_itf = {
     .bmRequestType = 0x01, // host-to-device, standard, interface
@@ -1774,7 +1819,7 @@ void test_usbd_set_interface_clears_wakeup_of_whole_function(void)
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_itf, 1);
   tud_task();
 
-  expect_itf_status(0, 0);
+  expect_itf_status(0, WAKE_CAPABLE);
   expect_itf_status(1, 0);
 }
 
@@ -1800,7 +1845,7 @@ void test_usbd_rejected_set_interface_keeps_function_wakeup(void)
   dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
   tud_task();
 
-  expect_itf_status(0, 1); // still armed
+  expect_itf_status(0, WAKE_ARMED); // still armed
 }
 
 // Interfaces claimed by separate driver->open() calls are separate functions: arming one must not
@@ -1811,12 +1856,12 @@ void test_usbd_function_wakeup_kept_per_function(void)
   switch_to_configured_two_itf(9);
 
   enable_function_remote_wake(0);
-  expect_itf_status(0, 1);
-  expect_itf_status(1, 0);
+  expect_itf_status(0, WAKE_ARMED);
+  expect_itf_status(1, WAKE_CAPABLE);
 
   enable_function_remote_wake(1);
-  expect_itf_status(0, 1);
-  expect_itf_status(1, 1);
+  expect_itf_status(0, WAKE_ARMED);
+  expect_itf_status(1, WAKE_ARMED);
 
   tusb_control_request_t const req_set_itf = {
     .bmRequestType = 0x01,
@@ -1832,8 +1877,8 @@ void test_usbd_function_wakeup_kept_per_function(void)
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_itf, 1);
   tud_task();
 
-  expect_itf_status(0, 0);
-  expect_itf_status(1, 1);
+  expect_itf_status(0, WAKE_CAPABLE);
+  expect_itf_status(1, WAKE_ARMED);
 
   // function 1 still armed: the aggregate tud_remote_wakeup() gates on must stay set
   dcd_event_bus_signal(rhport, DCD_EVENT_SUSPEND, false);
@@ -1864,8 +1909,8 @@ void test_usbd_function_wakeup_shared_across_iad_with_separate_claims(void)
   tud_task();
 
   enable_function_remote_wake(0);
-  expect_itf_status(0, 1);
-  expect_itf_status(1, 1);
+  expect_itf_status(0, WAKE_ARMED);
+  expect_itf_status(1, 0);
 
   tusb_control_request_t const req_set_itf = {
     .bmRequestType = 0x01,
@@ -1881,7 +1926,7 @@ void test_usbd_function_wakeup_shared_across_iad_with_separate_claims(void)
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_itf, 1);
   tud_task();
 
-  expect_itf_status(0, 0);
+  expect_itf_status(0, WAKE_CAPABLE);
   expect_itf_status(1, 0);
 }
 
@@ -2067,7 +2112,7 @@ void test_usbd_set_interface_wvalue_high_byte_is_stalled(void) {
   dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
   dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
   tud_task();
-  expect_itf_status(0, 1);
+  expect_itf_status(0, WAKE_ARMED);
 
   req.wValue = 0;
   dcd_event_setup_received(rhport, (const uint8_t*) &req, false);
@@ -2075,5 +2120,5 @@ void test_usbd_set_interface_wvalue_high_byte_is_stalled(void) {
   dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req, 1);
   tud_task();
-  expect_itf_status(0, 0);
+  expect_itf_status(0, WAKE_CAPABLE);
 }
