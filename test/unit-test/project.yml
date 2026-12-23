@@ -182,6 +182,10 @@
       - CFG_TUSB_MCU=OPT_MCU_CH32V20X
       - CFG_TUD_WCH_USBIP_USBFS=1
       - CFG_TUSB_DEBUG=0
+    :test_wch_usbfs_open_mask:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V307
+      - CFG_TUD_WCH_USBIP_USBFS=1
+      - CFG_TUSB_DEBUG=0
     :test_dcd_ch56x_usbhs:
       - CFG_TUSB_MCU=OPT_MCU_CH569
       - CFG_TUD_WCH_USBIP_USBHS=1
