@@ -62,6 +62,8 @@ static void configure(uint16_t in_mps, uint16_t out_mps) {
   midi2_test_init();
   dcd_event_bus_reset(rhport, TUSB_SPEED_FULL, false);
   tud_task();
+  dcd_sof_enable_Ignore(); // a refused configuration is closed again
+  dcd_edpt_close_all_Ignore();
   midi2_test_configure();
 }
 

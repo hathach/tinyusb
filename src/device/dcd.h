@@ -156,8 +156,8 @@ void dcd_edpt0_status_complete(uint8_t rhport, tusb_control_request_t const * re
 bool dcd_edpt_open            (uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
 // Close all non-control endpoints, cancel all pending transfers if any.
-// Invoked when switching from a non-zero Configuration by SET_CONFIGURE therefore
-// required for multiple configuration support.
+// Invoked when SET_CONFIGURATION leaves a non-zero configuration or is refused, the first one included: required for
+// multiple configuration support.
 void dcd_edpt_close_all       (uint8_t rhport);
 
 // Submit a transfer, When complete dcd_event_xfer_complete() is invoked to notify the stack

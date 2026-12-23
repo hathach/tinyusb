@@ -32,17 +32,25 @@ enum { ITF_LEN = 9, EP_LEN = 7, CS_EP_LEN = 5 };
 #define INT_EP(_ep)                 EP_LEN, TUSB_DESC_ENDPOINT, _ep, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(64), 1
 #define CS_EP                       CS_EP_LEN, TUSB_DESC_CS_ENDPOINT, 1, 1, 1
 
+static const uint8_t* desc_configuration;
+
 uint32_t tusb_time_millis_api(void) { return 0; }
 const uint8_t* tud_descriptor_device_cb(void) { return NULL; }
-const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return NULL; }
+const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return desc_configuration; }
 const uint16_t* tud_descriptor_string_cb(uint8_t index, uint16_t langid) { (void) index; (void) langid; return NULL; }
 
 static unsigned opened_count;
+static unsigned close_all_count;
 
 static bool stub_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t* desc, int n) {
   (void) rhport; (void) desc; (void) n;
   opened_count++;
   return true;
+}
+
+static void stub_edpt_close_all(uint8_t rhport, int n) {
+  (void) rhport; (void) n;
+  close_all_count++;
 }
 
 void setUp(void) {
@@ -51,7 +59,9 @@ void setUp(void) {
   dcd_edpt_open_Stub(stub_edpt_open);
   dcd_edpt_xfer_fifo_IgnoreAndReturn(true);
   host_bus_reset();
+  dcd_edpt_close_all_Stub(stub_edpt_close_all);
   opened_count = 0;
+  close_all_count = 0;
 }
 
 void tearDown(void) {}
@@ -135,4 +145,35 @@ void test_open_claims_own_alternate_setting(void) {
 void test_open_leaves_cut_interface_descriptor(void) {
   const uint8_t desc[] = { MIDI_ITF(0, 0, 1), BULK_EP(0x01), CS_EP, 2, TUSB_DESC_INTERFACE, /* past its end */ 0 };
   TEST_ASSERT_EQUAL(sizeof(desc) - 3, open_desc(desc, sizeof(desc) - 1));
+}
+
+#define CONFIG(_itfs, _len)  TUD_CONFIG_DESCRIPTOR(1, _itfs, 0, TUD_CONFIG_DESC_LEN + (_len), 0x00, 100)
+
+// a refused configuration gives back what it opened: once per slot, the next one still finds both slots and endpoints
+void test_refused_configuration_frees_the_slots(void) {
+  static const tusb_control_request_t req = { .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1 };
+  // the first interface opens, the second misses an endpoint
+  static const uint8_t desc_cut[] = {
+    CONFIG(2, 2 * (ITF_LEN + EP_LEN + CS_EP_LEN)),
+    MIDI_ITF(0, 0, 1), BULK_EP(0x01), CS_EP,
+    MIDI_ITF(1, 0, 2), BULK_EP(0x02), CS_EP,
+  };
+  static const uint8_t desc_valid[] = {
+    CONFIG(2, 2 * (ITF_LEN + EP_LEN + CS_EP_LEN)),
+    MIDI_ITF(0, 0, 1), BULK_EP(0x02), CS_EP,
+    MIDI_ITF(1, 0, 1), BULK_EP(0x01), CS_EP,
+  };
+
+  desc_configuration = desc_cut;
+  for (unsigned i = 1; i <= CFG_TUD_MIDI2; i++) {
+    host_setup_stalled(&req);
+    TEST_ASSERT_EQUAL(i, close_all_count);
+    TEST_ASSERT_FALSE(tud_mounted());
+  }
+
+  desc_configuration = desc_valid;
+  host_set_config(1);
+  TEST_ASSERT_TRUE(tud_mounted());
+  TEST_ASSERT_TRUE(midi2d_xfer_cb(RHPORT, 0x02, XFER_RESULT_SUCCESS, 4));
+  TEST_ASSERT_TRUE(midi2d_xfer_cb(RHPORT, 0x01, XFER_RESULT_SUCCESS, 4));
 }
