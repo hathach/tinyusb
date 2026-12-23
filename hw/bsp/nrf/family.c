@@ -118,13 +118,15 @@ void USBD_IRQHandler(void) {
 //--------------------------------------------------------------------+
 #if CFG_TUSB_OS != OPT_OS_ZEPHYR
 
-#define UART_RX_BUFSIZE 64
+#define UART_RX_BUFSIZE 128
+#define UART_IRQ_PRIORITY 2
 
 static uint8_t rx_fifo[UART_RX_BUFSIZE];
 static volatile uint16_t rx_fifo_head = 0;
 static volatile uint16_t rx_fifo_tail = 0;
 
 static uint8_t rx_dma_buf[1]; // 1-byte DMA target for continuous RX
+static uint8_t tx_dma_buf[64];
 
 static void uart_event_handler(nrfx_uarte_event_t const* p_event, void* p_context) {
   (void) p_context;
@@ -212,9 +214,9 @@ void board_init(void) {
       .rts_pin   = NRF_UARTE_PSEL_DISCONNECTED,
       .cts_pin   = NRF_UARTE_PSEL_DISCONNECTED,
       .p_context = NULL,
-      .tx_cache  = { .p_buffer = uart_tx_cache, .length = sizeof(uart_tx_cache) },
+      .tx_cache  = { .p_buffer = uart_tx_cache, .length = sizeof(uart_tx_cache) }, // nrfx rejects nRF54H20 RAM without it
       .baudrate  = NRF_UARTE_BAUDRATE_115200, // CFG_BOARD_UART_BAUDRATE
-      .interrupt_priority = 7,
+      .interrupt_priority = UART_IRQ_PRIORITY, // above USB: host NAK polling would starve it, 1-byte RX then overruns
       .config = {
           .hwfc      = NRF_UARTE_HWFC_DISABLED,
           .parity    = NRF_UARTE_PARITY_EXCLUDED,
@@ -237,8 +239,8 @@ void board_init(void) {
 #endif
 
   // Priorities 0, 1, 4 (nRF52) are reserved for SoftDevice
-  // 2 is highest for application
-  NVIC_SetPriority(USBD_IRQn, 2);
+  // 2 is highest for application, taken by UART
+  NVIC_SetPriority(USBD_IRQn, 3);
 
 #if CFG_TUD_ENABLED && !defined(NRF54H20_XXAA) && !defined(NRF54LM20A_ENGA_XXAA)
   // USB power may already be ready at this time -> no event generated
@@ -341,11 +343,22 @@ int board_uart_write(void const* buf, int len) {
   (void) buf;
   return len;
 #else
-  if (nrfx_uarte_tx_in_progress(&_uart_id)) {
-    return 0;
+  int count = 0;
+  // Tasks may log concurrently: keep one from overwriting the buffer another has just submitted.
+  // BASEPRI rather than PRIMASK, to leave SoftDevice's priorities 0 and 1 running
+  const uint32_t basepri = __get_BASEPRI();
+  __set_BASEPRI_MAX(UART_IRQ_PRIORITY << (8 - __NVIC_PRIO_BITS));
+  __ISB();
+  if (!nrfx_uarte_tx_in_progress(&_uart_id)) {
+    // DMA reads the data after this returns: send from our own copy, the caller may reuse buf
+    const size_t chunk = tu_min32((uint32_t) len, sizeof(tx_dma_buf));
+    memcpy(tx_dma_buf, buf, chunk);
+    if (NRFX_SUCCESS == nrfx_uarte_tx(&_uart_id, tx_dma_buf, chunk, 0)) {
+      count = (int) chunk;
+    }
   }
-  nrfx_err_t err = nrfx_uarte_tx(&_uart_id, (uint8_t const*) buf, (size_t) len, 0);
-  return (NRFX_SUCCESS == err) ? len : 0;
+  __set_BASEPRI(basepri);
+  return count;
 #endif
 }
 
@@ -471,7 +484,7 @@ static void max3421_init(void) {
   };
 
   nrfx_gpiote_init(&_gpiote, 1);
-  NVIC_SetPriority(GPIOTE_IRQn, 2);
+  NVIC_SetPriority(GPIOTE_IRQn, 3); // below UART, same as USBD
 
   nrfx_gpiote_input_configure(&_gpiote, MAX3421_INTR_PIN, &intr_config);
   nrfx_gpiote_trigger_enable(&_gpiote, MAX3421_INTR_PIN, true);
