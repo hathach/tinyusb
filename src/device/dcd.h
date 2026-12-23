@@ -256,8 +256,8 @@ TU_ATTR_ALWAYS_INLINE static inline void dcd_event_xfer_complete (uint8_t rhport
   dcd_event_handler(&event, in_isr);
 }
 
-// helper to send SOF event. frame_count is in the unit of bInterval: 1 ms frames at full speed, 125 us microframes at
-// high speed and above. It wraps at the width of the controller's counter, and may skip counts.
+// helper to send SOF event. frame_count is the port's counter: usually 1 ms frames at full speed (ci_hs: steps of 8),
+// 125 us microframes at high speed and above. It wraps at the counter's width and may skip counts.
 TU_ATTR_ALWAYS_INLINE static inline void dcd_event_sof(uint8_t rhport, uint32_t frame_count, bool in_isr) {
   dcd_event_t event;
   event.rhport = rhport;
