@@ -178,6 +178,21 @@ class SerialDev(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'want one serial device'):
                 hil_util.get_serial_dev('86666369', None, None, 2)
 
+    def test_an_unpadded_jlink_serial_finds_its_padded_link(self):
+        links = [f'/dev/serial/by-id/usb-SEGGER_J-Link_001051856258-if{n:02d}' for n in (0, 2)]
+        with mock.patch.object(self, 'LINKS', links), mock.patch.object(hil_util.glob, 'glob', self.glob):
+            self.assertEqual(hil_util.get_serial_dev('1051856258', None, None, 2), links[1])
+            self.assertEqual(hil_util.get_serial_dev('001051856258', None, None, 2), links[1])
+            with self.assertRaisesRegex(RuntimeError, 'want one serial device'):
+                hil_util.get_serial_dev('51856258', None, None, 2)
+
+    def test_another_vendors_padded_serial_is_another_device(self):
+        links = ['/dev/serial/by-id/usb-FTDI_Dual_RS232-HS_000086666369-if01-port0']
+        with mock.patch.object(self, 'LINKS', links), mock.patch.object(hil_util.glob, 'glob', self.glob):
+            for ifnum in (1, None):
+                with self.assertRaises(RuntimeError):
+                    hil_util.get_serial_dev('86666369', None, None, ifnum)
+
 
 class RampGaps(unittest.TestCase):
     def test_clean_ramp_across_the_uint16_wrap(self):
