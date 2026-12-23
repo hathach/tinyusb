@@ -288,6 +288,11 @@
     # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
     :test_midi2_device_zlp:
       - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
+      - CFG_TUD_MIDI2_TX_EPSIZE=32 # below the largest full-speed packet
+    # not named test_midi2_device_*, which the matcher above would also match
+    :test_midi2_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_MIDI2=2 # two interfaces, each needs its own slot
     :test_printer_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_PRINTER=2 # two interfaces, each needs its own slot

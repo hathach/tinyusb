@@ -437,21 +437,12 @@ void midid_reset(uint8_t rhport) {
   }
 }
 
+// ep_addr 0 finds a free slot: both directions closed, since an interface may have a single one
 TU_ATTR_ALWAYS_INLINE static inline uint8_t find_midi_itf(uint8_t ep_addr) {
   for (uint8_t idx = 0; idx < CFG_TUD_MIDI; idx++) {
-    const midid_interface_t *p_midi = &_midid_itf[idx];
-    if (ep_addr == p_midi->ep_stream.rx.ep_addr || ep_addr == p_midi->ep_stream.tx.ep_addr) {
-      return idx;
-    }
-  }
-  return TUSB_INDEX_INVALID_8;
-}
-
-// a slot is free only when both streams are closed: an interface may have a single direction
-TU_ATTR_ALWAYS_INLINE static inline uint8_t find_unused_midi_itf(void) {
-  for (uint8_t idx = 0; idx < CFG_TUD_MIDI; idx++) {
-    const midid_interface_t *p_midi = &_midid_itf[idx];
-    if (!tu_edpt_stream_is_opened(&p_midi->ep_stream.rx) && !tu_edpt_stream_is_opened(&p_midi->ep_stream.tx)) {
+    const uint8_t ep_rx = _midid_itf[idx].ep_stream.rx.ep_addr;
+    const uint8_t ep_tx = _midid_itf[idx].ep_stream.tx.ep_addr;
+    if ((ep_addr == 0) ? (ep_rx == 0 && ep_tx == 0) : (ep_addr == ep_rx || ep_addr == ep_tx)) {
       return idx;
     }
   }
@@ -484,7 +475,7 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
               AUDIO_FUNC_PROTOCOL_CODE_UNDEF == desc_midi->bInterfaceProtocol,
             0);
 
-  uint8_t idx = find_unused_midi_itf();
+  uint8_t idx = find_midi_itf(0);
   TU_ASSERT(idx < CFG_TUD_MIDI, 0);
   midid_interface_t *p_midi = &_midid_itf[idx];
 
