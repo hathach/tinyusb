@@ -24,6 +24,14 @@ void dcd_event_handler(dcd_event_t const *event, bool in_isr) {
   }
 }
 
+void usbd_critical_enter(bool in_isr) {
+  (void) in_isr;
+}
+
+void usbd_critical_exit(bool in_isr) {
+  (void) in_isr;
+}
+
 void tu_hwfifo_read(const volatile void *hwfifo, uint8_t *dest, uint16_t len, const tu_hwfifo_access_t *access_mode) {
   (void) access_mode;
   assert(len <= max_hwfifo_read);

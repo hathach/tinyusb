@@ -25,7 +25,7 @@
 #endif
 
 #include "device/dcd.h"
-#include "device/usbd_pvt.h" // usbd_spin_lock()
+#include "device/usbd_pvt.h" // usbd_critical_enter()
 #ifdef TUP_USBIP_WCH_USBHS_V2_FALLBACK
   #include "portable/wch/usbhs_v2/dcd_wch_usbhs_v2.h"
 #endif
@@ -854,13 +854,13 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
   (void)dev_addr;
   USB2_FORWARD(wch_usbhs_v2_set_address(rhport, dev_addr));
   // applied at the status stage (USBSS_UDIF_STATUS)
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (!ep0_superseded()) {
     pending_addr = dev_addr;
     pending_addr_valid = true;
     dcd_edpt_xfer(rhport, 0x80, NULL, 0, false); // ZLP status
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 void dcd_remote_wakeup(uint8_t rhport) {
@@ -941,11 +941,11 @@ void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *req
   USB2_FORWARD(wch_usbhs_v2_edpt0_status_complete(rhport, request));
   (void)rhport;
   // the lock also keeps usbss_reset_init()'s LINK_CFG RMW out of ep0_status_apply()'s
-  usbd_spin_lock(false);
+  usbd_critical_enter(false);
   if (link_reset_tagid == served_reset_tagid) {
     ep0_status_apply(request);
   }
-  usbd_spin_unlock(false);
+  usbd_critical_exit(false);
 }
 
 bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
@@ -1023,9 +1023,9 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   if (ep_num == 0) {
     // the SETUP ISR must not land between the check and the arm; a superseded stage is dropped, not refused: the
     // newer SETUP resets EP0 in usbd
-    usbd_spin_lock(is_isr);
+    usbd_critical_enter(is_isr);
     if (ep0_superseded()) {
-      usbd_spin_unlock(is_isr);
+      usbd_critical_exit(is_isr);
       return true;
     }
   }
@@ -1062,7 +1062,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
       ep0_arm_out(); // control-OUT data stage
     }
     // synchronous completions above are posted under the lock: a SETUP queued ahead would take them
-    usbd_spin_unlock(is_isr);
+    usbd_critical_exit(is_isr);
   } else if (dir == TUSB_DIR_IN) {
     arm_in_chain(ep_num, xfer);
   } else {
@@ -1078,14 +1078,14 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   const tusb_dir_t dir = tu_edpt_dir(ep_addr);
   if (ep_num == 0) {
     // a stall for an abandoned control transfer must not stall the newer one
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     if (!ep0_superseded()) {
       USBSSD->UEP0_TX_CTRL = 0; // clear the ACT write-locks first
       USBSSD->UEP0_RX_CTRL = 0;
       USBSSD->UEP0_TX_CTRL = USBSS_EP0_TX_STALL;
       USBSSD->UEP0_RX_CTRL = USBSS_EP0_RX_ERDY | USBSS_EP0_RX_STALL;
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
     return;
   }
   // a halt cancels the transfer (dcd.h): left valid, clear_stall would re-arm a buffer the class has reused
@@ -1122,7 +1122,7 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     volatile USBSS_EP_TX_TypeDef *tx = usbss_ep_tx(ep_num);
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_IN);
     // the completion ISR re-arms (new armed_len and chain): keep it out until the re-arm below
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     const uint8_t sent_pkts = tx_chain_sent_pkts(tx);
     ep_tx_reset(tx);
     if (xfer->valid) {
@@ -1139,17 +1139,17 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
         dcd_event_xfer_complete(rhport, ep_addr, xfer->queued_len, XFER_RESULT_SUCCESS, false);
       }
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
   } else {
     volatile USBSS_EP_RX_TypeDef *rx = usbss_ep_rx(ep_num);
     xfer_ctl_t *xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
     // the completion ISR re-arms too: keep it out until the re-arm below
-    usbd_spin_lock(false);
+    usbd_critical_enter(false);
     ep_rx_reset(rx);
     if (xfer->valid) {
       queue_out_packet(ep_num, xfer);
     }
-    usbd_spin_unlock(false);
+    usbd_critical_exit(false);
   }
 }
 

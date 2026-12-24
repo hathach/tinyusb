@@ -1526,7 +1526,7 @@ bool audiod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint3
 }
 
 #if TUP_USBD_XFER_ISR
-bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
+bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes, bool in_isr) {
   (void) result;
 
   // Search for interface belonging to given end point address and proceed as required
@@ -1547,7 +1547,7 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
       // This is the only place where we can fill something into the EPs buffer!
 
       // Load new data
-      audiod_tx_done(rhport, audio, (uint16_t) xferred_bytes, true);
+      audiod_tx_done(rhport, audio, (uint16_t) xferred_bytes, in_isr);
       return true;
     }
 #endif
@@ -1555,7 +1555,7 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
     // New audio packet received
     if (audio->ep_out == ep_addr) {
-      audiod_rx_done(rhport, audio, (uint16_t) xferred_bytes, true);
+      audiod_rx_done(rhport, audio, (uint16_t) xferred_bytes, in_isr);
       return true;
     }
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
@@ -1563,7 +1563,7 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
     if (audio->ep_fb == ep_addr) {
       // Schedule a transmit with the new value if EP is not busy
       // Schedule next transmission - value is changed bytud_audio_n_fb_set() in the meantime or the old value gets sent
-      audiod_fb_send(func_id, true);
+      audiod_fb_send(func_id, in_isr);
       return true;
     }
   #endif

@@ -54,11 +54,11 @@ void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   (void) in_isr;
 }
 
-void usbd_spin_lock(bool in_isr) {
+void usbd_critical_enter(bool in_isr) {
   (void) in_isr;
 }
 
-void usbd_spin_unlock(bool in_isr) {
+void usbd_critical_exit(bool in_isr) {
   (void) in_isr;
 }
 

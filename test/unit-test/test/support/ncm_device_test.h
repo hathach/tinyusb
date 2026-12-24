@@ -63,11 +63,11 @@ bool usbd_defer_func(osal_task_func_t func, void *param, bool in_isr) {
   return true;
 }
 
-void usbd_spin_lock(bool in_isr) {
+void usbd_critical_enter(bool in_isr) {
   (void) in_isr;
 }
 
-void usbd_spin_unlock(bool in_isr) {
+void usbd_critical_exit(bool in_isr) {
   (void) in_isr;
 }
 
