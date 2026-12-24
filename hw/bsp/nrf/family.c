@@ -189,6 +189,11 @@ void board_init(void) {
   // Button
   nrf_gpio_cfg_input(BUTTON_PIN, NRF_GPIO_PIN_PULLUP);
 
+#if defined(NRF54LM20A_ENGA_XXAA) && CFG_TUSB_OS != OPT_OS_ZEPHYR
+  // SystemInit() raises the CPU to 128 MHz but leaves SystemCoreClock at 64 MHz, doubling the tick rate
+  SystemCoreClockUpdate();
+#endif
+
 #if CFG_TUSB_OS == OPT_OS_NONE
   // 1ms tick timer
   SysTick_Config(SystemCoreClock / 1000);
