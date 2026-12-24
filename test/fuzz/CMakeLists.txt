@@ -108,7 +108,7 @@ endif ()
 
 if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "msc_bot")
   set(DIR ${CMAKE_CURRENT_LIST_DIR}/device/msc_bot)
-  add_executable(msc_bot ${DIR}/fuzz.c)
+  add_executable(msc_bot ${DIR}/fuzz.c ${TOP}/src/tusb.c)
   target_include_directories(msc_bot PRIVATE ${DIR} ${TOP}/src)
   fuzz_target_common(msc_bot)
   fuzz_add_seed_test(msc_bot)

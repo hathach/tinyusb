@@ -394,6 +394,10 @@
     :test_msc_nopad_device:
       - CFG_TUD_MSC_PAD_SHORT_REPLY=0
       - CFG_TUD_MAX_SPEED=OPT_MODE_FULL_SPEED
+    :test_msc_open:
+      - CFG_TUD_MSC_EP_BUFSIZE=1024
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     # FIFO transfers (usbd_edpt_xfer_fifo, the tu_fifo hwfifo copies) without a class that turns them on
     :test_fifo:
       - CFG_TUD_EDPT_XFER_FIFO=1
