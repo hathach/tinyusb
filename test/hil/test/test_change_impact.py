@@ -3261,7 +3261,8 @@ class TestBuildPyExampleFilter(unittest.TestCase):
 class TestFamilyMcusFallback(unittest.TestCase):
     """A family whose family.cmake sets FAMILY_MCUS only inside if() blocks gets its
     whole MCU answer from _board_mcu's CFG_TUSB_MCU scrape (build_utils._family_mcus
-    does not evaluate cmake conditionals). For mcx that answer is load-bearing - six
+    does not evaluate cmake conditionals). It is load-bearing for nrf (mcu:NRF54 in the
+    host examples' only.txt, one token per board.mk) and for mcx - six
     examples' skip.txt name mcu:MCXA15 - and it comes out right only because every
     mcx board still carries the token in a make-only board.mk the scrape falls
     through to. A board.cmake-only board (MCU_VARIANT, no CFG_TUSB_MCU) would scrape
@@ -3290,6 +3291,8 @@ class TestFamilyMcusFallback(unittest.TestCase):
 
     def test_every_board_of_such_a_family_scrapes_an_mcu(self):
         import build_utils
+        with open(os.path.join(REPO, 'hw/bsp/family.json'), encoding='utf-8') as f:
+            catalog = json.load(f)
         fams = self.conditional_only_families()
         self.assertTrue(fams, 'no family sets FAMILY_MCUS conditionally any more')
         for fam_dir in fams:
@@ -3304,6 +3307,9 @@ class TestFamilyMcusFallback(unittest.TestCase):
                     f'token from, and {fam}/family.cmake sets FAMILY_MCUS only inside '
                     f'if() - skip_example would skip every example on this board. Fix '
                     f'by evaluating the if(MCU_VARIANT STREQUAL ...) branches.')
+                row = catalog[fam].get(os.path.basename(bd))
+                if row:
+                    self.assertIn(mcu, row['cmake']['family_mcus'], f'{bd}: not the MCU cmake configures')
 
 
 class TestMcuTokensResolve(unittest.TestCase):
