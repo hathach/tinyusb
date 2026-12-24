@@ -1534,7 +1534,7 @@ bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 
 // Initialize controller to host mode
 bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
-  dwc2_clock_init(rhport, rh_init->role);
+  TU_ASSERT(dwc2_clock_init(rhport, rh_init->role));
 
   tu_memclr(&_hcd_data, sizeof(_hcd_data));
   _hcd_port_resetting = false;

@@ -22,7 +22,7 @@
 /* Following symbols must be defined by port header
   - _dwc2_controller[]: array of controllers
   - DWC2_EP_MAX: largest EP counts of all controllers
-  - dwc2_clock_init(): clock init call before
+  - dwc2_clock_init(): enable clock/power before any register access, return false if the core is not accessible
   - dwc2_phy_init/dwc2_phy_update: phy init called before and after core reset
   - dwc2_phy_deinit(dwc2, hs_phy_type): phy deinit to disable PHY power, only deinit the phy used by core
   - dwc2_int_set(rhport, role, enabled): required for device and host

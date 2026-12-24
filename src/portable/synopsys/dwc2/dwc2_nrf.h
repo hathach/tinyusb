@@ -36,8 +36,11 @@ static const dwc2_controller_t _dwc2_controller[] = {
   {.reg_base = DWC2_REG_BASE, .irqnum = USBHS_IRQn, .ep_count = 16, .otg_dfifo_depth = 3072},
 };
 
+// Time allowed for external VBUS to be detected in host mode
+#define DWC2_NRF_VBUS_TIMEOUT_MS 500u
+
 // MCU specific to enable dwc2 clock/power before any access to register
-TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
+TU_ATTR_ALWAYS_INLINE static inline bool dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
   (void) rhport;
   (void) role;
 
@@ -54,7 +57,16 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_ro
     volatile const uint32_t* vregusb_status =
         (volatile const uint32_t*)((uintptr_t)NRF_VREGUSB + 0x400u);
 
-    while ((*vregusb_status & TU_BIT(2)) == 0) {}
+    // Busy-wait: the millisecond tick may not run yet if called before the RTOS scheduler starts
+    uint32_t remaining_ms = DWC2_NRF_VBUS_TIMEOUT_MS;
+    while ((*vregusb_status & TU_BIT(2)) == 0) {
+      if (remaining_ms == 0) {
+        NRF_VREGUSB->TASKS_STOP = VREGUSB_TASKS_STOP_TASKS_STOP_Trigger;
+        return false;
+      }
+      nrfx_coredep_delay_us(1000);
+      remaining_ms--;
+    }
   }
 
   // Based on Zephyr usbhs_enable_core() in drivers/usb/udc/udc_dwc2_vendor_quirks.h
@@ -94,6 +106,8 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_ro
   // the Cortex-M33 write buffer to hardware before anyone reads DWC2 core regs.
   __DSB();
   #endif
+
+  return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void dwc2_int_set(uint8_t rhport, tusb_role_t role, bool enabled) {
