@@ -36,7 +36,7 @@ static const dwc2_controller_t _dwc2_controller[] = {
   {.reg_base = DWC2_REG_BASE, .irqnum = USBHS_IRQn, .ep_count = 16, .otg_dfifo_depth = 3072},
 };
 
-// Time allowed for external VBUS to be detected in host mode
+// Nominal minimum wait for external VBUS in host mode: 1 ms delay polls, no clock compared
 #define DWC2_NRF_VBUS_TIMEOUT_MS 500u
 
 // MCU specific to enable dwc2 clock/power before any access to register
