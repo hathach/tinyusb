@@ -150,6 +150,7 @@ jobs:
               local toolchain="$2"
               local family="$3"
               local build_args=""
+              local matrix_alias="build-${build_system}-${toolchain}"
 
               if [[ "$toolchain" == "arm-iar" || "$build_system" == "make" ]]; then
                 build_args="--one-random"
@@ -161,13 +162,14 @@ jobs:
                 echo "      - build:" >> .circleci/config2.yml
               fi
               echo "          matrix:" >> .circleci/config2.yml
-              echo "            alias: build-${build_system}-${toolchain}" >> .circleci/config2.yml
+              echo "            alias: $matrix_alias" >> .circleci/config2.yml
               echo "            parameters:" >> .circleci/config2.yml
               echo "              build-system: ['$build_system']" >> .circleci/config2.yml
               echo "              toolchain: ['$toolchain']" >> .circleci/config2.yml
               echo "              family: $family" >> .circleci/config2.yml
               echo "              resource_class: ['large']" >> .circleci/config2.yml
               echo "              build-args: ['$build_args']" >> .circleci/config2.yml
+              BUILD_ALIASES="${BUILD_ALIASES:+$BUILD_ALIASES, }$matrix_alias"
             }
 
             while read -r build_system toolchain; do
@@ -181,13 +183,13 @@ jobs:
               fi
 
               gen_build_entry "$build_system" "$toolchain" "$FAMILY"
-              ANY_BUILD=1
             done < <(build_legs)
 
-            if [ "${ANY_BUILD:-0}" != "1" ]; then
-              # a workflow with zero jobs is invalid config
-              echo "      - no-op" >> .circleci/config2.yml
-            fi
+            # The one CircleCI status the branch ruleset requires: it runs once every build above succeeded,
+            # so a failed build leaves it unreported. It runs alone when no family was selected, and a
+            # workflow with zero jobs is invalid config.
+            echo "      - ci-ok:" >> .circleci/config2.yml
+            echo "          requires: [$BUILD_ALIASES]" >> .circleci/config2.yml
 
       - continuation/continue:
           configuration_path: .circleci/config2.yml

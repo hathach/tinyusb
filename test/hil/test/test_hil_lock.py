@@ -609,15 +609,52 @@ class FailedCleanup(LockDir):
         self.assert_logged()
         self.assertIn('lock released', self.log[-1])
 
-    def test_an_interrupt_before_the_receipt_is_listed_logs_unrecheckable_evidence(self):
-        # the session ended pending, then the interrupt lands before the provider lists its receipt
-        self.provider(KeyboardInterrupt())
+    def test_an_interrupt_without_its_operation_is_judged_by_the_pending_record(self):
+        # the provider lists a session before starting it, so the record holds it when the interrupt
+        # carries no Operation
+        def written_ahead(flasher, segments, **kw):
+            self.pending().add([{'receipt': self.RECEIPT}])
+            raise KeyboardInterrupt('SIGTERM')
+        self.provider(None)
+        patch(self, hil_util.openocd_esp(), 'flash_openocd_esp', written_ahead)
+        with self.assertRaises(KeyboardInterrupt):
+            hil_test.test_board(self.board)
+        failure = self.assert_released()
+        self.assertIn(self.RECEIPT, failure['detail'])
+        self.assertTrue(hil_lock.resolve_restored(BOARD, [failure], evidence='parked'))   # stays open
+
+    def test_an_interrupt_before_anything_started_logs_a_failure_a_later_park_resolves(self):
+        self.provider(KeyboardInterrupt('SIGTERM'))
         with self.assertRaises(KeyboardInterrupt):
             hil_test.test_board(self.board)
         self.assertEqual(len(self.flashes), 1)
         failure = self.assert_released()
-        self.assertIn('receipt missing', failure['receipts'][0]['unrecheckable'])
-        self.assertTrue(hil_lock.resolve_restored(BOARD, [failure], evidence='parked'))
+        self.assertEqual(failure['receipts'], [])
+        self.assertEqual(hil_lock.resolve_restored(BOARD, [failure], evidence='parked'), [])
+
+    def test_an_interrupt_carrying_an_ended_session_logs_a_failure_a_later_park_resolves(self):
+        # the provider ended its session on the interrupt (cleanup done), so nothing is left to recheck
+        err = KeyboardInterrupt()
+        err.operation = self.op('done', rc=None)
+        self.provider(err)
+        with self.assertRaises(KeyboardInterrupt):
+            hil_test.test_board(self.board)
+        failure = self.assert_released()
+        self.assertEqual(failure['receipts'], [])
+        self.assertEqual(hil_lock.resolve_restored(BOARD, [failure], evidence='parked'), [])
+
+    def test_an_interrupt_outside_an_openocd_esp_operation_logs_a_failure_a_later_park_resolves(self):
+        self.provider(self.op('done', rc=0))
+
+        def interrupted(board):
+            raise KeyboardInterrupt('SIGTERM')
+        patch(self, hil_test, 'test_device_cdc_msc', interrupted)
+        with self.assertRaises(KeyboardInterrupt):
+            hil_test.test_board(self.board)
+        self.assertEqual(len(self.flashes), 1)
+        failure = self.assert_released()
+        self.assertEqual(failure['receipts'], [])
+        self.assertEqual(hil_lock.resolve_restored(BOARD, [failure], evidence='parked'), [])
 
     def run_interrupted_verdict(self):
         """run_failing_test's board under a real SIGINT raised as the verdict gathers its evidence,

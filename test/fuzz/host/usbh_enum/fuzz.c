@@ -8,6 +8,8 @@
 // enumeration state machine without adding test-only public APIs.
 #include "host/usbh.c"
 
+#include "input_format.h"
+
 // Synthetic device and controller.
 #define TEST_RHPORT                       0u
 #define TEST_DEVICE_ADDRESS               1u
@@ -20,21 +22,11 @@
 #define TEST_ACCEPT_FIRST                 TEST_FIRST_CONFIG_INDEX
 #define TEST_ACCEPT_SECOND                TEST_SECOND_CONFIG_INDEX
 #define TEST_REJECT_ALL                   TEST_CONFIG_COUNT
-#define TEST_DECISION_COUNT               3u
-
-// Three-byte input format. Keep these ranges synchronized with regression.c.
-#define INPUT_INTERFACES_OFFSET           0u
-#define INPUT_CONFIG_VALUE_OFFSET         1u
-#define INPUT_DECISION_OFFSET             2u
 
 #define TEST_MIN_INTERFACES                1u
-#define TEST_INTERFACE_VARIANTS            4u
 #define TEST_SECOND_INTERFACE_INCREMENT    1u
 
 #define TEST_FIRST_CONFIG_VALUE            1u
-#define TEST_SECOND_CONFIG_VALUE_MIN       3u
-#define TEST_CONFIG_VALUE_VARIANTS \
-  (UINT8_MAX - TEST_SECOND_CONFIG_VALUE_MIN + 1u)
 
 #define TEST_DEFAULT_SECOND_CONFIG_VALUE   7u
 
@@ -372,6 +364,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
   _usbh_controller_id = TEST_RHPORT;
   _usbh_data.enumerating_daddr = TEST_DEVICE_ADDRESS;
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
   _usbh_data.root_retry_rhport = TEST_RHPORT;
 
   // Reject-all should terminate this attempt. Exhaust the retry budget so the
@@ -392,6 +385,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     .user_data = ENUM_GET_9BYTE_CONFIG_DESC
   };
   process_enumeration(&start);
+  tuh_task(); // a request is only queued: the usbh task starts it
 
   // Drive real control-transfer completion handling. Bound the number of
   // completions so an enumeration loop becomes a test failure.
@@ -404,6 +398,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     pending = false;
     CHECK(usbh_control_xfer_cb(TEST_DEVICE_ADDRESS, ep,
                               XFER_RESULT_SUCCESS, length));
+    tuh_task();
   }
 
   const bool accepted = accept_index < TEST_CONFIG_COUNT;

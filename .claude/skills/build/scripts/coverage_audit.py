@@ -14,7 +14,7 @@ and the files CMake read to configure the board. An object that defines no symbo
 class or port driver whose CFG_* guard compiled its body away) contributes nothing: its
 source changing cannot change the firmware. The build goes to a private dir,
 cmake-build-audit-<pid>-<board>, removed afterwards; an existing DIR/<board>.json for
-the same HEAD and format is kept unless --force. Only the
+the same HEAD, format and family is kept unless --force. Only the
 examples whose elf the build wrote are recorded: a board some of whose examples failed is
 'partial' with its error, one with none or an extraction error 'failed', never an empty
 success.
@@ -27,6 +27,7 @@ the graph never saw are listed per commit; a commit that deletes a file needs it
 historical tree, since the current graph cannot know what built the deleted file.
 """
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -375,10 +376,13 @@ def cmd_graph(a):
     import build as tools_build  # noqa: E402  the audited checkout's own board lookup
     for board in boards:
         path = os.path.join(a.out, f'{board}.json')
+        with contextlib.chdir(root):  # build.py's find_family reads hw/bsp from the cwd
+            family = tools_build.find_family(board)
         if not a.force and os.path.isfile(path):
             with open(path) as fh:
                 old = json.load(fh)
-            if old.get('head') == head and old.get('format') == FORMAT:
+            # family too: a graph from before the --root fix recorded the cwd's family, often null
+            if old.get('head') == head and old.get('format') == FORMAT and old.get('family') == family:
                 print(f'{board}: cached', flush=True)
                 continue
         t0 = time.monotonic()
@@ -388,8 +392,7 @@ def cmd_graph(a):
         other_drive.clear()
         try:
             r = run([sys.executable, 'tools/build.py', '-b', board, '--build-name', name], root)
-            rec = {'format': FORMAT, 'head': head, 'board': board, 'config': 'default',
-                   'family': tools_build.find_family(board)}
+            rec = {'format': FORMAT, 'head': head, 'board': board, 'config': 'default', 'family': family}
             try:
                 rec.update(status='ok' if r.returncode == 0 else 'partial', **extract_board(build_dir, root))
                 if r.returncode != 0:

@@ -29,7 +29,7 @@ PIN_FILE = TINYUSB_ROOT / 'test' / 'hil' / 'agentrc.json'
 DEP = 'lib/agentrc'   # CI's fetch destination, ignored by git; never read outside CI
 STAGED = '.agentrc'
 FETCH = 'python3 test/hil/helper/agentrc.py fetch'
-INSTALL = ('install agentrc (python3 <agentrc checkout>/install.py install), or set AGENTRC_DIR to an agentrc '
+INSTALL = ('install agentrc (python3 <agentrc checkout>/install.py install --skill), or set AGENTRC_DIR to an agentrc '
            'checkout')
 HIL_LOAD = 'skills/hil/scripts/hil_load.py'
 SOURCE = 'skills/hil/scripts/agentrc_source.py'
@@ -37,6 +37,7 @@ API = 1   # agentrc_source.py's API this bootstrap speaks
 # every agentrc script tinyusb loads or runs; their closure is the identity a receipt binds and a stage copies
 SCRIPTS = (
     'skills/code-size/scripts/code_size.py',
+    'skills/hil/scripts/fork_firmware.py',
     'skills/hil/scripts/gh_pr_comment.py',
     'skills/hil/scripts/hil_boards.py',
     'skills/hil/scripts/hil_farm_check.py',

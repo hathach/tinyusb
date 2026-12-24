@@ -23,7 +23,7 @@ Notable `tusb_config.h` settings:
 
 ```c
 #define CFG_TUD_MSC               1
-#define CFG_TUD_MSC_EP_BUFSIZE    512
+#define CFG_TUD_MSC_EP_BUFSIZE    (CFG_TUD_SPEED_SUPER ? 1024 : 512)
 ```
 
 ## Building

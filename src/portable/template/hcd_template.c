@@ -76,7 +76,8 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   return TUSB_SPEED_FULL;
 }
 
-// HCD closes all opened endpoints belong to this device
+// HCD closes all opened endpoints belong to this device, address 0 included, and stops the controller's access to their
+// buffers before returning, see hcd.h
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   (void) rhport; (void) dev_addr;
 }

@@ -11,13 +11,23 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: Toolchain Cache Key
+      if: ${{ !startsWith(inputs.toolchain_url, 'https://github.com') }}
+      id: cache-key
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        KEY=$(.github/actions/setup_toolchain/download/cache_key.sh "$TOOLCHAIN")
+        echo "key=$KEY" >> $GITHUB_OUTPUT
+      shell: bash
+
     - name: Cache Toolchain
       if: ${{ !startsWith(inputs.toolchain_url, 'https://github.com') }}
       uses: actions/cache@v5
       id: cache-toolchain-download
       with:
         path: ~/cache/${{ inputs.toolchain }}
-        key: ${{ runner.os }}-${{ inputs.toolchain }}-${{ hashFiles('.github/actions/setup_toolchain/toolchain.json') }}
+        key: ${{ runner.os }}-${{ inputs.toolchain }}-${{ steps.cache-key.outputs.key }}
 
     - name: Install Toolchain
       if: steps.cache-toolchain-download.outputs.cache-hit != 'true'
@@ -37,8 +47,8 @@ runs:
           "$FETCH" "$TOOLCHAIN" ~/cache/${TOOLCHAIN}/ft9xxtoolchain.deb
         elif [[ ${FILE_EXT} == zip ]]; then
           "$FETCH" "$TOOLCHAIN" toolchain.zip
-          # Arm's Windows zip has no top-level directory; Setup Toolchain expects one
-          unzip -q toolchain.zip -d ~/cache/${TOOLCHAIN}/toolchain
+          # Arm's Windows zip has no top-level directory; Setup Toolchain expects one. The Windows image has no unzip.
+          7z x -bso0 -bsp0 toolchain.zip -o"$(cygpath -w ~/cache/${TOOLCHAIN}/toolchain)"
           ~/cache/${TOOLCHAIN}/toolchain/bin/arm-none-eabi-gcc.exe --version
         elif [[ ${FILE_EXT} =~ ^(gz|bz2|xz)$ ]]; then
           "$FETCH" "$TOOLCHAIN" toolchain.tar.${FILE_EXT}

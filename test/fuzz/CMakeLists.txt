@@ -117,7 +117,7 @@ endif ()
 if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "net")
   # lwIP headers only (rndis_reports.c needs netif/ethernet.h); fetched by tools/get_deps.py
   if (NOT EXISTS ${TOP}/lib/lwip/src/include/lwip/init.h)
-    message(FATAL_ERROR "lib/lwip is missing: run python3 tools/get_deps.py")
+    message(FATAL_ERROR "lib/lwip is missing: run python3 tools/get_deps.py lib/lwip")
   endif ()
   fuzz_add_device_harness(net
     SOURCES
@@ -151,12 +151,12 @@ if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "usbh_enum")
   fuzz_add_seed_test(usbh_enum SEED ${DIR}/usbh_enum_seed_corpus.zip)
 endif ()
 
-# Host MSC msch_open() descriptor walk alone: fuzz.c #includes msc_host.c. msch_open_none rebuilds it at
-# TUSB_VALIDATION_NONE, where its bounds checks must still hold.
+# Host MSC msch_open() descriptor walk over the usbh core: fuzz.c #includes usbh.c and msc_host.c. msch_open_none
+# rebuilds it at TUSB_VALIDATION_NONE, where its bounds checks must still hold.
 if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "msch_open")
   set(DIR ${CMAKE_CURRENT_LIST_DIR}/host/msch_open)
   foreach (NAME msch_open msch_open_none)
-    add_executable(${NAME} ${DIR}/fuzz.c)
+    add_executable(${NAME} ${DIR}/fuzz.c ${TOP}/src/tusb.c ${TOP}/src/common/tusb_fifo.c)
     target_include_directories(${NAME} PRIVATE ${DIR} ${TOP}/src)
     fuzz_target_common(${NAME})
     fuzz_add_seed_test(${NAME} SEED ${DIR}/msch_open_seed_corpus.zip)

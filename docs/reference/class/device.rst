@@ -57,16 +57,25 @@ pages.  Defaults come from ``src/tusb_option.h``.
      - Highest speed for which the device stack and descriptors are built.
        High-speed devices also need valid qualifier and other-speed
        descriptors.
+   * - ``CFG_TUD_SPEED_SUPER``
+     - Port capability
+     - Builds the device stack for SuperSpeed: BOS and SuperSpeed
+       configuration descriptors, 512-byte control endpoint on the SuperSpeed
+       link, high speed kept
+       for the USB2 link.  Defaults to ``0`` when ``CFG_TUD_MAX_SPEED`` is
+       nonzero; an explicit value takes precedence over it.
    * - ``CFG_TUD_ENDPOINT0_SIZE``
      - ``64`` bytes
-     - Control endpoint maximum packet size.  It must match ``bMaxPacketSize0``
-       in the device descriptor and the controller's capability.
+     - Control endpoint maximum packet size on a full- or high-speed (USB2)
+       link.  It must match ``bMaxPacketSize0`` in the USB2 device descriptor
+       and the controller's capability.  A SuperSpeed link always uses
+       ``TUSB_EPSIZE_CTRL_SS`` (512).
    * - ``CFG_TUD_ENDPOINT0_BUFSIZE``
-     - Endpoint 0 size
+     - Endpoint 0 size (``512`` with ``CFG_TUD_SPEED_SUPER``)
      - Staging buffer for control data stages; longer requests are moved
        through it in chunks of this size.  Keep it a multiple of
-       ``CFG_TUD_ENDPOINT0_SIZE``.  Audio uses it as its control buffer when
-       ``CFG_TUD_AUDIO_CTRL_BUF_SZ`` fits.
+       ``CFG_TUD_ENDPOINT0_SIZE``, and of 512 in a SuperSpeed build.  Audio
+       uses it as its control buffer when ``CFG_TUD_AUDIO_CTRL_BUF_SZ`` fits.
    * - ``CFG_TUD_INTERFACE_MAX``
      - ``16``
      - Maximum total USB interfaces across the active configuration, including

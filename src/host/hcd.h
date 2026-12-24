@@ -96,7 +96,8 @@ bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param);
 // Initialize controller to host mode
 bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init);
 
-// De-initialize controller
+// De-initialize controller. usbh has closed every device with hcd_device_close() and disabled the interrupt before, and
+// makes no endpoint or transfer call until the next hcd_init()
 bool hcd_deinit(uint8_t rhport);
 
 // Interrupt Handler, also declared by usbh.h: whichever header comes first declares it
@@ -130,14 +131,17 @@ void hcd_port_reset_end(uint8_t rhport);
 // Get port link speed
 tusb_speed_t hcd_port_speed_get(uint8_t rhport);
 
-// HCD closes all opened endpoints belong to this device
+// HCD closes all opened endpoints belong to this device, dev_addr 0 (a device being enumerated) included.
+// The device may still be attached. usbh completes the device's transfers, handing their buffers back to their owners,
+// as soon as this returns: the controller must no longer access them. A bounded wait for it here is fine, but its
+// expiry does not allow returning with DMA still running.
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr);
 
 //--------------------------------------------------------------------+
 // Endpoints API
 //--------------------------------------------------------------------+
 
-// Open an endpoint
+// Open an endpoint; a non-EP0 descriptor has passed tu_edpt_validate()
 // return true if successfully opened or endpoint is currently opened
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * ep_desc);
 

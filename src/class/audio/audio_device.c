@@ -834,7 +834,7 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint
     }
 
     // Verify next interface is Audio Streaming (subclass 2), not MIDI Streaming (subclass 3)
-    if (tu_desc_in_bounds(p_desc, p_desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t)) {
+    if (tu_desc_len_valid(p_desc, p_desc_end, sizeof(tusb_desc_interface_t))) {
       tusb_desc_interface_t const *next_itf = (tusb_desc_interface_t const *) p_desc;
       TU_VERIFY(next_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
                 next_itf->bInterfaceSubClass == AUDIO_SUBCLASS_STREAMING, 0);
@@ -1636,8 +1636,10 @@ static bool audiod_fb_params_prepare(uint8_t func_id, uint8_t alt) {
         audio->feedback.compute.fifo_count.nom_value = nominal;
         audio->feedback.compute.fifo_count.rate_const[0] = (uint16_t) ((audio->feedback.max_value - nominal) / fifo_threshold);
         audio->feedback.compute.fifo_count.rate_const[1] = (uint16_t) ((nominal - audio->feedback.min_value) / fifo_threshold);
-        // On HS feedback is more sensitive since packet size can vary every MSOF, could cause instability
-        if (tud_speed_get() == TUSB_SPEED_HIGH) {
+        // On HS feedback is more sensitive since packet size can vary every MSOF, could cause
+        // instability. SuperSpeed is microframed too, so test "not full speed" rather than
+        // "== high speed" - matching frame_div/k above, which already resolve SUPER that way.
+        if (tud_speed_get() != TUSB_SPEED_FULL) {
           audio->feedback.compute.fifo_count.rate_const[0] /= 8;
           audio->feedback.compute.fifo_count.rate_const[1] /= 8;
         }

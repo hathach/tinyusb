@@ -33,6 +33,8 @@ typedef struct {
    // Return value is ignored: completion, success or failure, is reported only by usbh_driver_set_config_complete()
    bool (*const set_config)(uint8_t dev_addr, uint8_t itf_num);
    bool (*const xfer_cb)(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
+   // During the cleanup of a failed enumeration attempt, close() and the callbacks it invokes must not run the usbh
+   // task, directly by tuh_task()/tuh_task_ext() or indirectly by a blocking request
    void (*const close)(uint8_t dev_addr);
  } usbh_class_driver_t;
 
@@ -56,7 +58,7 @@ void usbh_int_set(bool enabled);
 // Invoke this function later in tuh_task() by putting it into task queue
 void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr);
 
-// Schedules a function to be called after certain time asynchronously
+// Schedules a function to be called after certain time asynchronously. Host task only
 bool usbh_defer_func_ms_async(uint32_t ms, tusb_defer_func_t func, uintptr_t param);
 
 void usbh_spin_lock(bool in_isr);

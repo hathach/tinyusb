@@ -805,14 +805,15 @@ class TestOpenocdVidPid(unittest.TestCase):
     builds the command (test_hil_flash.py)."""
 
     def test_roster_openocd_entries_all_pin_vid_pid(self):
-        # every openocd probe on the rig has a known VID/PID; a new entry without the
+        # every other openocd probe on the rig has a known VID/PID; a new entry without the
         # pin silently reintroduces open-everything discovery
         for path, board in roster_flashers():
             f = board['flasher']
             # tinyusb.json only: hfp.json is the hifiphile rig owner's file, and a
             # blocking repo-wide lint over someone else's roster would red every PR the
             # moment they add an openocd board (hil_flash treats the field as optional)
-            if f['name'] == 'openocd' and path.endswith('tinyusb.json'):
+            # stlink.cfg: the provider pins the probe's USB location instead
+            if f['name'] == 'openocd' and path.endswith('tinyusb.json') and 'interface/stlink.cfg' not in f['args']:
                 self.assertIn('vid_pid', f,
                               f"{path}: {board['name']} openocd flasher lacks vid_pid")
                 self.assertNotIn('vid_pid', f.get('args', ''),
@@ -1118,6 +1119,37 @@ class TestCachesAreKeyedOnTheTree(unittest.TestCase):
             os.chdir(old)
 
 
+class TestMakeFilterFiles(unittest.TestCase):
+    """The make filter's skip.txt/only.txt, read once per file (_filter_tokens): a missing file filters nothing, an
+    empty only.txt admits nothing, and tokens split on any whitespace as master's read did."""
+
+    CASES = {
+        'none': ({}, False),
+        'empty_skip': ({'skip.txt': ''}, False),
+        'empty_only': ({'only.txt': ''}, True),
+        'skip_board': ({'skip.txt': 'mcu:NONE\n\tboard:stm32f407disco\n'}, True),
+        'skip_other': ({'skip.txt': 'board:other family:other'}, False),
+        'only_family': ({'only.txt': 'mcu:NONE family:stm32f4'}, False),
+        'only_other': ({'only.txt': 'board:other'}, True),
+        'skip_wins': ({'skip.txt': 'family:stm32f4', 'only.txt': 'board:stm32f407disco'}, True),
+    }
+
+    def test_missing_empty_and_populated_files(self):
+        import build_utils, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink(os.path.join(REPO, 'hw'), os.path.join(d, 'hw'))
+            for name, (files, _) in self.CASES.items():
+                os.makedirs(os.path.join(d, 'examples/device', name))
+                for f, text in files.items():
+                    with open(os.path.join(d, 'examples/device', name, f), 'w') as fh:
+                        fh.write(text)
+            with contextlib.chdir(d):  # exits before cleanup: Windows cannot remove the cwd
+                for name, (_, want) in self.CASES.items():
+                    with self.subTest(name):
+                        self.assertEqual(build_utils.skip_example(f'device/{name}', 'stm32f407disco',
+                                                                  build_system='make'), want)
+
+
 class TestClassesWithNoEnablingExample(unittest.TestCase):
     """The class rule is the one rule with no drift guard: ports, hw/mcu, get_deps
     tokens and bsp families all have one. A class dir that no example config enables
@@ -1174,7 +1206,7 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
     def test_the_harness_itself_still_takes_the_whole_rig(self):
         # the thing rule 2 exists for: these decide what the rig does, so they cannot be
         # trusted to narrow their own blast radius
-        for p in ('test/hil/hil_test.py', 'test/hil/tinyusb.json',
+        for p in ('test/hil/hil_test.py', 'test/hil/tinyusb.json', 'test/hil/session_child.py',
                   'test/hil/helper/hil_ci_set_matrix.py'):
             s = change_impact.classify([p], REPO, ROSTERS)
             self.assertTrue(s['full'], f'{p} must still force the full rig')
@@ -1202,6 +1234,7 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/test_hil_dual_parse.py',
             'test/hil/test/test_hil_farm_check.py',
             'test/hil/test/test_hil_flash.py',
+            'test/hil/test/test_hil_fork.py',
             'test/hil/test/test_hil_lock.py',
             'test/hil/test/test_hil_msc_dd.py',
         'test/hil/test/test_hil_mtp_raw.py',
@@ -1221,7 +1254,9 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/test_hil_usbtest_id.py',
             'test/hil/test/test_hil_usbtest_tt.py',
             'test/hil/test/test_hil_usbtest_verdict.py',
+            'test/hil/test/test_hil_usbtmc.py',
             'test/hil/test/test_hil_util.py',
+            'test/hil/test/test_hil_wait_job.py',
             'test/hil/test/test_hil_wedge_sweep.py',
             'test/hil/test/test_hook_steps.py',
             'test/hil/test/test_membrowse_cli.py',
@@ -2402,6 +2437,21 @@ class TestCiSetMatrix(unittest.TestCase):
         m = json.loads(self.run_matrix('--select', sel).stdout)
         self.assertEqual(m['arm-gcc'], ['rp2040', 'stm32f0'])
 
+    def test_family_variant_legs_follow_their_family_into_a_scoped_matrix(self):
+        hs = {'ch32h417': '-bnanoch32h417 -DSPEED=high --build-name nanoch32h417-hs',
+              'ch569': '-bhydrausb3_v1 -DSPEED=high --build-name hydrausb3_v1-hs'}
+        full = json.loads(self.run_matrix().stdout)['riscv-gcc']
+        self.assertLessEqual(set(hs.values()), set(full))
+        for fam, leg in hs.items():
+            m = json.loads(self.run_matrix('--select', json.dumps(mf([fam]))).stdout)
+            self.assertEqual(m['riscv-gcc'], [fam, leg])
+        m = json.loads(self.run_matrix('--select', json.dumps(mf(['ch32v20x']))).stdout)
+        self.assertEqual(m['riscv-gcc'], ['ch32v20x'])
+        # the pinned (size) matrix keeps the families and none of the variant legs
+        pinned = json.loads(self.run_matrix('--pinned').stdout)['riscv-gcc']
+        self.assertLessEqual(set(hs), set(pinned))
+        self.assertFalse(set(hs.values()) & set(pinned))
+
     def test_malformed_select_falls_open(self):
         base = json.loads(self.run_matrix().stdout)
         r = self.run_matrix('--select', 'not json {')
@@ -2619,6 +2669,22 @@ class TestCiSetMatrix(unittest.TestCase):
         r = self.run_matrix('--example-map', '--select', 'not json {')
         self.assertEqual((json.loads(r.stdout), r.returncode), ({}, 0))
         self.assertIn('ci_set_matrix: UNSCOPED', r.stderr)
+
+    def test_example_map_keys_variant_legs_by_their_matrix_arg(self):
+        # build_util.yml and config2.yml look the filter up by the leg's whole arg
+        sys.path.insert(0, os.path.dirname(SET_MATRIX))
+        import ci_set_matrix
+        sel = mf(['ch569', 'ch32h417'])
+        sel['build']['families']['ch569']['examples'] = ['device/cdc_msc']
+        legs = json.loads(self.run_matrix('--select', json.dumps(sel)).stdout)['riscv-gcc']
+        r = self.run_matrix('--example-map', '--select', json.dumps(sel))
+        ex = json.loads(r.stdout)
+        variant = ci_set_matrix.family_variants['ch569'][0]
+        self.assertIn(variant, legs)
+        self.assertEqual(ex, {'ch569': ['device/cdc_msc'], variant: ['device/cdc_msc']})
+        for leg in ci_set_matrix.family_variants['ch32h417']:
+            self.assertIn(leg, legs)
+            self.assertNotIn(leg, ex)
 
     def test_full_with_filtered_families_falls_open(self):
         sel = mf(['stm32f4'], full=True)

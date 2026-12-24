@@ -33,12 +33,32 @@ static uint8_t  set_config_count;
 static uint8_t  set_config_daddr;
 static uint8_t  set_config_itf;
 static msc_csw_t complete_csw;
+static uint32_t  last_cbw_tag; // the device echoes it in the CSW
 static bool     retry_submitted;
 static uint8_t  enum_buf[64];
 static uint8_t  data[98304];
 
 static uint8_t opened_ep[4];
 static uint8_t opened_count;
+static bool    parse_fail; // tu_edpt_pair_parse() refuses the pair
+
+// the common pair parse, tested in test_tu_edpt_pair_parse
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+  TEST_ASSERT_EQUAL(2, ep_count);
+  TEST_ASSERT_EQUAL(TUSB_XFER_BULK, xfer_type);
+  TU_VERIFY(!parse_fail, NULL);
+  const tusb_desc_endpoint_t *eps[2];
+  for (uint8_t i = 0; i < 2; i++) {
+    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+    eps[i] = (const tusb_desc_endpoint_t *) p_desc;
+    p_desc = tu_desc_next(p_desc);
+  }
+  const bool first_is_in = (TUSB_DIR_IN == tu_edpt_dir(eps[0]->bEndpointAddress));
+  *ep_in  = eps[first_is_in ? 0 : 1];
+  *ep_out = eps[first_is_in ? 1 : 0];
+  return p_desc;
+}
 
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   (void) daddr;
@@ -146,6 +166,9 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
   xfer_ep[xfer_count]  = ep_addr;
   xfer_buf[xfer_count] = buffer;
   xfer_len[xfer_count] = total_bytes;
+  if (ep_addr == EP_OUT && total_bytes == sizeof(msc_cbw_t)) {
+    last_cbw_tag = ((const msc_cbw_t *) buffer)->tag;
+  }
   return xfer_count++ != xfer_fail_index;
 }
 
@@ -176,7 +199,7 @@ static uint16_t build_bot(uint8_t itf_len, uint8_t num_ep, uint8_t ep1_len, uint
   return (uint16_t) (len + ep2_len);
 }
 
-// a rejected interface opens no endpoint, an accepted one opens both bulk endpoints in descriptor order.
+// a rejected interface opens no endpoint, an accepted one opens both bulk endpoints, OUT then IN.
 // Opens on a fresh device: an address that already has an interface refuses another one.
 static void open_expect_at(uint8_t daddr, uint16_t max_len, uint16_t expected) {
   msch_close(daddr);
@@ -188,8 +211,9 @@ static void open_expect_at(uint8_t daddr, uint16_t max_len, uint16_t expected) {
     const tusb_desc_endpoint_t *ep1 = (const tusb_desc_endpoint_t *) tu_desc_next(desc_buf);
     const tusb_desc_endpoint_t *ep2 = (const tusb_desc_endpoint_t *) tu_desc_next(ep1);
     TEST_ASSERT_EQUAL(2, opened_count);
-    TEST_ASSERT_EQUAL_HEX8(ep1->bEndpointAddress, opened_ep[0]);
-    TEST_ASSERT_EQUAL_HEX8(ep2->bEndpointAddress, opened_ep[1]);
+    const bool ep1_is_in = (TUSB_DIR_IN == tu_edpt_dir(ep1->bEndpointAddress));
+    TEST_ASSERT_EQUAL_HEX8((ep1_is_in ? ep2 : ep1)->bEndpointAddress, opened_ep[0]);
+    TEST_ASSERT_EQUAL_HEX8((ep1_is_in ? ep1 : ep2)->bEndpointAddress, opened_ep[1]);
   }
 }
 
@@ -228,10 +252,14 @@ static void mount_bot_interface(void) {
   TEST_ASSERT_TRUE(msch_set_config(DADDR, ITF_NUM));
 }
 
-static void reply_csw(uint8_t status) {
-  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .status = status};
-  memcpy(xfer_buf[xfer_count - 1], &csw, sizeof(csw));
+static void reply_csw_raw(const msc_csw_t *csw) {
+  memcpy(xfer_buf[xfer_count - 1], csw, sizeof(*csw));
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, sizeof(msc_csw_t)));
+}
+
+static void reply_csw(uint8_t status) {
+  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = last_cbw_tag, .status = status};
+  reply_csw_raw(&csw);
 }
 
 static void reply_csw_passed(void) {
@@ -290,6 +318,7 @@ void setUp(void) {
   device_connected = true;
   now_ms          = 0;
   bulk_mps        = BULK_MPS;
+  parse_fail      = false;
   msch_init();
   mount_bot_interface();
 }
@@ -306,7 +335,7 @@ void test_msc_host_open_accepts_longer_descriptors(void) {
   check_open(9, 2, 9, 9, 9 + 2 * 9);
 }
 
-// check_open lists OUT first; an IN-first interface opens IN first
+// check_open lists OUT first; an IN-first interface still opens OUT first
 void test_msc_host_open_in_first(void) {
   open_expect(build_bot(9, 2, 7, EP_IN, 7, EP_OUT), 9 + 2 * 7);
   open_expect(build_bot(12, 2, 9, EP_IN, 9, EP_OUT), 12 + 2 * 9);
@@ -326,13 +355,6 @@ void test_msc_host_csw_over_small_packets(void) {
   // the CSW was taken: enumeration goes on with READ CAPACITY's CBW, a rejected CSW desyncs instead
   TEST_ASSERT_EQUAL(count + 1, xfer_count);
   TEST_ASSERT_EQUAL_HEX8(EP_OUT, xfer_ep[xfer_count - 1]);
-}
-
-// A whole-packet controller cuts a data stage to whole packets by masking: a Bulk-In size that is not a power of 2
-// (non-compliant, e.g. 24) is refused rather than armed with a transfer that is not whole packets
-void test_msc_host_open_rejects_non_power_of_2_bulk_in(void) {
-  bulk_mps = 24;
-  check_open(9, 2, 7, 7, 0);
 }
 
 // The endpoint buffers are per device: a second device opens beside the first, whatever CFG_TUH_MSC (1 here)
@@ -374,10 +396,6 @@ void test_msc_host_open_rejects_descriptor_past_end(void) {
   // interface itself longer than the span
   build_bot(9, 2, 7, EP_OUT, 7, EP_IN);
   open_expect(8, 0);
-}
-
-void test_msc_host_open_rejects_same_direction(void) {
-  open_expect(build_bot(9, 2, 7, EP_OUT, 7, 0x02), 0);
 }
 
 // usbh addresses a hub-class device above CFG_TUH_DEVICE_MAX and still offers its interfaces to every driver
@@ -433,6 +451,14 @@ void test_msc_host_close_before_set_config_allows_reopen(void) {
   msch_close(DADDR);
   TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
   TEST_ASSERT_EQUAL(2, opened_count);
+}
+
+// A pair tu_edpt_pair_parse() refuses leaves the interface unclaimed: no state published, the address opens later
+void test_msc_host_open_pair_parse_refused_publishes_nothing(void) {
+  parse_fail = true;
+  check_open(9, 2, 7, 7, 0);
+  parse_fail = false;
+  TEST_ASSERT_EQUAL(9 + 2 * 7, open_on_device(ITF_NUM, EP_OUT, EP_IN));
 }
 
 static void start_data_in_cb(tuh_msc_complete_cb_t complete_cb) {
@@ -587,6 +613,49 @@ void test_msc_host_status_stage_short_csw_fails(void) {
   assert_status_stage_failed(XFER_RESULT_SUCCESS, sizeof(msc_csw_t) - 1);
 }
 
+// BOT 1.0 6.3: a CSW that is not valid (signature, tag) or not meaningful (status, residue) is not reported as the
+// device sent it: the command fails with a Phase Error and the interface waits for Reset Recovery (6.5)
+static void assert_bad_csw_fails(uint32_t signature, uint32_t tag, uint8_t status, uint32_t residue) {
+  enumerate();
+  start_no_data_cb(record_complete);
+  const msc_csw_t csw = {.signature = signature, .tag = tag, .data_residue = residue, .status = status};
+  reply_csw_raw(&csw);
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL_HEX32(MSC_CSW_SIGNATURE, complete_csw.signature);
+  TEST_ASSERT_EQUAL_HEX32(0x1234, complete_csw.tag);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
+  TEST_ASSERT_EQUAL(0, complete_csw.data_residue);
+  TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
+}
+
+void test_msc_host_csw_bad_signature_fails(void) {
+  assert_bad_csw_fails(MSC_CBW_SIGNATURE, 0x1234, MSC_CSW_STATUS_PASSED, 0);
+}
+
+void test_msc_host_csw_tag_mismatch_fails(void) {
+  assert_bad_csw_fails(MSC_CSW_SIGNATURE, 0x1235, MSC_CSW_STATUS_PASSED, 0);
+}
+
+void test_msc_host_csw_reserved_status_fails(void) {
+  assert_bad_csw_fails(MSC_CSW_SIGNATURE, 0x1234, 3, 0);
+}
+
+void test_msc_host_csw_residue_above_length_fails(void) {
+  assert_bad_csw_fails(MSC_CSW_SIGNATURE, 0x1234, MSC_CSW_STATUS_FAILED, 1);
+}
+
+// A Phase Error's residue is not meaningful (6.3.2): it is reported as the device sent it
+void test_msc_host_csw_phase_error_any_residue_reported(void) {
+  enumerate();
+  start_no_data_cb(record_complete);
+  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = 0x1234, .data_residue = 7,
+                         .status = MSC_CSW_STATUS_PHASE_ERROR};
+  reply_csw_raw(&csw);
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
+  TEST_ASSERT_EQUAL(7, complete_csw.data_residue);
+}
+
 // A failed CBW transfer leaves nothing pending: the command must still complete
 void test_msc_host_cbw_failed_completes(void) {
   enumerate();
@@ -618,6 +687,16 @@ void test_msc_host_max_lun_count(void) {
     complete_get_maxlun(cases[i].resp, cases[i].result);
     TEST_ASSERT_EQUAL(cases[i].count, tuh_msc_get_maxlun(DADDR));
   }
+}
+
+// GET_MAX_LUN FAILED, as usbh now reports one the HCD refused to start: one LUN, and Test Unit Ready follows
+void test_msc_host_max_lun_failed_falls_back_to_one_lun(void) {
+  xfer_count = 0;
+  complete_get_maxlun(0x05, XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(1, tuh_msc_get_maxlun(DADDR));
+  TEST_ASSERT_EQUAL(1, xfer_count);
+  TEST_ASSERT_EQUAL(EP_OUT, xfer_ep[0]);
+  TEST_ASSERT_EQUAL(0, set_config_count);
 }
 
 // A device reporting more LUNs than CFG_TUH_MSC_MAXLUN is clamped, and LUNs past it are refused

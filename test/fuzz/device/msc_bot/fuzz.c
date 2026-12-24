@@ -22,10 +22,11 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t l
   return true;
 }
 
-bool usbd_open_edpt_pair(uint8_t rhport, uint8_t const *desc, uint8_t count, uint8_t type,
-                         uint8_t *ep_out, uint8_t *ep_in) {
+bool usbd_open_edpt_pair(uint8_t rhport, uint8_t const *desc, uint8_t const *desc_end, uint8_t count,
+                         uint8_t type, uint8_t *ep_out, uint8_t *ep_in) {
   (void) rhport;
   (void) desc;
+  (void) desc_end;
   (void) count;
   (void) type;
   *ep_out = 0x01;
@@ -35,12 +36,12 @@ bool usbd_open_edpt_pair(uint8_t rhport, uint8_t const *desc, uint8_t count, uin
 
 void usbd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
-  ep_stalled[ep_addr >> 7] = true;
+  ep_stalled[tu_edpt_dir(ep_addr)] = true;
 }
 
 bool usbd_edpt_stalled(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
-  return ep_stalled[ep_addr >> 7];
+  return ep_stalled[tu_edpt_dir(ep_addr)];
 }
 
 bool usbd_edpt_busy(uint8_t rhport, uint8_t ep_addr) {
@@ -51,7 +52,7 @@ bool usbd_edpt_busy(uint8_t rhport, uint8_t ep_addr) {
 
 void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
-  ep_stalled[ep_addr >> 7] = false;
+  ep_stalled[tu_edpt_dir(ep_addr)] = false;
 }
 
 bool usbd_defer_func(osal_task_func_t func, void *param, bool in_isr) {
