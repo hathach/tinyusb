@@ -135,7 +135,7 @@ endif ()
 # NCM receive validator alone: fuzz.c #includes ncm_device.c
 if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "net_ncm")
   set(DIR ${CMAKE_CURRENT_LIST_DIR}/device/net_ncm)
-  add_executable(net_ncm ${DIR}/fuzz.c)
+  add_executable(net_ncm ${DIR}/fuzz.c ${TOP}/src/tusb.c)
   target_include_directories(net_ncm PRIVATE ${DIR} ${TOP}/src)
   fuzz_target_common(net_ncm)
   fuzz_add_seed_test(net_ncm SEED ${DIR}/net_ncm_seed_corpus.zip)
