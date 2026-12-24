@@ -621,7 +621,7 @@ bool dcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 }
 
 bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
-  dwc2_clock_init(rhport, rh_init->role);
+  TU_ASSERT(dwc2_clock_init(rhport, rh_init->role));
 
   tu_memclr(&_dcd_data, sizeof(_dcd_data));
   #if DWC2_SETUP_GUARD_ENABLE

@@ -175,11 +175,11 @@ def _family_mcus(family_dir, board_dir):
     inside if() blocks this does not evaluate, so for those two families the whole
     cmake-side MCU set is whatever the CFG_TUSB_MCU scrape in _board_mcu finds.
 
-    nrf: the scrape reads the FIRST CFG_TUSB_MCU token of hw/bsp/nrf/family.mk, so
-    every nrf board answers NRF54, the NRF5X ones included. Harmless only because no
-    skip.txt/only.txt names an nrf token today.
+    nrf: load-bearing, mcu:NRF54 is live in the host examples' only.txt. Each board.mk
+    spells its token, so keep it out of hw/bsp/nrf/family.mk: the scrape would answer
+    every nrf board with the first one there.
 
-    mcx: load-bearing, not academic -- mcu:MCXA15 is live in six examples' skip.txt
+    mcx: load-bearing too -- mcu:MCXA15 is live in six examples' skip.txt
     (device/{cdc_msc,audio_test,hid_composite,audio_4_channel_mic,midi_test}_freertos
     and device/net_lwip_webserver). Those answers come out right only because the
     scrape falls through to each board's make-only board.mk, which still spells the

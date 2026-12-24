@@ -1,4 +1,5 @@
 MCU_VARIANT = nrf52840
+CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF5X
 CFLAGS += -DNRF52840_XXAA
 
 # All source paths should be relative to the top level.

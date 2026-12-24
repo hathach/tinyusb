@@ -15,7 +15,7 @@ static dwc2_regs_t test_regs;
 static const dwc2_controller_t _dwc2_controller[] = {{.reg_base = (uintptr_t) &test_regs}};
 #define DWC2_REG(rhport) ((void) (rhport), &test_regs)
 
-void dwc2_clock_init(uint8_t rhport, tusb_role_t role);
+bool dwc2_clock_init(uint8_t rhport, tusb_role_t role);
 void dwc2_int_set(uint8_t rhport, tusb_role_t role, bool enabled);
 bool dwc2_core_is_highspeed_phy(dwc2_regs_t* dwc2, bool prefer_hs_phy);
 bool dwc2_core_init(uint8_t rhport, bool is_hs_phy, bool is_dma);
