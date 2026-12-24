@@ -108,12 +108,8 @@ void btd_reset(uint8_t rhport) {
 }
 
 uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_t max_len) {
-  tusb_desc_endpoint_t const *desc_ep;
-  uint16_t drv_len = 0;
   // Size of single alternative of ISO interface
   const uint16_t iso_alt_itf_size = sizeof(tusb_desc_interface_t) + 2 * sizeof(tusb_desc_endpoint_t);
-  // Size of hci interface
-  uint16_t hci_itf_size = sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t);
   const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
 
   // Ensure this is BT Primary Controller (before walking descriptors this driver may not own)
@@ -122,63 +118,54 @@ uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_
                 TUD_BT_PROTOCOL_PRIMARY_CONTROLLER == itf_desc->bInterfaceProtocol,
             0);
 
-  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
-  hci_itf_size += usbd_ss_ep_companion_len(tu_desc_next(itf_desc), desc_end, 3);
-
-  TU_ASSERT(itf_desc->bNumEndpoints == 3 && max_len >= hci_itf_size);
-
-  _btd_itf.itf_num = itf_desc->bInterfaceNumber;
-
-  desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
-
-  TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, 0);
-  TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
-  _btd_itf.ep_ev = desc_ep->bEndpointAddress;
-
-  desc_ep = (tusb_desc_endpoint_t const *) usbd_skip_ss_ep_companion(tu_desc_next(desc_ep), desc_end);
-
-  // Open endpoint pair
-  TU_ASSERT(usbd_open_edpt_pair(rhport, (uint8_t const *) desc_ep, desc_end, 2,
-                                TUSB_XFER_BULK, &_btd_itf.ep_acl_out,
-                                &_btd_itf.ep_acl_in),
+  // Interrupt IN endpoint for events, then the bulk pair for ACL data
+  const uint8_t *p_desc = tu_desc_next(itf_desc);
+  tusb_desc_endpoint_t const *desc_event = (tusb_desc_endpoint_t const *) p_desc;
+  TU_ASSERT(itf_desc->bNumEndpoints == 3 && tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc) && TUSB_XFER_INTERRUPT == desc_event->bmAttributes.xfer,
             0);
 
-  // Save acl in endpoint max packet size. The acl out transfer is the whole buffer, CFG_TUD_BTH_DATA_EPSIZE, which must
-  // be whole packets of the endpoint: else a full last packet writes past the buffer on a controller that stores whole
-  // packets (TUP_DCD_EDPT_OUT_WHOLE_PACKET), and is cut short, losing data, on the others. Failing here fails the open,
-  // so SET_CONFIGURATION stalls
-  tusb_desc_endpoint_t const *desc_ep_acl = desc_ep;
-  for (size_t p = 0; p < 2; p++) {
-    uint16_t const ep_mps = tu_edpt_packet_size(desc_ep_acl);
-    if (tu_edpt_dir(desc_ep_acl->bEndpointAddress) == TUSB_DIR_IN) {
-      _btd_itf.ep_acl_in_pkt_sz = ep_mps;
-    } else {
-      TU_ASSERT(TUD_VALIDATE_BASIC(ep_mps > 0 && (CFG_TUD_BTH_DATA_EPSIZE % ep_mps) == 0), 0);
-    }
-    desc_ep_acl = (tusb_desc_endpoint_t const *) usbd_skip_ss_ep_companion(tu_desc_next(desc_ep_acl), desc_end);
-  }
+  tusb_desc_endpoint_t const *desc_epout;
+  tusb_desc_endpoint_t const *desc_epin;
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &desc_epout, &desc_epin);
+  TU_VERIFY(p_desc, 0); // the parser asserted
+  uint16_t drv_len = (uint16_t) (p_desc - (uint8_t const *) itf_desc);
+  TU_ASSERT(max_len >= iso_alt_itf_size + drv_len, 0); // the first ISO setting must follow
 
-  // the loop above stepped past the bulk pair and its SuperSpeed companions
-  itf_desc = (tusb_desc_interface_t const *) desc_ep_acl;
+  // The acl out transfer is the whole buffer, CFG_TUD_BTH_DATA_EPSIZE, which must be whole packets of the endpoint:
+  // else a full last packet writes past the buffer on a controller that stores whole packets
+  // (TUP_DCD_EDPT_OUT_WHOLE_PACKET), and is cut short, losing data, on the others. Failing here fails the open, so
+  // SET_CONFIGURATION stalls
+  TU_ASSERT(TUD_VALIDATE_BASIC(tu_edpt_rx_buf_fits(desc_epout, CFG_TUD_BTH_DATA_EPSIZE, true)), 0);
+
+  _btd_itf.itf_num = itf_desc->bInterfaceNumber;
+  TU_ASSERT(usbd_edpt_open(rhport, desc_event), 0);
+  _btd_itf.ep_ev = desc_event->bEndpointAddress;
+  TU_ASSERT(usbd_edpt_open(rhport, desc_epout), 0);
+  _btd_itf.ep_acl_out = desc_epout->bEndpointAddress;
+  TU_ASSERT(usbd_edpt_open(rhport, desc_epin), 0);
+  _btd_itf.ep_acl_in = desc_epin->bEndpointAddress;
+  _btd_itf.ep_acl_in_pkt_sz = tu_edpt_packet_size(desc_epin);
+
+  itf_desc = (tusb_desc_interface_t const *) p_desc;
 
   // Prepare for incoming data from host
   TU_ASSERT(usbd_edpt_xfer(rhport, _btd_itf.ep_acl_out, _btd_epbuf.epout_buf, CFG_TUD_BTH_DATA_EPSIZE, false), 0);
-
-  drv_len = hci_itf_size;
 
   // Ensure this is still BT Primary Controller
   TU_ASSERT(TUSB_CLASS_WIRELESS_CONTROLLER == itf_desc->bInterfaceClass &&
                 TUD_BT_APP_SUBCLASS == itf_desc->bInterfaceSubClass &&
                 TUD_BT_PROTOCOL_PRIMARY_CONTROLLER == itf_desc->bInterfaceProtocol,
             0);
-  TU_ASSERT(itf_desc->bNumEndpoints == 2 && max_len >= iso_alt_itf_size + drv_len);
+  TU_ASSERT(itf_desc->bNumEndpoints == 2, 0);
 
   uint8_t dir;
 
   // NOTE: this ISO alternate-setting walk is not SuperSpeed-companion aware (no SS BTH
   // template exists and no DCD supports SS isochronous yet); extend with
-  // usbd_skip_ss_ep_companion when SS ISO lands.
-  desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
+  // tu_desc_edpt_next when SS ISO lands.
+  tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
   TU_ASSERT(itf_desc->bAlternateSetting < CFG_TUD_BTH_ISO_ALT_COUNT, 0);
   TU_ASSERT(desc_ep->bDescriptorType == TUSB_DESC_ENDPOINT, 0);
   dir = tu_edpt_dir(desc_ep->bEndpointAddress);
