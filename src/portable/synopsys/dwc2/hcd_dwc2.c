@@ -2323,6 +2323,11 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
       const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
       if (hcchar.ep_type != HCCHAR_EPTYPE_ISOCHRONOUS) {
         edpt->next_pid = hctsiz.pid; // save PID
+        // A native DMA transfer moves its buffer past the packets received: whole ones, as a short one completes it.
+        // Not when a packet is no multiple of 4: HCDMA must be DWORD aligned, and it starts over.
+        if (dma_host_enabled(dwc2) && !hcsplt.split_en && 0 == (hcchar.ep_size & 3u)) {
+          channel_xfer_out_wrapup(dwc2, ch_id);
+        }
         // Keep the packets received so far, the tentative MDATA part of a split one dropped above. A DMA split moved
         // its buffer past them already, a slave transfer resumes at buffer + xferred_bytes (channel_xfer_start()).
         edpt->periodic_xferred = xfer->xferred_bytes;

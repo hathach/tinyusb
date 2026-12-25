@@ -1868,3 +1868,30 @@ void test_slave_interrupt_in_keeps_the_packets_received_before_a_nak(void) {
   TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, _hcd_data.xfer[0].result);
   TEST_ASSERT_EQUAL(13, _hcd_data.xfer[0].xferred_bytes);
 }
+
+void test_dma_interrupt_in_keeps_the_packets_received_before_a_nak(void) {
+  set_dma();
+  int_in_native_start(8);
+  int_in_native_received(8);
+  TEST_ASSERT_FALSE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK));
+  int_in_native_resumes(56, 7);
+  TEST_ASSERT_EQUAL_HEX32((uint32_t) (uintptr_t) (payload + 8), test_regs.channel[0].hcdma);
+
+  dwc2_channel_tsize_t ts     = {.value = test_regs.channel[0].hctsiz};
+  ts.xfer_size                = 51;
+  ts.packet_count             = 6;
+  test_regs.channel[0].hctsiz = ts.value;
+  TEST_ASSERT_TRUE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_XFER_COMPLETE));
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, _hcd_data.xfer[0].result);
+  TEST_ASSERT_EQUAL(13, _hcd_data.xfer[0].xferred_bytes);
+}
+
+// HCDMA must stay DWORD aligned: a transfer of 6-byte packets starts over instead
+void test_dma_interrupt_in_with_an_unaligned_packet_size_starts_over_after_a_nak(void) {
+  set_dma();
+  int_in_native_start(6);
+  int_in_native_received(6);
+  TEST_ASSERT_FALSE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK));
+  int_in_native_resumes(64, 11);
+  TEST_ASSERT_EQUAL_HEX32((uint32_t) (uintptr_t) payload, test_regs.channel[0].hcdma);
+}
