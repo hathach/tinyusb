@@ -47,6 +47,7 @@ import functools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 HIL_CONFIG = ROOT / 'test' / 'hil' / 'tinyusb.json'
 FULL_MATRIX_BOARDS = ['stm32f407disco', 'raspberry_pi_pico']
+SYNERGY_SSP = 'hw/mcu/renesas/synergy/ssp'   # family.cmake's default; licensed, so get_deps.py does not fetch it
 ROW = re.compile(r'^\|\s*(\S+)\s*\|\s*(.+?)\s*\|\s*\x1b\[\d+m(OK|Failed|Skipped)\x1b\[0m', re.M)
 sys.path.insert(0, str(ROOT / 'tools'))
 import build as tools_build  # noqa: E402  tools/build.py, first on the path above
@@ -78,9 +80,20 @@ def family_boards(family):
     return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
 
 
-def is_make_only(family):
-    """In the tree without the family.cmake that family_support.cmake needs: pic32mz."""
-    return bool(family_boards(family)) and not (ROOT / 'hw' / 'bsp' / family / 'family.cmake').is_file()
+def unbuildable(family, defines=()):
+    """Why no board of a family in the tree can build on this host with the run's -D `defines`, '' when one can."""
+    if not family_boards(family):
+        return ''
+    if not (ROOT / 'hw' / 'bsp' / family / 'family.cmake').is_file():
+        return 'Make-only'   # pic32mz
+    if family == 'synergy':
+        given = {k.partition(':')[0]: v for k, _, v in (d.partition('=') for d in defines)}
+        ssp = given.get('RENESAS_SSP_PATH', SYNERGY_SSP)
+        if not (ROOT / ssp / 'inc' / 'bsp' / 'bsp_api.h').is_file():
+            return f'no licensed SSP in {ssp}'
+    if family == 'espressif' and not shutil.which('idf.py'):
+        return 'ESP-IDF is not exported: . "$IDF_PATH/export.sh"'
+    return ''
 
 
 def expand_scope(scope):
@@ -336,7 +349,7 @@ def compiles(board, driver):
     return ips is None or source_usbips(src) <= ips
 
 
-def boards_for(manifest):
+def boards_for(manifest, defines=()):
     """One board per affected family, plus one more per changed driver the first does not
     compile: a board whose own hw/bsp dir is in the scope, else a rig-roster board of the
     family, else one under hw/bsp/<family>/boards, and then a board per USB-IP requirement
@@ -344,20 +357,19 @@ def boards_for(manifest):
     needs, that none of those selects (representatives).
     The representative pair for the full matrix, plus boards for every family a scope
     path names (a port, bsp or mcu path): the pair stands in for the matrix on core
-    code, not on a port it does not contain. A Make-only family, which change_impact
-    selects for CircleCI's make legs, is named in the resolution and gets no board. No
-    family is not a verdict on its own: see coverage() for what the scope's unbuilt
-    paths mean."""
+    code, not on a port it does not contain. A family this host cannot build
+    (unbuildable) is named in the resolution and gets no board. No family is not a
+    verdict on its own: see coverage() for what the scope's unbuilt paths mean."""
     build = manifest['build']
     records = build.get('paths', [])
     # required_boards holds only boards still in the tree: one the change deletes falls
     # through to the rig-roster/first-board pick instead of failing family_of()
-    changed = {b: f for b in build['required_boards'] if not is_make_only(f := family_of(b))}
+    changed = {b: f for b in build['required_boards'] if not unbuildable(f := family_of(b), defines)}
     rig = {b: family_of(b) for b in manifest.get('hil', {}).get('boards', {})}
     named = set().union(*(set(r['families'] or ()) for r in records))
-    make_only = sorted(filter(is_make_only, named | set(build['families'])))
+    skipped = {f: why for f in sorted(named | set(build['families'])) if (why := unbuildable(f, defines))}
     note = (f', changed boards {sorted(changed)}' if changed else '') + \
-        (f', Make-only families not built {make_only}' if make_only else '')
+        (', not built here: ' + ', '.join(f'{f} ({why})' for f, why in skipped.items()) if skipped else '')
     drivers = family_drivers(records)
     if build['full']:
         boards = list(dict.fromkeys(FULL_MATRIX_BOARDS + sorted(changed)))
@@ -365,7 +377,7 @@ def boards_for(manifest):
         for b in boards:
             have.setdefault(family_of(b), []).append(b)
         added = []
-        for fam in sorted(named - set(make_only)):
+        for fam in sorted(named - set(skipped)):
             # the whole family, not the rig roster alone: the roster hides the one board
             # that selects the changed IP (stm32l4 is stm32l476disco on the rig, DWC2,
             # while only stm32l412nucleo is fsdev), and a family already in the pair still
@@ -384,7 +396,7 @@ def boards_for(manifest):
     if not build['families']:
         return [], 'no build family'
     boards = []
-    families = {f: sel for f, sel in build['families'].items() if f not in make_only}
+    families = {f: sel for f, sel in build['families'].items() if f not in skipped}
     for fam, sel in families.items():
         own = sorted(b for b, f in changed.items() if f == fam)
         on_rig = sorted(b for b, f in rig.items() if f == fam)
@@ -410,7 +422,7 @@ def family_drivers(records):
 
 
 def instances(build_dir, driver):
-    """(example, compile command) for every translation unit of src/portable/<driver> a build dir
+    """(example, compile command) for every translation unit of src/portable/<driver>, a file or a dir, a build dir
     configured, or None when it has no compile database. One database for a cmake
     tree, whose objects live under <role>/<example>/; one per example tree for
     Espressif."""
@@ -426,7 +438,8 @@ def instances(build_dir, driver):
         except (OSError, ValueError):
             continue
         for e in entries:
-            if Path(e['directory'], e['file']).resolve() != target:
+            src = Path(e['directory'], e['file']).resolve()
+            if src != target and target not in src.parents:
                 continue
             if db.parent == root:
                 obj = Path(e['directory'], e.get('output', '')).resolve()
@@ -438,20 +451,36 @@ def instances(build_dir, driver):
     return out
 
 
-def source_lines(entry):
-    """How many non-blank, non-directive lines of the entry's own file survive its
-    preprocessing, None when the preprocessor run fails: a driver whose guard the
-    configuration does not satisfy is an empty translation unit, whatever built."""
+def preprocessed(entry):
+    """The lines of the entry's translation unit after preprocessing, None when the preprocessor run fails."""
     argv = family_json.preprocess_argv(entry) + ['-E', entry['file']]
     try:
         r = subprocess.run(argv, capture_output=True, encoding='utf-8', errors='replace', cwd=entry['directory'])
     except OSError:
         return None
-    if r.returncode != 0:
+    return r.stdout.splitlines() if r.returncode == 0 else None
+
+
+def reads_header(result, header):
+    """Whether some driver's translation unit, in an example this run built, includes `header`: any driver, since
+    dcd_wch_ss2.c alone reads usbhs_v2/dcd_wch_usbhs_v2.h."""
+    ok = set(result.get('okExamples', ()))
+    target = (ROOT / header).resolve()
+    return any(Path(e['directory'], m.group(1)).resolve() == target
+               for ex, e in instances(result['buildDir'], '') or () if ex in ok
+               for m in map(LINE_MARK.match, preprocessed(e) or ()) if m)
+
+
+def source_lines(entry):
+    """How many non-blank, non-directive lines of the entry's own file survive its
+    preprocessing, None when the preprocessor run fails: a driver whose guard the
+    configuration does not satisfy is an empty translation unit, whatever built."""
+    lines = preprocessed(entry)
+    if lines is None:
         return None
     target = Path(entry['directory'], entry['file']).resolve()
     current, n = None, 0
-    for line in r.stdout.splitlines():
+    for line in lines:
         m = LINE_MARK.match(line)
         if m:
             current = Path(entry['directory'], m.group(1)).resolve()
@@ -488,7 +517,8 @@ def port_gap(record, results):
     a translation unit of it, in an example it built, that kept lines of the driver
     after preprocessing. That is the final word, whatever the USB-IP probe said at
     selection: dcd_nrf5x.c is in every nrf build and empty on NRF54, hcd_rp2040.c empty
-    under MAX3421. A driver the change deleted has no body to compile."""
+    under MAX3421. A driver the change deleted has no body to compile. A header must also be
+    read by one of those units: only ESP-IDF's builds include dwc2_esp32.h."""
     path = record['path']
     if record['port'] is None or not (ROOT / path).exists():
         return None
@@ -500,6 +530,8 @@ def port_gap(record, results):
         if any(v == 'compiled' for _, v in verdicts):
             continue
         why.append(f'{d}: ' + ('; '.join(f'{b} {v}' for b, v in verdicts) if verdicts else 'no board of its family built'))
+    if not why and Path(path).suffix == '.h' and not any(reads_header(r, path) for r in built):
+        why.append('no board built includes it: ' + ', '.join(r['board'] for r in built))
     return '; '.join(why) or None
 
 
@@ -872,7 +904,7 @@ def main(argv=None):
         manifest = select(expand_scope(a.scope) if a.scope is not None else None, a.base, configs,
                           a.endpoints, a.worktree)
         records = manifest['build']['paths']
-        boards, how_resolved = boards_for(manifest)
+        boards, how_resolved = boards_for(manifest, a.define)
     before = catalog_text()
     builds = roster_variants(boards, a.variants) if a.variants is not None else [(b, None, [], []) for b in boards]
     results = [build_one(b, a.example, a.target, a.define + d, a.cflag + f, a.shared, a.fetch_deps, a.verbose, n)

@@ -46,6 +46,7 @@ can actually build.
 | 12 | `src/host/**` | `ALL` | `HOST`+`DUAL` | host-role boards → host+dual tests |
 | 12b | `src/typec/**` | `ALL` | examples enabling `CFG_TUC_ENABLED` | — (no rig board runs a typec test) |
 | 13 | `examples/<role>/<name>/**` | `ALL` | just `<name>` | if `<name>` is a HIL test: all boards → that test; else nothing |
+| 13b | `examples/<role>/<name>/{src/CMakeLists.txt,sdkconfig.defaults}` | `espressif` (only ESP-IDF reads them) | just `<name>` | as rule 13 |
 | 14 | `examples/device/board_test/**` | `ALL` | just `board_test` | all boards → all tests (HIL parking firmware) |
 | 15 | `examples/build_system/**`, `examples/CMakeLists.txt`, `examples/<role>/CMakeLists.txt` | `ALL` | `ALL` | all boards → all tests |
 | 16 | `src/common/`, `src/osal/`, `src/tusb.[ch]`, `src/tusb_option.h`, `tools/{build,build_utils,change_impact,family_json}.py`, `src/CMakeLists.txt`, `src/tinyusb.mk`, `hw/bsp/{family_support.{cmake,mk},sysview_manifest.cmake,family_rules.mk,zephyr_board_aliases.cmake,board.c,board_api.h,ansi_escape.h}`, `.github/{workflows/build*.yml,actions/**,scripts/**}`, `.circleci/**` | `ALL` | `ALL` | all boards → all tests |
@@ -1106,6 +1107,18 @@ def _worktree_files(base_sha, repo_root):
     return [f for f in dict.fromkeys(_diff_files(base_sha, repo_root) + untracked) if f.strip()]
 
 
+def _refuse_stale_base(base, base_sha, head, repo_root):
+    """Refuse a local branch that lacks commits this branch took from its upstream: the diff would count them as this
+    branch's own change, up to the full matrix."""
+    try:
+        upstream = _git(['rev-parse', '--abbrev-ref', f'{base}@{{upstream}}'], repo_root).strip()
+        fork = _git(['merge-base', head, upstream], repo_root).strip()
+    except subprocess.CalledProcessError:
+        return   # not a branch, or no upstream to compare with
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', fork, base_sha], cwd=repo_root).returncode == 1:
+        raise SelectError(f'{base} lacks commits this branch has from {upstream}: update {base} or use {upstream}')
+
+
 def select_input(repo_root, base=None, endpoints=None, worktree=False, diff_file=None, deps_base=None):
     """(changed files, get_deps families or None, the manifest's `input`) for one mode.
     Committed modes classify the checked-out tree, so their head must be HEAD."""
@@ -1145,6 +1158,7 @@ def select_input(repo_root, base=None, endpoints=None, worktree=False, diff_file
                                 lambda: git_show(f'{b_sha}:{GET_DEPS_PATH}', repo_root), repo_root)
         return files, gd, inp
     base_sha = rev(base, repo_root)
+    _refuse_stale_base(base, base_sha, head, repo_root)
     mb = _git(['merge-base', head, base_sha], repo_root).strip()
     inp.update(base_sha=base_sha, merge_base=mb, head=head)
     if worktree:
@@ -1312,6 +1326,7 @@ def main():
 _EX_ROLES = ('device', 'dual', 'host', 'typec')
 _HIL_EX_ROLES = ('device', 'host', 'dual')
 _BUILD_EX_RE = re.compile(r'examples/(%s)/([^/]+)/' % '|'.join(_EX_ROLES))
+_IDF_EX_RE = re.compile(r'examples/[^/]+/[^/]+/(src/CMakeLists\.txt|sdkconfig\.defaults)$')
 
 
 @functools.lru_cache(maxsize=None)
@@ -1472,7 +1487,10 @@ def _classify_build_one(path, repo_root, s: _BSel, get_deps_families=None):
     if m:                                                         # rules 13-14
         ex = f'{m.group(1)}/{m.group(2)}'
         if ex in all_examples(repo_root):
-            s.add(path, 'example', all_bsp_families(repo_root), {ex}, f'{path}: example {ex}')
+            if _IDF_EX_RE.match(path):                            # rule 13b
+                s.add(path, 'example', ['espressif'], {ex}, f'{path}: example {ex}, read only by ESP-IDF', ['espressif'])
+            else:
+                s.add(path, 'example', all_bsp_families(repo_root), {ex}, f'{path}: example {ex}')
         else:
             # a deleted example builds nothing; removing it from the role
             # CMakeLists (rule 15) is what forces the full matrix

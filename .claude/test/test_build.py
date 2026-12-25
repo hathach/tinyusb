@@ -4,7 +4,9 @@ The build itself is stubbed; a real board build is verified by running the scrip
 import importlib.util
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -269,19 +271,48 @@ class ResolveTest(unittest.TestCase):
             self.assertEqual(build.representatives(pool, ['device/cdc_msc'], [driver]),
                              ['nrf52840dk', 'nrf52833dk', 'nrf5340dk'])
 
-    def test_a_make_only_family_is_never_picked_and_its_own_path_stays_a_gap(self):
-        # change_impact selects pic32mz for CircleCI's make legs; it has no family.cmake
-        boards, how = build.boards_for(manifest(families=['pic32mz', 'stm32f4'], rig=['stm32f407disco']))
-        self.assertEqual(boards, ['stm32f407disco'])
-        self.assertIn("Make-only families not built ['pic32mz']", how)
-        path = 'hw/bsp/pic32mz/boards/olimex_emz64/board.mk'
-        own = rec(f'{path}: bsp pic32mz', 'bsp', families=['pic32mz'])
-        for full in (False, True):
-            m = manifest(full=full, families=['pic32mz'], required=['olimex_emz64'], records=[own])
-            self.assertEqual(build.boards_for(m)[0], build.FULL_MATRIX_BOARDS if full else [])
-        rc, printed, b1 = self._main_scope([path])
-        b1.assert_not_called()
-        self.assertEqual((rc, len(printed['uncovered'])), (3, 1), printed)
+    def test_a_family_this_host_cannot_build_is_never_picked_and_its_own_path_stays_a_gap(self):
+        # pic32mz has no family.cmake (change_impact selects it for CircleCI's make legs), synergy needs a licensed SSP
+        # and espressif an exported ESP-IDF
+        for family, board, why in (('pic32mz', 'olimex_emz64', 'Make-only'), ('synergy', 'dk_s124', 'no licensed SSP in '),
+                                   ('espressif', 'espressif_s3_devkitm', 'ESP-IDF is not exported')):
+            with self.subTest(family), mock.patch.object(build, 'SYNERGY_SSP', 'no/such/dir'), \
+                 mock.patch.object(build.shutil, 'which', return_value=None):
+                boards, how = build.boards_for(manifest(families=[family, 'stm32f4'], rig=['stm32f407disco']))
+                self.assertEqual(boards, ['stm32f407disco'])
+                self.assertIn(f"['stm32f4'], not built here: {family} ({why}", how)
+                path = f'hw/bsp/{family}/boards/{board}/board.h'
+                own = rec(f'{path}: bsp {family}', 'bsp', families=[family])
+                for full in (False, True):
+                    m = manifest(full=full, families=[family], required=[board], records=[own])
+                    self.assertEqual(build.boards_for(m)[0], build.FULL_MATRIX_BOARDS if full else [])
+                rc, printed, b1 = self._main_scope([path])
+                b1.assert_not_called()
+                self.assertEqual((rc, len(printed['uncovered'])), (3, 1), printed)
+
+    def test_a_host_with_the_sdk_builds_the_family(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(build, 'SYNERGY_SSP', d), \
+             mock.patch.object(build.shutil, 'which', return_value='/idf/tools/idf.py'):
+            header = Path(d, 'inc', 'bsp', 'bsp_api.h')
+            header.parent.mkdir(parents=True)
+            header.touch()
+            boards, how = build.boards_for(manifest(families=['synergy', 'espressif'], rig=['espressif_s3_devkitm']))
+        self.assertEqual(boards, ['dk_s124', 'espressif_s3_devkitm'])
+        self.assertNotIn('not built here', how)
+
+    def test_a_given_ssp_path_is_where_synergy_looks(self):
+        m = manifest(families=['synergy'])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(build, 'SYNERGY_SSP', 'no/such/dir'):
+            header = Path(d, 'inc', 'bsp', 'bsp_api.h')
+            header.parent.mkdir(parents=True)
+            header.touch()
+            for define in (f'RENESAS_SSP_PATH={d}', f'RENESAS_SSP_PATH:PATH={d}'):
+                self.assertEqual(build.boards_for(m, ['LOG=2', define])[0], ['dk_s124'])
+            self.assertEqual(self._main_scope(['hw/bsp/synergy/family.c'], args=['-D', define])[2].call_args[0][0], 'dk_s124')
+        with mock.patch.object(build, 'SYNERGY_SSP', str(build.ROOT)):
+            boards, how = build.boards_for(m, ['RENESAS_SSP_PATH=/no/such/dir'])
+        self.assertEqual(boards, [])
+        self.assertIn('no licensed SSP in /no/such/dir', how)
 
     def test_boards_without_mcu_variant_share_one_group(self):
         pool = build.family_boards('rp2040')
@@ -418,6 +449,28 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNone(build.port_gap(rec("src/portable/x/y/dcd_gone.c: port x/y -> families ['nrf']", 'port',
                                              families=['nrf'], port='x/y'), []))
         self.assertIsNone(build.port_gap(rec('hw/bsp/nrf/family.c: bsp family nrf', 'bsp', families=['nrf']), []))
+
+    def test_a_port_header_needs_a_built_unit_that_includes_it(self):
+        path = 'src/portable/synopsys/dwc2/dwc2_esp32.h'
+        reason = rec(f'{path}: port synopsys/dwc2', 'port', families=['stm32f4', 'espressif'], port='synopsys/dwc2')
+        with tempfile.TemporaryDirectory() as d:
+            drivers = [build.ROOT / 'src' / 'portable' / x for x in build.drivers_of(path)]
+            other = build.ROOT / 'src/portable/wch/wch_ss2/dcd_wch_ss2.c'
+            Path(d, 'compile_commands.json').write_text(json.dumps(
+                [{'directory': d, 'file': str(s), 'command': f'gcc -o x.o -c {s}',
+                  'output': f'{d}/device/cdc_msc/CMakeFiles/x.dir/{s.name}.o'} for s in [*drivers, other]]))
+            result = {'board': 'stm32f407disco', 'family': 'stm32f4', 'buildDir': d, 'okExamples': ['cdc_msc']}
+
+            def run(header, readers):
+                def gcc(argv, **_):
+                    read = f'# 1 "{header}" 1\n#define X\n' if Path(argv[-1]) in readers else ''
+                    return mock.Mock(returncode=0, stdout=f'{read}# 2 "{argv[-1]}" 2\nint a;\n')
+                with mock.patch.object(build.subprocess, 'run', side_effect=gcc):
+                    return build.port_gap(reason, [result])
+            self.assertEqual(run(build.ROOT / 'src/portable/synopsys/dwc2/dwc2_stm32.h', drivers),
+                             'no board built includes it: stm32f407disco')
+            for readers in (drivers[:1], [other]):
+                self.assertIsNone(run(build.ROOT / path, readers))
 
     def test_source_lines_counts_the_files_own_non_directive_lines(self):
         import tempfile

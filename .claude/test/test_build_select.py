@@ -175,6 +175,42 @@ class InputModeTest(unittest.TestCase):
         self.assertEqual(sorted(change_impact.select_input(self.repo, base='main')[0]), ['b.c', 'c.c'])
         self.assertEqual(sorted(change_impact.select_input(self.repo, base='topic')[0]), ['a.c', 'c.c'])
 
+    def test_a_local_base_without_its_upstreams_commits_is_refused(self):
+        git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.head)    # main is behind, topic is not
+        git(self.repo, 'config', 'remote.origin.url', '.')
+        git(self.repo, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+        git(self.repo, 'branch', '-q', '-u', 'origin/main', 'main')
+        self.write('c.c', 'c\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'mine')
+        mine = git(self.repo, 'rev-parse', 'HEAD')
+
+        def files(base='main'):
+            return change_impact.select_input(self.repo, base=base)[0]
+        with self.assertRaisesRegex(change_impact.SelectError, 'update main or use origin/main'):
+            files()
+        with self.assertRaises(change_impact.SelectError):
+            change_impact.select_input(self.repo, base='main', worktree=True)
+        self.assertEqual(files('origin/main'), ['c.c'])
+        self.assertEqual(files(self.base), ['b.c', 'c.c'])                    # a commit has no upstream
+        git(self.repo, 'checkout', '-q', 'main')
+        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'diverged')
+        git(self.repo, 'checkout', '-q', 'topic')
+        with self.assertRaises(change_impact.SelectError):
+            files()
+        git(self.repo, 'checkout', '-qB', 'topic', 'main')                    # cut from the old base
+        self.write('d.c', 'd\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'cut from the old base')
+        self.assertEqual(files(), ['d.c'])
+        git(self.repo, 'checkout', '-q', 'main')
+        git(self.repo, 'reset', '-q', '--hard', mine)                         # ahead of its upstream
+        git(self.repo, 'checkout', '-qB', 'topic')
+        self.write('d.c', 'd\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-qm', 'on an unpushed base')
+        self.assertEqual(files(), ['d.c'])
+
     def test_a_get_deps_edit_resolves_its_families_in_every_mode(self):
         # never the None that would mean "unresolvable, full matrix"
         self.write('tools/get_deps.py', "deps_optional = {'x': ['u', 'abc', 'fam1']}\n")
