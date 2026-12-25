@@ -177,7 +177,8 @@ const char* tud_midi2_product_id_cb(uint8_t itf);
 
 // Group Terminal Block descriptor source: the single source of truth for block
 // topology. Override to expose multiple blocks with independent directions and
-// group spans. Function Block Info is derived from this descriptor.
+// group spans. Function Block Info is derived from this descriptor, for its
+// first 127 blocks.
 const uint8_t* tud_midi2_gtb_desc_cb(uint8_t itf, uint16_t* len);
 
 // Optional per-block name, sent as a Function Block Name Notification during

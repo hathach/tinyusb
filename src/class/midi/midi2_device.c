@@ -87,6 +87,9 @@ enum {
   FB_UI_SENDER   = (1u << 5),
 };
 
+// Endpoint Info Notification carries the number of Function Blocks in 7 bits
+#define FB_COUNT_MAX 0x7Fu
+
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF
 //--------------------------------------------------------------------+
@@ -175,14 +178,15 @@ static inline uint8_t _fb_dir_byte(uint8_t gtb_type) {
   }
 }
 
-// Walk the GTB descriptor. Returns the number of block entries. When block
-// `idx` exists, fills its type / first group / group count / protocol.
+// Walk the GTB descriptor. Returns the number of block entries, FB_COUNT_MAX at
+// most. When block `idx` exists, fills its type / first group / group count /
+// protocol.
 static uint8_t _gtb_blocks(const uint8_t* desc, uint16_t len, uint8_t idx,
                            uint8_t* type, uint8_t* first_group, uint8_t* num_groups,
                            uint8_t* protocol) {
   uint8_t count = 0;
   uint16_t off = MIDI2_GTB_HEADER_LEN;  // skip the list header
-  while (off + MIDI2_GTB_ENTRY_LEN <= len && desc[off] >= MIDI2_GTB_ENTRY_LEN) {
+  while (count < FB_COUNT_MAX && off + MIDI2_GTB_ENTRY_LEN <= len && desc[off] >= MIDI2_GTB_ENTRY_LEN) {
     if (desc[off + 2] == MIDI2_GRP_TRM_BLOCK_ENTRY) {
       if (count == idx) {
         if (type)        *type = desc[off + 4];        // bGrpTrmBlkType
@@ -352,7 +356,7 @@ static void _nego_send_endpoint_info(midi2d_interface_t* p_midi) {
          | ((uint32_t) UMP_VER_MAJOR << 8)
          | (uint32_t) UMP_VER_MINOR;
   msg[1] = (UINT32_C(1) << 31)  // Static Function Blocks flag
-         | ((uint32_t)(_gtb_block_count(p_midi) & 0x7F) << 24)
+         | ((uint32_t) _gtb_block_count(p_midi) << 24)
          | (UINT32_C(1) << 9)   // MIDI 2.0 Protocol capability
          | (UINT32_C(1) << 8);  // MIDI 1.0 Protocol capability
   _nego_send_ump(p_midi, msg, 4);
