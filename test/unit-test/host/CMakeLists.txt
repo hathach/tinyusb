@@ -99,6 +99,11 @@ add_host_test(test_stm32_fsdev_hcd_abort ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/t
 target_compile_definitions(test_stm32_fsdev_hcd_abort PRIVATE
   "CFG_TUSB_CONFIG_FILE=<stdint.h>" CFG_TUSB_MCU=OPT_MCU_STM32G0 CFG_TUSB_OS=OPT_OS_NONE CFG_TUH_ENABLED=1)
 
+add_host_test(test_ip3516_abort ${CMAKE_CURRENT_LIST_DIR}/ip3516/test_abort.c)
+target_compile_definitions(test_ip3516_abort PRIVATE
+  "CFG_TUSB_CONFIG_FILE=<stdint.h>" CFG_TUSB_MCU=OPT_MCU_LPC55 CFG_TUSB_OS=OPT_OS_NONE CFG_TUH_ENABLED=1)
+target_compile_options(test_ip3516_abort PRIVATE -Wno-pointer-to-int-cast)
+
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)
