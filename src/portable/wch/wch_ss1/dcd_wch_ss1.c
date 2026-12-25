@@ -95,7 +95,7 @@ enum { FB_USB3_TRAINING = 0, FB_USB3_OFF, FB_USB3_UP, FB_USB2_ACTIVE };
 static volatile uint8_t _fb_state;
 static uint8_t _fb_train_ticks;         // training timer expiries; a fresh detect cycle every 2nd tick
 static volatile bool _fb_saw_terms;     // far-end RX terminations seen: an SS-capable partner exists
-static volatile bool _hw_reinit_active; // usb30_hw_reinit_task() owns the link: only it unmasks the vectors
+static volatile bool _fb_irq_hold;      // from dcd_disconnect() until dcd_connect() is done: unmask no vector
 
 static void fallback_timer_stop(void) {
   R8_TMR0_INTER_EN = 0;
@@ -115,9 +115,7 @@ static void fallback_timer_start(void) {
   R8_TMR0_INTER_EN = RB_TMR_IE_CYC_END;
   R8_TMR0_CTRL_MOD = RB_TMR_COUNT_EN;
   // fallback_timer_stop() masked the vector: behind it the ladder never advances
-  if (!_hw_reinit_active) {
-    PFIC_EnableIRQ(TMR0_IRQn);
-  }
+  PFIC_EnableIRQ(TMR0_IRQn);
 }
 
 // Sole writer of the fallback state, the training timer and its vector mask: they are one logical state
@@ -151,14 +149,14 @@ static void link_set_power_mode(uint32_t pm) {
   USBSS->LINK_CTRL = (USBSS->LINK_CTRL & ~USBSS_LINK_CTRL_PM_MASK) | pm;
 }
 
-#ifndef link_delay_us // a unit test acts during the delay
 // Bounded busy wait, only used in rare link (re)configuration paths
 static void link_delay_us(uint32_t us) {
   // 120 MHz core, roughly 4 cycles per loop iteration
   volatile uint32_t n = us * (120 / 4);
   while (n--) {}
 }
-#endif
+
+static volatile bool _hw_reinit_deferred; // a re-init is owed: any usb30_hw_init() serves it
 
 static bool usb30_hw_init(void) {
   USBSS->LINK_CFG = USBSS_LINK_CFG_INIT;
@@ -178,6 +176,7 @@ static bool usb30_hw_init(void) {
   // Before unmasking, drop the LINK_IF_DISABLE that usb30_hw_deinit()'s GO_DISABLED latched: replayed,
   // handle_link_irq() takes it for a partner rejecting SuperSpeed (or, without fallback, an unplug)
   USBSS->LINK_INT_FLAG = 0xFFFFFFFFu;
+  _hw_reinit_deferred = false; // before the enable: a partner loss from then on needs its own run
   USBSS->LINK_INT_CTRL = USBSS_LINK_INT_EN_INIT;
   USBSS->LINK_CTRL = 2; // U2, wait for terminations (TERM_PRESENT irq starts polling)
   return true;
@@ -197,49 +196,45 @@ static void usb30_bus_reset(void) {
   usb30_hw_init(); // discards the link flags this teardown latched (see usb30_hw_init)
 }
 
+#if OSAL_MUTEX_REQUIRED
+// Created once, kept across dcd_deinit(): a queued re-init or another task may still wait on it
+static OSAL_MUTEX_DEF(_link_mutexdef);
+static osal_mutex_t _link_mutex;
+#endif
+
+// The re-init, connect and disconnect write the same registers, vector masks and fallback state from different tasks.
+// Task context only; on false the caller must leave the link alone.
+static bool link_lock(void) {
+#if OSAL_MUTEX_REQUIRED
+  TU_VERIFY(_link_mutex != NULL); // no dcd_init() yet: nothing to connect
+  TU_ASSERT(osal_mutex_lock(_link_mutex, OSAL_TIMEOUT_WAIT_FOREVER));
+#endif
+  return true;
+}
+
+static void link_unlock(void) {
+#if OSAL_MUTEX_REQUIRED
+  (void)osal_mutex_unlock(_link_mutex);
+#endif
+}
+
 // Deferred half of a link teardown: the ~30 ms settle and re-init run in usbd task context, not the LINK ISR
-static volatile bool _hw_reinit_deferred; // a re-init is owed (cleared when it starts)
-static volatile bool _disconnected;       // dcd_disconnect() until dcd_connect() or dcd_init()
 static void usb30_hw_reinit_task(void *param) {
   (void)param;
   if (!_hw_reinit_deferred) {
     return; // cancelled (dcd_init re-ran while this was queued), or an earlier copy already ran it
   }
   link_delay_us(30000);
-  if (!_hw_reinit_deferred) {
-    return; // cancelled during the settle: a disconnect or deinit may keep the vectors masked
+  TU_VERIFY(link_lock(), );
+  // The training-exhausted tick ignores _hw_reinit_deferred and can take the port at any point here
+  // (including usb30_hw_init()'s ~0.3 s BUSY poll): USB3 must not come back up under it
+  if (_hw_reinit_deferred && !fallback_owns_port()) { // a disconnect or connect during the settle cancels it
+    usb30_hw_init();
+    if (fallback_owns_port()) {
+      usb30_hw_deinit(); // dcd_int_enable() keeps the USBSS/LINK vectors masked in FB_USB3_OFF
+    }
   }
-  // Masked: a partner loss could tear the link down, or a fallback tick take the port, under the init. Both stay
-  // pending until dcd_int_enable().
-#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-  _hw_reinit_active = true; // before the mask: a dcd_connect() in between must not unmask again
-#endif
-  dcd_int_disable(0);
-  _hw_reinit_deferred = false; // the init below serves every request so far, a later one needs its own run
-  // An application task can preempt this one to disconnect or connect: what resumes here must not undo it
-  bool off;
-  do {
-    off = _disconnected;
-    if (off) {
-      usb30_hw_deinit();
-    } else if (!fallback_owns_port()) {
-      usb30_hw_init();
-    }
-  } while (off != _disconnected);
-#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-  _hw_reinit_active = false; // before the unmask: a dcd_connect() in between unmasks by itself
-  // Same again for the vectors: masked after a disconnect. Not under usbd_spin_lock(), whose unlock may unmask them
-  do {
-    off = _disconnected;
-    if (off) {
-      dcd_int_disable(0);
-    } else {
-      dcd_int_enable(0);
-    }
-  } while (off != _disconnected);
-#else
-  dcd_int_enable(0); // even after a disconnect: dcd_connect() does not unmask
-#endif
+  link_unlock();
 }
 
 static void usb30_bus_reset_from_isr(void) {
@@ -828,9 +823,15 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   xfer_status[0][TUSB_DIR_OUT].mps = EP0_MPS;
   xfer_status[0][TUSB_DIR_IN].mps = EP0_MPS;
 
-  _disconnected = false;
   _hw_reinit_deferred = false; // cancel any reinit queued before this re-init
+#if OSAL_MUTEX_REQUIRED
+  if (_link_mutex == NULL) {
+    _link_mutex = osal_mutex_create(&_link_mutexdef);
+    TU_ASSERT(_link_mutex != NULL);
+  }
+#endif
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  _fb_irq_hold = false;
   TU_ASSERT(ch56x_usb2_deinit(rhport)); // keep the USB2 controller quiescent while SS trains
   fallback_enter(FB_USB3_TRAINING);
 #endif
@@ -854,13 +855,17 @@ void dcd_int_enable(uint8_t rhport) {
   USB2_FORWARD(ch56x_usb2_int_enable(rhport));
   (void)rhport;
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-  PFIC_EnableIRQ(TMR0_IRQn);
-  if (fallback_owns_port()) {
-    return; // USB3 is torn down for the disconnect window, or a tick just taken brought USB2 up: keep its vectors off
+  if (_fb_irq_hold) {
+    return; // e.g. ThreadX: another task's usbd_spin_unlock()
   }
 #endif
-  PFIC_EnableIRQ(USBSS_IRQn);
-  PFIC_EnableIRQ(LINK_IRQn);
+  if (!fallback_owns_port()) { // else USB3 is torn down for the disconnect window: keep its vectors off
+    PFIC_EnableIRQ(USBSS_IRQn);
+    PFIC_EnableIRQ(LINK_IRQn);
+  }
+#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  PFIC_EnableIRQ(TMR0_IRQn); // last: its tick masks USBSS and LINK, which must not be unmasked after it
+#endif
 }
 
 void dcd_int_disable(uint8_t rhport) {
@@ -930,8 +935,9 @@ void dcd_remote_wakeup(uint8_t rhport) {
   USBSS->LINK_CTRL |= USBSS_LINK_CTRL_TX_UX_EXIT; // best effort U-state exit
 }
 
-void dcd_disconnect(uint8_t rhport) {
+static void link_disconnect(uint8_t rhport) {
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  _fb_irq_hold = true;
   // kept masked through the USB3 teardown; dcd_connect() re-enables them
   fallback_irq_mask();
   USB2_FORWARD(ch56x_usb2_disconnect(rhport));
@@ -939,7 +945,6 @@ void dcd_disconnect(uint8_t rhport) {
   fallback_timer_stop();
 #endif
   (void)rhport;
-  _disconnected = true; // before the teardown: a re-init it preempts repeats the teardown
   // Mask link events before clearing the flag: dropping the terminations raises TERM_PRESENT, whose ISR would
   // defer a re-init that re-attaches. usb30_hw_init() restores LINK_INT_CTRL in dcd_connect.
   USBSS->LINK_INT_CTRL = 0;
@@ -947,28 +952,39 @@ void dcd_disconnect(uint8_t rhport) {
   usb30_hw_deinit(); // drop RX terminations: the host sees a SuperSpeed disconnect
 }
 
-void dcd_connect(uint8_t rhport) {
+static void link_connect(uint8_t rhport) {
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  _fb_irq_hold = true;
   // as dcd_disconnect(): a takeover after the state test would leave USB3 re-initialised under USB2
   fallback_irq_mask();
   USB2_FORWARD(ch56x_usb2_connect(rhport));
 #endif
   (void)rhport;
-  _disconnected = false;
-  _hw_reinit_deferred = false; // cancel a stale deferred re-init: this init supersedes it
+  // Connected already, FALLBACK=0 (vector not masked): the init latches LINK_IF_DISABLE, whose ISR would tear the link
+  // down under it
+  USBSS->LINK_INT_CTRL = 0;
   // With FALLBACK, init before unmasking: a LINK_IF_DISABLE taken mid-init would hand the port to USB2 under it.
-  // usb30_hw_init() drops flags latched before its clear; later events stay pending until the unmask below,
-  // or that of the re-init task when this preempted it.
+  // usb30_hw_init() drops flags latched before its clear; later events stay pending until the unmask below.
   usb30_hw_init(); // restore terminations and restart link detection
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   fallback_enter(FB_USB3_TRAINING); // restart the training/fallback ladder (unmasks TMR0)
   // The ladder masked both vectors when it gave up on SuperSpeed, and usbd does not call dcd_int_enable()
   // after tud_connect()
-  if (!_hw_reinit_active) {
-    PFIC_EnableIRQ(USBSS_IRQn);
-    PFIC_EnableIRQ(LINK_IRQn);
-  }
+  _fb_irq_hold = false; // not before the state: a tick pending from FB_USB3_OFF would bring USB2 up
+  dcd_int_enable(rhport);
 #endif
+}
+
+void dcd_disconnect(uint8_t rhport) {
+  TU_VERIFY(link_lock(), );
+  link_disconnect(rhport);
+  link_unlock();
+}
+
+void dcd_connect(uint8_t rhport) {
+  TU_VERIFY(link_lock(), );
+  link_connect(rhport);
+  link_unlock();
 }
 
 void dcd_sof_enable(uint8_t rhport, bool en) {

@@ -193,6 +193,7 @@
     # test_dcd_wch_ss1's defines too: the matcher above also matches this name
     :test_dcd_wch_ss1_fallback:
       - CFG_TUD_WCH_USB30_FALLBACK=1
+      - TUP_MCU_MULTIPLE_CORE=1 # osal_none's mutexes: OSAL_MUTEX_REQUIRED
     :test_dcd_wch_ss2:
       - CFG_TUSB_MCU=OPT_MCU_CH32H417
       - CFG_TUD_SPEED_SUPER=1
