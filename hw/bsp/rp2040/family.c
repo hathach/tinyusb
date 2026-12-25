@@ -60,6 +60,14 @@ static void max3421_init(void);
 #define LED_STATE_ON          (!(PICO_DEFAULT_LED_PIN_INVERTED))
 #endif
 
+// Set to 0 to leave a pin out of the binary info picotool shows, e.g. when the application labels it itself
+#ifndef CFG_BOARD_BI_DECL_LED
+  #define CFG_BOARD_BI_DECL_LED   1
+#endif
+#ifndef CFG_BOARD_BI_DECL_UART
+  #define CFG_BOARD_BI_DECL_UART  1
+#endif
+
 // Button, if not defined use BOOTSEL button
 #ifndef BUTTON_PIN
 #define BUTTON_BOOTSEL
@@ -222,7 +230,9 @@ void board_init(void)
 #endif
 
 #ifdef LED_PIN
+  #if CFG_BOARD_BI_DECL_LED
   bi_decl(bi_1pin_with_name(LED_PIN, "LED"));
+  #endif
   gpio_init(LED_PIN);
   gpio_set_dir(LED_PIN, GPIO_OUT);
 #endif
@@ -233,7 +243,9 @@ void board_init(void)
 
 #ifdef UART_DEV
   uart_inst = uart_get_instance(UART_DEV);
+  #if CFG_BOARD_BI_DECL_UART
   bi_decl(bi_2pins_with_func(UART_TX_PIN, UART_RX_PIN, GPIO_FUNC_UART));
+  #endif
   stdio_uart_init_full(uart_inst, CFG_BOARD_UART_BAUDRATE, UART_TX_PIN, UART_RX_PIN);
 #endif
 
