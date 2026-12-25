@@ -277,12 +277,16 @@ tusb_speed_t hcd_port_speed_get(uint8_t hostid)
   return OHCI_REG->rhport_status_bit[hostid].low_speed_device_attached ? TUSB_SPEED_LOW : TUSB_SPEED_FULL;
 }
 
-// Wait for the next frame. From its SOF on, the controller no longer uses the TDs and buffers of an ED skipped or
-// unlinked before, nor processes a list disabled before (OHCI 1.0a 5.2.7.1.2, 5.2.7.1.3, 7.1.2). It takes up to 1 ms.
+// Wait up to 1 ms for the next frame. The controller writes HccaFrameNumber after the last packet of the old frame and
+// before it reads an ED for the new one (OHCI 1.0a 4.4.2.2). From then on it no longer uses the TDs and buffers of an
+// ED skipped or unlinked before, nor processes a list disabled before (5.2.7.1.2, 5.2.7.1.3, 7.1.2). Clearing and
+// polling HcInterruptStatus.SF does not work: on LPC4088 it still reads 1 right after the clear.
 // The guard ends it when no frame starts: the controller should then process no list, but nothing here proves it.
 static void wait_next_frame(void) {
-  OHCI_REG->interrupt_status = OHCI_INT_SOF_MASK; // status only, the interrupt stays disabled
-  for (uint32_t guard = 0; guard < 0x100000u && !(OHCI_REG->interrupt_status & OHCI_INT_SOF_MASK); guard++) {}
+  const uint16_t frame = hcd_dcache_uncached(&ohci_data.hcca)->frame_number;
+  for (uint32_t guard = 0; guard < 0x100000u; guard++) {
+    if (hcd_dcache_uncached(&ohci_data.hcca)->frame_number != frame) { break; }
+  }
 }
 
 // Called in task context. Waits for the controller to release the device's EDs, so the buffers of their transfers can

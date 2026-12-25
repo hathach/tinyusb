@@ -3,17 +3,22 @@
 #include <stdio.h>
 #include "tusb_option.h"
 #include "common/tusb_common.h"
+
+// Reads of the HCCA through this hook let the simulated time pass, as register accesses do
+#define hcd_dcache_uncached(x) _Generic((x), ohci_hcca_t*: (hc_access(), (x)), default: (x))
 #include "portable/ohci/ohci.c"
 #include "../hcd_fixture.h"
 
-// Simulated controller: a frame passes every FRAME_ACCESSES register accesses. At its start the controller fetches one
-// TD of each enabled list, at its end it writes the TD's packet, as the last transaction of a frame does.
-enum { FRAME_ACCESSES = 32, LIST_COUNT = 3, DMA_BYTE = 0xd5, CPU_BYTE = 0x55, MPS = 8 };
+// Simulated controller: a frame passes every FRAME_ACCESSES accesses. At its start the controller fetches one TD of
+// each enabled list, at its end it writes the TD's packet, as the last transaction of a frame does. A clear of
+// HcInterruptStatus takes CLEAR_DELAY accesses to show, as on LPC4088.
+enum { FRAME_ACCESSES = 32, CLEAR_DELAY = 3, LIST_COUNT = 3, DMA_BYTE = 0xd5, CPU_BYTE = 0x55, MPS = 8 };
 #define STATUS_MARK TU_BIT(29) // reserved bit no write to HcInterruptStatus has: tells a write from an untouched value
 
 static ohci_registers_t regs;
-static uint32_t irq_status;
-static unsigned accesses, frames;
+static uint32_t irq_status, irq_clear;
+static unsigned accesses, frames, clear_delay;
+static unsigned first_frame;
 static bool frozen;
 static ohci_gtd_t* in_flight[LIST_COUNT];
 static uint8_t buffer[8][MPS];
@@ -54,6 +59,7 @@ static void frame_boundary(void) {
   }
   frames++;
   regs.frame_number = frames & 0xffff;
+  ohci_data.hcca.frame_number = (uint16_t)frames;
   irq_status |= OHCI_INT_SOF_MASK;
   in_flight[0] = fetch_async(OHCI_CONTROL_LIST_CONTROL_ENABLE_MASK, TU_BIT(1), regs.control_head_ed,
                              &regs.control_current_ed);
@@ -64,7 +70,11 @@ static void frame_boundary(void) {
 
 void* hc_access(void) {
   regs.command_status &= ~TU_BIT(0); // a controller reset completes at once
-  if (!(regs.interrupt_status & STATUS_MARK)) { irq_status &= ~regs.interrupt_status; } // write 1 to clear
+  if (clear_delay > 0 && --clear_delay == 0) { irq_status &= ~irq_clear; }
+  if (!(regs.interrupt_status & STATUS_MARK)) { // write 1 to clear
+    irq_clear = regs.interrupt_status;
+    clear_delay = CLEAR_DELAY;
+  }
   if (!frozen && ++accesses % FRAME_ACCESSES == 0) { frame_boundary(); }
   regs.interrupt_status = irq_status | STATUS_MARK;
   return (void*)(uintptr_t)&regs;
@@ -84,7 +94,8 @@ static void reset(void) {
   memset(in_flight, 0, sizeof(in_flight));
   memset(buffer, CPU_BYTE, sizeof(buffer));
   frozen = false;
-  irq_status = accesses = frames = 0;
+  irq_status = irq_clear = accesses = clear_delay = 0;
+  frames = first_frame;
   assert(hcd_init(0, NULL));
 }
 
@@ -162,10 +173,12 @@ static void test_no_frames(void) {
 }
 
 int main(void) {
-  test_buffer_released(1, 0x81, TUSB_XFER_BULK);
-  test_buffer_released(1, 0x81, TUSB_XFER_INTERRUPT);
-  test_buffer_released(1, 0x80, TUSB_XFER_CONTROL);
-  test_buffer_released(0, 0x80, TUSB_XFER_CONTROL);
+  for (first_frame = 0xfffa; first_frame <= 0x10000; first_frame++) { // the frame number wraps in one of the waits
+    test_buffer_released(1, 0x81, TUSB_XFER_BULK);
+    test_buffer_released(1, 0x81, TUSB_XFER_INTERRUPT);
+    test_buffer_released(1, 0x80, TUSB_XFER_CONTROL);
+    test_buffer_released(0, 0x80, TUSB_XFER_CONTROL);
+  }
   test_other_device_continues();
   test_no_leak();
   test_no_frames();
