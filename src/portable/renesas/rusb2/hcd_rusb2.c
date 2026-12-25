@@ -26,6 +26,7 @@
 //--------------------------------------------------------------------+
 enum {
   PIPE_COUNT = 10,
+  PIPE_STOP_SPIN = 0x10000, // polls of PBUSY, longer than a frame
 };
 
 TU_ATTR_PACKED_BEGIN
@@ -65,6 +66,20 @@ typedef struct {
 //--------------------------------------------------------------------+
 static hcd_data_t _hcd;
 
+static volatile uint16_t* get_pipectr(rusb2_reg_t *rusb, unsigned num)
+{
+  if (num) {
+    return (volatile uint16_t*)&(rusb->PIPE_CTR[num - 1]);
+  } else {
+    return (volatile uint16_t*)&(rusb->DCPCTR);
+  }
+}
+
+static bool pipe_is_busy(rusb2_reg_t *rusb, unsigned num)
+{
+  return (*get_pipectr(rusb, num) & RUSB2_PIPE_CTR_PBUSY_Msk) != 0;
+}
+
 // TODO merged with DCD
 // Transfer conditions specifiable for each pipe for most MCUs
 // - Pipe 0: Control transfer with 64-byte single buffer
@@ -74,7 +89,7 @@ static hcd_data_t _hcd;
 //
 // Note: for small mcu such as
 // - RA2A1: only pipe 4-7 are available, and no support for ISO
-static unsigned find_pipe(unsigned xfer_type) {
+static unsigned find_pipe(rusb2_reg_t *rusb, unsigned xfer_type) {
   const uint8_t pipe_idx_arr[4][2] = {
       { 0, 0 }, // Control
       { 1, 2 }, // Isochronous
@@ -87,19 +102,10 @@ static unsigned find_pipe(unsigned xfer_type) {
   const uint8_t idx_last  = pipe_idx_arr[xfer_type][1];
 
   for (int i = idx_last; i >= idx_first; i--) {
-    if (0 == _hcd.pipe[i].ep) return i;
+    if (0 == _hcd.pipe[i].ep && !pipe_is_busy(rusb, i)) return i; // busy: hcd_device_close() could not stop it
   }
 
   return 0;
-}
-
-static volatile uint16_t* get_pipectr(rusb2_reg_t *rusb, unsigned num)
-{
-  if (num) {
-    return (volatile uint16_t*)&(rusb->PIPE_CTR[num - 1]);
-  } else {
-    return (volatile uint16_t*)&(rusb->DCPCTR);
-  }
 }
 
 static volatile reg_pipetre_t* get_pipetre(rusb2_reg_t *rusb, unsigned num)
@@ -126,6 +132,23 @@ static inline void pipe_wait_for_ready(rusb2_reg_t* rusb, unsigned num)
 {
   while (rusb->D0FIFOSEL_b.CURPIPE != num) ;
   while (!rusb->D0FIFOCTR_b.FRDY) {}
+}
+
+// Stop a pipe and wait for its transaction to end, which its settings require before they change (RA6M5 UM 28.3.4.1).
+// The procedure's wait for CSSTS is for split transactions, which this driver does not issue. STALL 11b reaches NAK
+// through 10b (RA4M1 UM 27.2.30). The wait takes a frame at most, but PBUSY can stay set after a disconnect (RA6M5 UM
+// 29.3.7.1): false is returned then. Called with the interrupt enabled.
+static bool pipe_stop(rusb2_reg_t* rusb, unsigned num)
+{
+  volatile uint16_t* ctr = get_pipectr(rusb, num);
+  if ((*ctr & RUSB2_PIPE_CTR_PID_Msk) == RUSB2_PIPE_CTR_PID_STALL2) {
+    *ctr = RUSB2_PIPE_CTR_PID_STALL;
+  }
+  *ctr = RUSB2_PIPE_CTR_PID_NAK;
+  for (uint32_t spin = 0; pipe_is_busy(rusb, num); spin++) {
+    if (spin == PIPE_STOP_SPIN) return false;
+  }
+  return true;
 }
 
 static bool pipe0_xfer_in(rusb2_reg_t* rusb)
@@ -536,11 +559,21 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   }
 }
 
+// Called in task context. Only the ISR copies between a FIFO and a transfer's buffer: once a pipe's interrupts are off,
+// or pipe 0 has no buffer, the buffer can be reused, also when the pipe does not stop.
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   rusb2_reg_t* rusb = RUSB2_REG(rhport);
-  uint16_t volatile *ctr;
 
   TU_ASSERT(dev_addr < 6,); /* USBa can only handle addresses from 0 to 5. */
+
+  if (dev_addr == _hcd.pipe[0].dev) {
+    hcd_int_disable(rhport);
+    _hcd.pipe[0].buf       = NULL;
+    _hcd.pipe[0].length    = 0;
+    _hcd.pipe[0].remaining = 0;
+    hcd_int_enable(rhport);
+    pipe_stop(rusb, 0);
+  }
   if (!dev_addr) return;
 
   _hcd.ctl_mps[dev_addr] = 0;
@@ -550,17 +583,24 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
     unsigned num = *ep;
     if (!num || (dev_addr != _hcd.pipe[num].dev)) continue;
 
-    ctr = (uint16_t volatile*)&rusb->PIPE_CTR[num - 1];
-    *ctr = 0;
+    hcd_int_disable(rhport);
     rusb->NRDYENB &= ~TU_BIT(num);
     rusb->BRDYENB &= ~TU_BIT(num);
-    rusb->PIPESEL = num;
-    rusb->PIPECFG = 0;
-    rusb->PIPEMAXP = 0;
+    hcd_int_enable(rhport);
+    bool const stopped = pipe_stop(rusb, num);
+
+    // the ISR selects other pipes in PIPESEL
+    hcd_int_disable(rhport);
+    if (stopped) {
+      rusb->PIPESEL = num;
+      rusb->PIPECFG = 0;
+      rusb->PIPEMAXP = 0;
+    }
 
     _hcd.pipe[num].ep  = 0;
     _hcd.pipe[num].dev = 0;
     *ep                = 0;
+    hcd_int_enable(rhport);
   }
 }
 
@@ -583,7 +623,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
   _hcd.pipe[0].remaining = 0;
   _hcd.pipe[0].dev       = dev_addr;
 
-  while (rusb->DCPCTR_b.PBUSY) ;
+  TU_VERIFY(pipe_stop(rusb, 0));
   rusb->DCPMAXP = (dev_addr << 12) | _hcd.ctl_mps[dev_addr];
 
   /* Set direction in advance for DATA stage */
@@ -615,7 +655,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
     tuh_bus_info_get(dev_addr, &bus_info);
     uint16_t volatile *devadd = (uint16_t volatile *)(uintptr_t) &rusb->DEVADD[0];
     devadd += dev_addr;
-    while (rusb->DCPCTR_b.PBUSY) {}
+    TU_VERIFY(pipe_stop(rusb, 0));
     rusb->DCPMAXP = (dev_addr << 12) | mps;
     *devadd = (TUSB_SPEED_FULL == bus_info.speed) ? RUSB2_DEVADD_USBSPD_FS : RUSB2_DEVADD_USBSPD_LS;
     _hcd.ctl_mps[dev_addr] = mps;
@@ -628,7 +668,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
     /* USBa supports up to 256 bytes */
     return false;
   }
-  const unsigned num = find_pipe(xfer);
+  const unsigned num = find_pipe(rusb, xfer);
   if (!num) return false;
 
   _hcd.pipe[num].dev = dev_addr;
@@ -641,7 +681,9 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
   rusb->PIPESEL = num;
   rusb->PIPEMAXP = (dev_addr << 12) | mps;
   volatile uint16_t *ctr = get_pipectr(rusb, num);
-  *ctr = RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk;
+  *ctr = RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk; // also drops what a closed device left in the FIFO
+  (void)*ctr; // the write has landed before the ACLRM interval starts
+  rusb2_aclrm_delay();
   *ctr = 0;
 
   unsigned cfg = ((1 ^ dir_in) << 4) | epn;

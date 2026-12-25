@@ -25,7 +25,9 @@ conflicting opens, separate hub ports, nested FS hubs, release on close, and
 maximum-packet reservations retained across short and zero-length transfers.
 
 The RUSB2 table fixture opens endpoints at every device address the controller has, with
-bounds checks on the driver's tables.
+bounds checks on the driver's tables. The close fixture closes a device while
+another device's pipe is in use, while its own control IN packet arrives, and while its pipe
+stays busy.
 
 Assertions remain enabled in release builds; each test has a 10-second limit.
 Static simulated DMA addresses are below 4 GiB. These tests do not emulate

@@ -136,7 +136,7 @@ foreach (variant IN ITEMS generic disabled enabled cached nohub)
 endforeach ()
 
 # the driver's controller table holds a register address in 32 bits
-foreach (fixture IN ITEMS tables)
+foreach (fixture IN ITEMS tables close)
   set(name test_rusb2_${fixture})
   add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/rusb2/test_${fixture}.c)
   target_compile_options(${name} PRIVATE -Wno-int-to-pointer-cast -fsanitize=bounds
