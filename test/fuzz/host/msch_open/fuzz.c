@@ -5,7 +5,7 @@
  * This file is part of the TinyUSB stack.
  */
 
-// Fuzz harness for msch_open() over the production usbh.c: the driver hands its endpoint pair to
+// Fuzz harness for msch_open() over the production usbh.c: the driver hands its endpoints to
 // tu_edpt_pair_parse(), which walks the device-supplied descriptors by bLength. The whole input is the interface span
 // (max_len = input size), copied into a heap buffer of exactly max_len bytes so AddressSanitizer catches any read past
 // it whichever engine supplies the input. Only the controller is stubbed.
@@ -149,18 +149,29 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     CHECK(ret <= max_len);
     CHECK(open_count == 2);
 
-    // the claimed length is the interface plus both endpoints, each with the descriptors extending it
-    const uint8_t *ep1 = desc + desc[0];
-    const uint8_t *ep2 = skip_endpoint_extensions(ep1 + ep1[0], span_end);
-    CHECK(ret == (uint16_t) (skip_endpoint_extensions(ep2 + ep2[0], span_end) - desc));
+    // the claimed length is the interface plus every endpoint, each with the descriptors extending it
+    const uint8_t  ep_count = ((const tusb_desc_interface_t *) desc)->bNumEndpoints;
+    const uint8_t *p_desc   = desc + desc[0];
+    uint8_t        bulk_in  = 0;
+    uint8_t        bulk_out = 0;
+    for (uint8_t i = 0; i < ep_count; i++) {
+      const tusb_desc_endpoint_t *ep   = (const tusb_desc_endpoint_t *) p_desc;
+      const uint8_t               addr = ep->bEndpointAddress;
+      CHECK(tu_edpt_number(addr) > 0 && tu_edpt_number(addr) < CFG_TUH_ENDPOINT_MAX);
+      if (ep->bmAttributes.xfer == TUSB_XFER_BULK) {
+        uint8_t *first = (tu_edpt_dir(addr) == TUSB_DIR_IN) ? &bulk_in : &bulk_out;
+        if (*first == 0) {
+          *first = addr;
+        }
+      }
+      p_desc = skip_endpoint_extensions(p_desc + p_desc[0], span_end);
+    }
+    CHECK(ret == (uint16_t) (p_desc - desc));
 
-    CHECK(tu_edpt_dir(p_msc->ep_in) == TUSB_DIR_IN);
-    CHECK(tu_edpt_dir(p_msc->ep_out) == TUSB_DIR_OUT);
-    // opened OUT then IN, and they are the endpoints the interface records
-    const uint8_t addr1 = ((const tusb_desc_endpoint_t *) ep1)->bEndpointAddress;
-    const uint8_t addr2 = ((const tusb_desc_endpoint_t *) ep2)->bEndpointAddress;
+    // the first bulk endpoint of each direction is recorded, and opened OUT then IN
+    CHECK(bulk_in != 0 && bulk_out != 0);
+    CHECK(p_msc->ep_in == bulk_in && p_msc->ep_out == bulk_out);
     CHECK(opened_addr[0] == p_msc->ep_out && opened_addr[1] == p_msc->ep_in);
-    CHECK((addr1 == p_msc->ep_in && addr2 == p_msc->ep_out) || (addr1 == p_msc->ep_out && addr2 == p_msc->ep_in));
     CHECK(p_msc->itf_num == ((const tusb_desc_interface_t *) desc)->bInterfaceNumber);
   }
 
