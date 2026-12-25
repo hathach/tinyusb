@@ -163,8 +163,11 @@ bool usbd_defer_func(osal_task_func_t func, void *param, bool in_isr);
 
 // Call func(param) in the usbd task once its event queue is found empty, i.e. after every event
 // queued before this call. Nothing is queued, so it neither blocks nor is lost on a full queue.
-// usbd task only. One call is held at a time: false if a different one is pending.
-bool usbd_defer_func_after_queue(osal_task_func_t func, void *param);
+// One call is held at a time. From the usbd task: false if a different one is pending. From the ISR of a DCD
+// that sets CFG_TUD_AFTER_QUEUE_FROM_ISR it replaces the pending one, so func must end the session
+// (DCD_EVENT_UNPLUGGED), which drops what a class driver waited for; the ISR then wakes the task with
+// usbd_defer_func(NULL, NULL, true).
+bool usbd_defer_func_after_queue(osal_task_func_t func, void *param, bool in_isr);
 
 #ifdef __cplusplus
  }

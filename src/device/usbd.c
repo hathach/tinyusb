@@ -438,7 +438,11 @@ static OSAL_SPINLOCK_DEF(_usbd_spin, usbd_int_set);
 OSAL_QUEUE_DEF(usbd_int_set, _usbd_qdef, CFG_TUD_TASK_QUEUE_SZ, dcd_event_t);
 static osal_queue_t _usbd_q;
 
-// held by usbd_defer_func_after_queue(), set and run by the usbd task only
+// The ISR of another core sends its wake-up after it set the held call: that and an event of the call must fit
+TU_VERIFY_STATIC(!(CFG_TUD_AFTER_QUEUE_FROM_ISR && TUP_MCU_MULTIPLE_CORE) || CFG_TUD_TASK_QUEUE_SZ >= 2,
+                 "CFG_TUD_TASK_QUEUE_SZ must be at least 2");
+
+// held by usbd_defer_func_after_queue(), run by the usbd task
 static struct {
   osal_task_func_t func;
   void* param;
@@ -774,14 +778,26 @@ bool tud_task_event_ready(void) {
   return !osal_queue_empty(_usbd_q) || _usbd_after_queue.func != NULL;
 }
 
-// the call usbd_defer_func_after_queue() holds; false if none
+// Run the call usbd_defer_func_after_queue() holds; false if none. True without running it if an ISR queued events
+// since the queue was found empty: they go first, and the call finds the queue empty.
 static bool run_after_queue_call(void) {
-  osal_task_func_t const func = _usbd_after_queue.func;
-  if (func == NULL) {
+  if (_usbd_after_queue.func == NULL) {
     return false;
   }
+  if (CFG_TUD_AFTER_QUEUE_FROM_ISR) {
+    usbd_spin_lock(false); // an ISR can replace the call
+    if (!osal_queue_empty(_usbd_q)) {
+      usbd_spin_unlock(false);
+      return true;
+    }
+  }
+  osal_task_func_t const func = _usbd_after_queue.func;
+  void* const param = _usbd_after_queue.param;
   _usbd_after_queue.func = NULL;
-  func(_usbd_after_queue.param);
+  if (CFG_TUD_AFTER_QUEUE_FROM_ISR) {
+    usbd_spin_unlock(false);
+  }
+  func(param);
   return true;
 }
 
@@ -2025,13 +2041,20 @@ bool usbd_defer_func(osal_task_func_t func, void* param, bool in_isr) {
   return queue_event(&event, in_isr);
 }
 
-bool usbd_defer_func_after_queue(osal_task_func_t func, void* param) {
-  if (_usbd_after_queue.func != NULL) {
-    return _usbd_after_queue.func == func && _usbd_after_queue.param == param;
+bool usbd_defer_func_after_queue(osal_task_func_t func, void* param, bool in_isr) {
+  if (CFG_TUD_AFTER_QUEUE_FROM_ISR) {
+    usbd_spin_lock(in_isr);
   }
-  _usbd_after_queue.func = func;
-  _usbd_after_queue.param = param;
-  return true;
+  const bool accepted = in_isr || _usbd_after_queue.func == NULL ||
+                        (_usbd_after_queue.func == func && _usbd_after_queue.param == param);
+  if (accepted) {
+    _usbd_after_queue.func = func;
+    _usbd_after_queue.param = param;
+  }
+  if (CFG_TUD_AFTER_QUEUE_FROM_ISR) {
+    usbd_spin_unlock(in_isr);
+  }
+  return accepted;
 }
 
 //--------------------------------------------------------------------+
