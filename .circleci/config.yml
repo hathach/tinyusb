@@ -22,7 +22,7 @@ jobs:
             # changed and this PR changed back is not.
             # The selection lands in a FILE and never travels as an argv: a mass-sweep
             # diff selects hundreds of KB, and E2BIG would fail the step before the
-            # `||` fallback could fire while EXAMPLE_MAP below stayed scoped.
+            # `||` fallback could fire while the example map below stayed scoped.
             SELECT_FILE=selection.json
             rm -f "$SELECT_FILE"
             if [ -n "${CIRCLE_PULL_REQUEST:-}" ]; then
@@ -32,7 +32,7 @@ jobs:
               python3 test/hil/helper/agentrc.py fetch || true
               # the suites gate the selector: test_change_impact.py owns the rules,
               # test_build_select.py the check_build contract, and test_ci_metrics.py the
-              # config2 sentinel contract this job rewrites
+              # build entries this job generates
               if python3 test/hil/test/test_change_impact.py >/dev/null 2>&1 &&
                  python3 .claude/test/test_build_select.py >/dev/null 2>&1 &&
                  python3 test/hil/test/test_ci_metrics.py >/dev/null 2>&1; then
@@ -44,11 +44,6 @@ jobs:
             fi
             [ -s "$SELECT_FILE" ] || rm -f "$SELECT_FILE"
 
-            # computed once, up front: it is both the fallback and what the scoping is
-            # dropped back to further down, and a second invocation there would be an
-            # unguarded command under `set -e` inside the very branch that exists to
-            # keep the pipeline green
-            FULL_MATRIX_JSON=$(python .github/scripts/ci_set_matrix.py 2>/dev/null) || FULL_MATRIX_JSON=''
             MATRIX_JSON=''
             if [ -f "$SELECT_FILE" ]; then
               # ci_set_matrix also falls open with rc 0, saying UNSCOPED on stderr. The
@@ -61,13 +56,15 @@ jobs:
                 SELECT_FILE=''
               fi
             fi
-            [ -n "$MATRIX_JSON" ] || MATRIX_JSON="$FULL_MATRIX_JSON"
+            # unguarded: without a matrix the step must fail, or ci-ok would pass with nothing built
+            [ -n "$MATRIX_JSON" ] || MATRIX_JSON=$(python .github/scripts/ci_set_matrix.py)
             echo "MATRIX_JSON=$MATRIX_JSON"
 
-            EXAMPLE_MAP='{}'
+            # {family: [examples]}: a family without an entry builds every example
+            echo '{}' > example_map.json
             if [ -f "$SELECT_FILE" ]; then
-              EXAMPLE_MAP=$(python .github/scripts/ci_set_matrix.py --example-map --select-file "$SELECT_FILE") ||
-                EXAMPLE_MAP='{}'
+              python .github/scripts/ci_set_matrix.py --example-map --select-file "$SELECT_FILE" > example_map.json &&
+                jq -e 'type == "object" and all(.[]; type == "array" and all(.[]; type == "string"))' example_map.json >/dev/null || echo '{}' > example_map.json
             fi
 
             BUILDSYSTEM_LIST=(
@@ -102,94 +99,59 @@ jobs:
               done
             }
 
-            # every generated job inlines the map (config2.yml's Build env), so it costs
-            # map bytes x jobs of compiled config: 36 KB x 212 jobs broke CircleCI's cap
-            # (#4194). Past the budget, build every example of the scoped families.
-            if [ "$EXAMPLE_MAP" != '{}' ]; then
-              BUILD_JOBS=$(build_legs | cut -d' ' -f2 |
-                jq -Rn --argjson m "$MATRIX_JSON" '[inputs | $m[.] // [] | length] | add // 0') || BUILD_JOBS=''
-              MAP_BYTES=$(printf '%s' "$EXAMPLE_MAP" | wc -c)
-              echo "example map: $MAP_BYTES bytes x ${BUILD_JOBS:-unknown} jobs"
-              if [ -z "$BUILD_JOBS" ] || [ $((MAP_BYTES * BUILD_JOBS)) -gt 2000000 ]; then
-                echo "example map over the compiled-config budget - building every example of the selected families"
-                EXAMPLE_MAP='{}'
-              fi
-            fi
-
-            # /pipeline/continue caps parameter values at 512 chars - a scoped map is
-            # KBs, so it rides inside the generated config itself (config max is 3MB),
-            # swapped into the parameter default by sentinel-line match.
-            # Fail-open: a sentinel that drifted (renamed comment, reformatted line)
-            # must not red every CircleCI pipeline. This runs before family entries;
-            # the checked-in default is unfiltered, so a failed rewrite drops scoping.
-            # Otherwise
-            # a scoped FAMILY list with unfiltered defaults would silently build only a
-            # subset of each family's examples under a matrix that claims a full build.
-            if ! EXAMPLE_MAP="$EXAMPLE_MAP" python3 - \<<'PYEOF'
-            import os
-            p = '.circleci/config2.yml'
-            t = open(p).read()
-            def yq(s):  # YAML single-quoted scalar
-                return "'" + s.replace("'", "''") + "'"
-            tag = 'example-map-default'
-            old = [l for l in t.splitlines() if l.strip().endswith(f'# {tag}: rewritten in-place by config.yml set-matrix')]
-            assert len(old) == 1, f'{tag}: sentinel not found exactly once'
-            line = old[0]
-            new = line.split('default:')[0] + 'default: ' + yq(os.environ['EXAMPLE_MAP']) + f'  # {tag}'
-            t = t.replace(line, new, 1)
-            open(p, 'w').write(t)
-            PYEOF
-            then
-              echo "warning: sentinel rewrite failed - dropping the scoping, full build"
-              MATRIX_JSON="$FULL_MATRIX_JSON"
-              EXAMPLE_MAP='{}'
-            fi
-
+            # One plain entry per build system, toolchain and family, each with its own family's example filter: a filter
+            # shared by every job is inlined into all of them and broke CircleCI's 3 MB cap on the compiled config (#4194).
             gen_build_entry() {
               local build_system="$1"
               local toolchain="$2"
               local family="$3"
+              local examples="$4"
               local build_args=""
-              local matrix_alias="build-${build_system}-${toolchain}"
+              local job="build"
+              # a family_variants leg is a build.py argument string that ends in its --build-name
+              local name="build-${build_system}-${toolchain}-${family##* }"
 
               if [[ "$toolchain" == "arm-iar" || "$build_system" == "make" ]]; then
                 build_args="--one-random"
               fi
 
               if [[ "$toolchain" == "esp-idf" ]]; then
-                echo "      - build-vm:" >> .circleci/config2.yml
-              else
-                echo "      - build:" >> .circleci/config2.yml
+                job="build-vm"
               fi
-              echo "          matrix:" >> .circleci/config2.yml
-              echo "            alias: $matrix_alias" >> .circleci/config2.yml
-              echo "            parameters:" >> .circleci/config2.yml
-              echo "              build-system: ['$build_system']" >> .circleci/config2.yml
-              echo "              toolchain: ['$toolchain']" >> .circleci/config2.yml
-              echo "              family: $family" >> .circleci/config2.yml
-              echo "              resource_class: ['large']" >> .circleci/config2.yml
-              echo "              build-args: ['$build_args']" >> .circleci/config2.yml
-              BUILD_ALIASES="${BUILD_ALIASES:+$BUILD_ALIASES, }$matrix_alias"
+
+              {
+                echo "      - $job:"
+                echo "          name: $name"
+                echo "          build-system: '$build_system'"
+                echo "          toolchain: '$toolchain'"
+                echo "          family: '$family'"
+                echo "          examples: '$examples'"
+                echo "          build-args: '$build_args'"
+              } >> .circleci/config2.yml
+              BUILD_NAMES="${BUILD_NAMES:+$BUILD_NAMES, }$name"
             }
 
             while read -r build_system toolchain; do
-              FAMILY=$(echo $MATRIX_JSON | jq -r ".\"$toolchain\"")
-              echo "FAMILY_${toolchain}=$FAMILY"
-
-              if [ "$(echo "$FAMILY" | jq 'length')" = "0" ]; then
-                # an empty matrix parameter is a hard CircleCI config error, not a skip
+              # Example names are directory names from the PR checkout. They go into YAML and an unquoted shell word, so a
+              # list with any other character is dropped: that family builds everything, as build_util.yml does.
+              LEGS=$(echo "$MATRIX_JSON" | jq -r --arg tc "$toolchain" --slurpfile map example_map.json '
+                .[$tc][]? | . + "\t" + (($map[0][.] // []) | map("-e " + .) | join(" ")
+                                        | if test("[^-A-Za-z0-9_/ ]") then "" else . end)')
+              if [ -z "$LEGS" ]; then
                 echo "skip build-${build_system}-${toolchain}: no families selected"
                 continue
               fi
-
-              gen_build_entry "$build_system" "$toolchain" "$FAMILY"
+              while IFS=$'\t' read -r family examples; do
+                echo "build-${build_system}-${toolchain} $family: ${examples:-all examples}"
+                gen_build_entry "$build_system" "$toolchain" "$family" "$examples"
+              done \<<< "$LEGS"
             done < <(build_legs)
 
             # The one CircleCI status the branch ruleset requires: it runs once every build above succeeded,
             # so a failed build leaves it unreported. It runs alone when no family was selected, and a
             # workflow with zero jobs is invalid config.
             echo "      - ci-ok:" >> .circleci/config2.yml
-            echo "          requires: [$BUILD_ALIASES]" >> .circleci/config2.yml
+            echo "          requires: [$BUILD_NAMES]" >> .circleci/config2.yml
 
       - continuation/continue:
           configuration_path: .circleci/config2.yml

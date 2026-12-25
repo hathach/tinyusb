@@ -1,10 +1,5 @@
 version: 2.1
 
-parameters:
-  example-map:
-    type: string
-    default: "{}"  # example-map-default: rewritten in-place by config.yml set-matrix
-
 commands:
   setup-toolchain:
     parameters:
@@ -71,6 +66,9 @@ commands:
         type: string
       family:
         type: string
+      examples:
+        type: string
+        default: ""
       build-args:
         type: string
         default: ""
@@ -113,27 +111,10 @@ commands:
       - run:
           name: Build
           no_output_timeout: 20m
-          environment:
-            EXAMPLE_MAP: << pipeline.parameters.example-map >>
           command: |
-            # PR example filter for this family ('{}' or a missing key = build all).
-            # The map is the PR-derived value, so it must ride via env rather than
-            # shell-text interpolation (unsafe characters); family is a job
-            # parameter with charset [a-z0-9_], safe to interpolate directly.
-            EX_ARGS=$(printf '%s' "$EXAMPLE_MAP" | jq -r --arg fam "<< parameters.family >>" '(.[$fam] // []) | map("-e " + .) | join(" ")' 2>/dev/null) || EX_ARGS=''
-            # same screen as build_util.yml's: the values are example dir names from the
-            # PR checkout and $EX_ARGS is used unquoted below, so a glob metacharacter
-            # would pathname-expand against the build cwd. Dropping the filter builds
-            # everything - the safe direction, and what GHA does for the same input.
-            case "$EX_ARGS" in
-              *[!-A-Za-z0-9_/\ ]*)
-                echo "warning: unexpected characters in the example filter - building all examples"
-                EX_ARGS='' ;;
-            esac
-
             if [ << parameters.toolchain >> == esp-idf ]; then
               ESP_IDF_IMAGE=$(jq -er '."esp-idf".image' .github/actions/setup_toolchain/toolchain.json)
-              docker run --rm -v $PWD:/project -w /project "$ESP_IDF_IMAGE" python tools/build.py << parameters.build-args >> --target all $EX_ARGS << parameters.family >>
+              docker run --rm -v $PWD:/project -w /project "$ESP_IDF_IMAGE" python tools/build.py << parameters.build-args >> --target all << parameters.examples >> << parameters.family >>
             else
               # Toolchain option default is gcc
               if [ << parameters.toolchain >> == arm-clang ]; then
@@ -148,22 +129,22 @@ commands:
               # circleci docker return $nproc as 36 core, limit parallel to 4 (resource-class = large)
               # Required for IAR, also prevent crashed/killed by docker
               BUILD_PY_ARGS="-s << parameters.build-system >> $TOOLCHAIN_OPTION -j 4 << parameters.build-args >> --target all"
-              python tools/build.py $BUILD_PY_ARGS $EX_ARGS << parameters.family >>
+              python tools/build.py $BUILD_PY_ARGS << parameters.examples >> << parameters.family >>
             fi
 
 jobs:
   # Build using docker
   build:
     parameters:
-      resource_class:
-        type: string
-        default: large
       build-system:
         type: string
       toolchain:
         type: string
       family:
         type: string
+      examples:
+        type: string
+        default: ""
       build-args:
         type: string
         default: ""
@@ -171,27 +152,28 @@ jobs:
     docker:
       - image: cimg/base:current
     working_directory: ~/project/tinyusb
-    resource_class: << parameters.resource_class >>
+    resource_class: large
 
     steps:
       - build:
           build-system: << parameters.build-system >>
           toolchain: << parameters.toolchain >>
           family: << parameters.family >>
+          examples: << parameters.examples >>
           build-args: << parameters.build-args >>
 
   # Build using VM
   build-vm:
     parameters:
-      resource_class:
-        type: string
-        default: large
       build-system:
         type: string
       toolchain:
         type: string
       family:
         type: string
+      examples:
+        type: string
+        default: ""
       build-args:
         type: string
         default: ""
@@ -199,13 +181,14 @@ jobs:
     machine:
       image: ubuntu-2404:current
     working_directory: ~/project/tinyusb
-    resource_class: << parameters.resource_class >>
+    resource_class: large
 
     steps:
       - build:
           build-system: << parameters.build-system >>
           toolchain: << parameters.toolchain >>
           family: << parameters.family >>
+          examples: << parameters.examples >>
           build-args: << parameters.build-args >>
 
   ci-ok:
@@ -223,10 +206,9 @@ workflows:
 # The jobs below are populated dynamically by config.yml set-matrix job
 # Example entries that will be generated:
 #      - build:
-#          matrix:
-#            alias: build-cmake-arm-gcc
-#            parameters:
-#              toolchain: [ 'arm-gcc' ]
-#              build-system: [ 'cmake' ]
-#              family: [ 'nrf' ]
-#              resource_class: ['large']
+#          name: build-cmake-arm-gcc-nrf
+#          build-system: 'cmake'
+#          toolchain: 'arm-gcc'
+#          family: 'nrf'
+#          examples: '-e device/cdc_msc -e device/hid_composite'
+#          build-args: ''

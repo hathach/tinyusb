@@ -192,7 +192,8 @@ def required_json(select):
 
 
 def example_map_json(select):
-    """{family: [examples]} for build_util.yml/config2.yml's -e filter: a family that
+    """{family: [examples]} for the -e filter of build_util.yml and of
+    .circleci/config.yml's build entries: a family that
     builds every example has no entry, and an unusable selection filters nothing.
     The consumers look a leg up by its whole matrix arg, so a family_variants leg is
     keyed too, with its family's list."""
