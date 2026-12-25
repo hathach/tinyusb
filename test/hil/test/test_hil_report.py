@@ -2059,7 +2059,7 @@ class TheReRunSpecIsScreenedBeforeTheEnv(unittest.TestCase):
         legs = TheCiLegsUploadAPreparedReport.legs(self)
         steps = [st for job in legs.values() for st in job['steps']
                  if st.get('name') == 'Get re-run spec from previous attempt']
-        self.assertEqual(len(steps), 2, 'hil-tinyusb and hil-tinyusb-esp')
+        self.assertEqual(len(steps), len(legs))
         return steps
 
     def run_spec(self, step, spec):
@@ -2082,6 +2082,25 @@ class TheReRunSpecIsScreenedBeforeTheEnv(unittest.TestCase):
             for bad in ('--accumulate -b x\nEVIL=1', '--accumulate -b x;id', '--accumulate -b $(id)'):
                 with self.subTest(step=i, bad=bad):
                     self.assertEqual(self.run_spec(step, bad), (1, []))
+
+    @unittest.skipIf(os.name == 'nt', 'the steps are bash')
+    def test_a_rerun_tests_the_spec_alone_and_a_first_attempt_the_selection(self):
+        for name, job in TheCiLegsUploadAPreparedReport.legs(self).items():
+            test = next(st for st in job['steps'] if 'hil_test.py --retry' in st.get('run', ''))
+            for rerun, args in (('--accumulate -b failed', '--accumulate -b failed'), ('', '-b selected')):
+                with self.subTest(name, rerun=rerun), TemporaryDirectory() as td:
+                    root = Path(td)
+                    (root / 'hil_sel_args.txt').write_text('-b selected')   # hil-hfp-iar's; the others take the env's
+                    (root / 'python3').write_text('#!/bin/sh\necho "$@" > args\n')
+                    (root / 'python3').chmod(0o755)
+                    env = {'PATH': f'{root}{os.pathsep}{os.environ["PATH"]}', 'HIL_JSON': 'test/hil/hfp.json',
+                           'SEL_ARGS': '-b selected', 'SEL_ARGS_HFP': '-b selected', 'RERUN_ARGS': rerun}
+                    r = subprocess.run(['bash', '-e', '-c', TheCiLegsUploadAPreparedReport.script(test)], cwd=root,
+                                       capture_output=True, text=True, timeout=60, env={**os.environ, **env})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    ran = (root / 'args').read_text()
+                    self.assertIn(args, ran)
+                    self.assertEqual(ran.count('-b '), 1, ran)
 
 
 class TheCiLegsUploadAPreparedReport(unittest.TestCase):
@@ -2176,7 +2195,7 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
             for provider in ('missing', 'off-pin', 'no-checkout'):
                 with self.subTest(name, provider=provider):
                     root = self.sandbox()
-                    report_dir = root / 'report' if name != 'hil-hfp-iar' else root
+                    report_dir = root / 'report'
                     report_dir.mkdir(exist_ok=True)
                     stale = {hil_report.REPORT_MD: '| b | ✅ |\n', hil_report.REPORT_JSON: '{"rows": []}\n'}
                     for f, text in stale.items():
@@ -2221,7 +2240,7 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                     self.assertNotIn('if', deps, 'a skipped leg needs agentrc too')
                     self.assertLess(steps.index(deps), steps.index(test))
                 root = self.sandbox()
-                report_dir = root / 'report' if name != 'hil-hfp-iar' else root
+                report_dir = root / 'report'
                 env = {'HIL_JSON': 'test/hil/tinyusb.json', 'HIL_REPORT_DIR': str(report_dir), 'SEL_RUN': 'false',
                        'SEL_RUN_TINYUSB': 'false', 'SEL_RUN_HFP': 'false', 'RERUN_ARGS': ''}
                 self.run_step(root, self.script(test), env)
