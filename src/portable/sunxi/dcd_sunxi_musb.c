@@ -587,7 +587,10 @@ static bool handle_xfer_out(uint_fast8_t ep_addr)
   pipe_state_t  *pipe = &_dcd.pipe[tu_edpt_dir(ep_addr)][epnum_minus1];
   // TU_LOG1(" RXCSRL%d = %x\r\n", epnum_minus1 + 1, regs->RXCSRL);
 
-  TU_ASSERT(__USBC_Dev_Rx_IsReadDataReady());
+  // dcd_edpt_stall() may have flushed the packet this interrupt was for
+  if (!__USBC_Dev_Rx_IsReadDataReady()) {
+    return false;
+  }
 
   const unsigned mps = USBC_Readw(USBC_REG_RXMAXP(USBC0_BASE));
   const unsigned rem = pipe->remaining;
@@ -974,6 +977,16 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * ep_desc)
 
   // volatile hw_endpoint_t *regs = edpt_regs(epn - 1);
   USBC_SelectActiveEp(epn);
+
+  // find space before changing the endpoint configuration
+  int size_in_log2_minus3 = 28 - TU_MIN(28, __clz((uint32_t)mps));
+  if ((8u << size_in_log2_minus3) < mps) ++size_in_log2_minus3;
+  unsigned addr = find_free_memory(size_in_log2_minus3);
+  if (addr == 0) {
+    musb_int_unmask();
+    return false;
+  }
+
   if (dir_in) {
     USBC_Writew(mps, USBC_REG_TXMAXP(USBC0_BASE));
 
@@ -998,11 +1011,6 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * ep_desc)
   }
 
   /* Setup FIFO */
-  int size_in_log2_minus3 = 28 - TU_MIN(28, __clz((uint32_t)mps));
-  if ((8u << size_in_log2_minus3) < mps) ++size_in_log2_minus3;
-  unsigned addr = find_free_memory(size_in_log2_minus3);
-  TU_ASSERT(addr);
-
   if (dir_in) {
     USBC_Writew(addr, USBC_REG_TXFIFOAD(USBC0_BASE));
     USBC_Writeb(size_in_log2_minus3, USBC_REG_TXFIFOSZ(USBC0_BASE));
@@ -1138,7 +1146,10 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr)
     if (tu_edpt_dir(ep_addr)) { /* IN */
       __USBC_Dev_Tx_SendStall();
     } else { /* OUT */
-      TU_ASSERT(!__USBC_Dev_Rx_IsReadDataReady(),);
+      // a halt discards the unread packet
+      if (__USBC_Dev_Rx_IsReadDataReady()) {
+        USBC_REG_set_bit_w(USBC_BP_RXCSR_D_FLUSH_FIFO, USBC_REG_RXCSR(USBC0_BASE));
+      }
       __USBC_Dev_Rx_SendStall();
     }
   }
