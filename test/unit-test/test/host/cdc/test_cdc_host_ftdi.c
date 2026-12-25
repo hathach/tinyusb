@@ -559,6 +559,31 @@ void test_set_config_acm_interfaces_apart(void) {
   check_set_config_acm(0, 3);
 }
 
+// a PL2303 configuration request that cannot be queued ends the configuration as failed, whichever step sends it
+void test_set_config_pl2303_request_refused_completes(void) {
+  static const uint8_t desc[] = {VENDOR_ITF, VENDOR_EP_NOTIF, VENDOR_EP_OUT, VENDOR_EP_IN};
+  device_desc.idVendor        = 0x067b;
+  device_desc.idProduct       = 0x2303;
+  device_desc.bMaxPacketSize0 = 64;
+  device_desc.bcdUSB          = 0x0110;
+  device_desc.bcdDevice       = 0x0400; // HXD
+
+  enum { REQUEST_COUNT = 13 }; // 11 of the startup sequence, 2 pipe resets
+  for (uint8_t accepted = 0; accepted < REQUEST_COUNT; accepted++) {
+    request_count = configured_count = 0;
+    TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+    control_xfer_refused = (accepted == 0);
+    TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+    while (pending) {
+      control_xfer_refused = (request_count == accepted);
+      complete_request();
+    }
+    TEST_ASSERT_EQUAL(accepted, request_count);
+    TEST_ASSERT_EQUAL(1, configured_count);
+    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+  }
+}
+
 // usbh closes every driver when a later interface fails to bind: an interface never configured was never reported
 // mounted, so its close reports no unmount either, while a mounted one does
 void test_close_reports_umount_only_for_mounted_interface(void) {
