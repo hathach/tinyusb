@@ -50,13 +50,25 @@ CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static volatile usb_pipe_status_t usb_pipe
 
 CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static volatile uint32_t fake_fnum;
 
+static uint8_t ep0_size[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1]; // by device address: EP0 of all devices share a pipe
+
+// The pipe of an endpoint: one per direction, as a pipe holds a single data toggle
+static uint8_t samd_find_pipe(uint8_t dev_addr, uint8_t ep_addr)
+{
+  uint8_t pipe;
+  for (pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
+    if (usb_pipe_status_table[pipe].dev_addr == dev_addr && usb_pipe_status_table[pipe].ep_addr == ep_addr) {
+      break;
+    }
+  }
+  return pipe;
+}
+
 static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
 {
   uint8_t pipe;
   uint8_t token;
   volatile usb_pipe_status_t* pipe_status;
-  bool same_addr = false;
-  bool same_ep_addr = false;
 
   // evaluate pipe token
   token = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? USB_HOST_PCFG_PTOKEN_IN
@@ -66,21 +78,22 @@ static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
   TU_LOG3("samd_configure_pipe(token=%02X, dev_addr=%02X, ep_addr=%02X)=", token, dev_addr, ep_addr);
 
   // find already allocated pipe
-  for (pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
-    pipe_status = &usb_pipe_status_table[pipe];
-    same_addr = (pipe_status->dev_addr == dev_addr);
-    same_ep_addr = (tu_edpt_number(pipe_status->ep_addr) == tu_edpt_number(ep_addr));
-    if (same_ep_addr && (same_addr || (tu_edpt_number(ep_addr) == 0))) {
-      break;
+  if (tu_edpt_number(ep_addr) != 0) {
+    pipe = samd_find_pipe(dev_addr, ep_addr);
+  } else {
+    // control transfers of every device and both directions share a pipe
+    for (pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
+      if (tu_edpt_number(usb_pipe_status_table[pipe].ep_addr) == 0) {
+        break;
+      }
     }
   }
 
   // allocate from pool of free pipes
   if (pipe >= USB_PIPE_NUM) {
     for (pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
-      pipe_status = &usb_pipe_status_table[pipe];
       // found a free pipe
-      if (pipe_status->dev_addr >= UINT8_MAX) {
+      if (usb_pipe_status_table[pipe].dev_addr >= UINT8_MAX) {
         break;
       }
     }
@@ -99,10 +112,20 @@ static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
       USB_PIPE_NUM);
 
   // update addr and ep_addr
+  pipe_status = &usb_pipe_status_table[pipe];
   pipe_status->dev_addr = dev_addr;
   pipe_status->ep_addr = ep_addr;
   usb_pipe_table[pipe].HostDescBank[0].CTRL_PIPE.bit.PDADDR = dev_addr;
   usb_pipe_table[pipe].HostDescBank[0].CTRL_PIPE.bit.PEPNUM = tu_edpt_number(ep_addr);
+
+  // EP0 of every device: the pipe may hold the size of another one, or be free since that one closed. The type goes
+  // first, the registers below are held in reset while the pipe is disabled
+  if (tu_edpt_number(ep_addr) == 0) {
+    USB->HOST.HostPipe[pipe].PCFG.bit.PTYPE = USB_HOST_PTYPE_CTRL;
+    const uint16_t mps = ep0_size[dev_addr];
+    pipe_status->max_packet_size = mps;
+    usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.SIZE = USB_PCKSIZE_ENUM(mps);
+  }
 
   // token specific configuration
   USB->HOST.HostPipe[pipe].PCFG.bit.PTOKEN = token;
@@ -531,6 +554,12 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
                               ((ep_desc->bmAttributes.sync) << 2) |
                               ((ep_desc->bmAttributes.usage) << 4);
 
+  // the shared pipe may be running a control transfer of another device: each stage configures it
+  if (tu_edpt_number(ep_addr) == 0) {
+    ep0_size[dev_addr] = (uint8_t) ep_desc->wMaxPacketSize;
+    return true;
+  }
+
   // configure the pipe
   pipe = samd_configure_pipe(dev_addr, ep_addr);
   if (pipe >= USB_PIPE_NUM) {
@@ -636,9 +665,6 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t* b
   return true;
 }
 
-// Abort a queued transfer. Note: it can only abort transfer that has not been
-// started Return true if a queued transfer is aborted, false if there is no transfer
-// to abort
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr)
 {
   TU_ASSERT(rhport == 0);
@@ -648,15 +674,7 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr)
 
   TU_LOG3("hcd_edpt_abort_xfer(dev_addr=%02X, ep_addr=%02X)=", dev_addr, ep_addr);
 
-  // find the pipe
-  for (pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
-    pipe_status = &usb_pipe_status_table[pipe];
-    if ((pipe_status->dev_addr == dev_addr) && (pipe_status->ep_addr == ep_addr)) {
-      break;
-    }
-  }
-
-  // pipe not found
+  pipe = samd_find_pipe(dev_addr, ep_addr);
   if (pipe >= USB_PIPE_NUM) {
     TU_LOG3("ERR_NO_PIPE\r\n");
     return false;
@@ -683,19 +701,10 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr)
   TU_ASSERT(rhport == 0);
 
   uint8_t pipe;
-  volatile usb_pipe_status_t* pipe_status;
 
   TU_LOG3("hcd_edpt_clear_stall(dev_addr=%02X, ep_addr=%02X)=", dev_addr, ep_addr);
 
-  // find the pipe
-  for (pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
-    pipe_status = &usb_pipe_status_table[pipe];
-    if ((pipe_status->dev_addr == dev_addr) && (pipe_status->ep_addr == ep_addr)) {
-      break;
-    }
-  }
-
-  // pipe not found
+  pipe = samd_find_pipe(dev_addr, ep_addr);
   if (pipe >= USB_PIPE_NUM) {
     TU_LOG3("ERR_NO_PIPE\r\n");
     return false;
