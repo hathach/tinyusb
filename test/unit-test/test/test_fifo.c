@@ -215,6 +215,23 @@ static uint16_t help_write(uint16_t total, uint16_t n) {
   return total;
 }
 
+// an overflowed fifo drops the oldest items it still holds
+void test_discard_n_overflowed(void) {
+  tu_fifo_set_overwritable(ff, true);
+
+  tu_fifo_write_n(ff, test_data, FIFO_SIZE);
+  tu_fifo_write_n(ff, test_data + FIFO_SIZE, 10);
+  TEST_ASSERT_EQUAL(4, tu_fifo_discard_n(ff, 4));
+  TEST_ASSERT_EQUAL(FIFO_SIZE - 4, tu_fifo_count(ff));
+  TEST_ASSERT_EQUAL(FIFO_SIZE - 4, tu_fifo_read_n(ff, rd_buf, FIFO_SIZE));
+  TEST_ASSERT_EQUAL_MEMORY(test_data + 14, rd_buf, FIFO_SIZE - 4);
+
+  tu_fifo_write_n(ff, test_data, FIFO_SIZE);
+  tu_fifo_write_n(ff, test_data + FIFO_SIZE, 10);
+  TEST_ASSERT_EQUAL(FIFO_SIZE, tu_fifo_discard_n(ff, 2 * FIFO_SIZE));
+  TEST_ASSERT_TRUE(tu_fifo_empty(ff));
+}
+
 void test_write_overwritable2(void) {
   tu_fifo_set_overwritable(ff, true);
 
