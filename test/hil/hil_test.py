@@ -751,39 +751,72 @@ def test_dual_host_info_to_device_cdc(board):
 # -------------------------------------------------------------
 # Tests: host
 # -------------------------------------------------------------
+# Longest a reset board may stay silent before its banner. Until then a boot from before the reset, whose output the
+# probe still held, or which ran on while the flasher attached, can look like the current one.
+CONSOLE_SETTLE = 0.5   # s
+
+
+def read_console_boot(ser, board, banner: bytes, done) -> bytes:
+    """The current boot's console output, once `done` accepts it or the enumeration time is up: what follows the
+    last `banner` when the test reset the board, `done` holding for CONSOLE_SETTLE, which may end past that time.
+    Without a reset (esptool) the flash's boot is the only one and its banner maybe missed: everything counts.
+
+    An earlier boot's mount lines would pass for this boot's, and typing on them lands in the current boot's
+    blocking f_mount(), where a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
+    """
+    rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
+    settle = CONSOLE_SETTLE if rebooted else 0
+    data = boot = found = b''
+    boot_at = settled_at = None
+    deadline = time.monotonic() + enum_timeout()
+    while time.monotonic() < deadline + (0 if settled_at is None else settle):
+        # infra death is not a board failure: without this a dead JLinkExe/probe
+        # would burn the whole timeout and report as a silent board or a mount failure
+        assert not getattr(ser, 'eof', False), \
+            'RTT console died (its server exited or the probe dropped off USB)'
+        new_data = ser.read(ser.in_waiting or 1)
+        if new_data:
+            data += new_data
+            before, found, rest = data.rpartition(banner)
+            if len(before) != boot_at:   # another boot began, maybe already complete
+                boot_at, settled_at = len(before), None
+            boot = rest if found or not rebooted else b''
+        if not done(boot):
+            settled_at = None
+        elif settled_at is None:
+            settled_at = time.monotonic() + settle
+        if settled_at is not None and time.monotonic() >= settled_at:
+            break
+        time.sleep(0.1)
+    else:
+        assert settled_at is None or time.monotonic() >= settled_at, 'another boot began as the enumeration time ended'
+
+    if board.get('logger') == 'rtt':
+        # JLinkExe's telnet banner is delivered at connect, whether or not it ever
+        # finds the control block, so len(data) alone cannot tell "board said nothing"
+        # from "console never attached to the ring" -- drop the banner first
+        assert rtt.strip_banner(data), ('No data from device: the RTT console attached but the target '
+                                        'produced nothing -- firmware built without LOGGER=rtt, or SWD lost')
+    assert data, 'No data from device'
+    if rebooted and not found:
+        print(f'no "{banner.decode()}" since the reset in:\n{data.decode("utf-8", errors="ignore")}')
+    return boot
+
+
 def test_host_device_info(board):
     declared = declared_devs(board)
 
     ser = open_console_reset(board)
     try:
-        data = b''
-        records = []
-        deadline = time.monotonic() + enum_timeout()
-        while time.monotonic() < deadline:
-            # infra death is not a board failure: without this a dead JLinkExe/probe
-            # would burn the whole timeout and report as 'No data from device'
-            assert not getattr(ser, 'eof', False), \
-                'RTT console died (its server exited or the probe dropped off USB)'
-            new_data = ser.read(ser.in_waiting or 1)
-            if new_data:
-                data += new_data
-            records = parse_dev_info_records(data.decode('utf-8', errors='ignore'))
-            if set(declared).issubset({dev for _, dev in records}):
-                break
-            time.sleep(0.1)
+        def boot_records(boot):
+            return parse_dev_info_records(boot.decode('utf-8', errors='ignore'))
+
+        # the banners start mid-line: the first byte after a reset can arrive garbled
+        boot = read_console_boot(ser, board, b'Device Info Example', lambda boot: set(declared).issubset(
+            {dev for _, dev in boot_records(boot)}))
+        records = boot_records(boot)
     finally:
         ser.close()
-
-    lines = data.decode('utf-8', errors='ignore').splitlines()
-    if board.get('logger') == 'rtt':
-        # JLinkExe's telnet banner is delivered at connect, whether or not it ever
-        # finds the control block, so len(data) alone cannot tell "board said nothing"
-        # from "console never attached to the ring" -- drop the banner first
-        target_lines = rtt.strip_banner(data).splitlines()
-        assert target_lines, ('No data from device: the RTT console attached but the target '
-                              'produced nothing -- firmware built without LOGGER=rtt, or SWD lost')
-    elif len(data) == 0:
-        assert False, 'No data from device'
 
     enum_dev_sn = []
     for l, dev in records:
@@ -791,9 +824,8 @@ def test_host_device_info(board):
         enum_dev_sn.append(dev)
 
     if set(declared) != set(enum_dev_sn):
-        failed_msg = f'Expected {declared}, Enumerated {enum_dev_sn}'
-        print('\n'.join(lines))
-        assert False, failed_msg
+        print(boot.decode('utf-8', errors='ignore'))
+        assert False, f'Expected {declared}, Enumerated {enum_dev_sn}'
     return 0
 
 
@@ -829,24 +861,12 @@ def test_host_cdc_msc_hid(board):
     # console + reset, in the order this board's console needs
     ser = open_console_reset(board)
     try:
+        def mounted(boot):
+            return ((not cdc_devs or b'CDC Interface is mounted' in boot) and
+                    (not msc_devs or DISK_SIZE_RE_B.search(boot)))
 
-        data = b''
-        deadline = time.monotonic() + enum_timeout()
-        wait_cdc = len(cdc_devs) > 0
-        wait_msc = len(msc_devs) > 0
-        while time.monotonic() < deadline:
-            # infra death is not a board failure: without this a dead JLinkExe/probe
-            # would burn the whole timeout and report as a mount failure
-            assert not getattr(ser, 'eof', False), \
-                'RTT console died (its server exited or the probe dropped off USB)'
-            new_data = ser.read(ser.in_waiting or 1)
-            if new_data:
-                data += new_data
-                cdc_ok = (not wait_cdc) or (b'CDC Interface is mounted' in data)
-                msc_ok = (not wait_msc) or DISK_SIZE_RE_B.search(data)
-                if cdc_ok and msc_ok:
-                    break
-            time.sleep(0.1)
+        # both variants: "... HID Example" and "... HID with FreeRTOS Example"
+        boot = read_console_boot(ser, board, b'Host CDC MSC HID', mounted)
 
         vid_pid_name = {
             '0403:6001': 'FTDI', '0403:6010': 'FTDI', '0403:6011': 'FTDI', '0403:6014': 'FTDI',
@@ -856,11 +876,11 @@ def test_host_cdc_msc_hid(board):
             '1a86:55d3': 'CH9102', '1a86:55d4': 'CH9102',
         }
 
-        text = data.decode('utf-8', errors='ignore')
+        text = boot.decode('utf-8', errors='ignore')
         lines = text.splitlines()
 
         if cdc_devs:
-            assert b'CDC Interface is mounted' in data, 'CDC device not mounted on host'
+            assert b'CDC Interface is mounted' in boot, 'CDC device not mounted on host'
             dev = cdc_devs[0]
             chip_name = vid_pid_name.get(dev['vid_pid'], dev['vid_pid'])
             for l in lines:
@@ -868,7 +888,7 @@ def test_host_cdc_msc_hid(board):
                     print(f'\r\n  {chip_name}: {l} ', end='')
 
         if msc_devs:
-            assert b'MassStorage device is mounted' in data, 'MSC device not mounted on host'
+            assert b'MassStorage device is mounted' in boot, 'MSC device not mounted on host'
             check_msc_info(text, msc_devs)
 
         # CDC echo test via flasher serial
@@ -928,19 +948,6 @@ def check_dd_report(speed, sectors):
     assert sectors == 1024, f'MSC dd read {sectors} sectors, expected 1024'
 
 
-def msc_explorer_boot(data: bytes, rebooted: bool) -> bytes:
-    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the test
-    reset the board, else all of it, the flash's boot being the only one and its banner maybe missed.
-
-    A boot before the console opened (the flash's) can still deliver its mount lines: typing on them lands in the
-    current boot's blocking f_mount(), and a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
-    """
-    if not rebooted:
-        return data
-    i = data.rfind(b'MassStorage Explorer')
-    return data[i:] if i >= 0 else b''
-
-
 def test_host_msc_file_explorer(board):
     msc_devs = [d for d in board.get('dev_attached', []) if d.get('is_msc')]
     if not msc_devs:
@@ -949,23 +956,7 @@ def test_host_msc_file_explorer(board):
     # console + reset, in the order this board's console needs
     ser = open_console_reset(board)
     try:
-
-        rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
-        data = b''
-        boot = b''
-        deadline = time.monotonic() + enum_timeout()
-        while time.monotonic() < deadline:
-            # infra death is not a board failure: without this a dead JLinkExe/probe
-            # would burn the whole timeout and report as a mount failure
-            assert not getattr(ser, 'eof', False), \
-                'RTT console died (its server exited or the probe dropped off USB)'
-            new_data = ser.read(ser.in_waiting or 1)
-            if new_data:
-                data += new_data
-                boot = msc_explorer_boot(data, rebooted)
-                if DISK_SIZE_RE_B.search(boot):
-                    break
-            time.sleep(0.1)
+        boot = read_console_boot(ser, board, b'MassStorage Explorer', DISK_SIZE_RE_B.search)
         check_msc_info(boot.decode('utf-8', errors='ignore'), msc_devs)
 
         # Send "cat README.TXT" and check response (optional — file may not exist on all drives)
