@@ -129,7 +129,7 @@ typedef struct {
     uint8_t dev_state_bm; // cleared (with the bits above) by tu_varclr() in configuration_reset() on bus reset
   };
 
-  uint8_t          cfg_num; // current active configuration (0x00 is not configured)
+  volatile uint8_t cfg_num; // current active configuration (0x00 is not configured)
   uint8_t          speed;
   volatile uint8_t sof_consumer;
 
