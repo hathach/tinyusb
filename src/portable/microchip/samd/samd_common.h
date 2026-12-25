@@ -29,11 +29,14 @@
   #define USB_HOST_PTYPE_INT  0x4
   #define USB_HOST_PTYPE_EXT  0x5
 
-// EPTYPE of a device endpoint from its USB transfer type
+// EPTYPE of a device endpoint, or PTYPE of a host pipe, from its USB transfer type
 TU_VERIFY_STATIC(USB_DEVICE_EPTYPE_CTRL == TUSB_XFER_CONTROL + 1 &&
                    USB_DEVICE_EPTYPE_ISO == TUSB_XFER_ISOCHRONOUS + 1 && USB_DEVICE_EPTYPE_BULK == TUSB_XFER_BULK + 1 &&
                    USB_DEVICE_EPTYPE_INT == TUSB_XFER_INTERRUPT + 1,
                  "EPTYPE is the USB transfer type + 1");
+TU_VERIFY_STATIC(USB_HOST_PTYPE_CTRL == USB_DEVICE_EPTYPE_CTRL && USB_HOST_PTYPE_ISO == USB_DEVICE_EPTYPE_ISO &&
+                   USB_HOST_PTYPE_BULK == USB_DEVICE_EPTYPE_BULK && USB_HOST_PTYPE_INT == USB_DEVICE_EPTYPE_INT,
+                 "PTYPE has the values of EPTYPE");
 TU_ATTR_ALWAYS_INLINE static inline uint32_t samd_eptype(uint32_t xfer_type) {
   return xfer_type + 1;
 }
