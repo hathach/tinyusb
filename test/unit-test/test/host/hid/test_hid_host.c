@@ -405,7 +405,7 @@ void test_hid_parse_report_descriptor_unbalanced_end_collection(void) {
   TEST_ASSERT_EQUAL_UINT8(1, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
   TEST_ASSERT_EQUAL_UINT8(1, info[0].report_id);
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
-  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
 }
 
 // A long item is skipped whole: its data must not be parsed as items
@@ -424,7 +424,7 @@ void test_hid_parse_report_descriptor_long_item(void) {
   TEST_ASSERT_EQUAL_UINT8(1, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
   TEST_ASSERT_EQUAL_UINT8(1, info[0].report_id);
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
-  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
 }
 
 // A long item whose data runs past the descriptor ends parsing without reading beyond it
@@ -463,7 +463,7 @@ void test_hid_parse_report_descriptor_collection_depth_overflow(void) {
   TEST_ASSERT_EQUAL_UINT8(1, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, n));
   TEST_ASSERT_EQUAL_UINT8(1, info[0].report_id);
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
-  TEST_ASSERT_EQUAL_UINT8(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_MOUSE, info[0].usage);
 }
 
 // Usage Page is a global item (HID 1.11 6.2.2.7): a later top-level collection that does not repeat it uses the
@@ -520,6 +520,78 @@ void test_parse_report_descriptor_usage_page_deep_push(void) {
   tuh_hid_report_info_t info[1];
   TEST_ASSERT_EQUAL_UINT8(1, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, n));
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+}
+
+// A POP past the kept depth restores a page the parser no longer has: it is reported as 0, not as the current one
+// (#4606)
+void test_parse_report_descriptor_usage_page_lost_by_deep_push(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0, // Desktop keyboard
+    0xA4, 0xA4, 0xA4, 0xA4, 0xA4,             // 5 PUSHes save Desktop, one more than are kept
+    0x05, 0x02, 0xB4,                         // Usage Page (Simulation), POP: Desktop again
+    0x09, 0x02, 0xA1, 0x01, 0xC0,             // mouse
+  };
+
+  tuh_hid_report_info_t info[3];
+  TEST_ASSERT_EQUAL_UINT8(2, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(0, info[1].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_MOUSE, info[1].usage);
+}
+
+// After such a POP the page is known again from a Usage Page item, an extended Usage or a POP of a kept page
+void test_parse_report_descriptor_usage_page_known_after_deep_push(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0x05, 0x02, 0xB4, // Desktop, as above up to the POP
+    0x0B, 0x01, 0x00, 0x0C, 0x00, 0xA1, 0x01, 0xC0,             // extended Usage: Consumer
+    0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0xC0,                   // Usage Page (Digitizer)
+    0xB4, 0x09, 0x02, 0xA1, 0x01, 0xC0,                         // POP of the 4th PUSH: Desktop
+  };
+
+  tuh_hid_report_info_t info[4];
+  TEST_ASSERT_EQUAL_UINT8(3, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_CONSUMER, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DIGITIZER, info[1].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[2].usage_page);
+}
+
+// A 4-byte Usage carries its own page in the high 16 bits (HID 1.11 6.2.2.8), for that usage only (#4606)
+void test_parse_report_descriptor_extended_usage(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01,                                                 // Usage Page (Desktop)
+    0x0B, 0x01, 0x00, 0x0C, 0x00, 0xA1, 0x01, 0x85, 0x01, 0xC0, // extended Usage: Consumer Control, id 1
+    0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0xC0,                   // mouse: Desktop is still in effect
+    0x0B, 0x01, 0x00, 0x00, 0xFF, 0x09, 0x06, 0xA1, 0x01, 0xC0, // the last Usage counts: keyboard on Desktop
+    0x0B, 0x01, 0x00, 0x00, 0xFF, 0x05, 0x0C, 0xA1, 0x01, 0xC0, // a later Usage Page does not change it: 0xFF00
+    0xA1, 0x01, 0xC0,                                           // no Usage: the page in effect, Consumer
+  };
+
+  tuh_hid_report_info_t info[5];
+  TEST_ASSERT_EQUAL_UINT8(5, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_CONSUMER, info[0].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_CONSUMER_CONTROL, info[0].usage);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[1].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_MOUSE, info[1].usage);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[2].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_KEYBOARD, info[2].usage);
+  TEST_ASSERT_EQUAL_UINT16(0xFF00, info[3].usage_page);
+  TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_CONSUMER, info[4].usage_page);
+}
+
+// Local items end at every Main item (HID 1.11 6.2.2.8), a stray one included: the next collection has no Usage (#4606)
+void test_parse_report_descriptor_usage_ends_at_main_item(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01,                                           // Usage Page (Desktop)
+    0x0B, 0x01, 0x00, 0x0C, 0x00, 0xC0, 0xA1, 0x01, 0xC0, // extended Usage, stray END_COLLECTION, collection
+    0x09, 0x02, 0x81, 0x02, 0xA1, 0x01, 0xC0,             // mouse, stray INPUT, collection
+  };
+
+  tuh_hid_report_info_t info[2];
+  TEST_ASSERT_EQUAL_UINT8(2, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(info); i++) {
+    TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[i].usage_page);
+    TEST_ASSERT_EQUAL_UINT16(0, info[i].usage);
+  }
 }
 
 // usbh fails the in-flight report descriptor request on unplug before closing the driver: no mount

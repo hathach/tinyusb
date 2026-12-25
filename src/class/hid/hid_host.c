@@ -730,9 +730,9 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
   uint16_t ri_usage_page = 0;
 
   // PUSH/POP save and restore the global items (HID 1.11 6.2.2.7), which includes the Usage Page. Only the Usage Page
-  // is kept, in a small fixed stack: pushes beyond it are counted so their POPs still pair up, but the page they
-  // would restore is lost and a POP of those leaves the current page. Like the collection depth, the count cannot
-  // wrap: every item takes at least one byte of the uint16_t desc_len.
+  // is kept, in a small fixed stack: pushes beyond it are counted so their POPs still pair up, but restore page 0
+  // (unknown). Like the collection depth, the count cannot wrap: every item takes at least one byte of the uint16_t
+  // desc_len.
   uint16_t ri_usage_page_stack[RI_USAGE_PAGE_STACK_MAX];
   uint16_t ri_push_depth = 0;
   while (desc_len && report_num < arr_count) {
@@ -762,6 +762,7 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
     if (size > desc_len) break;
 
     uint8_t const data8 = (size > 0) ? desc_report[0] : 0;
+    uint16_t const data16 = tu_u16((size > 1) ? desc_report[1] : 0, data8);
 
     TU_LOG(3, "tag = %d, type = %d, size = %d, data = ", tag, type, size);
     for (uint32_t i = 0; i < size; i++) {
@@ -771,13 +772,22 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
     switch (type) {
       case RI_TYPE_MAIN:
+        // local items end at a main item (HID 1.11 6.2.2.8): only a collection right after a Usage takes it
+        if (ri_collection_depth == 0 && tag != RI_MAIN_COLLECTION) {
+          info->usage      = 0;
+          info->usage_page = 0;
+        }
+
         switch (tag) {
           case RI_MAIN_INPUT: break;
           case RI_MAIN_OUTPUT: break;
           case RI_MAIN_FEATURE: break;
           case RI_MAIN_COLLECTION:
             // a top-level collection starts a new entry: it takes the usage page in effect
-            if (ri_collection_depth == 0) info->usage_page = ri_usage_page;
+            if (ri_collection_depth == 0) {
+              // set already by an extended Usage
+              if (info->usage_page == 0) info->usage_page = ri_usage_page;
+            }
             ri_collection_depth++;
             break;
 
@@ -799,9 +809,7 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
       case RI_TYPE_GLOBAL:
         switch (tag) {
           case RI_GLOBAL_USAGE_PAGE:
-            // zero-extend: a shorter payload must not leave a stale high byte from a previous usage page item
-            ri_usage_page = 0;
-            memcpy(&ri_usage_page, desc_report, TU_MIN(size, sizeof(ri_usage_page)));
+            ri_usage_page = data16;
             break;
 
           case RI_GLOBAL_LOGICAL_MIN: break;
@@ -832,7 +840,7 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
             // ignore an unbalanced POP
             if (ri_push_depth > 0) {
               ri_push_depth--;
-              if (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ri_usage_page = ri_usage_page_stack[ri_push_depth];
+              ri_usage_page = (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ? ri_usage_page_stack[ri_push_depth] : 0;
             }
             break;
 
@@ -844,7 +852,11 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
         switch (tag) {
           case RI_LOCAL_USAGE:
             // only take in account the "usage" before starting REPORT ID
-            if (ri_collection_depth == 0) info->usage = data8;
+            if (ri_collection_depth == 0) {
+              info->usage = data8;
+              // a 4-byte Usage carries its own Usage Page (HID 1.11 6.2.2.8)
+              info->usage_page = (size == 4) ? tu_u16(desc_report[3], desc_report[2]) : 0;
+            }
             break;
 
           case RI_LOCAL_USAGE_MIN: break;

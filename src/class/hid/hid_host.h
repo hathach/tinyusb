@@ -66,6 +66,7 @@ uint8_t tuh_hid_interface_protocol(uint8_t dev_addr, uint8_t idx);
 bool tuh_hid_mounted(uint8_t dev_addr, uint8_t idx);
 
 // Parse report descriptor into array of report_info struct and return number of reports.
+// usage_page is 0 when the parser cannot tell it, e.g. after PUSH nested more than 4 deep.
 // For complicated report, application should write its own parser.
 TU_ATTR_UNUSED uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t *reports_info_arr, uint8_t arr_count,
                                                        const uint8_t *desc_report, uint16_t desc_len);
