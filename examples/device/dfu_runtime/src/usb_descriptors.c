@@ -168,7 +168,7 @@ static uint8_t const desc_ss_configuration[] = {
   TUD_CONFIG_SS_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_SS_TOTAL_LEN, 0x00, 96),
 
   // Interface number, string index, attributes, detach timeout, transfer size */
-  TUD_DFU_RT_DESCRIPTOR(ITF_NUM_DFU_RT, 4, 0x0d, 1000, 4096),
+  TUD_DFU_RT_DESCRIPTOR(ITF_NUM_DFU_RT, 4, DFU_ATTR_CAN_DOWNLOAD | DFU_ATTR_MANIFESTATION_TOLERANT, 1000, 4096),
 };
 #endif // superspeed
 

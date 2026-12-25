@@ -5,7 +5,7 @@ A minimal device that exposes a DFU runtime interface, advertising to the host t
 ## What it does
 
 - Exposes a single DFU runtime interface alongside normal operation.
-- Its descriptor clears `bitWillDetach`, so the host follows DFU_DETACH with a USB reset, and TinyUSB invokes `tud_dfu_runtime_reboot_to_dfu_cb()` on that reset. The callback does not actually reboot into a bootloader; instead it speeds up the LED blink as an indicator (this example is intentionally minimal).
+- Its descriptor clears `bitWillDetach`: TinyUSB invokes `tud_dfu_runtime_reboot_to_dfu_cb()` on the USB reset that the host issues within 1000 ms of DFU_DETACH. The callback only speeds up the LED blink; it does not reboot into a bootloader.
 - Provides a BOS / Microsoft OS 2.0 descriptor so Windows binds the WinUSB driver.
 - LED blink rate indicates bus state (not mounted / mounted / suspended / reset after DFU detach).
 

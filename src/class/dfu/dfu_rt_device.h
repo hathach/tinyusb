@@ -18,12 +18,11 @@
 //--------------------------------------------------------------------+
 // Application Callback API (weak is optional)
 //--------------------------------------------------------------------+
-// Invoked after DFU_DETACH: once the device completes the request's status stage when bitWillDetach is set (not proof
-// the host received it), otherwise on the next USB bus reset. An unplug, a SET_CONFIGURATION that changes the
-// configuration (a repeat of the active one does not) or an unsupported or wrong-direction DFU request cancels a
-// pending detach. Deviation from DFU 1.1 5.1/A.2.2: there is no detach timer, so
-// wDetachTimeOut and wTimeout are ignored and a pending detach never expires; a repeated DFU_DETACH re-arms it instead
-// of stalling.
+// Invoked from the device task after DFU_DETACH, for the application to switch to its DFU image:
+// - bitWillDetach set: after the request's status stage, so rebooting here does not fail it.
+// - bitWillDetach clear: on a USB reset, unplug or configuration change before the detach timeout, else never. The
+//   timeout is wDetachTimeOut, or a shorter wTimeout. TinyUSB treats wTimeout 0 as a request to use wDetachTimeOut.
+// Needs tusb_time_millis_api(), which the application implements for OPT_OS_NONE. More in docs/reference/class/dfu.rst.
 void tud_dfu_runtime_reboot_to_dfu_cb(void);
 
 //--------------------------------------------------------------------+
@@ -32,7 +31,6 @@ void tud_dfu_runtime_reboot_to_dfu_cb(void);
 void     dfu_rtd_init(void);
 bool     dfu_rtd_deinit(void);
 void     dfu_rtd_reset(uint8_t rhport);
-void     dfu_rtd_bus_reset(void);
 uint16_t dfu_rtd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint16_t max_len);
 bool     dfu_rtd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const * request);
 
