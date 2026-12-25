@@ -103,6 +103,7 @@ typedef struct TU_ATTR_PACKED {
   uint8_t  error_code;/* error code */
   uint8_t  state;    /* 0:probing 1:committed 2:streaming */
   bool     frame_abort_pending;                              /* Drain a queued bulk payload before releasing its frame. */
+  bool     zlp_pending;                                      /* The queued bulk payload needs a ZLP after it. */
   bool     commit_accepted;                                  /* commit_payload holds a COMMIT the application accepted */
 
   video_probe_and_commit_control_t probe_payload;  /* Probe control: the settings being negotiated */
@@ -217,6 +218,7 @@ static void _clear_frame(videod_streaming_interface_t *stm) {
   stm->bufsize             = 0;
   stm->offset              = 0;
   stm->frame_abort_pending = false;
+  stm->zlp_pending         = false;
 }
 
 /* Release the accepted frame, if any, only after its payload completes or is aborted. */
@@ -967,6 +969,15 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
   return true;
 }
 
+/* Whether a bulk payload of `len` bytes, below the committed maximum, ends on a packet boundary: the host cannot tell
+ * that it ended, and would append the next frame. */
+static bool _need_zlp(videod_streaming_interface_t const *stm, uint32_t len) {
+  tusb_desc_endpoint_t const *ep =
+    (tusb_desc_endpoint_t const *)(_videod_itf[stm->index_vc].beg + stm->desc.ep[0]);
+  return (TUSB_XFER_BULK == ep->bmAttributes.xfer) && (0 != len) && (len < stm->max_payload_transfer_size) &&
+         (0 == (len & (tu_edpt_packet_size(ep) - 1u)));
+}
+
 /** Prepare the next packet payload. */
 static uint_fast16_t _prepare_in_payload(videod_streaming_interface_t *stm, uint8_t* ep_buf) {
   uint_fast16_t remaining = stm->bufsize - stm->offset;
@@ -993,7 +1004,9 @@ static uint_fast16_t _prepare_in_payload(videod_streaming_interface_t *stm, uint
     tusb_video_payload_header_t *hdr = (tusb_video_payload_header_t*) ep_buf;
     hdr->EndOfFrame = 1;
   }
-  return hdr_len + data_len;
+  /* Kept for the completion: a COMMIT may lower the maximum before it. */
+  stm->zlp_pending = _need_zlp(stm, pkt_len);
+  return pkt_len;
 }
 
 /* UVC 1.5 4.1: a GET request (bRequest bit 7 set) is device-to-host, a SET request host-to-device. The data stage is
@@ -1674,15 +1687,6 @@ bool videod_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_
   return false;
 }
 
-/* Whether a bulk payload of `len` bytes, below the committed maximum, ended on a packet boundary: the host cannot tell
- * that it ended, and would append the next frame. */
-static bool _need_zlp(videod_streaming_interface_t const *stm, uint32_t len) {
-  tusb_desc_endpoint_t const *ep =
-    (tusb_desc_endpoint_t const *)(_videod_itf[stm->index_vc].beg + stm->desc.ep[0]);
-  return (TUSB_XFER_BULK == ep->bmAttributes.xfer) && (0 != len) && (len < stm->max_payload_transfer_size) &&
-         (0 == (len & (tu_edpt_packet_size(ep) - 1u)));
-}
-
 bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   uint_fast8_t const itf = _find_stm_by_ep(ep_addr);
   TU_ASSERT(itf < CFG_TUD_VIDEO_STREAMING);
@@ -1695,10 +1699,17 @@ bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint3
   }
   if (result != XFER_RESULT_SUCCESS || stm->frame_abort_pending) {
     _finish_frame(stm, true);
-  } else if (stm->offset < stm->bufsize || _need_zlp(stm, xferred_bytes)) {
+  } else if (stm->offset < stm->bufsize || stm->zlp_pending || _need_zlp(stm, xferred_bytes)) {
+    /* A COMMIT while the payload was queued leaves unknown which maximum the host read it with: end it for both. A
+     * spare ZLP is an empty transfer between payloads. */
     bool queued = usbd_edpt_claim(rhport, ep_addr);
     if (queued) {
-      uint_fast16_t const pkt_len = (stm->offset < stm->bufsize) ? _prepare_in_payload(stm, stm_epbuf->buf) : 0;
+      uint_fast16_t pkt_len = 0;
+      if (stm->offset < stm->bufsize) {
+        pkt_len = _prepare_in_payload(stm, stm_epbuf->buf);
+      } else {
+        stm->zlp_pending = false;
+      }
       queued = usbd_edpt_xfer(rhport, ep_addr, stm_epbuf->buf, (uint16_t) pkt_len, false);
     }
     if (!queued) {

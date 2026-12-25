@@ -549,3 +549,57 @@ void test_video_recommit_with_zlp_pending_completes_normally(void) {
   TEST_ASSERT_EQUAL(1, completed);
   TEST_ASSERT_EQUAL(0, aborted);
 }
+
+// Commits a video frame size of 30 bytes, which lowers the payload maximum from the 64-byte buffer to 32 bytes.
+static void commit_32_byte_payload(void) {
+  tusb_control_request_t request = {.bmRequestType = 0x21,
+                                    .bRequest      = VIDEO_REQUEST_SET_CUR,
+                                    .wValue        = (uint16_t)(VIDEO_VS_CTL_COMMIT << 8),
+                                    .wIndex        = 1,
+                                    .wLength       = sizeof(video_probe_and_commit_control_t)};
+  TEST_ASSERT_TRUE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  video_probe_and_commit_control_t const parameters = {.bFormatIndex        = 1,
+                                                       .bFrameIndex         = 1,
+                                                       .dwFrameInterval     = 1000000,
+                                                       .dwMaxVideoFrameSize = 30};
+  memcpy(control_buffer, &parameters, sizeof(parameters));
+  TEST_ASSERT_TRUE(videod_control_xfer_cb(0, CONTROL_STAGE_DATA, &request));
+  TEST_ASSERT_EQUAL_UINT32(32, vs_get_cur(1, VIDEO_VS_CTL_COMMIT).dwMaxPayloadTransferSize);
+}
+
+// A payload keeps the zero-length packet it was queued to need, whatever a COMMIT before it completes lowers.
+void test_video_recommit_lowering_the_maximum_keeps_the_zlp(void) {
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, 62 + 30));
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(32, payload_length);
+  commit_32_byte_payload();
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(3, submitted);
+  TEST_ASSERT_EQUAL(0, payload_length);
+  TEST_ASSERT_EQUAL(0, completed);
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, 0));
+  TEST_ASSERT_EQUAL(3, submitted);
+  TEST_ASSERT_EQUAL(1, completed);
+  TEST_ASSERT_EQUAL(0, aborted);
+}
+
+// A host that stopped before reading the payload reads it with the raised maximum, and needs its end marked.
+void test_video_recommit_raising_the_maximum_adds_the_zlp(void) {
+  commit_32_byte_payload();
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, 30));
+  TEST_ASSERT_EQUAL(32, payload_length);
+  commit();
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(2, submitted);
+  TEST_ASSERT_EQUAL(0, payload_length);
+  TEST_ASSERT_EQUAL(0, completed);
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, 0));
+  TEST_ASSERT_EQUAL(2, submitted);
+  TEST_ASSERT_EQUAL(1, completed);
+  TEST_ASSERT_EQUAL(0, aborted);
+}
