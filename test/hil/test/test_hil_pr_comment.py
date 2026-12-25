@@ -276,8 +276,10 @@ class TestHilReportLayout(unittest.TestCase):
                      [sized(1, name='binaries-arm-gcc--b x --cflag=-DA=1') +
                       sized(1, name='binaries-##[group]x', first=1) + sized(1, name='binaries-x\n##[error]y', first=2) +
                       sized(1, name='binaries-x\n', first=3) + sized(1, name='binaries-::x', first=4) +
-                      [dict(a, digest=d) for a, d in zip(sized(1, 1, name='binaries-d{}', first=5),
-                                                         ('sha256:' + 'a' * 64, '##[group]x'))]],
+                      sized(1, name='::warning::y\nbinaries-z', first=8) +
+                      [dict(a, digest=d) for a, d in zip(sized(1, 1, 1, name='binaries-d{}', first=5),
+                                                         ('sha256:' + 'a' * 64, '##[group]x',
+                                                          'sha256:' + 'a' * 64 + '\n'))]],
                      {}, 'built=true\nartifacts=7000000001,5\n'),
                  'a latest with a bad digest': (
                      [sized(1, name='binaries-a', first=1) +
