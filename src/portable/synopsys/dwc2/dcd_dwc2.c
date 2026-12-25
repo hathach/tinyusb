@@ -34,9 +34,10 @@
 typedef struct {
   uint8_t* buffer;
   tu_fifo_t* ff;
-  uint16_t total_len;
+  uint16_t total_len; // bytes scheduled so far, less those a short packet left out
   uint16_t max_size;
-  uint16_t rx_remaining; // slave OUT: bytes the transfer has left, a longer packet is cut to it
+  uint16_t pending;   // bytes after the scheduled chunk, sent or received by the next ones
+  uint16_t chunk_len; // bytes of the scheduled chunk; slave OUT: those left, a longer packet is cut to it
   uint8_t interval;
   uint8_t iso_retry; // ISO retry counter
 } xfer_ctl_t;
@@ -62,8 +63,6 @@ typedef struct {
   bool setup_dma_recovery_pending;
   #endif
 
-  // EP0 transfers are limited to 1 packet - larger sizes has to be split
-  uint16_t ep0_pending[2];  // Index determines direction as tusb_dir_t type
   uint16_t dfifo_top;      // top free location in DFIFO in words
   uint16_t tx_allocated;   // bitmap of IN endpoints holding a TX FIFO in this configuration
   uint16_t rx_periodic;    // bitmap of periodic OUT endpoints counted in rx.periodic_sum
@@ -521,6 +520,8 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
   }
 }
 
+// Schedule the next chunk of the pending bytes: one packet for EP0, else what the packet counter can hold.
+// An isochronous transfer, at most 3 packets, is never split.
 // Since this function returns void, it is not possible to return a boolean success message
 // We must make sure that this function is not called when the EP is disabled
 // Must be called from critical section
@@ -530,29 +531,33 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
   dwc2_dep_t* dep = &dwc2->ep[dir == TUSB_DIR_IN ? 0 : 1][epnum];
 
   uint16_t num_packets;
-  uint16_t total_bytes;
+  uint16_t total_bytes = xfer->pending;
 
   // EP0 is limited to one packet per xfer
   if (epnum == 0) {
-    total_bytes = tu_min16(_dcd_data.ep0_pending[dir], CFG_TUD_ENDPOINT0_SIZE);
-    _dcd_data.ep0_pending[dir] -= total_bytes;
+    total_bytes = tu_min16(total_bytes, CFG_TUD_ENDPOINT0_SIZE);
     num_packets = 1;
   } else {
-    total_bytes = xfer->total_len;
     num_packets = (uint16_t)tu_div_ceil(total_bytes, xfer->max_size);
     if (num_packets == 0) {
       num_packets = 1; // zero length packet still count as 1
+    } else if (num_packets > DWC2_PACKET_COUNT_ANY) {
+      const uint16_t max_packets = dwc2_chunk_packets(dwc2);
+      if (num_packets > max_packets) {
+        num_packets = max_packets;
+        total_bytes = (uint16_t) (max_packets * xfer->max_size);
+      }
     }
   }
+  xfer->pending -= total_bytes;
+  xfer->total_len += total_bytes;
+  xfer->chunk_len = total_bytes;
 
   // transfer size: A full OUT transfer (multiple packets, possibly) triggers XFRC.
   dwc2_ep_tsize_t deptsiz = {.value = 0};
   deptsiz.xfer_size = total_bytes;
   deptsiz.packet_count = num_packets;
   dep->tsiz = deptsiz.value;
-  if (dir == TUSB_DIR_OUT) {
-    xfer->rx_remaining = total_bytes;
-  }
 
   // control
   dwc2_depctl_t depctl = {.value = dep->ctl};
@@ -598,13 +603,27 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
 
       // Enable TXFE interrupt if there are still data to be sent
       // EP0 only sends one packet at a time, so no need to check for EP0
-      if ((epnum != 0) && (xfer->total_len - xferred_bytes > 0)) {
+      if ((epnum != 0) && (total_bytes - xferred_bytes > 0)) {
         // callers hold usbd_spin_lock, pairs with the clear in handle_epin_slave()
         dwc2->diepempmsk |= (1u << epnum);
       }
     }
   #endif
   }
+}
+
+// A chunk completed: schedule the next one. Return false if there is none.
+static bool edpt_schedule_next(uint8_t rhport, uint8_t epnum, uint8_t dir) {
+  if (XFER_CTL_BASE(epnum, dir)->pending == 0) {
+    return false;
+  }
+  usbd_spin_lock(true);
+  const bool more = XFER_CTL_BASE(epnum, dir)->pending > 0; // dcd_edpt_stall() can drop it until the lock is held
+  if (more) {
+    edpt_schedule_packets(rhport, epnum, dir);
+  }
+  usbd_spin_unlock(true);
+  return more;
 }
 
 //--------------------------------------------------------------------
@@ -865,6 +884,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
         dep->ctl &= ~EPCTL_USBAEP;
       }
       xfer_status[n][1-d].max_size = 0;
+      xfer_status[n][1-d].pending = 0;
     }
   }
 
@@ -901,13 +921,9 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
   } else {
     xfer->buffer = buffer;
     xfer->ff = NULL;
-    xfer->total_len = total_bytes;
+    xfer->total_len = 0;
+    xfer->pending = total_bytes;
     xfer->iso_retry = xfer->interval; // Reset ISO retry counter to interval value
-
-    // EP0 can only handle one packet
-    if (epnum == 0) {
-      _dcd_data.ep0_pending[dir] = total_bytes;
-    }
 
     // Schedule packets to be sent within interrupt
     edpt_schedule_packets(rhport, epnum, dir);
@@ -942,7 +958,8 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
   } else {
     xfer->buffer = NULL;
     xfer->ff = ff;
-    xfer->total_len = total_bytes;
+    xfer->total_len = 0;
+    xfer->pending = total_bytes;
     xfer->iso_retry = xfer->interval; // Reset ISO retry counter to interval value
 
     // Schedule packets to be sent within interrupt
@@ -957,6 +974,12 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
 
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+
+  // Drop the chunks not scheduled yet, else the completion of the current one would enable the endpoint again
+  usbd_spin_lock(false);
+  XFER_CTL_BASE(tu_edpt_number(ep_addr), tu_edpt_dir(ep_addr))->pending = 0;
+  usbd_spin_unlock(false);
+
   edpt_disable(rhport, ep_addr, true, false);
 
   // For control endpoint, prepare to receive SETUP packet
@@ -991,8 +1014,6 @@ static void handle_bus_reset(uint8_t rhport) {
   dwc2->diepempmsk = 0;
   tu_memclr(xfer_status, sizeof(xfer_status));
 
-  _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
-  _dcd_data.ep0_pending[TUSB_DIR_IN] = 0;
   _dcd_data.sof_en = false;
 
   // 1. NAK for all OUT endpoints
@@ -1196,7 +1217,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       if (byte_count != 0) {
         // Read packet off RxFIFO. The core takes a full packet whatever the transfer has left: keep what fits, drain
         // the rest
-        const uint16_t xact_len = tu_min16(byte_count, xfer->rx_remaining);
+        const uint16_t xact_len = tu_min16(byte_count, xfer->chunk_len);
         if (xact_len > 0) {
         #if CFG_TUD_EDPT_XFER_FIFO
           if (xfer->ff != NULL) {
@@ -1207,7 +1228,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
             tu_hwfifo_read(rx_fifo, xfer->buffer, xact_len, NULL);
             xfer->buffer += xact_len;
           }
-          xfer->rx_remaining -= xact_len;
+          xfer->chunk_len -= xact_len;
         }
         for (uint16_t count = (uint16_t) tu_round_up(xact_len, sizeof(uint32_t)); count < byte_count;
              count += sizeof(uint32_t)) {
@@ -1216,14 +1237,10 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       }
 
       // short packet (including ZLP when byte_count == 0) ends the transfer: report what was stored, not
-      // total_len - XFRSIZ, which wraps on a packet longer than the transfer has left. EP0 also never armed its pending
-      // bytes
+      // total_len - XFRSIZ, which wraps on a packet longer than the transfer has left
       if (byte_count < xfer->max_size) {
-        xfer->total_len -= xfer->rx_remaining;
-        if (epnum == 0) {
-          xfer->total_len -= _dcd_data.ep0_pending[TUSB_DIR_OUT];
-          _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
-        }
+        xfer->total_len -= xfer->chunk_len;
+        xfer->pending = 0;
       }
       break;
     }
@@ -1243,10 +1260,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       }
 
       xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_OUT);
-      if (epnum == 0 && _dcd_data.ep0_pending[TUSB_DIR_OUT] > 0) {
-        // EP0 can only handle one packet, schedule another packet to be received.
-        edpt_schedule_packets(rhport, 0, TUSB_DIR_OUT);
-      } else {
+      if (!edpt_schedule_next(rhport, epnum, TUSB_DIR_OUT)) {
         dcd_event_xfer_complete(rhport, epnum, xfer->total_len, XFER_RESULT_SUCCESS, true);
       }
       break;
@@ -1262,12 +1276,7 @@ static void handle_epin_slave(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diep
   xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_IN);
 
   if (diepint_bm.xfer_complete) {
-    if ((epnum == 0) && (0 != _dcd_data.ep0_pending[TUSB_DIR_IN])) {
-      // EP0 can only handle one packet. Schedule another packet to be transmitted.
-      usbd_spin_lock(true);
-      edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
-      usbd_spin_unlock(true);
-    } else {
+    if (!edpt_schedule_next(rhport, epnum, TUSB_DIR_IN)) {
       dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
     }
   }
@@ -1313,8 +1322,8 @@ static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepi
     }
     // a new SETUP aborts any in-progress control transfer: drop leftover EP0 chunking state so a
     // stale latched completion cannot re-arm from it
-    _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
-    _dcd_data.ep0_pending[TUSB_DIR_IN] = 0;
+    XFER_CTL_BASE(0, TUSB_DIR_OUT)->pending = 0;
+    XFER_CTL_BASE(0, TUSB_DIR_IN)->pending = 0;
 
     dcd_dcache_invalidate(_dcd_usbbuf.setup_buffer, sizeof(_dcd_usbbuf.setup_buffer));
 
@@ -1349,37 +1358,39 @@ static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepi
       }
 #endif
 
-      if ((epnum == 0) && _dcd_data.ep0_pending[TUSB_DIR_OUT]) {
-        // EP0 can only handle one packet: invalidate and advance past the received bytes, then
-        // schedule the next.
-        if (xfer->buffer != NULL) {
-          dcd_dcache_invalidate(xfer->buffer, CFG_TUD_ENDPOINT0_SIZE);
-          xfer->buffer += CFG_TUD_ENDPOINT0_SIZE;
-        }
-        edpt_schedule_packets(rhport, epnum, TUSB_DIR_OUT);
-      } else {
-        // determine actual received bytes
-        const dwc2_ep_tsize_t tsiz = {.value = epout->tsiz};
-        const uint16_t remain = tsiz.xfer_size;
-        xfer->total_len -= remain;
+      // determine actual received bytes
+      const dwc2_ep_tsize_t tsiz = {.value = epout->tsiz};
+      const uint16_t remain = tsiz.xfer_size;
+      xfer->total_len -= remain;
+      xfer->chunk_len -= remain;
 
-        // EP0 invalidates only this (final) chunk's DMA-written bytes: DOEPDMA "is incremented on
-        // every AHB transaction" (databook 7.1.83), i.e. it points past the last word written.
-        // Read it before dma_setup_prepare() re-targets it at the setup buffer. A zero-length xfer was armed
-        // at the setup buffer instead (edpt_schedule_packets), nothing to invalidate
-        uint16_t inval_len = xfer->total_len;
-        if (epnum == 0 && xfer->total_len != 0) {
-          inval_len = (uint16_t)(epout->doepdma - (uintptr_t)xfer->buffer);
+      if (xfer->pending > 0 && remain == 0) {
+        // a full chunk: invalidate and advance past its bytes, then schedule the next
+        dcd_dcache_invalidate(xfer->buffer, xfer->chunk_len);
+        xfer->buffer += xfer->chunk_len;
+        xfer->chunk_len = 0;
+        if (edpt_schedule_next(rhport, epnum, TUSB_DIR_OUT)) {
+          return;
         }
-
-        // prepare EP0 for next setup
-        if(epnum == 0) {
-          dma_setup_prepare(rhport);
-        }
-
-        dcd_dcache_invalidate(xfer->buffer, inval_len);
-        dcd_event_xfer_complete(rhport, epnum, xfer->total_len, XFER_RESULT_SUCCESS, true);
       }
+      xfer->pending = 0; // a short packet ends the transfer
+
+      // Only this (final) chunk is not invalidated yet. EP0 takes its DMA-written bytes: DOEPDMA "is incremented on
+      // every AHB transaction" (databook 7.1.83), i.e. it points past the last word written.
+      // Read it before dma_setup_prepare() re-targets it at the setup buffer. A zero-length xfer was armed
+      // at the setup buffer instead (edpt_schedule_packets), nothing to invalidate
+      uint16_t inval_len = xfer->chunk_len;
+      if (epnum == 0 && xfer->total_len != 0) {
+        inval_len = (uint16_t)(epout->doepdma - (uintptr_t)xfer->buffer);
+      }
+
+      // prepare EP0 for next setup
+      if(epnum == 0) {
+        dma_setup_prepare(rhport);
+      }
+
+      dcd_dcache_invalidate(xfer->buffer, inval_len);
+      dcd_event_xfer_complete(rhport, epnum, xfer->total_len, XFER_RESULT_SUCCESS, true);
     }
   }
 }
@@ -1388,15 +1399,14 @@ static void handle_epin_dma(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diepin
   xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_IN);
 
   if (diepint_bm.xfer_complete) {
-    if ((epnum == 0) && _dcd_data.ep0_pending[TUSB_DIR_IN]) {
-      // EP0 can only handle one packet: advance past the sent bytes, then schedule the next.
-      if (xfer->buffer != NULL) {
-        xfer->buffer += CFG_TUD_ENDPOINT0_SIZE;
+    if (xfer->pending > 0) {
+      // advance past the sent bytes, then schedule the next
+      xfer->buffer += xfer->chunk_len;
+      if (edpt_schedule_next(rhport, epnum, TUSB_DIR_IN)) {
+        return;
       }
-      edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
-    } else {
-      dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
     }
+    dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
   }
 }
 #endif
