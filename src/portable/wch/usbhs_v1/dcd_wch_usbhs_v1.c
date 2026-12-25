@@ -46,6 +46,7 @@ static bool high_speed; // speed negotiated by the last bus reset, for the SOF f
 // written from task and ISR context, so never a shared read-modify-write)
 static uint8_t in_pkt_tog[EP_MAX];
 static bool sof_requested; // by usbd; reset completion also needs the SOF interrupt
+static uint32_t iso_out_mark[EP_MAX]; // written into an armed iso OUT buffer, 0 once a packet has completed
 
 static void queue_in_packet(uint8_t ep_num, xfer_ctl_t* xfer) {
   uint16_t remaining = xfer->total_len - xfer->queued_len;
@@ -118,6 +119,15 @@ static void update_in(uint8_t rhport, uint8_t ep_num, bool force) {
   }
 }
 
+// The first packet to complete after an arm may have started before it, while the endpoint was parked: RX_LEN has its
+// length but the buffer still holds the mark. A real packet that starts with the mark is dropped too: for unrelated data
+// 1 in 2^32, or 1 in 256 for a one-byte packet.
+static bool iso_out_received(uint8_t ep_num, const xfer_ctl_t *xfer, uint16_t len) {
+  const uint32_t mark  = iso_out_mark[ep_num];
+  iso_out_mark[ep_num] = 0;
+  return mark == 0 || len == 0 || memcmp(xfer->buffer, &mark, TU_MIN(len, sizeof(mark))) != 0;
+}
+
 static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
   xfer_ctl_t* xfer = XFER_CTL_BASE(ep_num, TUSB_DIR_OUT);
   if (!xfer->valid) {
@@ -126,6 +136,10 @@ static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
 
   uint16_t remaining = xfer->total_len - xfer->queued_len;
   uint16_t len = TU_MIN(rx_len, TU_MIN(remaining, xfer->max_size));
+
+  if (xfer->is_iso && !iso_out_received(ep_num, xfer, len)) {
+    return; // still armed
+  }
 
   if (ep_num == 0) {
     memcpy(&xfer->buffer[xfer->queued_len], ep0_buffer, len);
@@ -137,6 +151,10 @@ static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
     xfer->valid = false;
     if (ep_num == 0) {
       EP_RX_CTRL(0) = (EP_RX_CTRL(0) & ~(USBHS_EP_R_RES_MASK)) | USBHS_EP_R_RES_NAK;
+    } else if (xfer->is_iso) {
+      // An iso endpoint ignores its response bits (CH32FV2x_V3xRM 22.2.2.10) and keeps receiving: with MAX_LEN 0 the
+      // controller discards the data (22.2.2.7) instead of overwriting the completed buffer. The next arm restores it.
+      EP_RX_MAX_LEN(ep_num) = 0;
     }
     dcd_event_xfer_complete(rhport, ep_num, xfer->queued_len, XFER_RESULT_SUCCESS, true);
   }
@@ -305,7 +323,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
     if (xfer->is_iso == true) {
       USBHSD->ENDP_TYPE |= (USBHS_EP0_R_TYP << ep_num);
     }
-    EP_RX_MAX_LEN(ep_num) = xfer->max_size;
+    EP_RX_MAX_LEN(ep_num) = xfer->is_iso ? 0 : xfer->max_size; // iso receives even before the first arm
   } else {
     if (xfer->is_iso == true) {
       USBHSD->ENDP_TYPE |= (USBHS_EP0_T_TYP << ep_num);
@@ -405,8 +423,47 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   dcd_int_enable(rhport);
 }
 
+static bool usbhs_irq_enabled(void) {
+  #if defined(__riscv)
+  return NVIC_GetStatusIRQ(USBHS_IRQn) != 0;
+  #else
+  return (NVIC->ISER[(uint32_t)USBHS_IRQn >> 5] & (1u << ((uint32_t)USBHS_IRQn & 0x1Fu))) != 0;
+  #endif
+}
+
+// An iso OUT endpoint also completes the packets it discards while parked (MAX_LEN 0). With the interrupt masked, such
+// a completion stays pending and is dropped here: taken for the new transfer, it would report data never received.
+// One still on the bus completes later: iso_out_received() tells it by the mark.
+static void arm_iso_out(uint8_t ep_num, xfer_ctl_t *xfer, bool is_isr) {
+  static uint32_t mark;
+  const bool unmask = !is_isr && usbhs_irq_enabled(); // the caller may have masked it already
+  if (unmask) {
+    dcd_int_disable(0);
+  }
+
+  do {
+    mark += 0x9E3779B1u; // varied, so that a stream of constant data does not keep matching it
+  } while (mark == 0); // 0: nothing to check
+  iso_out_mark[ep_num] = mark;
+  memcpy(xfer->buffer, &mark, TU_MIN(xfer->total_len, sizeof(mark)));
+  __asm volatile("" ::: "memory"); // the mark must be in the buffer before the controller can write to it
+
+  queue_out_packet(ep_num, xfer);
+  xfer->valid = true;
+
+  // Too early for a packet of the new transfer (if this is preempted for that long, it is lost and the next one
+  // completes). INT_BUSY NAKs the non-iso endpoints while the flag is set, so clearing it loses none of theirs.
+  if ((USBHSD->INT_FG & USBHS_TRANSFER_FLAG) &&
+      (USBHSD->INT_ST & (MASK_UIS_TOKEN | MASK_UIS_ENDP)) == (USBHS_TOKEN_PID_OUT | ep_num)) {
+    USBHSD->INT_FG = USBHS_TRANSFER_FLAG;
+  }
+
+  if (unmask) {
+    dcd_int_enable(0);
+  }
+}
+
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
-  (void)is_isr;
   (void)rhport;
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
@@ -415,6 +472,11 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   xfer->buffer         = buffer;
   xfer->total_len      = total_bytes;
   xfer->queued_len     = 0;
+
+  if (xfer->is_iso && dir == TUSB_DIR_OUT) {
+    arm_iso_out(ep_num, xfer, is_isr);
+    return true;
+  }
   xfer->valid         = true;
 
   if (ep_num == 0 && dir == TUSB_DIR_OUT) {
