@@ -80,9 +80,10 @@
  *
  *   host controller -> audioh_xfer_cb()
  *     +-- capture data
- *     |     +-- copy whole audio frames to the overwrite FIFO
+ *     |     +-- copy whole audio frames to the FIFO
  *     |     +-- tuh_audio_capture_cb()
  *     |     `-- audioh_stream_capture_xfer()
+ *     |           `-- no room for a full packet: idle until tuh_audio_read() makes it
  *     +-- playback data
  *     |     +-- tuh_audio_playback_cb()
  *     |     `-- audioh_stream_playback_xfer()
@@ -244,7 +245,8 @@ typedef struct {
   uint8_t state;
   uint8_t operation;
   bool    running;
-  bool    rearm_pending; // a refused stop deferred audioh_stream_rearm_idle(), not yet run
+  bool    rearm_pending;  // audioh_stream_rearm_idle() deferred, not yet run
+  bool    capture_parked; // tuh_audio_read() has the idle capture endpoint armed, guarded by the usbh spinlock
   // Consecutive failed completions on the data [0] and feedback [1] endpoints.
   uint8_t xfer_errors[2];
 
@@ -525,6 +527,8 @@ static void audioh_stream_reset(tuh_audio_stream_t *s) {
   s->state                        = STREAM_STATE_IDLE;
   s->operation                    = AUDIOH_STREAM_OP_NONE;
   s->running                      = false;
+  s->rearm_pending                = false;
+  s->capture_parked               = false;
   s->feature_unit_id              = 0;
   s->mute_access                  = AUDIOH_CTRL_NONE;
   s->volume_master_access         = AUDIOH_CTRL_NONE;
@@ -573,8 +577,23 @@ static bool audioh_stream_feedback_xfer(tuh_audio_stream_t *s) {
   return usbh_edpt_xfer(s->daddr, feedback->ep_addr, _audioh_epbuf[s->idx].feedback, feedback->ep_size);
 }
 
+static bool audioh_stream_capture_has_room(tuh_audio_stream_t *s) {
+  return tu_fifo_remaining(&s->edpt.ff) >= s->edpt.mps;
+}
+
+// Host task only, so a transfer is never armed over a packet still in ep_buf: usbh releases the endpoint before
+// audioh_xfer_cb() copies it. The device decides the packet length, so without room for a full packet the endpoint is
+// parked and packets are lost on the bus. The lock makes the room check and the mark one step for tuh_audio_read():
+// either this sees the reader's room or the reader sees the mark.
 static bool audioh_stream_capture_xfer(tuh_audio_stream_t *s) {
   const audioh_as_config_t *as = audioh_stream_active_as(s);
+  usbh_spin_lock(false);
+  const bool parked = !audioh_stream_capture_has_room(s);
+  s->capture_parked = parked;
+  usbh_spin_unlock(false);
+  if (parked) {
+    return true;
+  }
   TU_VERIFY(usbh_edpt_claim(s->daddr, as->ep_addr), false);
   return usbh_edpt_xfer(s->daddr, as->ep_addr, s->edpt.ep_buf, as->ep_size);
 }
@@ -776,7 +795,7 @@ bool audioh_init(void) {
     out->idx = idx;
     out->dir = TUSB_DIR_OUT;
 
-    TU_VERIFY(tu_edpt_stream_init(&in->edpt, true, false, true, in->ff_buf, CFG_TUH_AUDIO_STREAM_BUFSIZE,
+    TU_VERIFY(tu_edpt_stream_init(&in->edpt, true, false, false, in->ff_buf, CFG_TUH_AUDIO_STREAM_BUFSIZE,
                                   _audioh_epbuf[idx].epin));
     TU_VERIFY(tu_edpt_stream_init(&out->edpt, true, true, false, out->ff_buf, CFG_TUH_AUDIO_STREAM_BUFSIZE,
                                   _audioh_epbuf[idx].epout));
@@ -943,8 +962,8 @@ bool audioh_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uin
       tu_fifo_write_n(&s->edpt.ff, s->edpt.ep_buf, bytes);
     }
     tuh_audio_capture_cb(s->idx, s->stream_idx, (uint16_t)xferred_bytes);
-    // the callback may have stopped the stream
-    if (audioh_stream_rearmable(s) && !audioh_stream_capture_xfer(s)) {
+    // the callback may have stopped the stream, or armed the endpoint by a read that retried a failed post
+    if (audioh_stream_rearmable(s) && !usbh_edpt_busy(s->daddr, ep_addr) && !audioh_stream_capture_xfer(s)) {
       audioh_stream_rearm_failed(s);
     }
   } else {
@@ -1558,8 +1577,9 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   }
 
   // Capture always requests the endpoint's maximum packet size, so both the
-  // transfer buffer and FIFO must hold it.
-  if (stream->dir == TUSB_DIR_IN && (ep->ep_size > epbuf_size || ep->ep_size > CFG_TUH_AUDIO_STREAM_BUFSIZE)) {
+  // transfer buffer and the FIFO, in whole frames, must hold it.
+  const uint32_t fifo_depth = CFG_TUH_AUDIO_STREAM_BUFSIZE - (CFG_TUH_AUDIO_STREAM_BUFSIZE % frame_bytes_32);
+  if (stream->dir == TUSB_DIR_IN && (ep->ep_size > epbuf_size || ep->ep_size > fifo_depth)) {
     TU_LOG_DRV("  AUDIO AS itf %u alt %u: capture ep size %u exceeds buffer capacity\r\n", itf_num, alt, ep->ep_size);
     return p_desc;
   }
@@ -2083,9 +2103,9 @@ bool tuh_audio_configure(uint8_t dev_idx, uint8_t stream_idx, uint8_t config_idx
     playback->rem_acc             = 0;
   }
   if (s->dir == TUSB_DIR_IN) {
-    // Overwrite mode is frame-safe only when FIFO depth is a whole-frame multiple.
+    // Whole frames only; the AS parser checked that this holds a full packet.
     const uint16_t fifo_depth = CFG_TUH_AUDIO_STREAM_BUFSIZE - (CFG_TUH_AUDIO_STREAM_BUFSIZE % s->frame_bytes);
-    if (!tu_fifo_config(&s->edpt.ff, s->ff_buf, fifo_depth, true)) {
+    if (!tu_fifo_config(&s->edpt.ff, s->ff_buf, fifo_depth, false)) {
       audioh_stream_fail(s);
       return false;
     }
@@ -2256,12 +2276,10 @@ static void audioh_stream_stop_complete(tuh_xfer_t *xfer) {
   tuh_audio_event_cb(s->idx, s->stream_idx, TUH_AUDIO_EVENT_STOP_COMPLETE, xfer->result);
 }
 
-// Host task, deferred by a refused tuh_audio_stop(): arm again the stream's
-// endpoints left idle while the stop was marked. An endpoint still busy is
-// re-armed by its own completion, which now sees no stop pending.
-static void audioh_stream_rearm_idle(void *param) {
-  tuh_audio_stream_t *s = (tuh_audio_stream_t *)param;
-  s->rearm_pending = false; // cleared before the checks: a stop refused from now on posts again
+// Host task only: arm again the stream's endpoints left idle while a stop that
+// was then refused was marked, or for lack of FIFO room. An endpoint still busy
+// is re-armed by its own completion, which now sees no stop pending.
+static void audioh_stream_rearm_idle(tuh_audio_stream_t *s) {
   if (s->state != STREAM_STATE_READY || !s->running || s->operation != AUDIOH_STREAM_OP_NONE) {
     return; // stopped, failed or unplugged since, or another operation pending
   }
@@ -2285,6 +2303,54 @@ static void audioh_stream_rearm_idle(void *param) {
   }
 }
 
+static void audioh_stream_rearm_deferred(void *param) {
+  tuh_audio_stream_t *s = (tuh_audio_stream_t *)param;
+  s->rearm_pending = false; // cleared before the checks: a stop refused or room made from now on posts again
+  audioh_stream_rearm_idle(s);
+}
+
+// The host task must not post: an RTOS waits for room in a full event queue,
+// which only the host task makes. Without a scheduler a post never waits, and
+// the caller may run on another core than the host task: always false.
+TU_ATTR_ALWAYS_INLINE static inline bool audioh_in_host_task(void) {
+  #if CFG_TUSB_OS_HAS_SCHEDULER
+  return usbh_in_task();
+  #else
+  return false;
+  #endif
+}
+
+// Have the host task, which also runs the completions, arm the idle endpoints
+// again. One post at a time: a caller retrying a refused stop in a loop would
+// otherwise fill the host event queue with re-arms. A post that fails (queue
+// full) leaves it to a later capture read or poll, or refused stop.
+static void audioh_stream_defer_rearm(tuh_audio_stream_t *s) {
+  if (!s->rearm_pending) {
+    s->rearm_pending = true;
+    if (!usbh_defer_func(audioh_stream_rearm_deferred, s, false)) {
+      s->rearm_pending = false;
+      usbh_spin_lock(false);
+      s->capture_parked = true; // also what a refused stop left idle; unused by playback
+      usbh_spin_unlock(false);
+    }
+  }
+}
+
+// Any task. The mark stays until the host task arms the endpoint, so that a failed post is retried.
+static void audioh_stream_capture_resume(tuh_audio_stream_t *s) {
+  usbh_spin_lock(false);
+  const bool resume = s->capture_parked && audioh_stream_capture_has_room(s);
+  usbh_spin_unlock(false);
+  if (!resume) {
+    return;
+  }
+  if (audioh_in_host_task()) {
+    audioh_stream_rearm_idle(s); // called from a callback
+  } else {
+    audioh_stream_defer_rearm(s);
+  }
+}
+
 bool tuh_audio_stop(uint8_t dev_idx, uint8_t stream_idx) {
   TU_VERIFY(dev_idx < CFG_TUH_AUDIO, false);
   audioh_interface_t *p_audio = &_audioh_itf[dev_idx];
@@ -2302,13 +2368,10 @@ bool tuh_audio_stop(uint8_t dev_idx, uint8_t stream_idx) {
   s->operation = AUDIOH_STREAM_OP_STOP;
   if (!tuh_interface_set(s->daddr, as->itf_num, 0, audioh_stream_stop_complete, (uintptr_t)s)) {
     // The stream keeps running for the caller to retry: a transfer that completed
-    // or failed meanwhile was left idle, so have the host task, which also runs
-    // the completions, arm it again. One post at a time: a caller retrying the
-    // stop in a loop would otherwise fill the host event queue with re-arms.
+    // or failed meanwhile was left idle. None did if this is the host task.
     s->operation = AUDIOH_STREAM_OP_NONE;
-    if (!s->rearm_pending) {
-      s->rearm_pending = true;
-      usbh_defer_func(audioh_stream_rearm_idle, s, false);
+    if (!audioh_in_host_task()) {
+      audioh_stream_defer_rearm(s);
     }
     return false;
   }
@@ -2348,6 +2411,7 @@ uint32_t tuh_audio_read(uint8_t dev_idx, uint8_t stream_idx, void *buffer, uint3
   if (frames > 0) {
     tu_fifo_read_n(&s->edpt.ff, buffer, (uint16_t)(frames * s->frame_bytes));
   }
+  audioh_stream_capture_resume(s); // also after reading nothing, to retry a failed post
   return frames;
 }
 
@@ -2370,6 +2434,9 @@ uint32_t tuh_audio_read_available(uint8_t dev_idx, uint8_t stream_idx) {
   tuh_audio_stream_t *s = audioh_get_stream_by_idx(p_audio, stream_idx);
   TU_VERIFY(s && s->dir == TUSB_DIR_IN, 0);
   TU_VERIFY(s->state == STREAM_STATE_READY && s->running, 0);
+  if (s->capture_parked) {
+    audioh_stream_capture_resume(s); // retry a failed post for an application that polls before it reads
+  }
   return tu_edpt_stream_read_available(&s->edpt) / s->frame_bytes;
 }
 

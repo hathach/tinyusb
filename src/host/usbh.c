@@ -437,7 +437,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool queue_event(hcd_event_t const * event, 
 }
 
 // without a scheduler there is one execution context
-TU_ATTR_ALWAYS_INLINE static inline bool usbh_in_task(void) {
+bool usbh_in_task(void) {
 #if CFG_TUSB_OS_HAS_SCHEDULER
   return osal_task_get_current_handle() == _usbh_data.task_hdl;
 #else
@@ -1608,12 +1608,12 @@ void usbh_spin_unlock(bool in_isr) {
   osal_spin_unlock(&_usbh_spin, in_isr);
 }
 
-void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
+bool usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
   hcd_event_t event = { 0 };
   event.event_id = USBH_EVENT_FUNC_CALL;
   event.func_call.func = func;
   event.func_call.param = param;
-  queue_event(&event, in_isr);
+  return queue_event(&event, in_isr);
 }
 
 //--------------------------------------------------------------------+

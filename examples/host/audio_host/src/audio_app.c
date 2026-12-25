@@ -31,6 +31,11 @@
 #define SAMPLE_RATES              {44100, 48000}
 #define FEATURE_UNIT_VOLUME_DB    (-20 * 256)
 #define AUDIO_BUFFER_SAMPLE_COUNT (CFG_TUH_AUDIO_STREAM_BUFSIZE / 2 / sizeof(int16_t))
+
+// audio_app_task() waits for half a FIFO of captured data, which must be reached before capture pauses
+TU_VERIFY_STATIC(CFG_TUH_AUDIO_STREAM_BUFSIZE / 2 <= CFG_TUH_AUDIO_STREAM_BUFSIZE - CFG_TUH_AUDIO_EPIN_BUFSIZE,
+                 "CFG_TUH_AUDIO_STREAM_BUFSIZE must be at least twice CFG_TUH_AUDIO_EPIN_BUFSIZE");
+
 static uint8_t audio_idx      = TUSB_INDEX_INVALID_8;
 static uint8_t cap_stream_idx = TUSB_INDEX_INVALID_8;
 static uint8_t spk_stream_idx = TUSB_INDEX_INVALID_8;

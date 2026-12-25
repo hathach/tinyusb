@@ -55,8 +55,11 @@ uint8_t* usbh_get_enum_buf(void);
 
 void usbh_int_set(bool enabled);
 
-// Invoke this function later in tuh_task() by putting it into task queue
-void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr);
+// True if called from the host task, always true without a scheduler
+bool usbh_in_task(void);
+
+// Invoke this function later in tuh_task() by putting it into task queue, false if it could not be queued
+bool usbh_defer_func(osal_task_func_t func, void *param, bool in_isr);
 
 // Schedules a function to be called after certain time asynchronously. Host task only
 bool usbh_defer_func_ms_async(uint32_t ms, tusb_defer_func_t func, uintptr_t param);
