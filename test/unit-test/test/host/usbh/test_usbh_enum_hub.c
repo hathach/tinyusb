@@ -843,7 +843,7 @@ void test_hub_port_disable_queued_sent_under_chained_traffic(void) {
 void test_hub_port_disable_queued_sent_with_full_queue_under_chained_traffic(void) {
   child_fails_at_dev0_after(chained_until_refused_cb);
   while (hub_port_get_status(HUB_ADDR, 0, chain_buf, noop_cb, 0)) {}
-  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count()); // the limit while the slot is busy
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count()); // the port disable not counted
 
   uint8_t completions = 0;
   while (!port_disable_last_sent() && completions < 8) {
@@ -853,7 +853,7 @@ void test_hub_port_disable_queued_sent_with_full_queue_under_chained_traffic(voi
   }
   TEST_ASSERT_EQUAL(1, completions);
   TEST_ASSERT_EQUAL(0, chain_refused);
-  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
   assert_next_child_held();
 
   control_xfer_complete(XFER_RESULT_SUCCESS);
@@ -886,6 +886,152 @@ void test_control_xfer_full_queue_chain_takes_reserved_place(void) {
 
   control_xfer_start_next();
   TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
+}
+
+//------------- The queue place kept for enumeration -------------//
+
+// an application's requests, each telling its place in submit order as it completes
+static uint8_t app_submitted;
+static uint8_t app_completed;
+static xfer_result_t app_result;
+static bool app_chains; // the next completion submits again, twice
+
+static bool app_submit(void);
+
+static void app_cb(tuh_xfer_t *xfer) {
+  TEST_ASSERT_EQUAL(app_completed, xfer->user_data);
+  TEST_ASSERT_EQUAL(app_result, xfer->result);
+  app_completed++;
+  if (app_chains) {
+    app_chains = false;
+    TEST_ASSERT_TRUE(app_submit()); // the place kept for the idle slot
+    TEST_ASSERT_FALSE(app_submit());
+  }
+}
+
+static bool app_submit(void) {
+  const bool ok = hub_port_get_status(HUB_ADDR, 0, chain_buf, app_cb, app_submitted);
+  app_submitted += ok ? 1 : 0;
+  return ok;
+}
+
+// the application holds the control slot and every queue place it can get
+static void app_fills_queue(void) {
+  app_submitted = app_completed = 0;
+  app_result    = XFER_RESULT_SUCCESS;
+  app_chains    = false;
+  TEST_ASSERT_TRUE(app_submit());
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(1, setup_count);
+  while (app_submit()) {}
+  TEST_ASSERT_EQUAL(1 + CFG_TUH_CONTROL_PENDING_QUEUE_SZ, app_submitted);
+}
+
+// enumeration's request to daddr is queued behind the application's, taking none of its places: each of those is sent
+// first, in order, and as many can be submitted meanwhile as without it
+static void assert_enum_request_sent_last(uint8_t daddr) {
+  TEST_ASSERT_NOT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_NULL(_usbh_data.call_after.func);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
+  TEST_ASSERT_FALSE(app_submit());
+
+  const uint8_t ahead = app_submitted;
+  app_chains = true;
+  while (app_completed < ahead) {
+    control_xfer_complete(XFER_RESULT_SUCCESS);
+    control_xfer_start_next();
+  }
+  TEST_ASSERT_EQUAL(ahead + 1, setup_count);
+  TEST_ASSERT_EQUAL(daddr, last_setup_daddr);
+  TEST_ASSERT_TRUE(is_enum_request(_usbh_data.ctrl_xfer_info.data.complete_cb));
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+}
+
+// every delayed step of enumeration that sends a request, with the slot busy and the queue full (#4683)
+void test_enum_delay_full_queue_keeps_enumeration(void) {
+  static const struct {
+    uint8_t state;
+    uint8_t daddr;
+  } steps[] = {
+    {ENUM_AFTER_DEBOUNCING_DELAY, HUB_ADDR},
+    {ENUM_AFTER_RESET_HUB_DELAY, HUB_ADDR},
+    {ENUM_AFTER_RESET_HUB_DELAY_RETRY, HUB_ADDR},
+    {ENUM_AFTER_RESET_RECOVERY_DELAY, 0},
+    {ENUM_AFTER_SET_ADDRESS_RECOVERY_DELAY, CHILD_ADDR},
+    {ENUM_AFTER_PORT_DISABLE_RETRY_DELAY, HUB_ADDR},
+  };
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(steps); i++) {
+    setUp();
+    if (steps[i].daddr == CHILD_ADDR) {
+      address_child();
+      get_device(CHILD_ADDR)->desc_device.bMaxPacketSize0 = 64;
+    }
+    app_fills_queue();
+    enum_delay_async(steps[i].state);
+    assert_enum_request_sent_last(steps[i].daddr);
+  }
+}
+
+// a failed request is sent again after its delay, with the queue full by then
+void test_enum_xfer_retry_full_queue_keeps_enumeration(void) {
+  enum_delay_async(ENUM_AFTER_RESET_RECOVERY_DELAY);
+  control_xfer_start_next();
+  control_xfer_complete(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(ENUM_AFTER_XFER_RETRY_DELAY, _usbh_data.call_after.arg);
+  tu_memclr(&_usbh_data.call_after, sizeof(_usbh_data.call_after));
+
+  setup_count = 0;
+  app_fills_queue();
+  enum_delay_async(ENUM_AFTER_XFER_RETRY_DELAY);
+  assert_enum_request_sent_last(0);
+  TEST_ASSERT_EQUAL(1, _usbh_data.enum_xfer_retry); // not refused, which would count another attempt
+}
+
+// a request left queued by an ended attempt holds neither the next one's place nor the chained one, however often the
+// device is replugged
+void test_enum_full_queue_with_request_of_ended_attempt(void) {
+  app_fills_queue();
+  enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+  for (uint8_t i = 0; i < 3; i++) {
+    port_removed(RHPORT, HUB_ADDR, HUB_PORT);
+    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+    child_attached(HUB_PORT);
+    TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+    tu_memclr(&_usbh_data.call_after, sizeof(_usbh_data.call_after));
+    enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+  }
+  assert_enum_request_sent_last(HUB_ADDR);
+  TEST_ASSERT_EQUAL(enum_user_data(ENUM_HUB_RERSET), _usbh_data.ctrl_xfer_info.data.user_data);
+}
+
+// the hub is unplugged with the queue full and enumeration's request in its place: each request ends once, and the
+// enumeration with them
+void test_enum_full_queue_hub_removed_cancels_once(void) {
+  app_fills_queue();
+  enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+  TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1, control_xfer_pending_count());
+  other_rhport_attached_held();
+
+  app_result = XFER_RESULT_FAILED;
+  hub_unplugged();
+  TEST_ASSERT_EQUAL(app_submitted, app_completed);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+  // the failed request's retries find the hub gone
+  for (uint8_t i = 0; i < 2 * ENUM_XFER_ATTEMPT_MAX && _usbh_data.dev0_bus.rhport == RHPORT; i++) {
+    now_ms += ENUM_XFER_RETRY_DELAY_MS + 1;
+    (void) tuh_task_ext(0, false);
+  }
+  assert_attach_ran(RHPORT + 1, 0, 0);
+  TEST_ASSERT_EQUAL(1, setup_count);
+  TEST_ASSERT_EQUAL(app_submitted, app_completed);
+}
+
+// an application's SET_ADDRESS on a full queue is refused like any other request, with no breakpoint (checked by
+// tearDown)
+void test_address_set_full_queue_refused(void) {
+  app_fills_queue();
+  TEST_ASSERT_FALSE(tuh_address_set(HUB_ADDR, HUB_ADDR, app_cb, 0));
   TEST_ASSERT_EQUAL(CFG_TUH_CONTROL_PENDING_QUEUE_SZ, control_xfer_pending_count());
 }
 
