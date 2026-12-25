@@ -86,6 +86,12 @@ typedef struct {
                             // RXRDY events are stale while set. Cleared when RXRDYC is written.
   bool     deferred_setup_valid;
   uint32_t deferred_setup[2];  // raw SETUP words, replayed via pipe0_start_setup
+
+  // Tag bumped by every SETUP given to usbd, and the tag of the one usbd is serving (dcd_edpt0_setup_begin()).
+  // While they differ, EP0 arms and stalls belong to a request the host abandoned and are dropped. uint8_t wrap
+  // (256 SETUPs while one is served) is accepted.
+  volatile uint8_t setup_rcv_tagid;
+  uint8_t setup_served_tagid;
 } pipe0_state_t;
 
 typedef struct {
@@ -130,7 +136,8 @@ static void pipe0_start_setup(uint8_t rhport, musb_ep_csr_t* ep_csr,
     }
   }
 
-  dcd_event_setup_received(rhport, (const uint8_t *) setup, is_isr);
+  pipe0->setup_rcv_tagid++;
+  dcd_event_setup_received_tagid(rhport, (const uint8_t *) setup, pipe0->setup_rcv_tagid, is_isr);
 }
 
 // Replay a previously deferred SETUP, if any.
@@ -142,6 +149,13 @@ static void pipe0_try_deferred_setup(uint8_t rhport, musb_ep_csr_t* ep_csr, bool
 
   pipe0->deferred_setup_valid = false;
   pipe0_start_setup(rhport, ep_csr, pipe0->deferred_setup, is_isr);
+}
+
+// The control transfer usbd is serving is over: a newer SETUP was given to usbd, or SETEND is latched for the ISR.
+// Caller masks the USB IRQ.
+static bool pipe0_superseded(musb_ep_csr_t* ep_csr) {
+  const pipe0_state_t* pipe0 = &_dcd.pipe0;
+  return (pipe0->setup_served_tagid != pipe0->setup_rcv_tagid) || ((ep_csr->csr0l & MUSB_CSRL0_SETEND) != 0);
 }
 
 // Last DATA packet: wLength satisfied, or a short packet (incl. ZLP) ends the stage.
@@ -451,6 +465,10 @@ static bool edpt0_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_
   pipe0_state_t* pipe0 = &_dcd.pipe0;
   const unsigned dir_in = tu_edpt_dir(ep_addr);
 
+  if (pipe0_superseded(ep_csr)) {
+    return true; // dropped, not refused: the newer SETUP resets EP0 in usbd
+  }
+
   switch (pipe0->state) {
     // DATA stage exits on its last packet, so state matches the call direction here.
     case PIPE0_STATE_DATA_IN:
@@ -495,6 +513,7 @@ static bool edpt0_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_
       // so a deferred SETUP can be replayed safely.
       pipe0->state = PIPE0_STATE_IDLE;
       dcd_event_xfer_complete(rhport, ep_addr, 0, XFER_RESULT_SUCCESS, is_isr);
+      musb_dcd_int_disable(rhport); // OPT_OS_NONE's event queue unmasked it: the replay must not race the ISR
       pipe0_try_deferred_setup(rhport, ep_csr, is_isr);
       break;
 
@@ -802,6 +821,13 @@ void dcd_sof_enable(uint8_t rhport, bool en)
 // Endpoint API
 //--------------------------------------------------------------------+
 
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  (void) rhport;
+  pipe0_state_t* pipe0 = &_dcd.pipe0;
+  pipe0->setup_served_tagid = setup_tagid;
+  return setup_tagid == pipe0->setup_rcv_tagid;
+}
+
 // Configure endpoint's registers according to descriptor
 bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * ep_desc) {
   const unsigned ep_addr = ep_desc->bEndpointAddress;
@@ -966,8 +992,10 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   musb_ep_csr_t* ep_csr = get_ep_csr(musb_regs, epn);
 
   if (0 == epn) {
-    if (ep_addr == TU_EP0_OUT) { /* Ignore EP0 IN */
-      pipe0_state_t* pipe0 = &_dcd.pipe0;
+    pipe0_state_t* pipe0 = &_dcd.pipe0;
+    // Ignore EP0 IN. SendStall stays set until a STALL is sent, so with no transfer left to stall (superseded, or IDLE
+    // after an early end or a bus reset) it would hit the next request.
+    if (ep_addr == TU_EP0_OUT && pipe0->state != PIPE0_STATE_IDLE && !pipe0_superseded(ep_csr)) {
       pipe0->state = PIPE0_STATE_IDLE;
       pipe0->buf = NULL;
       if (pipe0->deferred_setup_valid) {

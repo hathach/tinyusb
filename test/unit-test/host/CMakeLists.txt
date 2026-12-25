@@ -72,6 +72,9 @@ foreach (device_hs IN ITEMS 0 1)
   endforeach ()
 endforeach ()
 
+add_host_test(test_musb_dcd_ep0_superseded ${CMAKE_CURRENT_LIST_DIR}/musb_dcd/test_ep0_superseded.c)
+target_sources(test_musb_dcd_ep0_superseded PRIVATE ${TINYUSB_ROOT}/src/common/tusb_fifo.c)
+
 # CFG_TUD_SPEED_SUPER: the port's capability by default, off under a nonzero CFG_TUD_MAX_SPEED, an explicit value wins
 foreach (mode IN ITEMS default capped off override)
   set(name test_speed_super_${mode})
