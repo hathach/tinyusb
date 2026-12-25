@@ -9,6 +9,7 @@
 
 #if CFG_TUH_ENABLED && CFG_TUH_MSC
 
+#include "host/hcd.h"
 #include "host/usbh.h"
 #include "host/usbh_pvt.h"
 
