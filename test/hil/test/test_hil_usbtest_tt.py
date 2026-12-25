@@ -218,5 +218,54 @@ class BeforeFlash(unittest.TestCase):
         self.assertEqual(order[:2], ['reset', 'flash'])
 
 
+class StaleEnumeration(unittest.TestCase):
+    """Consecutive examples share a by-id tty name (#4699): the test must not start on the previous image's node."""
+
+    def run_example(self, leaves_after, flash_rc=0, serial_readable=True):
+        """(events, output) of a run, on a fake clock, whose old enumeration, inode 7, ends at the `leaves_after`th
+        look after the flash."""
+        events, looks, now = [], itertools.count(1), [0.0]
+        dev = {'busport': '1-1', 'dir': os.path.join(hil_test.usb_observe.SYS_USB_DEVICES, '1-1'), 'ino': 7}
+
+        def enumeration_id(d):
+            self.assertEqual(d, dev['dir'])
+            if 'flash' not in events:
+                return 7
+            gone = next(looks) >= leaves_after
+            events.append('gone' if gone else 'present')
+            return 8 if gone else 7
+        for obj, name, value in (
+                (hil_flash, 'find_firmware', lambda *a, **k: Path('/fw.elf')),
+                (hil_flash, 'flash_primitive', lambda name: lambda *a, **k: events.append('flash')
+                 or subprocess.CompletedProcess('flash', flash_rc, '')),
+                (hil_flash, 'rescue_openocd', lambda *a: False),
+                (hil_test, 'reset_dut_tt', lambda b: True),
+                (hil_test.usb_observe, 'usb_scan', lambda vid=None, **k: [dev] if vid and serial_readable else []),
+                (hil_test, '_dut_port', {'U': ('1-1', '12')}),
+                (hil_test.usb_observe, 'enumeration_id', enumeration_id),
+                (hil_test.time, 'monotonic', lambda: now[0]),
+                (hil_test.time, 'sleep', lambda s: now.__setitem__(0, now[0] + s)),
+                (hil_test, 'test_device_cdc_msc', lambda b: events.append('test')),
+                (hil_test, 'skip_flash', False), (hil_test, 'max_retry', 1),
+                (hil_test, 'log_line', lambda m, **k: events.append(m))):
+            usbtest_harness.patch(self, obj, name, value)
+        hil_test.test_example({'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd'}}, 'v', 'device/cdc_msc')
+        return events[:-1], events[-1]
+
+    def test_the_test_waits_for_the_previous_enumeration_to_end(self):
+        self.assertEqual(self.run_example(3)[0], ['flash', 'present', 'present', 'gone', 'test'])
+
+    def test_an_unreadable_serial_is_found_on_the_boards_last_port(self):
+        self.assertEqual(self.run_example(2, serial_readable=False)[0], ['flash', 'present', 'gone', 'test'])
+
+    def test_an_enumeration_that_never_ends_only_delays_the_test(self):
+        events, log = self.run_example(float('inf'))
+        self.assertEqual((events[0], events[-1]), ('flash', 'test'))
+        self.assertIn('previous enumeration still present', log)
+
+    def test_a_failed_flash_waits_for_nothing(self):
+        self.assertEqual(self.run_example(float('inf'), flash_rc=1)[0], ['flash'])
+
+
 if __name__ == '__main__':
     unittest.main()
