@@ -191,9 +191,10 @@ bool hub_deinit(void) {
 
 // interrupt status endpoint descriptor at p_desc, NULL unless it lies within desc_end
 static const tusb_desc_endpoint_t *get_status_ep_desc(const uint8_t *p_desc, const uint8_t *desc_end) {
-  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
   const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *) p_desc;
-  TU_VERIFY(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
+  TU_VERIFY(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
   return desc_ep;
 }
 
@@ -218,11 +219,11 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
   bool               mtt = false;
   tusb_desc_device_t desc_dev;
   if (tuh_descriptor_get_device_local(dev_addr, &desc_dev) && desc_dev.bDeviceProtocol == HUB_PROTOCOL_HIGH_SPEED_MTT) {
-    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+                TUSB_DESC_INTERFACE == tu_desc_type(p_desc), 0);
     const tusb_desc_interface_t *desc_alt1 = (const tusb_desc_interface_t *) p_desc;
-    TU_ASSERT(desc_alt1->bDescriptorType == TUSB_DESC_INTERFACE && desc_alt1->bInterfaceClass == TUSB_CLASS_HUB &&
-                desc_alt1->bInterfaceProtocol == HUB_PROTOCOL_HIGH_SPEED_MTT,
-              0);
+    TU_ASSERT(desc_alt1->bInterfaceClass == TUSB_CLASS_HUB &&
+                desc_alt1->bInterfaceProtocol == HUB_PROTOCOL_HIGH_SPEED_MTT, 0);
     p_desc  = tu_desc_edpt_next(p_desc, desc_end);
     desc_ep = get_status_ep_desc(p_desc, desc_end);
     TU_ASSERT(desc_ep != NULL, 0);

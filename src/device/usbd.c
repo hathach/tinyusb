@@ -1992,13 +1992,12 @@ bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *d
   for (int i = 0; i < ep_count; i++) {
     // SuperSpeed: skip endpoint companion descriptor(s) between endpoint descriptors
     p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end));
-    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-
     // bLength must cover the whole endpoint descriptor: usbd_edpt_open() reads wMaxPacketSize and bInterval, and a
     // short bLength would also step the next iteration into the middle of this one
-    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
-    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer);
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc));
+    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
+    TU_ASSERT(xfer_type == desc_ep->bmAttributes.xfer);
     TU_ASSERT(usbd_edpt_open(rhport, desc_ep));
 
     if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {

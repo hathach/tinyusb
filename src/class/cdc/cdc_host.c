@@ -1079,13 +1079,8 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
   p_desc = tu_desc_next(p_desc);
 
   // Communication Functional Descriptors
-  // need the 3-byte header (bLength/bDescriptorType/bDescriptorSubType) in bounds before reading it, and a
-  // fully contained bLength >= 3 both keeps those reads valid and stops a zero-length descriptor from spinning
-  while ((p_desc < desc_end) &&
-         TUH_VALIDATE_BASIC((size_t)(desc_end - p_desc) >= 3) &&
-         TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc) &&
-         TUH_VALIDATE_BASIC(tu_desc_len(p_desc) >= 3) &&
-         TUH_VALIDATE_BASIC(tu_desc_len(p_desc) <= (size_t)(desc_end - p_desc))) {
+  // at least the 3-byte header: bLength, bDescriptorType, bDescriptorSubType
+  while (tu_desc_len_valid(p_desc, desc_end, 3) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
     if (CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT == cdc_functional_desc_typeof(p_desc) &&
         TUH_VALIDATE_BASIC(tu_desc_len(p_desc) >= sizeof(cdc_desc_func_acm_t))) {
       // save ACM bmCapabilities
