@@ -209,6 +209,12 @@
       - CFG_TUD_SPEED_SUPER=1
       # SuperSpeed bulk must be 1024 (tu_edpt_validate): the RX FIFO must hold one packet to arm it
       - CFG_TUD_CDC_RX_BUFSIZE=1024
+    # a FIFO of one full-speed packet
+    :test_cdc_rx_persistent:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_CDC=1
+      - CFG_TUD_CDC_RX_BUFSIZE=64
+      - CFG_TUD_CDC_RX_PERSISTENT=1
     :test_hid_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=1
