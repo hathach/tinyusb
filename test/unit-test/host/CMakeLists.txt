@@ -95,6 +95,9 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
+add_host_test(test_nrf5x_halt ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_halt.c)
+target_compile_options(test_nrf5x_halt PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)
