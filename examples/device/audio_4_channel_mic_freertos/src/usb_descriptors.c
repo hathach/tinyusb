@@ -88,6 +88,11 @@ enum
   // Put audio iso on EP>=8 so the 2048/4096-byte FIFOs can back double packet buffering
   #define EPNUM_AUDIO   0x0A
 
+#elif CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101
+  // ERR050101 (see CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101): an isochronous IN endpoint needs a number
+  // no other device on the bus uses
+  #define EPNUM_AUDIO   0x07
+
 #else
   #define EPNUM_AUDIO   0x01
 #endif
