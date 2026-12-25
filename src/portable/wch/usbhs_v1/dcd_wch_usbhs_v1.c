@@ -47,6 +47,7 @@ static bool high_speed; // speed negotiated by the last bus reset, for the SOF f
 static uint8_t in_pkt_tog[EP_MAX];
 static bool sof_requested; // by usbd; reset completion also needs the SOF interrupt
 static uint32_t iso_out_mark[EP_MAX]; // written into an armed iso OUT buffer, 0 once a packet has completed
+static bool iso_out_stale[EP_MAX]; // a completion was already pending when the iso OUT endpoint was armed
 
 static void queue_in_packet(uint8_t ep_num, xfer_ctl_t* xfer) {
   uint16_t remaining = xfer->total_len - xfer->queued_len;
@@ -121,11 +122,18 @@ static void update_in(uint8_t rhport, uint8_t ep_num, bool force) {
 
 // The first packet to complete after an arm may have started before it, while the endpoint was parked: RX_LEN has its
 // length but the buffer still holds the mark. A real packet that starts with the mark is dropped too: for unrelated data
-// 1 in 2^32, or 1 in 256 for a one-byte packet.
+// 1 in 2^32, or 1 in 256 for a one-byte packet. A zero-length packet leaves the mark too: it is taken unless a
+// completion was pending at the arm. After that one the mark is kept, as another packet may have been on the bus.
 static bool iso_out_received(uint8_t ep_num, const xfer_ctl_t *xfer, uint16_t len) {
-  const uint32_t mark  = iso_out_mark[ep_num];
+  const uint32_t mark   = iso_out_mark[ep_num];
+  const bool     marked = mark != 0 && memcmp(xfer->buffer, &mark, TU_MIN(len, sizeof(mark))) == 0;
+  const bool     stale  = iso_out_stale[ep_num];
+  iso_out_stale[ep_num] = false;
+  if (stale && marked) {
+    return false;
+  }
   iso_out_mark[ep_num] = 0;
-  return mark == 0 || len == 0 || memcmp(xfer->buffer, &mark, TU_MIN(len, sizeof(mark))) != 0;
+  return !marked || len == 0;
 }
 
 static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
@@ -432,8 +440,8 @@ static bool usbhs_irq_enabled(void) {
 }
 
 // An iso OUT endpoint also completes the packets it discards while parked (MAX_LEN 0). With the interrupt masked, such
-// a completion stays pending and is dropped here: taken for the new transfer, it would report data never received.
-// One still on the bus completes later: iso_out_received() tells it by the mark.
+// a completion stays pending: taken for the new transfer, it would report data never received. It is noted here for
+// iso_out_received() to drop, which tells one still on the bus by the mark alone.
 static void arm_iso_out(uint8_t ep_num, xfer_ctl_t *xfer, bool is_isr) {
   static uint32_t last_mark;
   const bool unmask = !is_isr && usbhs_irq_enabled(); // the caller may have masked it already
@@ -455,12 +463,10 @@ static void arm_iso_out(uint8_t ep_num, xfer_ctl_t *xfer, bool is_isr) {
   queue_out_packet(ep_num, xfer);
   xfer->valid = true;
 
-  // Too early for a packet of the new transfer (if this is preempted for that long, it is lost and the next one
-  // completes). INT_BUSY NAKs the non-iso endpoints while the flag is set, so clearing it loses none of theirs.
-  if ((USBHSD->INT_FG & USBHS_TRANSFER_FLAG) &&
-      (USBHSD->INT_ST & (MASK_UIS_TOKEN | MASK_UIS_ENDP)) == (USBHS_TOKEN_PID_OUT | ep_num)) {
-    USBHSD->INT_FG = USBHS_TRANSFER_FLAG;
-  }
+  // Leave the flag to the interrupt handler: all endpoints share it, and another iso endpoint's completion may replace
+  // this one at any time, so clearing it here could lose that one.
+  iso_out_stale[ep_num] = (USBHSD->INT_FG & USBHS_TRANSFER_FLAG) &&
+                          (USBHSD->INT_ST & (MASK_UIS_TOKEN | MASK_UIS_ENDP)) == (USBHS_TOKEN_PID_OUT | ep_num);
 
   if (unmask) {
     dcd_int_enable(0);
