@@ -2491,9 +2491,13 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         break;
       }
 
+      // some USB 3.x devices report their SuperSpeed size on a USB 2.0 link: 9, the exponent of 512 (USB 3.2 9.6.1),
+      // no valid size in bytes. EP0 has at most 64 here (USB 2.0 5.5.3)
+      const uint8_t ep0_size = (desc_device->bMaxPacketSize0 == 9) ? 64 : desc_device->bMaxPacketSize0;
+
       usbh_device_t* new_dev = get_device(new_addr);
       new_dev->bus_info = *dev0_bus;
-      new_dev->desc_device.bMaxPacketSize0 = desc_device->bMaxPacketSize0;
+      new_dev->desc_device.bMaxPacketSize0 = ep0_size;
 
       is_enum_failed = !tuh_address_set(0, new_addr, process_enumeration, enum_user_data(ENUM_GET_DEVICE_DESC));
       break;
