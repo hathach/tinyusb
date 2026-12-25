@@ -24,6 +24,7 @@ static unsigned first_frame, irq_from;
 static uint32_t irq_enable;
 static bool frozen, retire, irq_pending;
 static ohci_gtd_t* in_flight[LIST_COUNT];
+static ohci_ed_t* in_flight_ed; // its HeadP may not change before the frame that starts after it is skipped
 static uint8_t buffer[8][MPS];
 
 static ohci_gtd_t* fetch_td(uint32_t ed_addr) {
@@ -69,6 +70,10 @@ static void frame_boundary(void) {
       memset(in_flight[i]->current_buffer_pointer, DMA_BYTE, MPS);
       if (retire) { retire_td(in_flight[i]); }
     }
+  }
+  if (in_flight_ed != NULL) {
+    assert(in_flight_ed->w0.skip && in_flight_ed->td_head.toggle);
+    in_flight_ed = NULL;
   }
   frames++;
   regs.frame_number = frames & 0xffff;
@@ -118,6 +123,7 @@ void* tusb_app_phys_to_virt(void* addr) { return addr; }
 static void reset(void) {
   memset((void*)(uintptr_t)&regs, 0, sizeof(regs));
   memset(in_flight, 0, sizeof(in_flight));
+  in_flight_ed = NULL;
   memset(buffer, CPU_BYTE, sizeof(buffer));
   frozen = retire = irq_pending = false;
   irq_enable = irq_from = 0;
@@ -218,6 +224,28 @@ static void test_no_frames(void) {
   assert(ed_from_addr(1, 0x81) == NULL || !ed_from_addr(1, 0x81)->w0.used);
 }
 
+// CLEAR_FEATURE(ENDPOINT_HALT) reset the device's toggle: the host's follows on an ED that is halted or idle
+static void test_clear_stall(uint8_t type, bool halted, bool frames_start) {
+  reset();
+  open_ep(1, 0x81, type, MPS);
+  ohci_ed_t* ed = ed_from_addr(1, 0x81);
+  ed->td_head.toggle = 1; // DATA0 was the last packet of the previous transfer
+  ed->td_head.halted = halted;
+  ohci_ed_word2_t const head = ed->td_head;
+  in_flight_ed = halted ? NULL : ed; // the controller may be reading the ED until the next frame
+  frozen = !frames_start;
+
+  assert(hcd_edpt_clear_stall(0, 1, 0x81));
+  assert(!ed->td_head.toggle && !ed->td_head.halted && !ed->w0.skip);
+  assert((ed->td_head.address & ~0x0fu) == (head.address & ~0x0fu));
+
+  if (frames_start) {
+    assert(hcd_edpt_xfer(0, 1, 0x81, buffer[0], MPS)); // runs again
+    run_frames(2);
+    assert_buffer(0, DMA_BYTE);
+  }
+}
+
 int main(void) {
   for (first_frame = 0xfffa; first_frame <= 0x10000; first_frame++) { // the frame number wraps in one of the waits
     test_buffer_released(1, 0x81, TUSB_XFER_BULK);
@@ -231,6 +259,10 @@ int main(void) {
   test_other_device_continues();
   test_no_leak();
   test_no_frames();
-  puts("OHCI device close checks passed");
+  for (unsigned i = 0; i < 3; i++) { // halted, idle, idle without frames
+    test_clear_stall(TUSB_XFER_BULK, i == 0, i != 2);
+    test_clear_stall(TUSB_XFER_INTERRUPT, i == 0, i != 2);
+  }
+  puts("OHCI device close and clear stall checks passed");
   return 0;
 }

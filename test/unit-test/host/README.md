@@ -26,6 +26,7 @@ maximum-packet reservations retained across short and zero-length transfers.
 
 The OHCI fixture closes devices with a transfer in flight under a simulated
 controller and checks that no packet reaches a buffer after the close.
+It also checks that clearing a stall resets the data toggle of halted and idle endpoints.
 
 Assertions remain enabled in release builds; each test has a 10-second limit.
 Static simulated DMA addresses are below 4 GiB. These tests do not emulate

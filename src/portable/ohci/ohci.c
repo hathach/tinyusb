@@ -609,12 +609,16 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   ohci_ed_t * const p_ed = ed_from_addr(dev_addr, ep_addr);
   TU_ASSERT(p_ed);
 
-  ohci_ed_word2_t td_head = p_ed->td_head;
   // OHCI 1.0a §4.2.3: HeadP, toggleCarry and Halted may only be written while the ED is halted, skipped or unlinked
-  TU_VERIFY(td_head.halted);
+  if (!p_ed->td_head.halted) {
+    p_ed->w0.skip = 1;
+    wait_next_frame();
+  }
+  ohci_ed_word2_t td_head = p_ed->td_head;
   td_head.toggle = 0; // reset data toggle
   td_head.halted = 0;
   p_ed->td_head = td_head;
+  p_ed->w0.skip = 0;
 
   if (TUSB_XFER_BULK == ed_get_xfer_type(p_ed->w0)) {
     OHCI_REG->command_status_bit.bulk_list_filled = 1;
