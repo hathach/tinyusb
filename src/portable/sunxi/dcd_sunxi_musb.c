@@ -41,6 +41,7 @@ typedef struct
   CFG_TUD_MEM_ALIGN tusb_control_request_t setup_packet;
   uint16_t     remaining_ctrl; /* The number of bytes remaining in data stage of control transfer. */
   int8_t       status_out;
+  bool         pipe0_busy;     /* A DATA stage packet is queued, possibly a zero-length one with a NULL buf. */
   pipe_state_t pipe0;
   pipe_state_t pipe[2][7];   /* pipe[direction][endpoint number - 1] */
   uint16_t     pipe_buf_is_fifo[2]; /* Bitmap. Each bit means whether 1:TU_FIFO or 0:POD. */
@@ -536,7 +537,9 @@ static void process_setup_packet(uint8_t rhport)
   p[0]        = USBC_Readl(USBC_REG_EPFIFO0(USBC0_BASE));
   p[1]        = USBC_Readl(USBC_REG_EPFIFO0(USBC0_BASE));
 
-  _dcd.pipe0.buf       = NULL;
+  /* The last IN packet of the previous transfer was not reported: the stack will not queue its STATUS OUT. */
+  if (_dcd.pipe0_busy) _dcd.status_out = 0;
+  _dcd.pipe0_busy      = false;
   _dcd.pipe0.length    = 0;
   _dcd.pipe0.remaining = 0;
   dcd_event_setup_received(rhport, (const uint8_t*)(uintptr_t)&_dcd.setup_packet, true);
@@ -674,7 +677,7 @@ static bool edpt0_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_
     if (dir_in) {
       pipe_write_packet(buffer, (volatile void*) USBC_REG_EPFIFO0(USBC0_BASE), len);
 
-      _dcd.pipe0.buf       = buffer + len;
+      _dcd.pipe0_busy      = true;
       _dcd.pipe0.length    = len;
       _dcd.pipe0.remaining = 0;
 
@@ -690,6 +693,7 @@ static bool edpt0_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_
       // TU_LOG1(" IN CSRL0 = %x\r\n", CSRL0);
     } else {
       // TU_LOG1(" OUT CSRL0 = %x\r\n", CSRL0);
+      _dcd.pipe0_busy      = true;
       _dcd.pipe0.buf       = buffer;
       _dcd.pipe0.length    = len;
       _dcd.pipe0.remaining = len;
@@ -697,7 +701,7 @@ static bool edpt0_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_
     }
   } else if (dir_in) {
     // TU_LOG1(" STATUS IN CSRL0 = %x\r\n", CSRL0);
-    _dcd.pipe0.buf = NULL;
+    _dcd.pipe0_busy      = false;
     _dcd.pipe0.length    = 0;
     _dcd.pipe0.remaining = 0;
     /* Clear RX FIFO and reverse the transaction direction */
@@ -723,9 +727,9 @@ static void process_ep0(uint8_t rhport)
   if (csrl & USB_CSRL0_SETEND) {
     // TU_LOG1("   ABORT by the next packets\r\n");
     USBC_Dev_Ctrl_ClearSetupEnd();
-    if (req != REQUEST_TYPE_INVALID && _dcd.pipe0.buf) {
+    if (req != REQUEST_TYPE_INVALID && _dcd.pipe0_busy) {
       /* DATA stage was aborted by receiving STATUS or SETUP packet. */
-      _dcd.pipe0.buf = NULL;
+      _dcd.pipe0_busy = false;
       _dcd.setup_packet.bmRequestType = REQUEST_TYPE_INVALID;
       dcd_event_xfer_complete(rhport,
                               req & TUSB_DIR_IN_MASK,
@@ -744,7 +748,7 @@ static void process_ep0(uint8_t rhport)
       process_setup_packet(rhport);
       return;
     }
-    if (_dcd.pipe0.buf) {
+    if (_dcd.pipe0_busy) {
       /* DATA OUT */
       const unsigned vld = USBC_Readw(USBC_REG_COUNT0(USBC0_BASE));
       const unsigned rem = _dcd.pipe0.remaining;
@@ -754,7 +758,7 @@ static void process_ep0(uint8_t rhport)
       _dcd.pipe0.remaining = rem - len;
       _dcd.remaining_ctrl -= len;
 
-      _dcd.pipe0.buf = NULL;
+      _dcd.pipe0_busy = false;
       dcd_event_xfer_complete(rhport,
                               tu_edpt_addr(0, TUSB_DIR_OUT),
                               _dcd.pipe0.length - _dcd.pipe0.remaining,
@@ -778,9 +782,9 @@ static void process_ep0(uint8_t rhport)
                             XFER_RESULT_SUCCESS, true);
     return;
   }
-  if (_dcd.pipe0.buf) {
+  if (_dcd.pipe0_busy) {
     /* DATA IN */
-    _dcd.pipe0.buf = NULL;
+    _dcd.pipe0_busy = false;
     dcd_event_xfer_complete(rhport,
                             tu_edpt_addr(0, TUSB_DIR_IN),
                             _dcd.pipe0.length - _dcd.pipe0.remaining,
@@ -826,8 +830,7 @@ static void process_bus_reset(uint8_t rhport)
    * a control transfer state is SETUP or STATUS stage. */
   _dcd.setup_packet.bmRequestType = REQUEST_TYPE_INVALID;
   _dcd.status_out = 0;
-  /* When pipe0.buf has not NULL, DATA stage works in progress. */
-  _dcd.pipe0.buf = NULL;
+  _dcd.pipe0_busy = false;
 
   USBC_Writew(1, USBC_REG_INTTxE(USBC0_BASE)); /* Enable only EP0 */
   USBC_Writew(0, USBC_REG_INTRxE(USBC0_BASE));
@@ -925,7 +928,7 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr)
 {
   (void)rhport;
   (void)dev_addr;
-  _dcd.pipe0.buf       = NULL;
+  _dcd.pipe0_busy      = false;
   _dcd.pipe0.length    = 0;
   _dcd.pipe0.remaining = 0;
   /* Clear RX FIFO to return ACK. */
@@ -1131,7 +1134,7 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr)
   if (0 == epn) {
     if (!ep_addr) { /* Ignore EP80 */
       _dcd.setup_packet.bmRequestType = REQUEST_TYPE_INVALID;
-      _dcd.pipe0.buf = NULL;
+      _dcd.pipe0_busy = false;
       __USBC_Dev_ep0_SendStall();
     }
   } else {
