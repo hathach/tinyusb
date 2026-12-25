@@ -100,7 +100,7 @@ class TestHilReportLayout(unittest.TestCase):
         self.env = {**os.environ, 'PATH': f'{stubs}{os.pathsep}{os.environ["PATH"]}', 'REPO': 'x/y', 'RUN_ID': '42',
                     'RUNNER_TEMP': str(self.d / 'runner'), 'GITHUB_OUTPUT': str(self.d / 'out'),
                     'GH_LOG': str(self.d / 'gh.log'), 'GH_PAGES': str(self.d / 'pages.json'),
-                    'GITHUB_RUN_ATTEMPT': '2'}
+                    'GITHUB_RUN_ATTEMPT': '2', 'HIL_RUN_ATTEMPT': '2'}
         self.env.pop('GH_FAIL', None)
 
     def artifacts(self, *pages):
@@ -112,7 +112,7 @@ class TestHilReportLayout(unittest.TestCase):
 
     def report(self, d, md, attempt_md=None, run_attempt=None):
         d.mkdir(parents=True)
-        if run_attempt is not None:   # the workflow run's, which hil-fork writes
+        if run_attempt is not None:   # the workflow run's, which hil_report.py and hil-fork write
             (d / 'hil_report.run_attempt').write_text(f'{run_attempt}\n')
         (d / 'hil_report.md').write_text(md)
         (d / 'hil_report.json').write_text('{"rows": []}\n')
@@ -140,7 +140,8 @@ class TestHilReportLayout(unittest.TestCase):
     def test_a_lone_flat_artifact_is_put_back_under_its_name(self):
         self.report(self.reports, '| board | ✅ current |\n', attempt_md='| board | ❌ attempt 1 |\n')
         self.artifacts(['sysview-tinyusb.json', 'code-size-arm-gcc'], ['hil-report-tinyusb.json', 'sysview-x'])
-        _, posted = self.comment()
+        _, posted = self.comment(HIL_RUN_ATTEMPT='1')
+        self.assertNotIn('earlier attempt', posted, 'a first attempt has none, stamped or not')
         art = self.reports / 'hil-report-tinyusb.json'
         self.assertEqual(sorted(p.name for p in self.reports.iterdir()), ['hil-report-tinyusb.json'])
         self.assertEqual(sorted(p.name for p in art.iterdir()),
@@ -218,22 +219,21 @@ class TestHilReportLayout(unittest.TestCase):
         _, posted = self.comment(**fork)
         self.assertIn(missing.format('tinyusb.json'), posted)
 
-    def test_a_fork_table_this_attempt_did_not_make_says_so(self):
+    def test_a_table_this_attempt_did_not_make_says_so(self):
         fork = {'FORK': 'true', 'PR': '7', 'RIG_URL': 'https://x/runs/9', 'RIG_RESULT': 'failure', 'GH_FAIL': '1'}
         earlier = '⚠️ _From an earlier attempt: the latest did not re-run this rig, or got no report from it._\n\n'
         d = self.reports / 'hil-report-hfp.json'
         self.report(d, '| b | ✅ |\n')
         self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ |\n', run_attempt='2')
         for attempt, label in (('2\n', ''), ('1\n', earlier), (None, earlier)):
-            with self.subTest(attempt):
-                (d / 'hil_report.run_attempt').unlink(missing_ok=True)
-                if attempt:
-                    (d / 'hil_report.run_attempt').write_text(attempt)
-                _, posted = self.comment(**fork)
-                self.assertIn(f'### hfp.json\n\n{label}| b | ✅ |\n', posted)
-                self.assertIn('### tinyusb.json\n\n| a | ✅ |\n', posted)
-        _, posted = self.comment(FORK='false')
-        self.assertNotIn('earlier attempt', posted, "build.yml's reports carry no attempt")
+            for env in (fork, {'FORK': 'false'}):
+                with self.subTest(attempt, fork=env['FORK']):
+                    (d / 'hil_report.run_attempt').unlink(missing_ok=True)
+                    if attempt:
+                        (d / 'hil_report.run_attempt').write_text(attempt)
+                    _, posted = self.comment(**env)
+                    self.assertIn(f'### hfp.json\n\n{label}| b | ✅ |\n', posted)
+                    self.assertIn('### tinyusb.json\n\n| a | ✅ |\n', posted)
 
     def test_a_rig_report_carries_its_attempt(self):
         """Prepared or not, what the rig uploads is this attempt's to the comment."""

@@ -1486,6 +1486,22 @@ class EveryAttemptIsKept(unittest.TestCase):
         self.assertFalse((self.rd / hil_report.REPORT_ATTEMPTS).exists())
         self.assertEqual(self.meta()['termination'], 'timeout')
 
+    def test_the_report_names_the_run_attempt_that_published_it(self):
+        stamp = self.rd / hil_report.REPORT_RUN_ATTEMPT
+        with mock.patch.dict(os.environ):
+            os.environ.pop('GITHUB_RUN_ATTEMPT', None)
+            self.run_once(False, 'fail')
+            self.assertFalse(stamp.exists(), 'no workflow run')
+            os.environ['GITHUB_RUN_ATTEMPT'] = '1'
+            self.run_once(False, 'fail')
+            self.assertEqual(stamp.read_text(encoding='utf-8'), '1\n')
+            os.environ['GITHUB_RUN_ATTEMPT'] = '2'
+            hil_report.start_attempt(self.rd, True, self.cfg, ['b'])
+            self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+            self.assertEqual(stamp.read_text(encoding='utf-8'), '1\n', 'a re-run that published nothing')
+            self.run_once(True, 'pass')
+            self.assertEqual(stamp.read_text(encoding='utf-8'), '2\n')
+
     def test_a_legacy_report_is_archived_and_linked(self):
         (self.rd / hil_report.REPORT_JSON).write_text(json.dumps({'rows': [], 'scope': '', 'caveat': ''}), encoding='utf-8')
         self.run_once(True, 'pass')
@@ -2159,7 +2175,8 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                 self.assertIn('hil_report.py prepare', prepare['run'])
                 self.assertTrue(upload['with']['overwrite'], 'a later attempt replaces the earlier artifact')
                 paths = upload['with']['path']
-                for f in ('hil_report.md', 'hil_report.json', 'hil_report.attempts/', 'hil_report.unprepared'):
+                for f in ('hil_report.md', 'hil_report.json', 'hil_report.attempts/', 'hil_report.unprepared',
+                          'hil_report.run_attempt'):
                     self.assertIn(f'${{{{ steps.prepare.outputs.dir }}}}/{f}', paths)
 
     @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
@@ -2198,12 +2215,38 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                     self.assertNotEqual(out.resolve(), report_dir.resolve())
                     artifact = root / 'hil-reports' / f'hil-report-{name}'
                     self.upload(next(st for st in steps if st.get('name') == 'Upload HIL report'), out, artifact)
-                    # the marker alone: pr_comment.yml says the report is unavailable from it
-                    self.assertEqual(sorted(p.name for p in artifact.iterdir()), ['hil_report.unprepared'])
-                    self.run_step(root, self.script(combine), {})
+                    # no report file: pr_comment.yml says the report is unavailable from the marker
+                    self.assertEqual(sorted(p.name for p in artifact.iterdir()),
+                                     ['hil_report.run_attempt', 'hil_report.unprepared'])
+                    self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
                     posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
+                    self.assertNotIn('earlier attempt', posted, "the failure is this attempt's")
                     self.assertIn('the latest attempt could not prepare it', posted)
                     self.assertNotIn('✅', posted)
+
+    @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
+    def test_a_rerun_that_published_nothing_uploads_the_earlier_report_as_such(self):
+        """A re-run that dies before hil_test.py reports still prepares and uploads the persistent report dir."""
+        legs = self.legs()   # skips without PyYAML
+        import yaml
+        comment = yaml.safe_load((REPO / '.github/workflows/pr_comment.yml').read_text(encoding='utf-8'))
+        combine = next(st for st in comment['jobs']['hil-comment']['steps'] if st.get('id') == 'combine')
+        steps = legs['hil-tinyusb']['steps']
+        prepare, upload = (next(st for st in steps if st.get('name') == n)
+                           for n in ('Prepare HIL report', 'Upload HIL report'))
+        root = self.sandbox()
+        report_dir, artifact = root / 'report', root / 'hil-reports' / 'hil-report-tinyusb.json'
+        for published in (1, 2):
+            with self.subTest(published=published), mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT=str(published)):
+                begin(report_dir, False)
+                hil_report.accumulate_report([('b', 0, 0, [('b', {'t': 'pass'}, '1s')], 0)], report_dir, True)
+                shutil.rmtree(artifact, ignore_errors=True)
+                self.run_step(root, self.script(prepare), {'HIL_REPORT_DIR': str(report_dir)})
+                self.upload(upload, self.output_dir(root), artifact)
+                self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
+                posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
+                self.assertIn('✅', posted)
+                self.assertEqual('_From an earlier attempt:' in posted, published == 1, posted)
 
     @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
     def test_a_skipped_leg_uploads_a_no_selection_report(self):

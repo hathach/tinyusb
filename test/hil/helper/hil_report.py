@@ -20,6 +20,7 @@ matrix) import by path without agentrc.
 import argparse
 import importlib.util
 import json
+import os
 import socket
 import sys
 from pathlib import Path
@@ -30,6 +31,8 @@ REPORT_MD = 'hil_report.md'
 REPORT_JSON = 'hil_report.json'
 # the archived attempts the core keeps beside the pair (hil_report_core.paths)
 REPORT_ATTEMPTS = 'hil_report.attempts'
+# the GitHub run attempt that published the pair: CI's report dir and artifact outlive an attempt
+REPORT_RUN_ATTEMPT = 'hil_report.run_attempt'
 SCHEMA_NAME, SCHEMA_VERSION = 'tinyusb-hil-report', 1
 # The status vocabulary, shared by the code that WRITES a cell (hil_test's test runners) and
 # the code that reads one back (cell_state). One dict, so the human's table and the agent's
@@ -324,6 +327,9 @@ def _publish(report_dir: Path, doc: dict, termination: str, accumulate: bool, le
         meta = c.make_meta(schema(), run.attempt, termination=termination,
                            legacy_text=run.attempt.legacy_text if legacy else None, **run.meta)
         c.publish(report_dir, schema(), doc, meta)
+        # after the pair: a write cut short here leaves this run's report read as an earlier one's, never the reverse
+        if run_attempt := os.environ.get('GITHUB_RUN_ATTEMPT'):
+            (Path(report_dir) / REPORT_RUN_ATTEMPT).write_text(f'{run_attempt}\n', encoding='utf-8')
     except Exception as e:
         # withdraw() recovers as this attempt: a one-shot one is in no _runs entry, and
         # without it the core refuses to touch the JSON it just published

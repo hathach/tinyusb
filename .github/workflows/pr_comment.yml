@@ -376,6 +376,9 @@ jobs:
       FORK: ${{ needs.pr_number.outputs.fork }}
       # the run whose HIL reports count: a fork's Build run could upload forged ones, so for a fork only this run's
       HIL_RUN_ID: ${{ needs.pr_number.outputs.fork == 'true' && github.run_id || github.event.workflow_run.id }}
+      # that run's attempt, which a report's hil_report.run_attempt is held against
+      HIL_RUN_ATTEMPT: >-
+        ${{ needs.pr_number.outputs.fork == 'true' && github.run_attempt || github.event.workflow_run.run_attempt }}
     steps:
       # the SystemView section's scripts: the default branch's, never the PR's; its records are data
       - name: Checkout default branch scripts
@@ -572,8 +575,8 @@ jobs:
               [ -d "$d" ] || continue
               echo "### ${d#hil-reports/hil-report-}"
               echo
-              if [ "$FORK" = true ] &&
-                 [ "$(cat "$d/hil_report.run_attempt" 2>/dev/null)" != "$GITHUB_RUN_ATTEMPT" ]; then
+              # a report without its attempt is at least the first's
+              if [ "$(cat "$d/hil_report.run_attempt" 2>/dev/null || echo 1)" != "$HIL_RUN_ATTEMPT" ]; then
                 echo "⚠️ _From an earlier attempt: the latest did not re-run this rig, or got no report from it._"
                 echo
               fi
