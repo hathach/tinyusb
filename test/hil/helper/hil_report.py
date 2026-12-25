@@ -31,8 +31,8 @@ REPORT_MD = 'hil_report.md'
 REPORT_JSON = 'hil_report.json'
 # the archived attempts the core keeps beside the pair (hil_report_core.paths)
 REPORT_ATTEMPTS = 'hil_report.attempts'
-# the GitHub run attempt that published the pair, or prepared the notice that there is none: CI's
-# report dir and artifact outlive an attempt
+# the GitHub run attempt that published or withdrew the pair, or prepared the notice that there is no
+# readable one: CI's report dir and artifact outlive an attempt
 REPORT_RUN_ATTEMPT = 'hil_report.run_attempt'
 SCHEMA_NAME, SCHEMA_VERSION = 'tinyusb-hil-report', 1
 # The status vocabulary, shared by the code that WRITES a cell (hil_test's test runners) and
@@ -295,8 +295,12 @@ def start_attempt(report_dir: Path, accumulate: bool, config_path, selection: li
 
 
 def _stamp_run_attempt(report_dir: Path) -> None:
+    """Best effort: without it a report only reads as an earlier attempt's."""
     if run_attempt := os.environ.get('GITHUB_RUN_ATTEMPT'):
-        (Path(report_dir) / REPORT_RUN_ATTEMPT).write_text(f'{run_attempt}\n', encoding='utf-8')
+        try:
+            (Path(report_dir) / REPORT_RUN_ATTEMPT).write_text(f'{run_attempt}\n', encoding='utf-8')
+        except OSError as e:
+            print(f'warning: cannot write {REPORT_RUN_ATTEMPT}: {e}', file=sys.stderr)
 
 
 def _publish(report_dir: Path, doc: dict, termination: str, accumulate: bool, legacy: bool = False,
@@ -351,6 +355,7 @@ def withdraw(report_dir: Path, err: Exception) -> None:
     attempt = getattr(err, 'hil_attempt', None) or (run.attempt if run else None)
     try:
         got = core().recover_publish(report_dir, schema(), attempt, err)
+        left = core().read_document(Path(report_dir) / REPORT_JSON, schema())
     except Exception as e:  # noqa: BLE001 - the caller's own error must still surface
         print(f'warning: cannot recover the report in {report_dir}: {e}', flush=True)
         return
@@ -361,6 +366,9 @@ def withdraw(report_dir: Path, err: Exception) -> None:
     elif got.removed:
         print(f'warning: removed {", ".join(got.removed)} from {report_dir}: archived as attempt '
               f'{attempt.archived}, not this run\'s report', flush=True)
+    # by its owner, not got.outcome: a recovery that failed halfway can still leave this attempt's JSON
+    if attempt and (left.meta or left.body or {}).get('attempt_id') == attempt.attempt_id:
+        _stamp_run_attempt(report_dir)
 
 
 def write_report(report_dir: Path, doc: dict, termination: str = 'completed') -> None:
@@ -906,11 +914,9 @@ def _prepare(argv: list) -> int:
             print(f'error: nor write its unavailable notice: {e2}', file=sys.stderr)
         return 1
     print(f'{REPORT_JSON}: {reading.outcome}' + (f' -- {reading.detail}' if reading.detail else ''))
-    if reading.outcome == 'missing':   # the notice is this attempt's; any other outcome may be an earlier one's report
-        try:
-            _stamp_run_attempt(report_dir)
-        except OSError as e:
-            print(f'warning: cannot write {REPORT_RUN_ATTEMPT}: {e}', file=sys.stderr)
+    # the notice is this attempt's; any other outcome may be an earlier one's report or withdrawal
+    if reading.outcome in ('missing', 'corrupt', 'unsupported'):
+        _stamp_run_attempt(report_dir)
     return 0
 
 
