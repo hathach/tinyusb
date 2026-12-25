@@ -310,7 +310,7 @@ class BuildBoardContract(unittest.TestCase):
         (d / 'rig.json').write_text(json.dumps(cfg))
         hil_report.write_report(d, {'rows': prior_rows, 'scope': '', 'caveat': ''})
         (d / 'rig.json.failed').write_text('--accumulate -b stale')
-        def run_boards(boards, deadline, out, seed):
+        def run_boards(boards, deadline, out, seed, interrupts):
             out.extend(results)
             if interrupt is not None:
                 raise interrupt
