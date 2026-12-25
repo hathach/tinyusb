@@ -17,12 +17,17 @@ uint32_t test_usb_regs[0x90 / 4];
 static uint8_t buf[2 * MPS + 8];
 static unsigned xfer_events;
 static uint32_t xfer_len;
+static dcd_event_t bus_events[4]; // everything but transfer completions
+static unsigned bus_event_count;
 
 void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   (void) in_isr;
   if (event->event_id == DCD_EVENT_XFER_COMPLETE) {
     xfer_events++;
     xfer_len = event->xfer_complete.len;
+  } else {
+    TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(bus_events), bus_event_count);
+    bus_events[bus_event_count++] = *event;
   }
 }
 
@@ -77,6 +82,7 @@ void setUp(void) {
   memset(test_usb_regs, 0, sizeof(test_usb_regs));
   xfer_events = 0;
   xfer_len    = 0;
+  bus_event_count = 0;
   TEST_ASSERT_TRUE(dcd_init(RHPORT, NULL));
 }
 
@@ -127,6 +133,47 @@ void test_open_drops_stale_out_transfer(void) {
   TEST_ASSERT_EQUAL_HEX8(UEP_R_RES_NAK, EP_RX_CTRL(EP));
   interrupt(RB_USB_IF_TRANSFER, RB_USB_ST_TOGOK | UIS_TOKEN_OUT | EP, 0);
   TEST_ASSERT_EQUAL(0, xfer_events);
+}
+
+//--------------------------------------------------------------------+
+// Negotiated speed
+//--------------------------------------------------------------------+
+
+// The speed is only known once the reset has ended: R8_USB_SPD_TYPE can still hold the previous link's at the reset
+// interrupt. It is reported once per reset, ahead of the first SETUP.
+static void reset_reports(uint8_t old_type, uint8_t new_type, tusb_speed_t speed) {
+  bus_event_count = 0;
+  R8_USB_SPD_TYPE = old_type;
+  interrupt(RB_USB_IF_BUSRST, 0, 0);
+  TEST_ASSERT_EQUAL(1, bus_event_count);
+  TEST_ASSERT_EQUAL(DCD_EVENT_BUS_RESET_START, bus_events[0].event_id);
+
+  R8_USB_SPD_TYPE = new_type;
+  interrupt(RB_USB_IF_SETUOACT, 0, 8);
+  interrupt(RB_USB_IF_SETUOACT, 0, 8);
+  TEST_ASSERT_EQUAL(4, bus_event_count);
+  TEST_ASSERT_EQUAL(DCD_EVENT_BUS_RESET_END, bus_events[1].event_id);
+  TEST_ASSERT_EQUAL(speed, bus_events[1].bus_reset.speed);
+  TEST_ASSERT_EQUAL(DCD_EVENT_SETUP_RECEIVED, bus_events[2].event_id);
+  TEST_ASSERT_EQUAL(DCD_EVENT_SETUP_RECEIVED, bus_events[3].event_id);
+}
+
+void test_reset_reports_negotiated_speed(void) {
+  reset_reports(UST_FS, UST_HS, TUSB_SPEED_HIGH);
+  reset_reports(UST_HS, UST_FS, TUSB_SPEED_FULL);
+}
+
+// frames at full speed, microframes at high speed
+void test_sof_count_follows_speed(void) {
+  R16_USB_FRAME_NO = (3u << 13) | 0x123;
+  R8_USB_SPD_TYPE = UST_HS;
+  interrupt(RB_USB_IF_TRANSFER, UIS_TOKEN_SOF, 0);
+  R16_USB_FRAME_NO = 0x123;
+  R8_USB_SPD_TYPE = UST_FS;
+  interrupt(RB_USB_IF_TRANSFER, UIS_TOKEN_SOF, 0);
+  TEST_ASSERT_EQUAL(2, bus_event_count);
+  TEST_ASSERT_EQUAL_HEX32((0x123 << 3) | 3, bus_events[0].sof.frame_count);
+  TEST_ASSERT_EQUAL_HEX32(0x123, bus_events[1].sof.frame_count);
 }
 
 //--------------------------------------------------------------------+

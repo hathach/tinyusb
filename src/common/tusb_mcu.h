@@ -862,13 +862,13 @@
   #endif
 
   // The USB3 dcd owns dcd_* and drives the USB2 one through its renamed entry points. The fallback adds FS + HS to
-  // the BOS speeds; the CH569 USB2 driver does not support full speed yet and always reports HS
-  #if TUP_WCH_USB30_FALLBACK && defined(TUP_USBIP_WCH_SS1)
-    #define TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
-    #define TUP_DCD_SS_SPEEDS     0x000C
-    #define TUP_DCD_SS_FUNC_SPEED 2
-  #elif TUP_WCH_USB30_FALLBACK
-    #define TUP_USBIP_WCH_USBHS_V2_FALLBACK
+  // the BOS speeds
+  #if TUP_WCH_USB30_FALLBACK
+    #if defined(TUP_USBIP_WCH_SS1)
+      #define TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+    #else
+      #define TUP_USBIP_WCH_USBHS_V2_FALLBACK
+    #endif
     #define TUP_DCD_SS_SPEEDS     0x000E
     #define TUP_DCD_SS_FUNC_SPEED 1
   #endif
