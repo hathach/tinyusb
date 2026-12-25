@@ -80,6 +80,11 @@ static struct {
   uint32_t uframe_number;
   uint32_t uframe_length;
   bool attached; // Track attachment state to avoid duplicate events, sometimes high-speed disconnection detector is not reliable
+  // PTDs with a transfer not reported yet, bit n is PTD n. The PTD cannot tell: what a NAK counter that ran out leaves
+  // in its Active and Done bits is not documented (UM11126 table 807)
+  volatile uint32_t atl_pending;
+  volatile uint32_t int_pending;
+  volatile uint32_t iso_pending;
 } _hcd_data;
 
 //--------------------------------------------------------------------+
@@ -115,6 +120,17 @@ static bool iso_split_slot(uint8_t hub_addr, uint8_t hub_port, uint16_t packet_s
   return hub_iso_split_slot(used, packet_size, dir, slot);
 }
 #endif
+
+// The pending word of a PTD's list, and the PTD's bit in it
+static volatile uint32_t *ptd_pending(intptr_t ptd_ptr, uint32_t *bit) {
+  if (ptd_ptr >= (intptr_t)_ptd.atl) {
+    *bit = TU_BIT((ptd_ptr - (intptr_t)_ptd.atl) / (intptr_t)sizeof(ip3516_atl_t));
+    return &_hcd_data.atl_pending;
+  }
+  const bool is_iso = ptd_ptr >= (intptr_t)_ptd.iso;
+  *bit = TU_BIT((ptd_ptr - (intptr_t)(is_iso ? _ptd.iso : _ptd.intr)) / (intptr_t)sizeof(ip3516_ptl_t));
+  return is_iso ? &_hcd_data.iso_pending : &_hcd_data.int_pending;
+}
 
 static inline void ptd_clear_state(ptd_state_t *state) {
   ptd_state_t local = {.value = 0};
@@ -235,8 +251,8 @@ static bool ptd_matches(intptr_t ptd_ptr, uint8_t dev_addr, uint8_t ep_num, uint
 }
 
 // Find and close a specific PTD
-static bool find_and_close_ptd(uint8_t dev_addr, uint8_t ep_num, uint8_t ep_dir, intptr_t ptd_array, uint8_t max_count,
-                               uint8_t stride, volatile uint32_t *skip_reg) {
+static bool find_and_close_ptd(uint8_t rhport, uint8_t dev_addr, uint8_t ep_num, uint8_t ep_dir, intptr_t ptd_array,
+                               uint8_t max_count, uint8_t stride, volatile uint32_t *skip_reg) {
   for (uint8_t i = 0; i < max_count; i++) {
     intptr_t ptd_ptr = ptd_array + i * stride;
     if (ptd_matches(ptd_ptr, dev_addr, ep_num, ep_dir)) {
@@ -252,13 +268,22 @@ static bool find_and_close_ptd(uint8_t dev_addr, uint8_t ep_num, uint8_t ep_dir,
           timeout--;
         }
 
-        // Just clear state
+        // Just clear state. A transfer done meanwhile whose interrupt is still to come is dropped as well: the
+        // interrupt handler reports only pending ones
         ptd_ctrl1_t *ptd_ctrl1 = (ptd_ctrl1_t *)(ptd_ptr + offsetof(ip3516_atl_t, ctrl1));
         ptd_state_t *ptd_state = (ptd_state_t *)(ptd_ptr + offsetof(ip3516_atl_t, state));
+
+        uint32_t                 bit;
+        volatile uint32_t *const pending = ptd_pending(ptd_ptr, &bit);
+        hcd_int_disable(rhport);
+        const bool aborted = (*pending & bit) != 0;
+        *pending &= ~bit;
         ptd_clear_state(ptd_state);
         ptd_ctrl1->valid = 0;
+        hcd_int_enable(rhport);
 
         *skip_reg &= ~(1 << i);
+        return aborted;
       } else {
         // Clear PTD
         tu_memclr((void *)ptd_ptr, stride);
@@ -385,6 +410,9 @@ static bool edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t
       }
     }
   }
+  uint32_t                 bit;
+  volatile uint32_t *const pending = ptd_pending(ptd_ptr, &bit);
+  *pending |= bit;
   ptd_ctrl1->valid  = 1;
   ptd_state->active = 1;
   hcd_int_enable(rhport);
@@ -668,6 +696,11 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t 
 
   // All validation is complete; publish the endpoint configuration.
   const intptr_t ptd_ptr = get_ptd_from_index(xfer_type, ptd_index);
+  uint32_t                 bit;
+  volatile uint32_t *const pending = ptd_pending(ptd_ptr, &bit);
+  hcd_int_disable(rhport);
+  *pending &= ~bit; // a transfer the PTD's closed endpoint left
+  hcd_int_enable(rhport);
   volatile ptd_ctrl1_t *ctrl1 = (volatile ptd_ctrl1_t *)(ptd_ptr + offsetof(ip3516_atl_t, ctrl1));
   volatile ptd_ctrl2_t *ctrl2 = (volatile ptd_ctrl2_t *)(ptd_ptr + offsetof(ip3516_atl_t, ctrl2));
   volatile ptd_data_t  *data  = (volatile ptd_data_t *)(ptd_ptr + offsetof(ip3516_atl_t, data));
@@ -700,17 +733,20 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   const uint8_t ep_dir = tu_edpt_dir(ep_addr);
 
   // Search in ATL
-  if (find_and_close_ptd(dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.atl, IP3516_ATL_NUM, sizeof(ip3516_atl_t), NULL)) {
+  if (find_and_close_ptd(rhport, dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.atl, IP3516_ATL_NUM, sizeof(ip3516_atl_t),
+                         NULL)) {
     return true;
   }
 
   // Search in INT
-  if (find_and_close_ptd(dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.intr, IP3516_PTL_NUM, sizeof(ip3516_ptl_t), NULL)) {
+  if (find_and_close_ptd(rhport, dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.intr, IP3516_PTL_NUM, sizeof(ip3516_ptl_t),
+                         NULL)) {
     return true;
   }
 
   // Search in ISO
-  if (find_and_close_ptd(dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.iso, IP3516_PTL_NUM, sizeof(ip3516_ptl_t), NULL)) {
+  if (find_and_close_ptd(rhport, dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.iso, IP3516_PTL_NUM, sizeof(ip3516_ptl_t),
+                         NULL)) {
     return true;
   }
 
@@ -722,8 +758,6 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t *b
   return edpt_xfer(rhport, dev_addr, ep_addr, buffer, buflen, false);
 }
 
-// Abort a queued transfer. Note: it can only abort transfer that has not been started
-// Return true if a queued transfer is aborted, false if there is no transfer to abort
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   (void)rhport;
 
@@ -731,19 +765,19 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   const uint8_t ep_dir = tu_edpt_dir(ep_addr);
 
   // Search in ATL
-  if (find_and_close_ptd(dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.atl, IP3516_ATL_NUM, sizeof(ip3516_atl_t),
+  if (find_and_close_ptd(rhport, dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.atl, IP3516_ATL_NUM, sizeof(ip3516_atl_t),
                          &USBHSH->ATLPTDS)) {
     return true;
   }
 
   // Search in INT
-  if (find_and_close_ptd(dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.intr, IP3516_PTL_NUM, sizeof(ip3516_ptl_t),
+  if (find_and_close_ptd(rhport, dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.intr, IP3516_PTL_NUM, sizeof(ip3516_ptl_t),
                          &USBHSH->INTPTDS)) {
     return true;
   }
 
   // Search in ISO
-  if (find_and_close_ptd(dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.iso, IP3516_PTL_NUM, sizeof(ip3516_ptl_t),
+  if (find_and_close_ptd(rhport, dev_addr, ep_num, ep_dir, (intptr_t)&_ptd.iso, IP3516_PTL_NUM, sizeof(ip3516_ptl_t),
                          &USBHSH->ISOPTDS)) {
     return true;
   }
@@ -794,9 +828,13 @@ static inline void handle_port_status_change(uint8_t rhport) {
 }
 
 // Handle PTD done interrupt
-static inline void handle_ptd_done(uint32_t done_status, intptr_t ptd_array, bool is_async) {
+static inline void handle_ptd_done(uint32_t done_status, intptr_t ptd_array, volatile uint32_t *pending,
+                                   bool is_async) {
   uint8_t max_count = is_async ? IP3516_ATL_NUM : IP3516_PTL_NUM;
   uint8_t stride    = is_async ? sizeof(ip3516_atl_t) : sizeof(ip3516_ptl_t);
+
+  done_status &= *pending; // the rest were aborted
+  *pending &= ~done_status;
 
   for (uint8_t i = 0; i < max_count; i++) {
     if (done_status & (1 << i)) {
@@ -839,21 +877,21 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   // ATL done
   if (int_status & USBHSH_USBSTS_ATL_IRQ_MASK) {
     uint32_t done_status = USBHSH->ATLPTDD;
-    handle_ptd_done(done_status, (intptr_t)&_ptd.atl, true);
+    handle_ptd_done(done_status, (intptr_t)&_ptd.atl, &_hcd_data.atl_pending, true);
     USBHSH->ATLPTDD = done_status;
   }
 
   // INT done
   if (int_status & USBHSH_USBSTS_INT_IRQ_MASK) {
     uint32_t done_status = USBHSH->INTPTDD;
-    handle_ptd_done(done_status, (intptr_t)&_ptd.intr, false);
+    handle_ptd_done(done_status, (intptr_t)&_ptd.intr, &_hcd_data.int_pending, false);
     USBHSH->INTPTDD = done_status;
   }
 
   // ISO done
   if (int_status & USBHSH_USBSTS_ISO_IRQ_MASK) {
     uint32_t done_status = USBHSH->ISOPTDD;
-    handle_ptd_done(done_status, (intptr_t)&_ptd.iso, false);
+    handle_ptd_done(done_status, (intptr_t)&_ptd.iso, &_hcd_data.iso_pending, false);
     USBHSH->ISOPTDD = done_status;
   }
 }
