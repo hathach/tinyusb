@@ -187,9 +187,6 @@ void test_function_block_count_matches_discovery(void) {
 // #4524: the count was sent modulo 128 and counted modulo 256
 void test_function_block_count_is_bounded(void) {
   check_function_blocks(128, 127);
-}
-
-void test_function_block_count_does_not_wrap(void) {
   check_function_blocks(256, 127);
   check_function_blocks(GTB_BLOCKS_MAX, 127);
 }
