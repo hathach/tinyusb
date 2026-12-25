@@ -459,6 +459,18 @@ static void test_abort_completed_packet(void) {
   assert(hcd_edpt_abort_xfer(0, 1, 0x81) && in->toggle && events == 0);
 }
 
+// usbh releases the endpoint when an abort returns true: not before the queued completion of a transfer that is done
+static void test_abort_without_transfer(void) {
+  reset(TUSB_SPEED_HIGH);
+  assert(open_ep(1, 0x81, TUSB_XFER_BULK, 512, 0));
+  assert(!hcd_edpt_abort_xfer(0, 1, 0x81)); // nothing submitted yet
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer, 8));
+  receive(0x42, 8); done(USBHS_TOGGLE_OK | 3, 8);
+  assert(events == 1 && !hcd_edpt_abort_xfer(0, 1, 0x81));
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer, 8) && hcd_edpt_abort_xfer(0, 1, 0x81));
+  assert(!hcd_edpt_abort_xfer(0, 1, 0x81) && events == 1);
+}
+
 static void test_busy_and_device_close(void) {
   reset(TUSB_SPEED_HIGH);
   assert(open_ep(1, 0, TUSB_XFER_CONTROL, 64, 0));
@@ -915,6 +927,7 @@ int main(void) {
   test_root_port();
   test_native_nak_stall_error();
   test_abort_completed_packet();
+  test_abort_without_transfer();
   test_busy_and_device_close();
   test_sof_guard_and_stale_transfer();
 #if CFG_TUH_HUB && TUH_OPT_HIGH_SPEED

@@ -102,7 +102,8 @@ static uint32_t hcd_pma_alloc(uint8_t channel, tusb_dir_t dir, uint16_t len);
 static uint8_t channel_alloc(uint8_t dev_addr, uint8_t ep_addr, uint8_t ep_type);
 static bool edpt_xfer_kickoff(uint8_t ep_id);
 static bool channel_xfer_start(uint8_t ch_id, tusb_dir_t dir);
-static void edpoint_close(uint8_t ep_id);
+static bool channel_abort(hcd_endpoint_t* edpt, tusb_dir_t dir);
+static void edpoint_close(uint8_t rhport, uint8_t ep_id);
 static void port_status_handler(uint8_t rhport, bool in_isr);
 static void ch_handle_ack(uint8_t ch_id, uint32_t ch_reg, tusb_dir_t dir);
 static void ch_handle_nak(uint8_t ch_id, uint32_t ch_reg, tusb_dir_t dir);
@@ -496,13 +497,11 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 
 // HCD closes all opened endpoints belonging to this device
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  (void) rhport;
-
   // Close all endpoints for this device
   for(uint32_t i = 0; i < CFG_TUH_FSDEV_ENDPOINT_MAX; i++) {
     hcd_endpoint_t* edpt = &_hcd_data.edpt[i];
     if (edpt->allocated == 1 && edpt->dev_addr == dev_addr) {
-      edpoint_close(i);
+      edpoint_close(rhport, (uint8_t) i);
     }
   }
 
@@ -536,12 +535,10 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
 }
 
 bool hcd_edpt_close(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  (void) rhport;
-
   uint8_t const ep_id = endpoint_find(dev_addr, ep_addr);
   TU_ASSERT(ep_id != TUSB_INDEX_INVALID_8);
 
-  edpoint_close(ep_id);
+  edpoint_close(rhport, ep_id);
 
   return true;
 }
@@ -570,28 +567,15 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t *b
   return edpt_xfer_kickoff(ep_id);
 }
 
-// Abort a queued transfer
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  (void) rhport;
-
   uint8_t const ep_id = endpoint_find(dev_addr, ep_addr);
   TU_ASSERT(ep_id != TUSB_INDEX_INVALID_8);
-  tusb_dir_t const dir = tu_edpt_dir(ep_addr);
 
-  for (uint8_t i = 0; i < FSDEV_EP_COUNT; i++) {
-    hcd_channel_t* channel = &_hcd_data.channel[i];
-    uint8_t const allocated = (dir == TUSB_DIR_OUT) ? channel->out.allocated : channel->in.allocated;
+  hcd_int_disable(rhport);
+  bool const aborted = channel_abort(&_hcd_data.edpt[ep_id], tu_edpt_dir(ep_addr));
+  hcd_int_enable(rhport);
 
-    if (allocated == 1 &&
-        channel->dev_addr == dev_addr &&
-        channel->ep_num == tu_edpt_number(ep_addr)) {
-      channel_dealloc(channel, dir);
-      uint32_t ch_reg = ch_read(i) | U_EP_CTR_TX | U_EP_CTR_RX;
-      channel_write_status(i, ch_reg, dir, EP_STAT_DISABLED, true);
-    }
-  }
-
-  return true;
+  return aborted; // false: the completion, if any, is already queued
 }
 
 // Submit a special transfer to send 8-byte Setup Packet
@@ -653,24 +637,54 @@ static uint8_t endpoint_find(uint8_t dev_addr, uint8_t ep_addr) {
   return TUSB_INDEX_INVALID_8;
 }
 
-// close an opened endpoint
-static void edpoint_close(uint8_t ep_id) {
-  hcd_endpoint_t* edpt = &_hcd_data.edpt[ep_id];
-  endpoint_dealloc(edpt);
+// Disable a channel, wait until its last transaction is off the bus and return its register. The transaction still runs
+// to its end, which is not reported (RM0444 37.6.7 STATRX), but not past the end of the frame (37.4.6).
+// STAT is written as a toggle and the controller changes it too, at the end of a transaction and the start of a frame:
+// whenever it does not read DISABLED, the write is repeated and the wait begins again.
+static uint32_t channel_stop(uint8_t ch_id, tusb_dir_t dir) {
+  // for a bus without frames: two frames, if a turn takes only 8 cycles of the fastest clock. No wait without a device
+  uint32_t guard = _hcd_data.connected ? FSDEV_STM32_CPU_HZ / 4000u : 0u;
+  uint32_t frame = FSDEV_REG->FNR & U_FNR_FN;
 
-  // disable active channel belong to this endpoint
-  for (uint8_t i = 0; i < FSDEV_EP_COUNT; i++) {
-    hcd_channel_t* channel = &_hcd_data.channel[i];
-    uint32_t ch_reg = ch_read(i) | U_EP_CTR_TX | U_EP_CTR_RX;
-    if (channel->out.allocated == 1 && channel->out.edpt == edpt) {
-      channel_dealloc(channel, TUSB_DIR_OUT);
-      channel_write_status(i, ch_reg, TUSB_DIR_OUT, EP_STAT_DISABLED, true);
+  while (1) {
+    uint32_t const now    = FSDEV_REG->FNR & U_FNR_FN; // before STAT: a channel disabled then has not started in it
+    uint32_t const ch_reg = ch_read(ch_id);
+    if ((ch_reg & CH_STAT_MASK(dir)) != 0U) {
+      channel_write_status(ch_id, ch_reg | U_EP_CTR_TX | U_EP_CTR_RX, dir, EP_STAT_DISABLED, false);
+      frame = FSDEV_REG->FNR & U_FNR_FN;
+    } else if (now != frame || guard == 0) {
+      return ch_reg;
     }
-    if (channel->in.allocated == 1 && channel->in.edpt == edpt) {
-      channel_dealloc(channel, TUSB_DIR_IN);
-      channel_write_status(i, ch_reg, TUSB_DIR_IN, EP_STAT_DISABLED, true);
+    if (guard > 0) {
+      guard--;
     }
   }
+}
+
+// Drop an endpoint's transfer in one direction (EP0 has both), keeping the data toggle for the next one. Return false
+// if there is none. Called with the interrupt masked.
+static bool channel_abort(hcd_endpoint_t* edpt, tusb_dir_t dir) {
+  for (uint8_t i = 0; i < FSDEV_EP_COUNT; i++) {
+    hcd_channel_t* channel = &_hcd_data.channel[i];
+    hcd_channel_dir_t const* channel_dir = (dir == TUSB_DIR_OUT) ? &channel->out : &channel->in;
+    if (channel_dir->allocated == 1 && channel_dir->edpt == edpt) {
+      edpt->pid = (channel_stop(i, dir) & CH_DTOG_MASK(dir)) ? 1 : 0;
+      channel_dealloc(channel, dir); // the interrupt of a transaction that ended before the abort finds no transfer
+      return true;
+    }
+  }
+  return false;
+}
+
+// close an opened endpoint
+static void edpoint_close(uint8_t rhport, uint8_t ep_id) {
+  hcd_endpoint_t* edpt = &_hcd_data.edpt[ep_id];
+
+  hcd_int_disable(rhport);
+  endpoint_dealloc(edpt);
+  (void) channel_abort(edpt, TUSB_DIR_OUT);
+  (void) channel_abort(edpt, TUSB_DIR_IN);
+  hcd_int_enable(rhport);
 }
 
 // Allocate PMA buffer
