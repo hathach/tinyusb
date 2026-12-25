@@ -1125,51 +1125,64 @@ void print_hirq(uint8_t hirq) {
   #define print_hirq(hirq)
 #endif
 
-static void handle_int(uint8_t rhport, bool in_isr) {
-  uint8_t hirq = reg_read(rhport, HIRQ_ADDR, in_isr) & _hcd_data.hien;
-  if (!hirq) { return; }
-  //  print_hirq(hirq);
+// A new frame: every endpoint may be NAKed again
+static void restart_naked_ep(uint8_t rhport, bool in_isr) {
+  // reset all endpoints nak counter, retry with 1st pending ep.
+  max3421_ep_t* ep_retry = NULL;
+  for (size_t i = 0; i < CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
+    max3421_ep_t* ep = &_hcd_data.ep[i];
+    if (ep->packet_size && ep->state > EP_STATE_ATTEMPT_1) {
+      ep->state = EP_STATE_ATTEMPT_1;
 
-  if (hirq & HIRQ_FRAME_IRQ) {
-    _hcd_data.frame_count++;
-
-    // reset all endpoints nak counter, retry with 1st pending ep.
-    max3421_ep_t* ep_retry = NULL;
-    for (size_t i = 0; i < CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
-      max3421_ep_t* ep = &_hcd_data.ep[i];
-      if (ep->packet_size && ep->state > EP_STATE_ATTEMPT_1) {
-        ep->state = EP_STATE_ATTEMPT_1;
-
-        if (ep_retry == NULL) {
-          ep_retry = ep;
-        }
+      if (ep_retry == NULL) {
+        ep_retry = ep;
       }
     }
-
-    // start usb transfer if not busy
-    if (ep_retry != NULL && !_hcd_data.xact_busy) {
-      _hcd_data.xact_busy = true;
-      xact_generic(rhport, ep_retry, true, in_isr);
-    }
   }
 
-  if (hirq & HIRQ_CONDET_IRQ) {
-    handle_connect_irq(rhport, in_isr);
-    if (!_hcd_data.inited) {
-      return; // hcd_deinit() ran while it posted an event unlocked
-    }
+  // start usb transfer if not busy
+  if (ep_retry != NULL && !_hcd_data.xact_busy) {
+    _hcd_data.xact_busy = true;
+    xact_generic(rhport, ep_retry, true, in_isr);
   }
+}
+
+static void handle_int(uint8_t rhport, bool in_isr) {
+  bool restarted = false;
+  uint8_t hirq;
 
   // queue more transfer in handle_xfer_done() can cause hirq to be set again while external IRQ may not catch and/or
   // not call this handler again. So we need to loop until all IRQ are cleared
-  while (hirq & (HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
+  do {
+    hirq = reg_read(rhport, HIRQ_ADDR, in_isr) & _hcd_data.hien;
+    //  print_hirq(hirq);
+
+    if (hirq & HIRQ_FRAME_IRQ) {
+      hirq_write(rhport, HIRQ_FRAME_IRQ, in_isr);
+      _hcd_data.frame_count++;
+      if (restarted) {
+        hirq &= (uint8_t) ~HIRQ_FRAME_IRQ; // only counted: a slow handler must not go on from frame to frame
+      } else {
+        restarted = true;
+        restart_naked_ep(rhport, in_isr);
+      }
+    }
+
+    if (hirq & HIRQ_CONDET_IRQ) {
+      hirq_write(rhport, HIRQ_CONDET_IRQ, in_isr);
+      handle_connect_irq(rhport, in_isr);
+      if (!_hcd_data.inited) {
+        return; // hcd_deinit() ran while it posted an event unlocked
+      }
+    }
+
     if (hirq & HIRQ_RCVDAV_IRQ) {
       // an aborted transaction's buffer may be released: handle_xfer_done() drops its result
       max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : _hcd_data.xact_ep;
       uint8_t xact_len = 0;
 
       // RCVDAV_IRQ can trigger 2 times (dual buffered)
-      while (hirq & HIRQ_RCVDAV_IRQ) {
+      do {
         const uint8_t rcvbc = reg_read(rhport, RCVBC_ADDR, in_isr);
         // ep is NULL if closed or aborted while its IN was in flight: release the FIFO unread
         xact_len = (ep != NULL) ? (uint8_t) tu_min16(rcvbc, ep->total_len - ep->xferred_len) : 0;
@@ -1181,8 +1194,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
 
         // ack RCVDVAV IRQ
         hirq_write(rhport, HIRQ_RCVDAV_IRQ, in_isr);
-        hirq = reg_read(rhport, HIRQ_ADDR, in_isr);
-      }
+      } while (reg_read(rhport, HIRQ_ADDR, in_isr) & HIRQ_RCVDAV_IRQ);
 
       if (ep != NULL && (xact_len < ep->packet_size || ep->xferred_len >= ep->total_len)) {
         ep->state = EP_STATE_COMPLETE;
@@ -1190,22 +1202,15 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
 
     if (hirq & HIRQ_HXFRDN_IRQ) {
-      hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
+      // with those not enabled: not on a frame, BUSEVENT tells handle_connect_irq() that a CONDET is of a port reset
+      hirq_write(rhport, (uint8_t) ~(HIRQ_SNDBAV_IRQ | (DEFAULT_HIEN & ~HIRQ_HXFRDN_IRQ)), in_isr);
       _hcd_data.hxfrdn_pending = false;
       handle_xfer_done(rhport, in_isr);
       if (!_hcd_data.inited) {
         return; // hcd_deinit() ran while it posted an event unlocked
       }
     }
-
-    hirq = reg_read(rhport, HIRQ_ADDR, in_isr);
-  }
-
-  // clear all interrupt except SNDBAV_IRQ (never clear by us). Note RCVDAV_IRQ, HXFRDN_IRQ already clear while processing
-  hirq &= (uint8_t) ~HIRQ_SNDBAV_IRQ;
-  if (hirq) {
-    hirq_write(rhport, hirq, in_isr);
-  }
+  } while (hirq);
 }
 
 // Interrupt handler
