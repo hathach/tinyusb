@@ -6,11 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "portable/st/stm32_fsdev/fsdev_common.c"
-#include "portable/st/stm32_fsdev/dcd_stm32_fsdev.c"
-
-uint32_t test_usb_regs[0x60 / 4];
-uint32_t test_pma[1024 / 4];
+#include "fsdev_test.h"
 
 static unsigned setup_events, xfer_events;
 static uint16_t max_hwfifo_read; // largest copy out of the PMA the driver may ask for
@@ -28,29 +24,6 @@ void tu_hwfifo_read(const volatile void *hwfifo, uint8_t *dest, uint16_t len, co
   (void) access_mode;
   assert(len <= max_hwfifo_read);
   memcpy(dest, (const void *) (uintptr_t) hwfifo, len);
-}
-
-void tu_hwfifo_write(volatile void *hwfifo, const uint8_t *src, uint16_t len, const tu_hwfifo_access_t *access_mode) {
-  (void) access_mode;
-  memcpy((void *) (uintptr_t) hwfifo, src, len);
-}
-
-// Only endpoints transferring through a tu_fifo use these; EP0 never does
-uint16_t tu_fifo_read_n_access_mode(tu_fifo_t *f, void *buffer, uint16_t n, const tu_hwfifo_access_t *access_mode) {
-  (void) f;
-  (void) buffer;
-  (void) access_mode;
-  assert(false);
-  return n;
-}
-
-uint16_t tu_fifo_write_n_access_mode(tu_fifo_t *f, const void *data, uint16_t n,
-                                     const tu_hwfifo_access_t *access_mode) {
-  (void) f;
-  (void) data;
-  (void) access_mode;
-  assert(false);
-  return n;
 }
 
 // Bytes the EP0 RX buffer accepts, from BL_SIZE/NUM_BLOCK of COUNT0_RX

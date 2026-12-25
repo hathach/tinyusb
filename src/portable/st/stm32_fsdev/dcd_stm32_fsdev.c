@@ -67,9 +67,8 @@
  * - LPM is not used correctly, or at all?
  *
  * Notes:
- * - The buffer table is allocated as endpoints are opened. The allocation is only
- *   cleared when the device is reset. This may be bad if the USB device needs
- *   to be reconfigured.
+ * - The buffer table is allocated as endpoints are opened. An endpoint keeps its
+ *   buffer until a bus reset or dcd_edpt_close_all().
  */
 
 #include "tusb_option.h"
@@ -96,9 +95,11 @@ typedef struct {
 
 // EP allocator
 typedef struct {
-  uint8_t ep_num;
-  uint8_t ep_type;
-  bool    allocated[2];
+  uint8_t  ep_num;
+  uint8_t  ep_type;
+  bool     allocated[2];
+  uint16_t pma_addr[2]; // (first) buffer, kept until the PMA is reset
+  uint16_t pma_len[2];  // size of one buffer, 0 if none
 } ep_alloc_t;
 
 static xfer_ctl_t xfer_status[CFG_TUD_ENDPPOINT_MAX][2];
@@ -120,7 +121,7 @@ static bool edpt_xfer(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir);
 
 // PMA allocation/access
 static uint16_t ep_buf_ptr; ///< Points to first free memory location
-static uint32_t dcd_pma_alloc(uint16_t len, bool dbuf);
+static uint32_t dcd_pma_alloc(uint8_t ep_idx, uint8_t dir, uint16_t len, bool dbuf);
 static uint8_t  dcd_ep_alloc(uint8_t ep_addr, uint8_t ep_type);
 
 static void edpt0_open(uint8_t rhport);
@@ -217,15 +218,22 @@ void dcd_remote_wakeup(uint8_t rhport) {
   remoteWakeCountdown = 4u; // required to be 1 to 15 ms, ESOF should trigger every 1ms.
 }
 
+// Clear EP allocation status
+static void ep_alloc_clear(uint32_t ep_idx) {
+  ep_alloc_t *ep = &ep_alloc_status[ep_idx];
+  ep->ep_num       = 0xFF;
+  ep->ep_type      = 0xFF;
+  ep->allocated[0] = false;
+  ep->allocated[1] = false;
+  ep->pma_len[0]   = 0;
+  ep->pma_len[1]   = 0;
+}
+
 static void handle_bus_reset(uint8_t rhport) {
   FSDEV_REG->DADDR = 0u; // disable USB Function
 
   for (uint32_t i = 0; i < FSDEV_EP_COUNT; i++) {
-    // Clear EP allocation status
-    ep_alloc_status[i].ep_num       = 0xFF;
-    ep_alloc_status[i].ep_type      = 0xFF;
-    ep_alloc_status[i].allocated[0] = false;
-    ep_alloc_status[i].allocated[1] = false;
+    ep_alloc_clear(i);
   }
 
   // Reset PMA allocation
@@ -477,9 +485,10 @@ void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *req
 /***
  * Allocate a section of PMA
  * In case of double buffering, high 16bit is the address of 2nd buffer
+ * An endpoint opened again without dcd_edpt_close_all() (e.g. SET_INTERFACE) keeps its buffer unless it needs more.
  * During failure, TU_ASSERT is used. If this happens, rework/reallocate memory manually.
  */
-static uint32_t dcd_pma_alloc(uint16_t len, bool dbuf) {
+static uint32_t dcd_pma_alloc(uint8_t ep_idx, uint8_t dir, uint16_t len, bool dbuf) {
   uint8_t  blsize, num_block;
   uint16_t aligned_len = pma_align_buffer_size(len, &blsize, &num_block);
 #ifdef CFG_TUSB_FSDEV_32BIT
@@ -488,6 +497,12 @@ static uint32_t dcd_pma_alloc(uint16_t len, bool dbuf) {
 #endif
   (void)blsize;
   (void)num_block;
+
+  ep_alloc_t *ep = &ep_alloc_status[ep_idx];
+  if (ep->pma_len[dir] >= aligned_len) {
+    const uint32_t kept = ep->pma_addr[dir];
+    return dbuf ? (kept | ((kept + ep->pma_len[dir]) << 16)) : kept;
+  }
 
   uint32_t addr = ep_buf_ptr;
   ep_buf_ptr    = (uint16_t)(ep_buf_ptr + aligned_len); // increment buffer pointer
@@ -499,6 +514,9 @@ static uint32_t dcd_pma_alloc(uint16_t len, bool dbuf) {
 
   // Verify packet buffer is not overflowed
   TU_ASSERT(ep_buf_ptr <= CFG_TUSB_FSDEV_PMA_SIZE, 0xFFFF);
+
+  ep->pma_addr[dir] = (uint16_t)addr;
+  ep->pma_len[dir]  = aligned_len;
 
   return addr;
 }
@@ -556,8 +574,8 @@ void edpt0_open(uint8_t rhport) {
   xfer_status[0][1].max_packet_size = CFG_TUD_ENDPOINT0_SIZE;
   xfer_status[0][1].ep_idx          = 0;
 
-  uint16_t pma_addr0 = (uint16_t)dcd_pma_alloc(CFG_TUD_ENDPOINT0_SIZE, false);
-  uint16_t pma_addr1 = (uint16_t)dcd_pma_alloc(CFG_TUD_ENDPOINT0_SIZE, false);
+  uint16_t pma_addr0 = (uint16_t)dcd_pma_alloc(0, TUSB_DIR_OUT, CFG_TUD_ENDPOINT0_SIZE, false);
+  uint16_t pma_addr1 = (uint16_t)dcd_pma_alloc(0, TUSB_DIR_IN, CFG_TUD_ENDPOINT0_SIZE, false);
 
   btable_set_addr(0, BTABLE_BUF_RX, pma_addr0);
   btable_set_addr(0, BTABLE_BUF_TX, pma_addr1);
@@ -578,19 +596,14 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
   const uint8_t    ep_num      = tu_edpt_number(ep_addr);
   const tusb_dir_t dir         = tu_edpt_dir(ep_addr);
   const uint16_t   packet_size = tu_edpt_packet_size(desc_ep);
-  const uint8_t    ep_idx      = dcd_ep_alloc(ep_addr, desc_ep->bmAttributes.xfer);
-  TU_ASSERT(ep_idx < FSDEV_EP_COUNT);
 
-  uint32_t ep_reg = ep_read(ep_idx) & ~U_EPREG_MASK;
-  ep_reg |= tu_edpt_number(ep_addr) | U_EP_CTR_TX | U_EP_CTR_RX;
-
-  // Set type
+  uint32_t ep_type;
   switch (desc_ep->bmAttributes.xfer) {
     case TUSB_XFER_BULK:
-      ep_reg |= U_EP_BULK;
+      ep_type = U_EP_BULK;
       break;
     case TUSB_XFER_INTERRUPT:
-      ep_reg |= U_EP_INTERRUPT;
+      ep_type = U_EP_INTERRUPT;
       break;
 
     default:
@@ -598,8 +611,15 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
       TU_ASSERT(false);
   }
 
-  /* Create a packet memory buffer area. */
-  uint16_t pma_addr = (uint16_t)dcd_pma_alloc(packet_size, false);
+  // Endpoint and its buffer together: the bus reset ISR frees both
+  fsdev_int_disable(rhport);
+  const uint8_t  ep_idx   = dcd_ep_alloc(ep_addr, desc_ep->bmAttributes.xfer);
+  const uint16_t pma_addr = (uint16_t)dcd_pma_alloc(ep_idx, dir, packet_size, false);
+  fsdev_int_enable(rhport);
+
+  uint32_t ep_reg = ep_read(ep_idx) & ~U_EPREG_MASK;
+  ep_reg |= tu_edpt_number(ep_addr) | ep_type | U_EP_CTR_TX | U_EP_CTR_RX;
+
   btable_set_addr(ep_idx, dir == TUSB_DIR_IN ? BTABLE_BUF_TX : BTABLE_BUF_RX, pma_addr);
 
   xfer_ctl_t *xfer      = xfer_ctl_ptr(ep_num, dir);
@@ -627,11 +647,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
   for (uint32_t i = 1; i < FSDEV_EP_COUNT; i++) {
     // Reset endpoint
     ep_write(i, 0, false);
-    // Clear EP allocation status
-    ep_alloc_status[i].ep_num       = 0xFF;
-    ep_alloc_status[i].ep_type      = 0xFF;
-    ep_alloc_status[i].allocated[0] = false;
-    ep_alloc_status[i].allocated[1] = false;
+    ep_alloc_clear(i);
   }
 
   dcd_int_enable(rhport);
@@ -645,15 +661,18 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
 
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t dir    = tu_edpt_dir(ep_addr);
-  const uint8_t ep_idx = dcd_ep_alloc(ep_addr, TUSB_XFER_ISOCHRONOUS);
 
+  // Endpoint and its buffer together: the bus reset ISR frees both
+  fsdev_int_disable(rhport);
+  const uint8_t ep_idx = dcd_ep_alloc(ep_addr, TUSB_XFER_ISOCHRONOUS);
   #if CFG_TUD_FSDEV_DOUBLE_BUFFERED_ISO_EP != 0
-  uint32_t pma_addr  = dcd_pma_alloc(largest_packet_size, true);
+  uint32_t pma_addr  = dcd_pma_alloc(ep_idx, dir, largest_packet_size, true);
   uint16_t pma_addr2 = (uint16_t)(pma_addr >> 16);
   #else
-  uint32_t pma_addr  = dcd_pma_alloc(largest_packet_size, false);
+  uint32_t pma_addr  = dcd_pma_alloc(ep_idx, dir, largest_packet_size, false);
   uint16_t pma_addr2 = (uint16_t)pma_addr;
   #endif
+  fsdev_int_enable(rhport);
 
   #if FSDEV_USE_SBUF_ISO == 0
   btable_set_addr(ep_idx, 0, (uint16_t)pma_addr);
