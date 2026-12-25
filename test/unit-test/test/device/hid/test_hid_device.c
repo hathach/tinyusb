@@ -40,6 +40,9 @@ static uint16_t get_report_ret;
 static uint8_t get_report_id;
 static uint16_t get_report_reqlen;
 
+static uint8_t in_report[CFG_TUD_HID_EP_BUFSIZE]; // last report queued on the IN endpoint
+static uint16_t in_report_len;
+
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer,
                                uint16_t reqlen) {
   (void) instance; (void) report_type;
@@ -63,6 +66,7 @@ void setUp(void) {
   get_report_ret = 0;
   get_report_id = 0;
   get_report_reqlen = 0;
+  in_report_len = 0;
   host_bus_reset();
   host_set_config(1);
 }
@@ -149,4 +153,41 @@ void test_get_report_prefixes_report_id(void) {
   TEST_ASSERT_EQUAL_HEX8(REPORT_ID, x->data[0]);
   TEST_ASSERT_EQUAL_HEX8_ARRAY(report_payload, x->data + 1, sizeof(report_payload));
   host_complete_ep0(EP_CTRL_OUT, 0);
+}
+
+//--------------------------------------------------------------------+
+// tud_hid_n_report()
+//--------------------------------------------------------------------+
+static bool hid_in_xfer(uint8_t rhport, uint8_t ep, uint8_t* buf, uint16_t len, bool is_isr, int n) {
+  (void) rhport; (void) is_isr; (void) n;
+  TEST_ASSERT_EQUAL_HEX8(EP_HID_IN, ep);
+  TEST_ASSERT_LESS_OR_EQUAL(sizeof(in_report), len);
+  memcpy(in_report, buf, len);
+  in_report_len = len;
+  return true;
+}
+
+// a report that does not fit, or has no data, is refused and leaves the IN endpoint free for the next one (#2087)
+void test_refused_report_leaves_endpoint_free(void) {
+  static const uint8_t report[CFG_TUD_HID_EP_BUFSIZE + 1] = { 0x5A, 0xA5 };
+  dcd_edpt_xfer_Stub(hid_in_xfer);
+
+  TEST_ASSERT_FALSE(tud_hid_report(0, report, sizeof(report)));
+  TEST_ASSERT_FALSE(tud_hid_report(REPORT_ID, report, CFG_TUD_HID_EP_BUFSIZE)); // no room for the report ID
+  TEST_ASSERT_FALSE(tud_hid_report(0, NULL, 1));
+  TEST_ASSERT_EQUAL(0, in_report_len);
+
+  TEST_ASSERT_TRUE(tud_hid_report(REPORT_ID, report, CFG_TUD_HID_EP_BUFSIZE - 1));
+  TEST_ASSERT_EQUAL(CFG_TUD_HID_EP_BUFSIZE, in_report_len);
+  TEST_ASSERT_EQUAL_HEX8(REPORT_ID, in_report[0]);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(report, in_report + 1, CFG_TUD_HID_EP_BUFSIZE - 1);
+}
+
+// before the interface is opened its endpoint address is 0, which is EP0 OUT (#249)
+void test_report_before_mount_leaves_ep0_alone(void) {
+  host_bus_reset();
+  const unsigned queued = ep0_count;
+  TEST_ASSERT_FALSE(tud_hid_report(0, report_payload, sizeof(report_payload)));
+  TEST_ASSERT_EQUAL(queued, ep0_count);
+  TEST_ASSERT_TRUE(usbd_edpt_claim(0, EP_CTRL_OUT)); // not left claimed
 }

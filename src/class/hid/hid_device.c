@@ -95,22 +95,23 @@ bool tud_hid_n_ready(uint8_t instance) {
 bool tud_hid_n_report(uint8_t instance, uint8_t report_id, void const *report, uint16_t len) {
   TU_VERIFY(instance < CFG_TUD_HID);
   const uint8_t rhport = 0;
-  hidd_interface_t *p_hid = &_hidd_itf[instance];
+  const uint8_t ep_in = _hidd_itf[instance].ep_in;
   hidd_epbuf_t *p_epbuf = &_hidd_epbuf[instance];
 
-  // claim endpoint
-  TU_VERIFY(usbd_edpt_claim(rhport, p_hid->ep_in));
+  // refuse before claiming, so that no return leaves the endpoint claimed. Address 0 is not opened yet
+  const uint8_t id_len = report_id ? 1 : 0;
+  TU_VERIFY(ep_in != 0 && len + id_len <= CFG_TUD_HID_EP_BUFSIZE && (report != NULL || len == 0));
+  TU_VERIFY(usbd_edpt_claim(rhport, ep_in));
 
   // prepare data
   if (report_id) {
     p_epbuf->epin[0] = report_id;
-    TU_VERIFY(0 == tu_memcpy_s(p_epbuf->epin + 1, CFG_TUD_HID_EP_BUFSIZE - 1, report, len));
-    len++;
-  } else {
-    TU_VERIFY(0 == tu_memcpy_s(p_epbuf->epin, CFG_TUD_HID_EP_BUFSIZE, report, len));
+  }
+  if (len > 0) {
+    memcpy(p_epbuf->epin + id_len, report, len);
   }
 
-  return usbd_edpt_xfer(rhport, p_hid->ep_in, p_epbuf->epin, len, false);
+  return usbd_edpt_xfer(rhport, ep_in, p_epbuf->epin, (uint16_t) (len + id_len), false);
 }
 
 uint8_t tud_hid_n_interface_protocol(uint8_t instance) {
