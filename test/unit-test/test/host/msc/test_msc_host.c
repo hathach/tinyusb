@@ -36,7 +36,7 @@ static msc_csw_t complete_csw;
 static uint32_t  last_cbw_tag; // the device echoes it in the CSW
 static bool     retry_submitted;
 static uint8_t  enum_buf[64];
-static uint8_t  data[98304];
+TU_ATTR_ALIGNED(4) static uint8_t data[98304];
 
 static uint8_t opened_ep[4];
 static uint8_t opened_count;
@@ -160,6 +160,9 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
   (void) complete_cb;
   (void) user_data;
   TEST_ASSERT_LESS_THAN(MAX_XFERS, xfer_count);
+  if (((uintptr_t) buffer & (TUP_HCD_MEM_ALIGN - 1u)) != 0) {
+    return false; // as usbh does
+  }
   if (ep_addr == claimed_ep) {
     claimed_ep = 0; // usbh drops it once the transfer ends, which these tests drive themselves
   }
@@ -584,6 +587,88 @@ void test_msc_host_data_tail_through_bounce_buffer(void) {
   TEST_ASSERT_EQUAL(4, xfer_count); // CSW next
   reply_csw_passed();
   TEST_ASSERT_EQUAL(0, complete_csw.data_residue);
+}
+
+// A host controller that needs aligned buffers: the data of an unaligned one goes through the endpoint buffer
+static void start_unaligned(uint8_t dir, uint32_t len) {
+  const msc_cbw_t cbw = {.signature = MSC_CBW_SIGNATURE, .tag = 0x1234, .total_bytes = len, .dir = dir};
+  TEST_ASSERT_TRUE(tuh_msc_scsi_command(DADDR, &cbw, data + 1, record_complete, 0));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+}
+
+static void assert_unaligned_ends(uint8_t csw_xfer, uint32_t residue) {
+  TEST_ASSERT_EQUAL(csw_xfer + 1, xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[csw_xfer]);
+  reply_csw_raw(&(msc_csw_t) {.signature = MSC_CSW_SIGNATURE, .tag = last_cbw_tag, .data_residue = residue});
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PASSED, complete_csw.status);
+}
+
+void test_msc_host_unaligned_data_in(void) {
+  enumerate();
+  memset(data, 0xA5, sizeof(data));
+  start_unaligned(TUSB_DIR_IN_MASK, 1100);
+  static const uint16_t len[] = {512, 512, 76};
+  for (uint8_t i = 0; i < 3; i++) {
+    TEST_ASSERT_EQUAL(2 + i, xfer_count);
+    TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[1 + i]);
+    TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[1 + i]);
+    memset(xfer_buf[1 + i], 0x10 + i, BULK_MPS);
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, len[i]));
+  }
+  TEST_ASSERT_EQUAL_HEX8(0xA5, data[0]);
+  TEST_ASSERT_EACH_EQUAL_HEX8(0x10, data + 1, 512);
+  TEST_ASSERT_EACH_EQUAL_HEX8(0x11, data + 513, 512);
+  TEST_ASSERT_EACH_EQUAL_HEX8(0x12, data + 1025, 76);
+  TEST_ASSERT_EQUAL_HEX8(0xA5, data[1101]);
+  assert_unaligned_ends(4, 0);
+}
+
+void test_msc_host_unaligned_data_out(void) {
+  enumerate();
+  for (uint32_t i = 0; i < 600; i++) {
+    data[1 + i] = (uint8_t) (i * 7);
+  }
+  start_unaligned(TUSB_DIR_OUT, 600);
+  TEST_ASSERT_EQUAL(2, xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, xfer_ep[1]);
+  TEST_ASSERT_EQUAL(512, xfer_len[1]);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(data + 1, xfer_buf[1], 512);
+  memset(xfer_buf[1], 0, 512); // nothing is copied back
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, 512));
+  TEST_ASSERT_EQUAL(3, xfer_count);
+  TEST_ASSERT_EQUAL(88, xfer_len[2]);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(data + 513, xfer_buf[2], 88);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, 88));
+  for (uint32_t i = 0; i < 600; i++) {
+    TEST_ASSERT_EQUAL_HEX8((uint8_t) (i * 7), data[1 + i]);
+  }
+  assert_unaligned_ends(3, 0);
+}
+
+// a short packet or a STALL ends the data stage: the CSW is next, as with an aligned buffer
+void test_msc_host_unaligned_data_ends_early(void) {
+  static const struct { uint8_t dir, ep; xfer_result_t result; uint32_t len; } ends[] = {
+    {TUSB_DIR_IN_MASK, EP_IN, XFER_RESULT_SUCCESS, 100},
+    {TUSB_DIR_IN_MASK, EP_IN, XFER_RESULT_SUCCESS, 0},
+    {TUSB_DIR_IN_MASK, EP_IN, XFER_RESULT_STALLED, 0},
+    {TUSB_DIR_OUT, EP_OUT, XFER_RESULT_STALLED, 0},
+  };
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(ends); i++) {
+    setUp();
+    enumerate();
+    memset(data, 0xA5, sizeof(data));
+    start_unaligned(ends[i].dir, 2048);
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, ends[i].ep, XFER_RESULT_SUCCESS, 512));
+    TEST_ASSERT_EQUAL(3, xfer_count);
+    memset(xfer_buf[2], 0x11, BULK_MPS);
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, ends[i].ep, ends[i].result, ends[i].len));
+    for (uint32_t k = 0; k < ends[i].len; k++) {
+      TEST_ASSERT_EQUAL_HEX8(0x11, data[513 + k]);
+    }
+    TEST_ASSERT_EQUAL_HEX8(0xA5, data[513 + ends[i].len]);
+    assert_unaligned_ends(3, 2048 - 512 - ends[i].len);
+  }
 }
 
 // A CSW transfer that fails or comes up short must not complete the command with the previous command's CSW
