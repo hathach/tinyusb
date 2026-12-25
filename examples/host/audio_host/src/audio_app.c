@@ -332,18 +332,18 @@ void tuh_audio_event_cb(uint8_t idx, uint8_t stream_idx, tuh_audio_event_t event
   const char *stream_name = (stream_idx == cap_stream_idx) ? "capture" : "playback";
 
   if (event == TUH_AUDIO_EVENT_START_COMPLETE) {
-    printf("  %s start %s: result=%u\r\n", stream_name, result == XFER_RESULT_SUCCESS ? "complete" : "failed", result);
+    printf("  %s start %s: result=%d\r\n", stream_name, result == XFER_RESULT_SUCCESS ? "complete" : "failed", (int) result);
     if (result == XFER_RESULT_SUCCESS) {
       return;
     }
   } else if (event == TUH_AUDIO_EVENT_STOP_COMPLETE) {
-    printf("  %s stop %s: result=%u\r\n", stream_name, result == XFER_RESULT_SUCCESS ? "complete" : "failed", result);
+    printf("  %s stop %s: result=%d\r\n", stream_name, result == XFER_RESULT_SUCCESS ? "complete" : "failed", (int) result);
     if (result != XFER_RESULT_SUCCESS) {
       fail_event_count++;
     }
     return;
   } else {
-    printf("  %s transfer failed: result=%u\r\n", stream_name, result);
+    printf("  %s transfer failed: result=%d\r\n", stream_name, (int) result);
   }
 
   fail_event_count++;
@@ -393,7 +393,7 @@ static void configure_stream_controls(uint8_t idx, uint8_t stream_idx, const cha
       result = tuh_audio_mute_set_sync(idx, stream_idx, false);
     }
     if (result != XFER_RESULT_SUCCESS) {
-      printf("  Accessing %s master mute failed: result=%u\r\n", stream_name, result);
+      printf("  Accessing %s master mute failed: result=%d\r\n", stream_name, (int) result);
     }
   }
 
@@ -413,7 +413,7 @@ static void configure_stream_controls(uint8_t idx, uint8_t stream_idx, const cha
       printf("  %s volume set: %d (1/256 dB)\r\n", stream_name, (int)target);
     }
     if (result != XFER_RESULT_SUCCESS) {
-      printf("  Setting %s volume failed: result=%u\r\n", stream_name, result);
+      printf("  Setting %s volume failed: result=%d\r\n", stream_name, (int) result);
     }
   }
 

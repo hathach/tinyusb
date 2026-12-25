@@ -912,7 +912,7 @@ bool audioh_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uin
   // missed service interval) is a dropped packet: continue with an empty one.
   // Stop on a stall or when failures persist.
   if (result != XFER_RESULT_SUCCESS) {
-    TU_LOG_DRV("  AUDIO transfer failed: addr=%u ep=%02x result=%u\r\n", dev_addr, ep_addr, result);
+    TU_LOG_DRV("  AUDIO transfer failed: addr=%u ep=%02x result=%d\r\n", dev_addr, ep_addr, (int) result);
     if (s->operation == AUDIOH_STREAM_OP_STOP) {
       return true; // draining for a stop: not reported, not re-armed
     }
