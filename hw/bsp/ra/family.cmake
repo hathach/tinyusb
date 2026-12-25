@@ -155,7 +155,9 @@ function(family_configure_example TARGET RTOS)
 
   # No .bin/.hex otherwise: option-setting and data-flash sections pad the .bin to 16 MB (RA4/RA6) or 620 MB (RA8)
   if (DEFINED DFU_UTIL_VID_PID)
-    family_add_bin_hex(${TARGET}) # dfu-util flashes the .bin
+    # dfu-util flashes the .bin: code flash sections only, as family.mk
+    set(OBJCOPY_BIN_OPTION --only-section .text --only-section .data --only-section .rodata --only-section .bss)
+    family_add_bin_hex(${TARGET})
     family_flash_dfu_util(${TARGET} ${DFU_UTIL_VID_PID})
   endif ()
 endfunction()
