@@ -199,24 +199,18 @@ static void usb30_hw_reinit_task(void *param) {
   if (!_hw_reinit_deferred) {
     return; // cancelled (dcd_init re-ran while this was queued), or an earlier copy already ran it
   }
-  // The training-exhausted tick ignores _hw_reinit_deferred and can take the port at any point here
-  // (including usb30_hw_init()'s ~0.3 s BUSY poll): USB3 must not come back up under it
-  if (fallback_owns_port()) {
-    _hw_reinit_deferred = false;
-    return;
-  }
   link_delay_us(30000);
-  if (fallback_owns_port()) {
-    _hw_reinit_deferred = false;
-    return;
+  if (!_hw_reinit_deferred) {
+    return; // cancelled during the settle: a disconnect or deinit may keep the vectors masked
   }
-  usb30_hw_init();
-  if (fallback_owns_port()) {
-    usb30_hw_deinit(); // dcd_int_enable() keeps the USBSS/LINK vectors masked in FB_USB3_OFF
+  // Masked: a partner loss taken after usb30_hw_init() enables the link interrupts would have its own request cleared
+  // below, and a fallback tick could take the port under the init. Both stay pending until dcd_int_enable().
+  dcd_int_disable(0);
+  if (!fallback_owns_port()) {
+    usb30_hw_init();
   }
-  // Cleared only now: the fallback tick skips its own re-init while it is set, and one inside the window
-  // would discard the TERM_PRESENT usb30_hw_init() just latched
   _hw_reinit_deferred = false;
+  dcd_int_enable(0);
 }
 
 static void usb30_bus_reset_from_isr(void) {

@@ -8,7 +8,9 @@
 #define CORE_RISCV_H
 
 typedef enum {
-  USBHS_IRQn = 0
+  USBHS_IRQn = 0,
+  USBSS_IRQn,
+  LINK_IRQn
 } IRQn_Type;
 
 #define PFIC_EnableIRQ(_irq)  ((void) (_irq))
