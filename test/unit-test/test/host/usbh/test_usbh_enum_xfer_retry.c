@@ -21,6 +21,7 @@ static bool     port_connected;
 static uint32_t port_reset_count;
 static uint32_t setup_send_count;
 static uint8_t  setup_send_daddr;
+static uint16_t ep0_open_size; // wMaxPacketSize of the last endpoint opened
 
 //--------------------------------------------------------------------+
 // HCD stubs
@@ -82,7 +83,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep_desc) {
   (void) rhport;
   (void) daddr;
-  (void) ep_desc;
+  ep0_open_size = tu_edpt_packet_size(ep_desc);
   return true;
 }
 
@@ -211,6 +212,7 @@ void setUp(void) {
   port_reset_count             = 0;
   setup_send_count             = 0;
   setup_send_daddr             = TUSB_INDEX_INVALID_8;
+  ep0_open_size                = 0;
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
   _usbh_q                      = osal_queue_create(&_usbh_qdef);
   tu_fifo_clear(&_usbh_pending_ctrl_q);
@@ -286,6 +288,42 @@ void test_last_try_failing_resets_port(void) {
   fire_delay();
   request_fails();
   TEST_ASSERT_EQUAL(ENUM_AFTER_XFER_RETRY_DELAY, _usbh_data.call_after.arg);
+}
+
+// Enumerate up to the open of the new address's EP0, the device's first 8 descriptor bytes holding bcd_usb and
+// max_packet_size0, and return the size it is opened with
+static uint16_t enumerate_ep0_size(uint16_t bcd_usb, uint8_t max_packet_size0) {
+  tusb_desc_device_t desc = desc_device;
+  desc.bcdUSB             = bcd_usb;
+  desc.bMaxPacketSize0    = max_packet_size0;
+
+  setUp();
+  send_first_request();
+  TEST_ASSERT_EQUAL_UINT16(8, ep0_open_size); // address 0
+  request_succeeds(&desc, 8);
+  TEST_ASSERT_EQUAL_UINT8(TUSB_REQ_SET_ADDRESS, _usbh_epbuf.request.bRequest);
+  request_succeeds(NULL, 0);
+  TEST_ASSERT_EQUAL(ENUM_AFTER_SET_ADDRESS_RECOVERY_DELAY, _usbh_data.call_after.arg);
+  fire_delay();
+  return ep0_open_size;
+}
+
+// A USB 3.x device that keeps its SuperSpeed descriptor on a USB 2.0 link reports 9, the exponent of 512 (USB 3.2
+// 9.6.1): its EP0 is opened with the 64 bytes the link allows, not with 9 (#3930)
+void test_usb3_ep0_size_exponent_opens_64(void) {
+  TEST_ASSERT_EQUAL_UINT16(64, enumerate_ep0_size(0x0210, 9));
+  TEST_ASSERT_EQUAL_UINT16(64, enumerate_ep0_size(0x0300, 9));
+  TEST_ASSERT_EQUAL_UINT16(64, enumerate_ep0_size(0x0310, 9));
+  TEST_ASSERT_EQUAL_UINT16(64, enumerate_ep0_size(0x0320, 9));
+}
+
+// A size in bytes is used as reported, by a USB 3.x device too: 8 is not taken for the exponent of 256
+void test_ep0_size_in_bytes_is_kept(void) {
+  static const uint8_t sizes[] = {8, 16, 32, 64};
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(sizes); i++) {
+    TEST_ASSERT_EQUAL_UINT16(sizes[i], enumerate_ep0_size(0x0200, sizes[i]));
+    TEST_ASSERT_EQUAL_UINT16(sizes[i], enumerate_ep0_size(0x0310, sizes[i]));
+  }
 }
 
 // A timeout is not sent again: the device already NAKed it for CFG_TUH_CONTROL_TIMEOUT_MS
