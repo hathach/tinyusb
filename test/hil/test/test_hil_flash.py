@@ -30,7 +30,7 @@ if sys.platform == 'win32':
 import change_impact  # noqa: E402
 import hil_flash  # noqa: E402
 import wch_uart_flash  # noqa: E402
-from helper import agentrc, hil_util  # noqa: E402
+from helper import agentrc, hil_util, usb_observe  # noqa: E402
 from test_change_impact import flasher_names, roster_flashers  # noqa: E402
 
 PROVIDER_FILES = ('skills/hil/scripts/hil_flash.py', *hil_util.provider().FILES)   # hil_flash and its by-path closure
@@ -265,6 +265,8 @@ class WchFlashers(unittest.TestCase):
     OPENOCD_WCH = {'name': 'openocd', 'uid': 'D3008F0657DB', 'args': '-f target/wch-riscv.cfg',
                    'verify': False, 'args_program': '-c "halt" -c "riscv dmi_write 0x10 0"'}
 
+    LOADER_BOARD = {'name': 'b', 'uid': 'U', 'flasher': BOARDS['wch_uart_loader']}
+
     def setUp(self):
         self.cmds = []
         self.provider = Provider(self)
@@ -308,28 +310,71 @@ class WchFlashers(unittest.TestCase):
         cmd = [sys.executable, script, '--uid', 'X; touch /tmp/pwn', '/tmp/my fw.bin']
         self.assertEqual(run.call_args_list, [mock.call(cmd, timeout=7), mock.call(cmd, timeout=3)])
 
+    def park_clock(self, enumerations=lambda now: [1], serial=lambda now, timeout: 'u', read_takes=0):
+        """A clock that only sleep() and a serial read (`read_takes` s) advance, the enumerations at each time
+        (each on port 2-1), and what reading their serial gives."""
+        now = [0.0]
+
+        def read(path, timeout):
+            at = now[0]
+            now[0] += min(timeout, read_takes)
+            return serial(at, timeout)
+        clock = types.SimpleNamespace(monotonic=lambda: now[0],
+                                      sleep=lambda s: now.__setitem__(0, now[0] + s))
+        for obj, name, value in (
+                (hil_flash, 'time', clock),
+                (usb_observe, 'read_sysfs', read),
+                (usb_observe, 'usb_devices', lambda: [
+                    {'busport': '2-1', 'ino': i, 'dir': f'/sys/{i}'} for i in enumerations(now[0])])):
+            patcher = mock.patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return now
+
     def test_wch_uart_loader_reset_reports_park_result(self):
         """A park that could not be written is a board that was never reset: report it (1)
         rather than masking it. A successful park sits out the BSP's park window first."""
-        board = {'name': 'b', 'flasher': dict(BOARDS['wch_uart_loader'])}
+        now = self.park_clock()
         with mock.patch.object(hil_flash, '_wch_uart_park', return_value=False):
-            self.assertEqual(1, hil_flash.reset_wch_uart_loader(board, run=self.record).returncode)
-        with mock.patch.object(hil_flash, '_wch_uart_park', return_value=True), \
-             mock.patch.object(hil_flash.time, 'sleep') as slept:
-            self.assertEqual(0, hil_flash.reset_wch_uart_loader(board, run=self.record).returncode)
-        (wait,), _ = slept.call_args
-        self.assertAlmostEqual(wait, hil_flash.WCH_PARK_ENTRY + hil_flash.WCH_PARK_WINDOW, delta=1)
+            self.assertEqual(1, hil_flash.reset_wch_uart_loader(self.LOADER_BOARD, run=self.record).returncode)
+        self.assertEqual(now[0], 0)
+        with mock.patch.object(hil_flash, '_wch_uart_park', return_value=True):
+            self.assertEqual(0, hil_flash.reset_wch_uart_loader(self.LOADER_BOARD, run=self.record).returncode)
+        self.assertAlmostEqual(now[0], hil_flash.WCH_PARK_ENTRY + hil_flash.WCH_PARK_WINDOW)
         self.assertEqual([], self.cmds, 'park is a VCP write, never a shell command')
+
+    def test_wch_uart_park_ends_when_the_board_enumerates_anew(self):
+        for name, before in (('enumerated', [1]), ('host example', [])):
+            with self.subTest(name), mock.patch.object(hil_flash, '_wch_uart_park', return_value=True):
+                now = self.park_clock(lambda t: before if t < 1 else [] if t < 10 else [2])
+                self.assertEqual(0, hil_flash.reset_wch_uart_loader(self.LOADER_BOARD).returncode)
+                self.assertAlmostEqual(now[0], 10, delta=0.3)
+
+    def test_wch_uart_park_goes_on_past_other_and_unreadable_devices(self):
+        """An ignored park leaves the board enumerated; its serial may be unreadable at first."""
+        window = hil_flash.WCH_PARK_ENTRY + hil_flash.WCH_PARK_WINDOW
+        for name, enumerations, serial in (
+                ('unreadable at first', lambda t: [1], lambda t, timeout: None if t < 1 else 'U'),
+                ('a peer', lambda t: [1] if t < 5 else [1, 7], lambda t, timeout: 'PEER')):
+            with self.subTest(name), mock.patch.object(hil_flash, '_wch_uart_park', return_value=True):
+                now = self.park_clock(enumerations, serial)
+                self.assertEqual(0, hil_flash.reset_wch_uart_loader(self.LOADER_BOARD).returncode)
+                self.assertAlmostEqual(now[0], window)
+
+    def test_wch_uart_park_bounds_slow_serial_reads_by_the_callers_timeout(self):
+        now = self.park_clock(lambda t: [1] if t < 1 else [2, 3, 4], lambda t, timeout: None, read_takes=60)
+        with mock.patch.object(hil_flash, '_wch_uart_park', return_value=True):
+            hil_flash.reset_wch_uart_loader(self.LOADER_BOARD, timeout=4)
+        self.assertAlmostEqual(now[0], 4)
 
     def park_on_tty(self, run, timeout):
         with tempfile.TemporaryDirectory() as tmp:
             tty = os.path.join(tmp, 'usb-WCH_WCH-Link_E8E68F066EEE-if01')
             Path(tty).touch()
-            board = {'name': 'b', 'flasher': dict(BOARDS['wch_uart_loader'])}
-            with mock.patch.object(hil_flash.hil_util.glob, 'glob', return_value=[tty]), \
-                 mock.patch.object(hil_flash.time, 'sleep') as slept:
-                rc = hil_flash.reset_wch_uart_loader(board, timeout=timeout, run=run).returncode
-            return rc, tty, Path(tty).read_bytes(), slept
+            now = self.park_clock()
+            with mock.patch.object(hil_flash.hil_util.glob, 'glob', return_value=[tty]):
+                rc = hil_flash.reset_wch_uart_loader(self.LOADER_BOARD, timeout=timeout, run=run).returncode
+            return rc, tty, Path(tty).read_bytes(), now[0]
 
     def test_wch_uart_park_runs_stty_and_the_write_through_the_callers_runner(self):
         """The farm check's runner tracks every subprocess for its cleanup: stty and the park
@@ -354,7 +399,7 @@ class WchFlashers(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 124 if cmd[0] == sys.executable else 0)
         rc, _, _, slept = self.park_on_tty(run, timeout=3)
         self.assertEqual(rc, 1, 'a write the runner had to kill is no reset')
-        slept.assert_not_called()
+        self.assertEqual(slept, 0)
         self.assertEqual(len(bounds), 2)
         self.assertTrue(all(0 < b <= 3 for b in bounds), bounds)
 
@@ -364,8 +409,7 @@ class WchFlashers(unittest.TestCase):
         bounds.clear()
         rc, _, _, slept = self.park_on_tty(accepted, timeout=4)
         self.assertEqual(rc, 0)
-        (wait,), _ = slept.call_args
-        self.assertLessEqual(wait, 4)
+        self.assertEqual(slept, 4)
         self.assertLessEqual(bounds[0], 4)
 
     def test_find_firmware_hands_the_uart_loader_its_bin(self):

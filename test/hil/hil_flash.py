@@ -38,8 +38,8 @@ JLINK_CRASH_RETRIES = 2
 PYOCD_PROJECT_DIR = hil_util.TINYUSB_ROOT / 'test/hil/pyocd'
 
 # ch32h417 BSP park window (hw/bsp/ch32h417/family.c board_init): ~10 s of no USB at all, entered
-# on a park request. Wait it out (plus slack) before telling a caller the board was reset,
-# otherwise the park itself reads as a failure to re-enumerate.
+# on a park request. Wait for its end, at most this long (with slack), before telling a caller the
+# board was reset, otherwise the park itself reads as a failure to re-enumerate.
 WCH_PARK_WINDOW = 12  # s
 
 
@@ -175,12 +175,29 @@ def flash_wch_uart_loader(board, firmware, timeout=None, *, run=None):
 
 def reset_wch_uart_loader(board, timeout=None, *, run=None):
     # A successful write is not proof of a reset: a board already in the UART loader eats the park
-    # bytes (loader states: hw/bsp/ch32h417/family.c). The park window is waited out inside the
-    # caller's bound, so a re-enumeration wait does not read the park as a dead board.
+    # bytes (loader states: hw/bsp/ch32h417/family.c). The park (WCH_PARK_WINDOW) is waited out inside
+    # the caller's bound.
+    from helper import usb_observe   # deferred: agentrc's module, absent in a bare checkout
+
+    def enumerations():
+        return {(d['busport'], d['ino']): d['dir'] for d in usb_observe.usb_devices()}
+
     deadline = time.monotonic() + _bound(timeout)
+    before = enumerations()   # whatever their serials: one unreadable now is not new later
     ok = _wch_uart_park(board['flasher'], deadline, run)
     if ok:
-        time.sleep(max(0, min(WCH_PARK_ENTRY + WCH_PARK_WINDOW, deadline - time.monotonic())))
+        end = min(time.monotonic() + WCH_PARK_ENTRY + WCH_PARK_WINDOW, deadline)
+
+        def left(cap):
+            return max(0, min(cap, end - time.monotonic()))
+
+        def is_board(path):
+            sn = usb_observe.read_sysfs(os.path.join(path, 'serial'), left(usb_observe.SYSFS_READ_GRACE))
+            return sn is not None and sn.lower() == board['uid'].lower()
+
+        time.sleep(left(WCH_PARK_ENTRY))
+        while left(1) and not any(is_board(path) for new, path in enumerations().items() if new not in before):
+            time.sleep(left(0.25))
     return subprocess.CompletedProcess(args='park', returncode=0 if ok else 1)
 
 
