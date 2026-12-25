@@ -107,8 +107,7 @@ typedef union {
     // HCD: make use of 5 reserved bits
     uint32_t used              : 1;
     uint32_t is_interrupt_xfer : 1;
-    uint32_t is_reclaiming     : 1;
-    uint32_t                   : 2;
+    uint32_t                   : 3;
   };
   uint32_t value;
 } ohci_ed_word0_t;
@@ -125,10 +124,10 @@ typedef union {
 TU_VERIFY_STATIC(sizeof(ohci_ed_word2_t) == 4, "size is not correct" );
 
 typedef struct TU_ATTR_ALIGNED(ED_ALIGN_SIZE) {
-  ohci_ed_word0_t w0; // Word 0
+  volatile ohci_ed_word0_t w0; // Word 0
   uint32_t td_tail; // Word 1
   volatile ohci_ed_word2_t td_head; // Word 2
-  uint32_t next; // Word 3
+  volatile uint32_t next; // Word 3
 } ohci_ed_t;
 TU_VERIFY_STATIC(sizeof(ohci_ed_t) == ED_ALIGN_SIZE, "size is not correct" );
 
@@ -183,7 +182,6 @@ typedef struct TU_ATTR_ALIGNED(256) {
   gtd_extra_data_t gtd_extra[GTD_MAX];
 
   volatile uint16_t frame_number_hi;
-  volatile uint16_t reclaim_frame;
 } ohci_data_t;
 
 //--------------------------------------------------------------------+
