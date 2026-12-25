@@ -36,14 +36,18 @@ static uint32_t      link_pending;  // LINK_INT_FLAG bits waiting for the link v
 static unsigned      ticks_taken;
 static unsigned      usb2_inits;
 
-// what another task or the link does at the next USBSS access that fits
+// what another task or the link does at the next USBSS access, or vector mask write, that fits
 static enum {
   STEP_NONE,
-  RECONNECT_AT_END,    // at usb30_hw_init()'s last write; the link then trains and loses its partner
-  DISCONNECT_AT_INIT,  // once usb30_hw_init() has started, then the next step
-  CONNECT_AT_TEARDOWN, // at the last write of the teardown that repeats the disconnect, then the next step
-  DISABLE_AT_INIT      // usb30_hw_init() sets GO_DISABLED: LINK_IF_DISABLE latches
-} step;
+  RECONNECT_AT_END,     // at usb30_hw_init()'s last write; the link then trains and loses its partner
+  DISCONNECT_AT_INIT,   // once usb30_hw_init() has started, then the next step
+  CONNECT_AT_TEARDOWN,  // at the last write of the teardown that repeats the disconnect, then the next step
+  DISABLE_AT_INIT,      // usb30_hw_init() sets GO_DISABLED: LINK_IF_DISABLE latches
+  DISCONNECT_IN_INIT,   // once usb30_hw_init() has started, with no next step
+  DISCONNECT_AT_UNMASK, // just before step_irq is unmasked, then step_after_disconnect
+  CONNECT_AT_MASK       // just before step_irq is masked again
+} step, step_after_disconnect;
+static IRQn_Type step_irq;
 
 static osal_task_func_t reinit_func;
 static void*            reinit_param;
@@ -86,6 +90,9 @@ static void take_step(void) {
     step = STEP_NONE;
     dcd_disconnect(RHPORT);
     step = CONNECT_AT_TEARDOWN;
+  } else if (step == DISCONNECT_IN_INIT && usbss.LINK_CFG == USBSS_LINK_CFG_INIT) {
+    step = STEP_NONE;
+    dcd_disconnect(RHPORT);
   } else if (step == CONNECT_AT_TEARDOWN && usbss.LINK_INT_CTRL == 0 && usbss.LINK_CTRL == (go_disabled | 3)) {
     step = STEP_NONE;
     dcd_connect(RHPORT);
@@ -115,6 +122,14 @@ static void irq_enable(IRQn_Type irq, bool enabled) {
     tick_at_mask = false;
     tick_pending = true;
     take_tick();
+  }
+  if (enabled && step == DISCONNECT_AT_UNMASK && irq == step_irq) {
+    step = STEP_NONE;
+    dcd_disconnect(RHPORT);
+    step = step_after_disconnect;
+  } else if (!enabled && step == CONNECT_AT_MASK && irq == step_irq) {
+    step = STEP_NONE;
+    dcd_connect(RHPORT);
   }
   irq_enabled[irq] = enabled;
   take_tick();
@@ -277,6 +292,13 @@ static void expect_usb3_off(void) {
   expect_irqs(false, true, false);
 }
 
+static void expect_disconnected(void) {
+  TEST_ASSERT_EQUAL_HEX32(0, usbss.LINK_INT_CTRL);
+  TEST_ASSERT_BITS_LOW(USBSS_LINK_CFG_RX_TERM_EN, usbss.LINK_CFG);
+  TEST_ASSERT_EQUAL(0, usb2_inits);
+  expect_irqs(false, false, false);
+}
+
 static void expect_usb2_active(void) {
   TEST_ASSERT_EQUAL_HEX32(0, usbss.LINK_INT_CTRL);
   TEST_ASSERT_EQUAL(1, usb2_inits);
@@ -362,6 +384,45 @@ void test_connect_while_undoing_the_reinit(void) {
   TEST_ASSERT_EQUAL(FB_USB3_TRAINING, _fb_state);
   TEST_ASSERT_EQUAL(0, _fb_train_ticks);
   TEST_ASSERT_EQUAL_HEX8(RB_TMR_COUNT_EN, R8_TMR0_CTRL_MOD);
+}
+
+void test_disconnect_while_reinitializing(void) {
+  step = DISCONNECT_IN_INIT;
+  run_reinit();
+  TEST_ASSERT_EQUAL(STEP_NONE, step);
+  expect_disconnected();
+  dcd_connect(RHPORT);
+  expect_usb3_on();
+}
+
+static const IRQn_Type usb3_irqs[] = { TMR0_IRQn, USBSS_IRQn, LINK_IRQn };
+
+// the re-init resumes with that vector's unmask
+void test_disconnect_while_unmasking(void) {
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(usb3_irqs); i++) {
+    setUp();
+    step                  = DISCONNECT_AT_UNMASK;
+    step_after_disconnect = STEP_NONE;
+    step_irq              = usb3_irqs[i];
+    run_reinit();
+    TEST_ASSERT_EQUAL(STEP_NONE, step);
+    expect_disconnected();
+    dcd_connect(RHPORT);
+    expect_usb3_on();
+  }
+}
+
+// masking again for that disconnect must not outlive a connect
+void test_connect_while_masking_again(void) {
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(usb3_irqs); i++) {
+    setUp();
+    step                  = DISCONNECT_AT_UNMASK;
+    step_after_disconnect = CONNECT_AT_MASK;
+    step_irq              = usb3_irqs[i];
+    run_reinit();
+    TEST_ASSERT_EQUAL(STEP_NONE, step);
+    expect_usb3_on();
+  }
 }
 
 void test_takeover_when_unmasked(void) {

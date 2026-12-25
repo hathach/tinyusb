@@ -228,8 +228,18 @@ static void usb30_hw_reinit_task(void *param) {
   } while (off != _disconnected);
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   _hw_reinit_active = false; // before the unmask: a dcd_connect() in between unmasks by itself
+  // Same again for the vectors: masked after a disconnect. Not under usbd_spin_lock(), whose unlock may unmask them
+  do {
+    off = _disconnected;
+    if (off) {
+      dcd_int_disable(0);
+    } else {
+      dcd_int_enable(0);
+    }
+  } while (off != _disconnected);
+#else
+  dcd_int_enable(0); // even after a disconnect: dcd_connect() does not unmask
 #endif
-  dcd_int_enable(0);
 }
 
 static void usb30_bus_reset_from_isr(void) {
