@@ -88,6 +88,7 @@ static void receive(uint32_t len) {
 //--------------------------------------------------------------------+
 void setUp(void) {
   out_buf    = NULL;
+  in_count   = 0;
   recv_count = 0;
   recv_src   = NULL;
   recv_size  = 0;
@@ -172,4 +173,41 @@ void test_rejected_ntb_rearms_reception(void) {
   out_buf = NULL;
   receive(NTB_LEN);
   TEST_ASSERT_NOT_NULL(out_buf);
+}
+
+// the host lowers dwNtbInMaxSize to a multiple of the 512-byte wMaxPacketSize
+static void set_ntb_input_size(uint32_t size) {
+  const tusb_control_request_t request = {
+    .bmRequestType_bit = {.recipient = TUSB_REQ_RCPT_INTERFACE, .type = TUSB_REQ_TYPE_CLASS, .direction = TUSB_DIR_OUT},
+    .bRequest          = NCM_SET_NTB_INPUT_SIZE,
+    .wValue            = 0,
+    .wIndex            = ITF_NUM,
+    .wLength           = 4,
+  };
+  TEST_ASSERT_TRUE(netd_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  memcpy(control_buf, &size, sizeof(size));
+  TEST_ASSERT_TRUE(netd_control_xfer_cb(0, CONTROL_STAGE_DATA, &request));
+}
+
+static void complete_in(uint32_t len) {
+  TEST_ASSERT_TRUE(netd_xfer_cb(0, EP_IN, XFER_RESULT_SUCCESS, len));
+}
+
+void test_in_ntb_of_whole_packets_ends_with_zlp(void) {
+  complete_in(1536);
+  TEST_ASSERT_EQUAL(1, in_count);
+  TEST_ASSERT_EQUAL(0, in_len);
+}
+
+void test_in_ntb_of_max_size_has_no_zlp(void) {
+  set_ntb_input_size(2048);
+  complete_in(2048);
+  TEST_ASSERT_EQUAL(0, in_count);
+}
+
+void test_short_or_empty_in_transfer_has_no_zlp(void) {
+  complete_in(1535);
+  TEST_ASSERT_EQUAL(0, in_count);
+  complete_in(0);
+  TEST_ASSERT_EQUAL(0, in_count);
 }
