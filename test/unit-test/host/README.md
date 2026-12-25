@@ -24,6 +24,9 @@ The enabled fixture exercises the best-effort MTT split allocator, including
 conflicting opens, separate hub ports, nested FS hubs, release on close, and
 maximum-packet reservations retained across short and zero-length transfers.
 
+The SAMD fixture runs bulk transfers and Reset Recovery against a device that keeps a data
+toggle per endpoint.
+
 Assertions remain enabled in release builds; each test has a 10-second limit.
 Static simulated DMA addresses are below 4 GiB. These tests do not emulate
 DMA/cache coherency or real USB timing; hardware validation is still needed.

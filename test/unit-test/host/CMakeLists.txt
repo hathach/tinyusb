@@ -95,6 +95,11 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
+add_host_test(test_samd_toggle ${CMAKE_CURRENT_LIST_DIR}/samd/test_toggle.c)
+target_compile_definitions(test_samd_toggle PRIVATE
+  "CFG_TUSB_CONFIG_FILE=<stdint.h>" CFG_TUSB_MCU=OPT_MCU_SAMD51 CFG_TUSB_OS=OPT_OS_NONE CFG_TUH_ENABLED=1)
+target_compile_options(test_samd_toggle PRIVATE -Wno-pointer-to-int-cast)
+
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)
