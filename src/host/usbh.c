@@ -1720,12 +1720,20 @@ static bool usbh_edpt_control_open(uint8_t dev_addr, uint8_t max_packet_size) {
   return hcd_edpt_open(usbh_get_rhport(dev_addr), dev_addr, &ep0_desc);
 }
 
-// HACK: some device incorrectly always reports 512 bulk regardless of link speed, overwrite descriptor to force 64
-static void edpt_fix_fullspeed_bulk_size(tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
-  if (speed == TUSB_SPEED_FULL && desc_ep->bmAttributes.xfer == TUSB_XFER_BULK && tu_edpt_packet_size(desc_ep) > 64) {
-    TU_LOG1("  WARN: EP %02X max packet size %u in fullspeed, force to 64\r\n", desc_ep->bEndpointAddress,
-            tu_edpt_packet_size(desc_ep));
-    desc_ep->wMaxPacketSize = tu_htole16(64);
+// Overwrite a wMaxPacketSize that some devices get wrong:
+// - bits 15..13 are reserved, 12..11 too unless highspeed isochronous or interrupt (USB 2.0 Table 9-13): cleared
+// - bulk 512 regardless of link speed: 64 in fullspeed
+static void edpt_fix_packet_size(tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
+  const uint8_t  type      = desc_ep->bmAttributes.xfer;
+  const bool     has_mult  = speed == TUSB_SPEED_HIGH && (type == TUSB_XFER_ISOCHRONOUS || type == TUSB_XFER_INTERRUPT);
+  const uint16_t mps       = tu_le16toh(desc_ep->wMaxPacketSize);
+  uint16_t       mps_fixed = mps & (has_mult ? 0x1FFFu : 0x07FFu);
+  if (speed == TUSB_SPEED_FULL && type == TUSB_XFER_BULK && mps_fixed > 64) {
+    mps_fixed = 64;
+  }
+  if (mps_fixed != mps) {
+    TU_LOG1("  WARN: EP %02X wMaxPacketSize 0x%04X, force to 0x%04X\r\n", desc_ep->bEndpointAddress, mps, mps_fixed);
+    desc_ep->wMaxPacketSize = tu_htole16(mps_fixed);
   }
 }
 
@@ -1738,7 +1746,7 @@ bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
   const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
   TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
   // enumeration already fixed the configuration descriptor, this covers descriptors the application opens itself
-  edpt_fix_fullspeed_bulk_size((tusb_desc_endpoint_t *)(uintptr_t)desc_ep, tuh_speed_get(dev_addr));
+  edpt_fix_packet_size((tusb_desc_endpoint_t *)(uintptr_t)desc_ep, tuh_speed_get(dev_addr));
   TU_ASSERT(tu_edpt_validate(desc_ep, tuh_speed_get(dev_addr)));
   return hcd_edpt_open(usbh_get_rhport(dev_addr), dev_addr, desc_ep);
 }
@@ -2744,11 +2752,9 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
 
   // Fix endpoint sizes before any driver opens: a driver can then check wMaxPacketSize against its buffers before
   // opening an endpoint, and reads the size tuh_edpt_open() uses. Alternate settings are fixed here too.
-  if (dev->bus_info.speed == TUSB_SPEED_FULL) {
-    for (const uint8_t *p = p_desc; tu_desc_in_bounds(p, desc_end) && tu_desc_len(p) > 0; p = tu_desc_next(p)) {
-      if (TUSB_DESC_ENDPOINT == tu_desc_type(p) && tu_desc_len(p) >= sizeof(tusb_desc_endpoint_t)) {
-        edpt_fix_fullspeed_bulk_size((tusb_desc_endpoint_t *)(uintptr_t)p, TUSB_SPEED_FULL);
-      }
+  for (const uint8_t *p = p_desc; tu_desc_in_bounds(p, desc_end) && tu_desc_len(p) > 0; p = tu_desc_next(p)) {
+    if (TUSB_DESC_ENDPOINT == tu_desc_type(p) && tu_desc_len(p) >= sizeof(tusb_desc_endpoint_t)) {
+      edpt_fix_packet_size((tusb_desc_endpoint_t *)(uintptr_t)p, (tusb_speed_t) dev->bus_info.speed);
     }
   }
 

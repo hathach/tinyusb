@@ -323,7 +323,7 @@ static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_de
   }
 
   if (ep_addr == alt0_ep->bEndpointAddress && type == alt0_ep->bmAttributes.xfer &&
-      tu_edpt_packet_size(p_ep) == tu_edpt_packet_size(alt0_ep) &&
+      p_ep->wMaxPacketSize == alt0_ep->wMaxPacketSize && // additional transactions included
       (type == TUSB_XFER_BULK || p_ep->bInterval == alt0_ep->bInterval)) {
     alt1_ep->kind = MIDIH2_ALT1_EP_SHARED;
     return true;

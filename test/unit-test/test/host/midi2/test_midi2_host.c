@@ -85,6 +85,14 @@ static const uint8_t desc_same_addr_int[] = {
   MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, EP_INT_SIZE, 1))
 };
 
+// both settings have an Interrupt IN 0x81, setting 1's with one additional transaction per highspeed microframe
+static const uint8_t desc_same_addr_mult[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, EP_INT_SIZE, 1),
+  MS_ITF_DESC(1, 0x0200), ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0),
+  ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, 0x0800 | EP_INT_SIZE, 1)
+};
+
 // a setting 1 IN larger than the endpoint buffer
 static const uint8_t desc_oversized[] = {
   MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0),
@@ -620,6 +628,15 @@ void test_alt1_same_address_other_type_is_reopened(void) {
   TEST_ASSERT_EQUAL_HEX8(EP_IN, last_xfer_ep);
   TEST_ASSERT_EQUAL(EP_INT_SIZE, last_xfer_len);
   assert_ump_write_goes_to(1, EP_OUT);
+}
+
+// Not the same endpoint: opened with setting 1's descriptor, so that tuh_edpt_open() checks it (#4738)
+void test_alt1_same_address_other_additional_transactions_is_reopened(void) {
+  test_speed = TUSB_SPEED_HIGH;
+  enumerate(1, desc_same_addr_mult, sizeof(desc_same_addr_mult));
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, closed[0]);
+  TEST_ASSERT_NOT_NULL(find_opened(EP_IN, 1));
 }
 
 // An HCD that cannot close an endpoint cannot reopen it with setting 1's type and size: the device is

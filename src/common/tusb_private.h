@@ -55,8 +55,9 @@ typedef struct {
 //--------------------------------------------------------------------+
 
 // Check an endpoint descriptor's wMaxPacketSize against USB specs: non-zero, within the spec maximum (which endpoint
-// buffers are sized to), a compliant bulk size (fullspeed any power of 2) and lowspeed interrupt at most 8. Also a
-// periodic bInterval in its USB 2.0 or 3.2 range and no lowspeed isochronous.
+// buffers are sized to), a compliant bulk size (fullspeed any power of 2), lowspeed interrupt at most 8 and a highspeed
+// periodic endpoint's additional transactions not 11b. Also a periodic bInterval in its USB 2.0 or 3.2 range and no
+// lowspeed isochronous.
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed);
 
 // Parse ep_count (1 or 2) xfer_type endpoints at p_desc, one per direction; returns the descriptor after them, or NULL.

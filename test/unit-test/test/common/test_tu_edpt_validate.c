@@ -5,7 +5,8 @@
 
 // tu_edpt_validate() wMaxPacketSize rules, the same in every build: zero, above the spec maximum (endpoint buffers are
 // sized to it) or non-compliant is rejected, except a fullspeed bulk power of 2 below 8 (e.g. USB-MIDI 4). A periodic
-// bInterval outside USB 2.0 Table 9-13, or 1..16 at SuperSpeed (USB 3.2 9.6.6), is rejected too.
+// bInterval outside USB 2.0 Table 9-13, or 1..16 at SuperSpeed (USB 3.2 9.6.6), is rejected too, and so is a reserved
+// number of additional transactions.
 
 #include "unity.h"
 
@@ -64,6 +65,14 @@ void tearDown(void) {
 static bool validate(uint8_t xfer, uint16_t max_packet_size, tusb_speed_t speed) {
   set_endpoint(0x81, xfer, max_packet_size);
   return tu_edpt_validate(&desc_ep, speed);
+}
+
+// bits 12..11: 11b is reserved where they have a meaning, i.e. highspeed isochronous and interrupt
+void test_reserved_additional_transactions_rejected(void) {
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_ISOCHRONOUS, 0x1000 | 1024, TUSB_SPEED_HIGH));
+  TEST_ASSERT_TRUE(validate(TUSB_XFER_INTERRUPT, 0x0800 | 1024, TUSB_SPEED_HIGH));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_ISOCHRONOUS, 0x1800 | 1024, TUSB_SPEED_HIGH));
+  TEST_ASSERT_FALSE(validate(TUSB_XFER_INTERRUPT, 0x1800 | 64, TUSB_SPEED_HIGH));
 }
 
 void test_zero_rejected(void) {

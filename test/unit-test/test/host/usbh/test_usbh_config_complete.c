@@ -381,6 +381,36 @@ void test_edpt_open_rejects_invalid_target(void) {
   TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
 }
 
+// Open an endpoint of `speed` whose wMaxPacketSize is `mps`, and return what is left of it, 0 when it is refused
+static uint16_t open_with_mps(tusb_speed_t speed, tusb_xfer_type_t type, uint16_t mps) {
+  tusb_desc_endpoint_t desc_ep = {
+    .bLength          = sizeof(tusb_desc_endpoint_t),
+    .bDescriptorType  = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = EP_BULK_IN,
+    .bmAttributes     = {.xfer = type},
+    .wMaxPacketSize   = tu_htole16(mps),
+    .bInterval        = 1,
+  };
+  get_device(DADDR)->bus_info.speed = speed;
+  return tuh_edpt_open(DADDR, &desc_ep) ? tu_le16toh(desc_ep.wMaxPacketSize) : 0;
+}
+
+// USB 2.0 Table 9-13: bits 15..13 are reserved, 12..11 count additional transactions of a highspeed isochronous or
+// interrupt endpoint only. Bits a device must keep zero are cleared, not handed to the HCD (#4738)
+void test_edpt_open_clears_reserved_packet_size_bits(void) {
+  TEST_ASSERT_EQUAL_HEX16(512, open_with_mps(TUSB_SPEED_HIGH, TUSB_XFER_BULK, 0xF800 | 512));
+  TEST_ASSERT_EQUAL_HEX16(64, open_with_mps(TUSB_SPEED_FULL, TUSB_XFER_BULK, 0x0800 | 64));
+  TEST_ASSERT_EQUAL_HEX16(64, open_with_mps(TUSB_SPEED_FULL, TUSB_XFER_BULK, 0x8000 | 512));
+  TEST_ASSERT_EQUAL_HEX16(8, open_with_mps(TUSB_SPEED_LOW, TUSB_XFER_INTERRUPT, 0x1800 | 8));
+  TEST_ASSERT_EQUAL_HEX16(192, open_with_mps(TUSB_SPEED_FULL, TUSB_XFER_ISOCHRONOUS, 0x1000 | 192));
+  TEST_ASSERT_EQUAL_HEX16(0x1000 | 1024, open_with_mps(TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 0xF000 | 1024));
+}
+
+void test_edpt_open_keeps_highspeed_additional_transactions(void) {
+  TEST_ASSERT_EQUAL_HEX16(0x0800 | 1024, open_with_mps(TUSB_SPEED_HIGH, TUSB_XFER_ISOCHRONOUS, 0x0800 | 1024));
+  TEST_ASSERT_EQUAL_HEX16(0x1000 | 1024, open_with_mps(TUSB_SPEED_HIGH, TUSB_XFER_INTERRUPT, 0x1000 | 1024));
+}
+
 //--------------------------------------------------------------------+
 // Enumeration failures end the enumeration: the next attach is not held behind it
 //--------------------------------------------------------------------+
