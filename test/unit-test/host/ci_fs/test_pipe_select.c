@@ -78,31 +78,9 @@ static void test_round_robin(void) {
   assert(select_next_pipenum(5) == 0);
   _hcd.pending = TU_BIT(0);
   assert(select_next_pipenum(5) == -1);
-}
-
-// A bulk IN is NAKed while a SETUP, on the lowest pipe, is on the bus: the SETUP's pipe is not the next to resume
-static void test_setup_on_bus(void) {
-  reset();
-  open_ep(0, 0, TUSB_XFER_CONTROL);
-  open_ep(1, 0x81, TUSB_XFER_BULK);
-  int const bulk = find_pipe(1, 0x81);
-
-  assert(hcd_edpt_xfer(0, 1, 0x81, buffer, sizeof(buffer)));
-  regs.INT_STAT = USB_ISTAT_SOFTOK_MASK;
-  hcd_int_handler(0, true);
-  assert(regs.TOKEN == ((TOK_PID_IN << USB_TOKEN_TOKENPID_SHIFT) | 1));
-  assert(hcd_setup_send(0, 0, setup));
-
-  buffer_descriptor_t* bd = &_hcd.bdt[0][0];
-  assert(bd->own);
-  bd->head = 0;
-  bd->tok_pid = TOK_PID_NAK;
-  regs.STAT = 0; // RX, even
-  regs.INT_STAT = USB_ISTAT_TOKDNE_MASK;
-  regs.TOKEN = 0xff;
-  hcd_int_handler(0, true);
-  assert(_hcd.pending == TU_BIT(bulk));
-  assert(regs.TOKEN == 0xff);
+  _hcd.pending = 0;
+  _hcd.on_bus = TU_BIT(0);
+  assert(select_next_pipenum(5) == -1);
 }
 
 // The interrupt that resumes a bulk IN of device 1 comes anywhere in hcd_setup_send() to device 2
@@ -117,28 +95,38 @@ static void test_setup_interrupted(void) {
     irq_pending = true;
     setup_seen = false;
     assert(hcd_setup_send(0, 2, setup));
-    assert(setup_seen || setup_queued());
     assert(irq_enabled);
+    uint32_t const bulk = TU_BIT(find_pipe(1, 0x81)), control = TU_BIT(find_pipe(2, 0));
+    if (_hcd.on_bus == bulk) { // the bulk IN came first, the SETUP waits for its end
+      assert(!setup_seen && _hcd.in_progress == (bulk | control) && _hcd.pending == 0);
+      assert(regs.ADDR == 1);
+      continue;
+    }
+    assert(setup_seen || setup_queued());
     irq_after = 0;
     irq_poll();
-    assert(_hcd.on_bus == (TU_BIT(find_pipe(1, 0x81)) | TU_BIT(find_pipe(2, 0))));
+    assert(_hcd.on_bus == control && setup_queued());
   }
 }
 
-// The SETUP is refused while the OUT buffer descriptor is taken, and the interrupt stays enabled
-static void test_setup_refused(void) {
+// The SETUP waits for the next frame while the OUT buffer descriptor is taken, and the interrupt stays enabled
+static void test_setup_deferred(void) {
   reset();
   open_ep(2, 0, TUSB_XFER_CONTROL);
   _hcd.bdt[1][0].own = 1;
-  assert(!hcd_setup_send(0, 2, setup));
-  assert(irq_enabled && _hcd.in_progress == 0 && _hcd.on_bus == 0);
+  assert(hcd_setup_send(0, 2, setup));
+  assert(irq_enabled && _hcd.on_bus == 0 && _hcd.pending == TU_BIT(find_pipe(2, 0)));
+  _hcd.bdt[1][0].own = 0;
+  setup_daddr = 2;
+  regs.INT_STAT = USB_ISTAT_SOFTOK_MASK;
+  hcd_int_handler(0, true);
+  assert(setup_queued());
 }
 
 int main(void) {
   test_round_robin();
-  test_setup_on_bus();
   test_setup_interrupted();
-  test_setup_refused();
+  test_setup_deferred();
   puts("ci_fs pipe selection checks passed");
   return 0;
 }
