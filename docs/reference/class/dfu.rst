@@ -9,22 +9,36 @@ updater, and DFU mode, where firmware images are transferred.
 Runtime mode
 ============
 
-Enable ``CFG_TUD_DFU_RUNTIME`` and add ``TUD_DFU_RT_DESCRIPTOR``.  When the
-host sends DFU_DETACH, TinyUSB calls ``tud_dfu_runtime_reboot_to_dfu_cb()``
-right after queuing the request's status stage.  Record the request and any
-required boot flag there, but do not reset inside the callback: the host would
-see DFU_DETACH fail.  Stop the application and switch to the DFU image once the
-status stage has completed.  The runtime driver exposes no application callback
-for status-stage completion; returning from ``tud_task()`` does not guarantee it
-has completed.
+Enable ``CFG_TUD_DFU_RUNTIME`` and add ``TUD_DFU_RT_DESCRIPTOR``.  After a
+DFU_DETACH, TinyUSB calls ``tud_dfu_runtime_reboot_to_dfu_cb()``, where the
+application switches to its DFU image:
+
+* with ``bitWillDetach`` set, after the request's status stage.  The callback
+  may reboot at once without failing the request;
+* otherwise on the USB reset that the host issues next, if it comes before the
+  detach timeout.  Without a reset in time the device keeps running its
+  application and the callback is not called.
+
+The timeout is the descriptor's ``wDetachTimeOut``, or the request's
+``wTimeout`` when that is shorter.  TinyUSB treats ``wTimeout`` 0 as a request
+to use ``wDetachTimeOut``.  The timeout is measured with
+``tusb_time_millis_api()``: an application without an RTOS
+(``OPT_OS_NONE``) must implement that function.
+
+From DFU_DETACH until the reset or the timeout the interface is in appDETACH
+(DFU 1.1 Appendix A.2.2).  DFU_GETSTATUS and DFU_GETSTATE report it.  Any other
+DFU request, including a second DFU_DETACH, stalls and returns to appIDLE, which
+cancels a detach that waits for a reset.
+
+The class driver is not told why the stack resets it.  With ``bitWillDetach``
+clear, an unplug (on ports that report one) or a SET_CONFIGURATION that changes
+the configuration also calls the callback while the detach is pending.
 
 The descriptor's detach attributes must describe the actual behavior.  Set
 ``bitWillDetach`` only when the firmware detaches and re-attaches by itself.
-Otherwise wait for the host's USB reset and enter DFU mode only if it arrives
-before the detach timeout expires (DFU 1.1 section 5.1).
 
 See :doc:`../../examples/device/dfu_runtime`; its callback only changes the LED
-blink rate and does not detach.
+blink rate and does not detach, so it clears ``bitWillDetach``.
 
 .. list-table::
    :header-rows: 1
