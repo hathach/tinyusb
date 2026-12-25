@@ -522,7 +522,7 @@ static uint32_t dcd_pma_alloc(uint8_t ep_idx, uint8_t dir, uint16_t len, bool db
 }
 
 /***
- * Allocate hardware endpoint
+ * Allocate hardware endpoint, return FSDEV_EP_COUNT if none is available
  */
 static uint8_t dcd_ep_alloc(uint8_t ep_addr, uint8_t ep_type) {
   const uint8_t epnum = tu_edpt_number(ep_addr);
@@ -558,8 +558,7 @@ static uint8_t dcd_ep_alloc(uint8_t ep_addr, uint8_t ep_type) {
     }
   }
 
-  // Allocation failed
-  TU_ASSERT(0);
+  return FSDEV_EP_COUNT;
 }
 
 void edpt0_open(uint8_t rhport) {
@@ -613,7 +612,11 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
 
   // Endpoint and its buffer together: the bus reset ISR frees both
   fsdev_int_disable(rhport);
-  const uint8_t  ep_idx   = dcd_ep_alloc(ep_addr, desc_ep->bmAttributes.xfer);
+  const uint8_t ep_idx = dcd_ep_alloc(ep_addr, desc_ep->bmAttributes.xfer);
+  if (ep_idx >= FSDEV_EP_COUNT) {
+    fsdev_int_enable(rhport);
+    TU_ASSERT(false);
+  }
   const uint16_t pma_addr = (uint16_t)dcd_pma_alloc(ep_idx, dir, packet_size, false);
   fsdev_int_enable(rhport);
 
@@ -665,6 +668,10 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
   // Endpoint and its buffer together: the bus reset ISR frees both
   fsdev_int_disable(rhport);
   const uint8_t ep_idx = dcd_ep_alloc(ep_addr, TUSB_XFER_ISOCHRONOUS);
+  if (ep_idx >= FSDEV_EP_COUNT) {
+    fsdev_int_enable(rhport);
+    TU_ASSERT(false);
+  }
   #if CFG_TUD_FSDEV_DOUBLE_BUFFERED_ISO_EP != 0
   uint32_t pma_addr  = dcd_pma_alloc(ep_idx, dir, largest_packet_size, true);
   uint16_t pma_addr2 = (uint16_t)(pma_addr >> 16);

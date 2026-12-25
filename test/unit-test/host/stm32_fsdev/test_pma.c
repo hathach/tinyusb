@@ -210,6 +210,33 @@ static void test_refused_open_leaves_interrupt_enabled(void) {
   assert(!irq_masked);
 }
 
+// IN and OUT of one endpoint number need a slot each when their types differ, so slots run out before endpoint numbers
+static void test_out_of_slots_is_refused(void) {
+  dcd_init(0, NULL);
+  claim_ep0();
+  for (uint8_t ep = 1; ep < FSDEV_EP_COUNT; ep++) {
+    claim(open_ep(ep, TUSB_XFER_BULK, 16), 16);
+  }
+
+  uint32_t regs[TU_ARRAY_SIZE(test_usb_regs)];
+  uint32_t pma[TU_ARRAY_SIZE(test_pma)]; // the buffer table is in it
+  xfer_ctl_t xfer[CFG_TUD_ENDPPOINT_MAX][2];
+  const uint16_t buf_ptr = ep_buf_ptr;
+  memcpy(regs, test_usb_regs, sizeof(regs));
+  memcpy(pma, test_pma, sizeof(pma));
+  memcpy(xfer, xfer_status, sizeof(xfer));
+
+  const tusb_desc_endpoint_t desc = ep_desc(0x81, TUSB_XFER_INTERRUPT, 16);
+  for (unsigned iso = 0; iso < 2; iso++) {
+    assert(!(iso ? dcd_edpt_iso_alloc(0, 0x82, 64) : dcd_edpt_open(0, &desc)));
+    assert(!irq_masked);
+    assert(memcmp(regs, test_usb_regs, sizeof(regs)) == 0);
+    assert(memcmp(pma, test_pma, sizeof(pma)) == 0);
+    assert(memcmp(xfer, xfer_status, sizeof(xfer)) == 0);
+    assert(ep_buf_ptr == buf_ptr);
+  }
+}
+
 // Everything but EP0 is free after close_all, and nothing of the old configuration is reused
 static void test_other_configuration_after_close(void) {
   dcd_init(0, NULL);
@@ -231,6 +258,7 @@ int main(void) {
   test_bus_reset_during_configuration();
   test_bus_reset_inside_open();
   test_refused_open_leaves_interrupt_enabled();
+  test_out_of_slots_is_refused();
   test_other_configuration_after_close();
   printf("stm32_fsdev pma: ok\n");
   return 0;
