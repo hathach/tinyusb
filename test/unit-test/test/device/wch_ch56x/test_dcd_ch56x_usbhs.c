@@ -50,8 +50,10 @@ static void open_ep(uint8_t ep_addr, uint8_t xfer) {
   TEST_ASSERT_TRUE(dcd_edpt_open(RHPORT, &desc));
 }
 
+enum { RB_USB_IF_FIFOOV = 0x10 };
+
 static void interrupt(uint8_t flag, uint8_t status, uint16_t rx_len) {
-  R8_USB_INT_FG  = flag;
+  R8_USB_INT_FG  = flag | RB_USB_IF_FIFOOV; // a second pending flag shows the driver wrote exactly the one it served
   R8_USB_INT_ST  = status;
   R16_USB_RX_LEN = rx_len;
   dcd_int_handler(RHPORT);
