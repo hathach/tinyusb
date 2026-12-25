@@ -522,14 +522,14 @@ void test_parse_report_descriptor_usage_page_deep_push(void) {
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
 }
 
-// A POP past the kept depth restores a page the parser no longer has: it is reported as 0, not as the current one
-// (#4606)
-void test_parse_report_descriptor_usage_page_lost_by_deep_push(void) {
+// A POP past the kept depth restores global items the parser no longer has: they are reported as 0, not as the current
+// ones (#4606)
+void test_parse_report_descriptor_lost_by_deep_push(void) {
   const uint8_t desc[] = {
-    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0, // Desktop keyboard
-    0xA4, 0xA4, 0xA4, 0xA4, 0xA4,             // 5 PUSHes save Desktop, one more than are kept
-    0x05, 0x02, 0xB4,                         // Usage Page (Simulation), POP: Desktop again
-    0x09, 0x02, 0xA1, 0x01, 0xC0,             // mouse
+    0x05, 0x01, 0x85, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0, // Desktop keyboard, id 1
+    0xA4, 0xA4, 0xA4, 0xA4, 0xA4,                         // 5 PUSHes save them, one more than are kept
+    0x05, 0x02, 0x85, 0x02, 0xB4,                         // Usage Page (Simulation), id 2, POP: Desktop, id 1 again
+    0x09, 0x02, 0xA1, 0x01, 0xC0,                         // mouse
   };
 
   tuh_hid_report_info_t info[3];
@@ -537,6 +537,7 @@ void test_parse_report_descriptor_usage_page_lost_by_deep_push(void) {
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[0].usage_page);
   TEST_ASSERT_EQUAL_UINT16(0, info[1].usage_page);
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_DESKTOP_MOUSE, info[1].usage);
+  TEST_ASSERT_EQUAL_UINT8(0, info[1].report_id);
 }
 
 // After such a POP the page is known again from a Usage Page item, an extended Usage or a POP of a kept page
@@ -553,6 +554,26 @@ void test_parse_report_descriptor_usage_page_known_after_deep_push(void) {
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_CONSUMER, info[0].usage_page);
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DIGITIZER, info[1].usage_page);
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[2].usage_page);
+}
+
+// The Report ID lost by such a POP is not known again from a page: 0 would read as reports without an ID, so the page
+// stays 0 until an explicit Report ID (#4606)
+void test_parse_report_descriptor_report_id_unknown_after_deep_push(void) {
+  const uint8_t desc[] = {
+    0x85, 0x01, 0xA4, 0xA4, 0xA4, 0xA4, 0xA4, 0x85, 0x02, 0xB4, // id 1, 5 PUSHes, id 2, POP: id 1 again
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0,                   // Usage Page (Desktop), keyboard
+    0x0B, 0x01, 0x00, 0x0C, 0x00, 0xA1, 0x01, 0xC0,             // extended Usage: Consumer Control
+    0x09, 0x02, 0xA1, 0x01, 0x85, 0x03, 0xC0,                   // mouse, id 3 inside
+    0x09, 0x02, 0xA1, 0x01, 0xC0,                               // mouse, still id 3
+  };
+  static const uint8_t report_id[] = {0, 0, 3, 3};
+
+  tuh_hid_report_info_t info[4];
+  TEST_ASSERT_EQUAL_UINT8(4, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  for (uint8_t i = 0; i < 4; i++) {
+    TEST_ASSERT_EQUAL_UINT8(report_id[i], info[i].report_id);
+    TEST_ASSERT_EQUAL_UINT16(report_id[i] ? HID_USAGE_PAGE_DESKTOP : 0, info[i].usage_page);
+  }
 }
 
 // A Usage ID has up to 16 bits; a shorter item after a longer one leaves none of its high byte (#4606)
@@ -609,6 +630,24 @@ void test_parse_report_descriptor_usage_ends_at_main_item(void) {
   for (uint8_t i = 0; i < TU_ARRAY_SIZE(info); i++) {
     TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[i].usage_page);
     TEST_ASSERT_EQUAL_UINT16(0, info[i].usage);
+  }
+}
+
+// Report ID is a global item (HID 1.11 6.2.2.7) as well: it persists across collections and is restored by POP
+void test_parse_report_descriptor_report_id_persists(void) {
+  const uint8_t desc[] = {
+    0x05, 0x01, 0x85, 0x01, 0x09, 0x06, 0xA1, 0x01, 0xC0, // Desktop keyboard, id 1
+    0x09, 0x02, 0xA1, 0x01, 0xC0,                         // mouse, still id 1
+    0x09, 0x02, 0xA1, 0x01, 0xA4, 0x85, 0x02, 0xB4, 0xC0, // PUSH, id 2, POP: id 2 is in this collection
+    0x09, 0x02, 0xA1, 0x01, 0xC0,                         // id 1 from the POP
+    0xA4, 0x85, 0x03, 0xB4, 0x09, 0x02, 0xA1, 0x01, 0xC0, // the same before the collection: id 1
+  };
+  static const uint8_t report_id[] = {1, 1, 2, 1, 1};
+
+  tuh_hid_report_info_t info[5];
+  TEST_ASSERT_EQUAL_UINT8(5, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  for (uint8_t i = 0; i < 5; i++) {
+    TEST_ASSERT_EQUAL_UINT8(report_id[i], info[i].report_id);
   }
 }
 
