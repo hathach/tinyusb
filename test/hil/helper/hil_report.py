@@ -31,7 +31,8 @@ REPORT_MD = 'hil_report.md'
 REPORT_JSON = 'hil_report.json'
 # the archived attempts the core keeps beside the pair (hil_report_core.paths)
 REPORT_ATTEMPTS = 'hil_report.attempts'
-# the GitHub run attempt that published the pair: CI's report dir and artifact outlive an attempt
+# the GitHub run attempt that published the pair, or prepared the notice that there is none: CI's
+# report dir and artifact outlive an attempt
 REPORT_RUN_ATTEMPT = 'hil_report.run_attempt'
 SCHEMA_NAME, SCHEMA_VERSION = 'tinyusb-hil-report', 1
 # The status vocabulary, shared by the code that WRITES a cell (hil_test's test runners) and
@@ -293,6 +294,11 @@ def start_attempt(report_dir: Path, accumulate: bool, config_path, selection: li
     return attempt
 
 
+def _stamp_run_attempt(report_dir: Path) -> None:
+    if run_attempt := os.environ.get('GITHUB_RUN_ATTEMPT'):
+        (Path(report_dir) / REPORT_RUN_ATTEMPT).write_text(f'{run_attempt}\n', encoding='utf-8')
+
+
 def _publish(report_dir: Path, doc: dict, termination: str, accumulate: bool, legacy: bool = False,
              ran: dict | None = None) -> None:
     """Publish doc as the attempt begun on report_dir. A writer called outside one is an
@@ -328,8 +334,7 @@ def _publish(report_dir: Path, doc: dict, termination: str, accumulate: bool, le
                            legacy_text=run.attempt.legacy_text if legacy else None, **run.meta)
         c.publish(report_dir, schema(), doc, meta)
         # after the pair: a write cut short here leaves this run's report read as an earlier one's, never the reverse
-        if run_attempt := os.environ.get('GITHUB_RUN_ATTEMPT'):
-            (Path(report_dir) / REPORT_RUN_ATTEMPT).write_text(f'{run_attempt}\n', encoding='utf-8')
+        _stamp_run_attempt(report_dir)
     except Exception as e:
         # withdraw() recovers as this attempt: a one-shot one is in no _runs entry, and
         # without it the core refuses to touch the JSON it just published
@@ -901,6 +906,11 @@ def _prepare(argv: list) -> int:
             print(f'error: nor write its unavailable notice: {e2}', file=sys.stderr)
         return 1
     print(f'{REPORT_JSON}: {reading.outcome}' + (f' -- {reading.detail}' if reading.detail else ''))
+    if reading.outcome == 'missing':   # the notice is this attempt's; any other outcome may be an earlier one's report
+        try:
+            _stamp_run_attempt(report_dir)
+        except OSError as e:
+            print(f'warning: cannot write {REPORT_RUN_ATTEMPT}: {e}', file=sys.stderr)
     return 0
 
 

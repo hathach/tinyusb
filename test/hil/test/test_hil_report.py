@@ -1502,6 +1502,12 @@ class EveryAttemptIsKept(unittest.TestCase):
             self.run_once(True, 'pass')
             self.assertEqual(stamp.read_text(encoding='utf-8'), '2\n')
 
+    def test_a_notice_whose_run_attempt_cannot_be_written_is_still_prepared(self):
+        (self.rd / hil_report.REPORT_RUN_ATTEMPT).mkdir()
+        with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
+            self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+        self.assertIn('HIL report unavailable', (self.rd / hil_report.REPORT_MD).read_text(encoding='utf-8'))
+
     def test_a_legacy_report_is_archived_and_linked(self):
         (self.rd / hil_report.REPORT_JSON).write_text(json.dumps({'rows': [], 'scope': '', 'caveat': ''}), encoding='utf-8')
         self.run_once(True, 'pass')
@@ -2247,6 +2253,29 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                 posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
                 self.assertIn('✅', posted)
                 self.assertEqual('_From an earlier attempt:' in posted, published == 1, posted)
+
+    @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
+    def test_a_rerun_with_no_report_uploads_its_own_unavailable_notice(self):
+        legs = self.legs()   # skips without PyYAML
+        import yaml
+        comment = yaml.safe_load((REPO / '.github/workflows/pr_comment.yml').read_text(encoding='utf-8'))
+        combine = next(st for st in comment['jobs']['hil-comment']['steps'] if st.get('id') == 'combine')
+        steps = legs['hil-tinyusb']['steps']
+        prepare, upload = (next(st for st in steps if st.get('name') == n)
+                           for n in ('Prepare HIL report', 'Upload HIL report'))
+        for leftover in (None, '1\n'):
+            with self.subTest(leftover=leftover):
+                root = self.sandbox()
+                report_dir, artifact = root / 'report', root / 'hil-reports' / 'hil-report-tinyusb.json'
+                report_dir.mkdir()
+                if leftover is not None:
+                    (report_dir / hil_report.REPORT_RUN_ATTEMPT).write_text(leftover, encoding='utf-8')
+                self.run_step(root, self.script(prepare), {'HIL_REPORT_DIR': str(report_dir)})
+                self.upload(upload, self.output_dir(root), artifact)
+                self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
+                posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
+                self.assertIn('HIL report unavailable', posted)
+                self.assertNotIn('earlier attempt', posted, "the notice is this attempt's")
 
     @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
     def test_a_skipped_leg_uploads_a_no_selection_report(self):
