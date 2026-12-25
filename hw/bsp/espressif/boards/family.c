@@ -110,7 +110,9 @@ void board_init(void) {
   #endif
 
   #if CFG_TUH_ENABLED
-  usb_init(BOARD_TUH_RHPORT, true);
+  if (!CFG_TUH_MAX3421) {
+    usb_init(BOARD_TUH_RHPORT, true);
+  }
   #endif
 #endif
 
