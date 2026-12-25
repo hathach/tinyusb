@@ -1792,32 +1792,102 @@ static void audioh_uac2_configs_rebuild(audioh_interface_t *p_audio) {
   p_audio->stream_count = stream_idx;
 }
 
-static bool audioh_uac2_clock_range_store(audioh_rate_source_t *rate_source, const uint8_t *buffer, uint16_t length) {
+// Most common first: they take the slots when a clock supports more rates than fit
+static const uint32_t audioh_usual_rates[] = {48000, 44100, 96000, 32000, 16000, 8000};
+
+typedef struct {
+  uint32_t min;
+  uint32_t max;
+  uint32_t res;
+} audioh_rate_range_t;
+
+static bool audioh_uac2_subrange_get(const uint8_t *buffer, uint16_t idx, audioh_rate_range_t *range) {
+  const uint8_t *subrange = &buffer[2u + 12u * idx];
+  range->min              = tu_le32toh(tu_unaligned_read32(&subrange[0]));
+  range->max              = tu_le32toh(tu_unaligned_read32(&subrange[4]));
+  range->res              = tu_le32toh(tu_unaligned_read32(&subrange[8]));
+  if (range->min == range->max) {
+    range->res = 1; // a single rate has RES 0
+  }
+  return range->min > 0 && range->min <= range->max && range->res > 0;
+}
+
+// True if one stream on this clock, or every one, can carry the rate. It can carry every lower rate then too.
+static bool audioh_clock_rate_fits(audioh_interface_t *p_audio, const audioh_rate_source_t *rate_source, uint32_t rate,
+                                   bool every_stream) {
+  bool fits = false;
+  for (uint8_t direction = TUSB_DIR_OUT; direction <= TUSB_DIR_IN; direction++) {
+    const tuh_audio_stream_t *stream      = audioh_get_stream(p_audio, (tusb_dir_t)direction);
+    bool                      on_clock    = false;
+    bool                      stream_fits = false;
+    for (uint8_t i = 0; i < stream->as_count; i++) {
+      const audioh_as_config_t *as = &stream->as[i];
+      if (audioh_as_rate_source(stream, as) == rate_source) {
+        on_clock = true;
+        stream_fits |= audioh_as_rate_fits(p_audio, stream, as, rate);
+      }
+    }
+    if (every_stream && on_clock && !stream_fits) {
+      return false;
+    }
+    fits |= stream_fits;
+  }
+  return fits;
+}
+
+// Add a rate once, in ascending order as the subranges are. There must be room.
+static void audioh_rate_add(audioh_rate_source_t *rate_source, uint32_t rate) {
+  uint8_t pos = 0;
+  while (pos < rate_source->sample_rate_count && rate_source->sample_rate[pos] < rate) {
+    pos++;
+  }
+  if (pos < rate_source->sample_rate_count && rate_source->sample_rate[pos] == rate) {
+    return;
+  }
+  for (uint8_t i = rate_source->sample_rate_count; i > pos; i--) {
+    rate_source->sample_rate[i] = rate_source->sample_rate[i - 1];
+  }
+  rate_source->sample_rate[pos] = rate;
+  rate_source->sample_rate_count++;
+}
+
+static bool audioh_uac2_clock_range_store(audioh_interface_t *p_audio, audioh_rate_source_t *rate_source,
+                                          const uint8_t *buffer, uint16_t length) {
   TU_VERIFY(length >= 2, false);
-  const uint16_t subrange_count = tu_le16toh(tu_unaligned_read16(buffer));
   const uint16_t available      = (uint16_t)((length - 2u) / 12u);
-  TU_VERIFY(subrange_count > 0 && available > 0, false);
+  const uint16_t subrange_count = TU_MIN(tu_le16toh(tu_unaligned_read16(buffer)), available);
+  TU_VERIFY(subrange_count > 0, false);
 
   rate_source->sample_rate_count = 0;
-  const uint16_t parsed_count    = TU_MIN(subrange_count, available);
-  for (uint16_t i = 0; i < parsed_count && rate_source->sample_rate_count < CFG_TUH_AUDIO_MAX_SAM_FREQ; i++) {
-    const uint8_t *subrange = &buffer[2u + 12u * i];
-    const uint32_t min      = tu_le32toh(tu_unaligned_read32(&subrange[0]));
-    const uint32_t max      = tu_le32toh(tu_unaligned_read32(&subrange[4]));
-    const uint32_t res      = tu_le32toh(tu_unaligned_read32(&subrange[8]));
-    if (min == 0 || min > max || (min != max && res == 0)) {
+  audioh_rate_range_t range;
+  // First the usual rates for every stream on the clock, then those for one of them
+  const uint8_t usual_count = TU_ARRAY_SIZE(audioh_usual_rates);
+  for (uint8_t r = 0; r < 2 * usual_count && rate_source->sample_rate_count < CFG_TUH_AUDIO_MAX_SAM_FREQ; r++) {
+    const uint32_t rate = audioh_usual_rates[r % usual_count];
+    if (!audioh_clock_rate_fits(p_audio, rate_source, rate, r < usual_count)) {
       continue;
     }
-    if (min == max) {
-      rate_source->sample_rate[rate_source->sample_rate_count++] = min;
-      continue;
-    }
-    for (uint32_t rate = min; rate <= max && rate_source->sample_rate_count < CFG_TUH_AUDIO_MAX_SAM_FREQ;) {
-      rate_source->sample_rate[rate_source->sample_rate_count++] = rate;
-      if (max - rate < res) {
+    for (uint16_t i = 0; i < subrange_count; i++) {
+      if (audioh_uac2_subrange_get(buffer, i, &range) && rate >= range.min && rate <= range.max &&
+          (rate - range.min) % range.res == 0) {
+        audioh_rate_add(rate_source, rate);
         break;
       }
-      rate += res;
+    }
+  }
+
+  // Fill what is left from the start of the subranges
+  for (uint16_t i = 0; i < subrange_count; i++) {
+    if (!audioh_uac2_subrange_get(buffer, i, &range)) {
+      continue;
+    }
+    for (uint32_t rate = range.min; rate_source->sample_rate_count < CFG_TUH_AUDIO_MAX_SAM_FREQ &&
+                                    audioh_clock_rate_fits(p_audio, rate_source, rate, false);
+         rate += range.res) {
+      audioh_rate_add(rate_source, rate);
+      if (range.max - rate < range.res) {
+        break;
+      }
     }
   }
   return rate_source->sample_rate_count > 0;
@@ -1909,7 +1979,8 @@ static void audioh_mount_clock_complete(tuh_xfer_t *xfer) {
       }
     }
   } else if (success) {
-    success = audioh_uac2_clock_range_store(rate_source, epbuf->control.clock_range, (uint16_t)xfer->actual_len);
+    success = audioh_uac2_clock_range_store(p_audio, rate_source, epbuf->control.clock_range,
+                                            (uint16_t)xfer->actual_len);
     if (success && rate_source->frequency_access == AUDIOH_CTRL_READ) {
       ctrl->clock.read_cur = true;
       if (audioh_mount_clock_submit(idx)) {
