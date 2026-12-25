@@ -131,8 +131,26 @@ static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
   return pipe;
 }
 
+// End a pipe's transfer without reporting it. The pipe is left masked, which keeps hcd_int_handler() off it.
+static void samd_stop_pipe(uint8_t pipe)
+{
+  USB->HOST.HostPipe[pipe].PINTENCLR.reg = USB_HOST_PINTENCLR_MASK;
+  USB->HOST.HostPipe[pipe].PSTATUSSET.reg = USB_HOST_PSTATUSSET_PFREEZE;
+  if (USB->HOST.HostPipe[pipe].PCFG.bit.PTYPE != USB_HOST_PTYPE_DIS) {
+    // A transaction in progress still completes, moving data to or from the caller's buffer: PSTATUS.PFREEZE reads 1
+    // only after it. Bounded at about 1 ms, a full-speed frame.
+    for (uint32_t n = SystemCoreClock / 1000; n > 0 && USB->HOST.HostPipe[pipe].PSTATUS.bit.PFREEZE == 0; n--) {}
+  }
+
+  // the next transfer must not see its result
+  USB->HOST.HostPipe[pipe].PINTFLAG.reg = USB_HOST_PINTFLAG_MASK;
+  usb_pipe_table[pipe].HostDescBank[0].STATUS_PIPE.reg = 0;
+}
+
 static void samd_free_pipe(uint8_t pipe)
 {
+  samd_stop_pipe(pipe);
+
   volatile usb_pipe_status_t* pipe_status = &usb_pipe_status_table[pipe];
   pipe_status->dev_addr = UINT8_MAX;
   pipe_status->ep_addr = UINT8_MAX;
@@ -140,9 +158,7 @@ static void samd_free_pipe(uint8_t pipe)
   pipe_status->xfer_length = 0;
   pipe_status->xfer_remaining = 0;
 
-  USB->HOST.HostPipe[pipe].PSTATUSSET.reg = USB_HOST_PSTATUSSET_PFREEZE;
   USB->HOST.HostPipe[pipe].PCFG.reg &= ~USB_HOST_PCFG_PTYPE_Msk;
-  USB->HOST.HostPipe[pipe].PINTENCLR.reg = USB_HOST_PINTENCLR_MASK;
   memset((uint8_t*)(uintptr_t) &usb_pipe_table[pipe], 0, sizeof(usb_pipe_table[pipe]));
 }
 
@@ -265,8 +281,8 @@ void hcd_int_handler(uint8_t rhport, bool in_isr)
   for (uint8_t pipe = 0; pipe < USB_PIPE_NUM; pipe++) {
     // get pipe handle
     pipe_status = &usb_pipe_status_table[pipe];
-    if (pipe_status->dev_addr >= UINT8_MAX) {
-      continue;
+    if (pipe_status->dev_addr >= UINT8_MAX || USB->HOST.HostPipe[pipe].PINTENSET.reg == 0) {
+      continue; // free, or being stopped
     }
 
     //
@@ -663,14 +679,18 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr)
   }
   TU_LOG3("%d\r\n", pipe);
 
-  // no transfer in progress
+  // masked before the test: a completion the interrupt handler reports is not aborted too
+  const uint8_t int_enabled = USB->HOST.HostPipe[pipe].PINTENSET.reg;
+  USB->HOST.HostPipe[pipe].PINTENCLR.reg = USB_HOST_PINTENCLR_MASK;
+
+  // no transfer in progress, or a stall or error froze the pipe and the interrupt handler still has to report it
   if (USB->HOST.HostPipe[pipe].PSTATUS.bit.PFREEZE == 1) {
+    USB->HOST.HostPipe[pipe].PINTENSET.reg = int_enabled;
     return false;
   }
 
-  // abort the transfer
-  USB->HOST.HostPipe[pipe].PSTATUSSET.reg = USB_HOST_PSTATUSSET_PFREEZE;
-  pipe_status = &usb_pipe_status_table[pipe];
+  // abort the transfer; samd_configure_pipe() enables the interrupts again for the next one
+  samd_stop_pipe(pipe);
   pipe_status->xfer_length = 0;
   pipe_status->xfer_remaining = 0;
 
