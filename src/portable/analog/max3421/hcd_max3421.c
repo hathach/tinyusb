@@ -156,6 +156,12 @@ enum {
 };
 
 enum {
+  // Covers a low-speed ACK, 18 us: 7.5 bit times turnaround, 19 bit times packet. A poll reads HRSL and HIRQ, at least
+  // 1.2 us at the maximum 26 MHz SPI clock.
+  RCVDAV_POLL_MAX = 20
+};
+
+enum {
   EP_STATE_IDLE        = 0,
   EP_STATE_COMPLETE    = 1,
   EP_STATE_ATTEMPT_1   = 3, // Number of attempts to transfer in a frame. Incremented after each NAK
@@ -1003,8 +1009,14 @@ static void xfer_complete_isr(uint8_t rhport, max3421_ep_t *ep, xfer_result_t re
   }
 }
 
-static void handle_xfer_done(uint8_t rhport, bool in_isr) {
-  const uint8_t hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
+// Whether the transaction just done received a packet whose RCVDAV is still to come. Per the Programming Guide
+// (Programming BULK-IN Transfers), the SIE asserts HXFRDNIRQ first, then sends the ACK and asserts RCVDAVIRQ.
+static bool is_rcvdav_late(uint8_t hrsl) {
+  return (hrsl & HRSL_RESULT_MASK) == HRSL_SUCCESS &&
+         (_hcd_data.hxfr & (HXFR_SETUP | HXFR_OUT_NIN | HXFR_HS)) == 0;
+}
+
+static void handle_xfer_done(uint8_t rhport, uint8_t hrsl, bool in_isr) {
   const uint8_t hresult = hrsl & HRSL_RESULT_MASK;
   const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
   const uint8_t hxfr_type = _hcd_data.hxfr & 0xf0;
@@ -1068,7 +1080,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   }
 
   if (ep_dir) {
-    // IN transfer: fifo data is already received in RCVDAV IRQ
+    // IN transfer: handle_int() already read the fifo data
 
     // mark control handshake as complete
     if (hxfr_type & HXFR_HS) {
@@ -1162,11 +1174,13 @@ static void handle_int(uint8_t rhport, bool in_isr) {
 
   // queue more transfer in handle_xfer_done() can cause hirq to be set again while external IRQ may not catch and/or
   // not call this handler again. So we need to loop until all IRQ are cleared
+  uint8_t rcvdav_polls = RCVDAV_POLL_MAX; // left for the RCVDAV of the transaction in flight, 0 once RCVFIFO is read
   while (hirq & (HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
     if (hirq & HIRQ_RCVDAV_IRQ) {
       // an aborted transaction's buffer may be released: handle_xfer_done() drops its result
       max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : _hcd_data.xact_ep;
       uint8_t xact_len = 0;
+      rcvdav_polls = 0;
 
       // RCVDAV_IRQ can trigger 2 times (dual buffered)
       while (hirq & HIRQ_RCVDAV_IRQ) {
@@ -1190,9 +1204,18 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
 
     if (hirq & HIRQ_HXFRDN_IRQ) {
+      const uint8_t hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
+      if (rcvdav_polls > 0 && is_rcvdav_late(hrsl)) {
+        // the next transaction must not start over an unread packet: poll with HXFRDN left pending
+        rcvdav_polls--;
+        hirq = reg_read(rhport, HIRQ_ADDR, in_isr);
+        continue;
+      }
+
       hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
       _hcd_data.hxfrdn_pending = false;
-      handle_xfer_done(rhport, in_isr);
+      handle_xfer_done(rhport, hrsl, in_isr);
+      rcvdav_polls = RCVDAV_POLL_MAX; // it may have started the next one
       if (!_hcd_data.inited) {
         return; // hcd_deinit() ran while it posted an event unlocked
       }
