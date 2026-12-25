@@ -195,8 +195,9 @@ jobs:
 
   PVS-Studio-Verdict:
     # coverage spans every leg, so the verdict is taken over all of their results
-    needs: PVS-Studio
-    if: always() && needs.PVS-Studio.result != 'skipped'
+    needs: [PVS-Studio-Matrix, PVS-Studio]
+    # skipped only with the matrix job (no secrets): a failed matrix job skips PVS-Studio, which must not pass unnoticed
+    if: always() && needs.PVS-Studio-Matrix.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout TinyUSB
@@ -211,6 +212,13 @@ jobs:
       - name: Verdict
         shell: bash  # -o pipefail: the verdict's exit, not tee's
         run: python3 tools/pvs_studio.py verdict pvs-results/* | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Every leg succeeded
+        # a leg can fail after writing clean results, which the verdict above cannot see
+        if: always() && needs.PVS-Studio.result != 'success'
+        run: |
+          echo "failed: PVS-Studio-Matrix ${{ needs.PVS-Studio-Matrix.result }}, PVS-Studio ${{ needs.PVS-Studio.result }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
 
   SonarQube:
     # Only run on non-forked PR since secrets token is required

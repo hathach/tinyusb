@@ -446,6 +446,8 @@ def main(argv=None):
     if args.cmd == 'run':
         out = Path(args.out).resolve()
         out.mkdir(parents=True, exist_ok=True)
+        for n in names:  # up front: an interrupted run must leave no old result for `verdict`
+            (out / f'{n}.result.json').unlink(missing_ok=True)
         results = []
         for n in names:
             r = run_profile(matrix, n, out, not args.no_build, args.jobs)

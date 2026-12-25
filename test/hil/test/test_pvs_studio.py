@@ -386,6 +386,15 @@ class Run(unittest.TestCase):
             self.assertEqual(r['status'], 'failed')
             self.assertFalse(Path(d, 'stm32f407disco.log').exists())
 
+    def test_interrupted_rerun_leaves_no_stale_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ('stm32f407disco', 'cfg-device-all', 'unselected'):
+                Path(d, f'{n}.result.json').write_text(json.dumps(result(n)))
+            with mock.patch.object(pvs, 'run_profile', side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    pvs.main(['run', '--profile', 'cfg-device-all', '--out', d])
+            self.assertEqual([p.name for p in Path(d).iterdir()], ['unselected.result.json'])
+
 
 if __name__ == '__main__':
     unittest.main()
