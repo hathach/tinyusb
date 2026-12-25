@@ -193,13 +193,14 @@ Set ``CFG_TUH_AUDIO`` to enable the driver.  The principal options are:
      - ``256`` bytes
      - Largest capture/playback packet the driver can submit.  Capture
        alternate settings whose ``wMaxPacketSize`` exceeds the IN buffer or
-       ``CFG_TUH_AUDIO_STREAM_BUFSIZE`` are dropped; a playback configuration
-       whose packet for one polling interval is larger is rejected.
+       ``CFG_TUH_AUDIO_STREAM_BUFSIZE``, rounded down to whole frames, are
+       dropped; a playback configuration whose packet for one polling interval
+       is larger is rejected.
    * - ``CFG_TUH_AUDIO_STREAM_BUFSIZE``
      - ``1024`` bytes
      - Per-stream FIFO depth.  Playback sends silence when a complete packet
-       is unavailable; capture drops the oldest unread frames to make room for
-       a newly received packet.
+       is unavailable; capture pauses while a full packet does not fit.  Size
+       it for several packets.
 
 Increase the endpoint buffers for high channel counts, sample rates, or sample
 widths.  All buffers are statically allocated, so these maxima directly affect
@@ -223,7 +224,9 @@ For each stream:
    submitted, not that it completed.
 3. Wait for ``TUH_AUDIO_EVENT_START_COMPLETE`` in ``tuh_audio_event_cb()`` and
    check that its transfer result is successful before handling samples.
-4. Use the non-blocking frame FIFO APIs while the stream runs.
+4. Use the frame FIFO APIs while the stream runs. They do not wait for data or
+   space, but with an RTOS a read outside the host task can wait for room in the
+   host event queue.
 5. Call ``tuh_audio_stop()`` and wait for
    ``TUH_AUDIO_EVENT_STOP_COMPLETE`` before reconfiguring the stream.
 
@@ -238,8 +241,15 @@ every channel; obtain its byte size with ``tuh_audio_config_frame_size()``.
 may be shorter than requested.  Use ``tuh_audio_read_available()`` and
 ``tuh_audio_write_available()`` to service the FIFOs from the application task;
 the transfer callbacks are notifications and need not drive FIFO servicing.
-When a received capture packet does not fit in the FIFO's free space, the
-oldest unread whole frames are dropped to make room, so keep up with capture.
+
+The driver polls a capture endpoint only while the FIFO has room for a full
+packet of ``wMaxPacketSize`` bytes.  When the application falls behind, capture
+pauses and the newest packets are lost; frames already queued stay intact and in
+order.  Meanwhile ``tuh_audio_capture_cb()`` is not invoked.  Capture resumes
+once ``tuh_audio_read()`` has made room, from any task or callback.  Do not wait
+for more than ``CFG_TUH_AUDIO_STREAM_BUFSIZE - CFG_TUH_AUDIO_EPIN_BUFSIZE``
+bytes before reading: the FIFO may not fill further, and capture would stay
+paused.
 
 Callbacks and failures
 ----------------------

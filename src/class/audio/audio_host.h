@@ -63,8 +63,13 @@ extern "C" {
 
 // Depth in bytes of the per-stream data FIFO. The FIFO decouples the
 // application's read/write calls from the endpoint's isochronous polling cadence
-// and absorbs rate differences. Capture drops the oldest frames to fit a new packet.
-// 1024 bytes hold 4 default (256 B) packets.
+// and absorbs rate differences. 1024 bytes hold 4 default (256 B) packets.
+// Capture runs only while a full packet (wMaxPacketSize) fits: an application
+// that falls behind loses the newest packets, and tuh_audio_read() resumes
+// capture. Never wait for more than CFG_TUH_AUDIO_STREAM_BUFSIZE -
+// CFG_TUH_AUDIO_EPIN_BUFSIZE bytes before reading, the FIFO may not fill
+// further. Capture settings whose packet exceeds the depth in whole frames are
+// not listed.
 #ifndef CFG_TUH_AUDIO_STREAM_BUFSIZE
   #define CFG_TUH_AUDIO_STREAM_BUFSIZE 1024
 #endif
@@ -198,7 +203,9 @@ bool tuh_audio_stop(uint8_t dev_idx, uint8_t stream_idx);
 // Frame-based transfer. One frame = channels * bytes per sample.
 // tuh_audio_write() is valid only for TUH_AUDIO_STREAM_PLAYBACK streams,
 // tuh_audio_read() only for TUH_AUDIO_STREAM_CAPTURE streams.
-// Both functions are non-blocking and return immediately.
+// Neither waits for data or space. With an RTOS, tuh_audio_read() and
+// tuh_audio_read_available() called outside the host task can wait for room in
+// the host event queue when they have to restart a paused capture.
 // Returns the number of frames actually written/read (0 on any error,
 // including wrong direction, unconfigured/stopped stream, or full/empty FIFO).
 uint32_t tuh_audio_write(uint8_t dev_idx, uint8_t stream_idx, const void *buffer, uint32_t frame_count);
@@ -330,10 +337,9 @@ void tuh_audio_mount_cb(uint8_t idx);
 // Invoked when device with Audio interface is un-mounted
 void tuh_audio_umount_cb(uint8_t idx);
 
-// Invoked when an isochronous IN transfer completes successfully: the packet's
-// whole frames are already queued into the stream's capture FIFO, after
-// dropping the oldest unread frames if it lacked room. xferred_bytes is the
-// received length.
+// Invoked when an isochronous IN transfer completes successfully: the
+// received data is already queued into the stream's capture FIFO. Not invoked
+// while capture is paused, see CFG_TUH_AUDIO_STREAM_BUFSIZE.
 void tuh_audio_capture_cb(uint8_t idx, uint8_t stream_idx, uint16_t xferred_bytes);
 
 // Invoked after a successful isochronous OUT transfer, before the next packet

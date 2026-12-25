@@ -100,11 +100,51 @@ static void complete_edpt(uint8_t ep_addr) {
   edpt_busy_mask &= ~edpt_mask(ep_addr);
 }
 
-void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
+// Another task running right before the driver takes the usbh spinlock, or right after it releases it: one-shot
+static void (*before_spin_lock)(void);
+static void (*after_spin_unlock)(void);
+static bool spin_locked;
+
+static void run_once(void (**hook)(void)) {
+  void (*const func)(void) = *hook;
+  *hook                    = NULL;
+  if (func != NULL) {
+    func();
+  }
+}
+
+void usbh_spin_lock(bool in_isr) {
   (void)in_isr;
+  run_once(&before_spin_lock);
+  TEST_ASSERT_FALSE(spin_locked);
+  spin_locked = true;
+}
+
+void usbh_spin_unlock(bool in_isr) {
+  (void)in_isr;
+  TEST_ASSERT_TRUE(spin_locked);
+  spin_locked = false;
+  run_once(&after_spin_unlock);
+}
+
+static bool defer_result; // false: the host event queue is full
+static bool in_host_task;
+
+bool usbh_in_task(void) {
+  return in_host_task;
+}
+
+bool usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
+  (void)in_isr;
+  TEST_ASSERT_FALSE(spin_locked);
+  TEST_ASSERT_FALSE_MESSAGE(in_host_task, "an RTOS never returns from this with a full queue");
+  if (!defer_result) {
+    return false;
+  }
   TEST_ASSERT_NULL(deferred_func);
   deferred_func  = func;
   deferred_param = param;
+  return true;
 }
 
 // Run the call the driver deferred to the host task
@@ -112,20 +152,33 @@ static void run_deferred(void) {
   osal_task_func_t func = deferred_func;
   deferred_func         = NULL;
   TEST_ASSERT_NOT_NULL(func);
+  in_host_task = true;
   func(deferred_param);
+  in_host_task = false;
 }
 
+// Run func as a callback of another stream or class driver would
+static void run_in_host_task(void (*func)(void)) {
+  in_host_task = true;
+  func();
+  in_host_task = false;
+}
+
+static void (*data_cb_hook)(void); // run by the next capture/playback callback
+
 static void data_cb(uint8_t idx, uint8_t stream_idx) {
+  in_host_task = true;
   data_cb_count++;
+  run_once(&data_cb_hook);
   if (data_cb_stop) {
     data_cb_stop        = false;
     data_cb_stop_result = tuh_audio_stop(idx, stream_idx);
   }
+  in_host_task = false;
 }
 
-static uint16_t capture_cb_bytes;
 void tuh_audio_capture_cb(uint8_t idx, uint8_t stream_idx, uint16_t xferred_bytes) {
-  capture_cb_bytes = xferred_bytes;
+  (void)xferred_bytes;
   data_cb(idx, stream_idx);
 }
 
@@ -725,6 +778,24 @@ static const uint8_t capture_fu_before_usb_output[] = {
   TEST_UAC1_DATA_EP(0x81, TUSB_ISO_EP_ATT_ASYNCHRONOUS, 96, 1),
 };
 
+// 15-byte frames round the 1024-byte FIFO down to 1020 bytes: it holds a full packet of alt 1 but not of alt 2
+static const uint8_t capture_packet_around_fifo_depth[] = {
+  TEST_UAC1_AC_HEADER,
+  TEST_UAC1_INPUT_TERM(CAPTURE_INPUT_TERM, AUDIO_TERM_TYPE_IN_GENERIC_MIC, 5),
+  TEST_UAC1_OUTPUT_TERM(CAPTURE_OUTPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, CAPTURE_INPUT_TERM),
+  TEST_UAC1_AS_ALT0,
+  TEST_UAC1_AS_INTERFACE(1, 1),
+  TEST_UAC1_AS_GENERAL(CAPTURE_OUTPUT_TERM),
+  TEST_UAC1_FORMAT(5, 3, 24, 48000),
+  TEST_UAC1_DATA_EP(0x81, TUSB_ISO_EP_ATT_ASYNCHRONOUS, 1020, 1),
+  TEST_UAC1_CS_DATA_EP,
+  TEST_UAC1_AS_INTERFACE(2, 1),
+  TEST_UAC1_AS_GENERAL(CAPTURE_OUTPUT_TERM),
+  TEST_UAC1_FORMAT(5, 3, 24, 48000),
+  TEST_UAC1_DATA_EP(0x81, TUSB_ISO_EP_ATT_ASYNCHRONOUS, 1023, 1),
+  TEST_UAC1_CS_DATA_EP,
+};
+
 static const uint8_t duplex_fus_before_usb_terminals[] = {
   TEST_UAC1_AC_HEADER_2,
   TEST_UAC1_FEATURE_UNIT(PLAYBACK_FU, PLAYBACK_INPUT_TERM),
@@ -1055,6 +1126,12 @@ void setUp(void) {
   interface_set_edpt_result     = XFER_RESULT_SUCCESS;
   deferred_func                 = NULL;
   deferred_param                = NULL;
+  defer_result                  = true;
+  in_host_task                  = false;
+  data_cb_hook                  = NULL;
+  before_spin_lock              = NULL;
+  after_spin_unlock             = NULL;
+  spin_locked                   = false;
   data_cb_stop                  = false;
   data_cb_stop_result           = false;
   data_cb_count                 = 0;
@@ -1076,7 +1153,6 @@ void setUp(void) {
   edpt_close_count = 0;
 
   edpt_busy_mask        = 0;
-  capture_cb_bytes      = 0;
   edpt_xfer_result      = true;
   edpt_xfer_stop_refuse = false;
   memset(edpt_xfer_ep, 0, sizeof(edpt_xfer_ep));
@@ -1506,39 +1582,331 @@ void test_audio_host_maps_capture_fu_declared_before_usb_output_terminal(void) {
   TEST_ASSERT_TRUE(tuh_audio_mute_supported(0, 0));
 }
 
-// Without application reads a new packet that no longer fits drops just enough of the oldest whole frames;
-// the capture callback still reports the received length.
-void test_audio_host_capture_overrun_drops_oldest_frames(void) {
-  enum { PACKET = 96, FRAME = 3 };
-  uint8_t        captured[CFG_TUH_AUDIO_STREAM_BUFSIZE];
-  const uint16_t fifo_depth = CFG_TUH_AUDIO_STREAM_BUFSIZE - (CFG_TUH_AUDIO_STREAM_BUFSIZE % FRAME);
-  const uint8_t  fitting    = (uint8_t)(fifo_depth / PACKET);
-  const uint16_t first_kept = (uint16_t)(fifo_depth - fitting * PACKET); // tail of packet 1 left after the overrun
-  TEST_ASSERT_LESS_THAN(AUDIO_TEST_MAX_XFERS - 2, fitting);
-  TEST_ASSERT_LESS_THAN(PACKET, first_kept);
+//--------------------------------------------------------------------+
+// Capture flow control
+//--------------------------------------------------------------------+
+enum {
+  CAP_FRAME   = 3,
+  CAP_PACKET  = 96,
+  CAP_DEPTH   = CFG_TUH_AUDIO_STREAM_BUFSIZE - (CFG_TUH_AUDIO_STREAM_BUFSIZE % CAP_FRAME),
+  CAP_FITTING = CAP_DEPTH / CAP_PACKET,                    // packets until the FIFO has no room for another
+  CAP_LEFT    = CAP_DEPTH - CAP_FITTING * CAP_PACKET,      // bytes then free
+  CAP_NEEDED  = (CAP_PACKET - CAP_LEFT + CAP_FRAME - 1) / CAP_FRAME, // frames to read to make room again
+};
+TU_VERIFY_STATIC(CAP_NEEDED > 1 && CAP_FITTING < 32, "capture tests need a partly filled last packet");
 
+static uint8_t captured[CFG_TUH_AUDIO_STREAM_BUFSIZE];
+
+static void start_capture(void) {
   mount_descriptors(capture_fu_before_usb_output, sizeof(capture_fu_before_usb_output));
   TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
   TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
   complete_interface_set(XFER_RESULT_SUCCESS);
   complete_control_xfer(XFER_RESULT_SUCCESS);
   TEST_ASSERT_EQUAL_UINT8(1, edpt_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+}
 
-  // packets 1..fitting fit; packet fitting + 1 drops the head of packet 1
-  for (uint8_t packet = 0; packet <= fitting; packet++) {
-    TEST_ASSERT_NOT_NULL(edpt_xfer_buffer[packet]);
-    memset(edpt_xfer_buffer[packet], packet + 1, PACKET);
-    complete_edpt(0x81);
-    TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, PACKET));
-    TEST_ASSERT_EQUAL_UINT8(packet + 2, edpt_xfer_count);
-    TEST_ASSERT_EQUAL_UINT16(PACKET, capture_cb_bytes);
+// usbh releases the endpoint before it runs the class callback
+static void capture_release_edpt(uint8_t fill) {
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+  memset(edpt_xfer_buffer[edpt_xfer_count - 1], fill, CAP_PACKET);
+  complete_edpt(0x81);
+}
+
+static void capture_run_xfer_cb(void) {
+  TEST_ASSERT_TRUE(audioh_xfer_cb(AUDIO_DEV_ADDR, 0x81, XFER_RESULT_SUCCESS, CAP_PACKET));
+}
+
+static void capture_packet(uint8_t fill) {
+  capture_release_edpt(fill);
+  capture_run_xfer_cb();
+}
+
+// Packets 1..count, each filled with its number
+static void capture_packets(uint8_t count) {
+  for (uint8_t i = 1; i <= count; i++) {
+    capture_packet(i);
   }
+}
 
-  TEST_ASSERT_EQUAL_UINT32(fifo_depth / FRAME, tuh_audio_read_available(0, 0));
-  TEST_ASSERT_EQUAL_UINT32(fifo_depth / FRAME, tuh_audio_read(0, 0, captured, fifo_depth / FRAME));
-  TEST_ASSERT_EACH_EQUAL_UINT8(1, captured, first_kept);
-  TEST_ASSERT_EACH_EQUAL_UINT8(2, captured + first_kept, PACKET);
-  TEST_ASSERT_EACH_EQUAL_UINT8(fitting + 1, captured + fifo_depth - PACKET, PACKET);
+static void read_all(void) {
+  TEST_ASSERT_GREATER_THAN_UINT32(0, tuh_audio_read(0, 0, captured, CAP_DEPTH / CAP_FRAME));
+}
+
+static void assert_capture_armed(uint8_t xfer_count) {
+  TEST_ASSERT_EQUAL_UINT8(xfer_count, edpt_xfer_count);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count); // no failure reported
+}
+
+static void assert_capture_idle(uint8_t xfer_count) {
+  TEST_ASSERT_EQUAL_UINT8(xfer_count, edpt_xfer_count);
+  TEST_ASSERT_FALSE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+  TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
+}
+
+void test_audio_host_capture_overrun_pauses_and_keeps_queued_frames(void) {
+  start_capture();
+  capture_packets(CAP_FITTING - 1);
+  assert_capture_armed(CAP_FITTING);
+  capture_packet(CAP_FITTING);
+  assert_capture_idle(CAP_FITTING);
+  TEST_ASSERT_EQUAL_UINT32(CAP_FITTING * CAP_PACKET / CAP_FRAME, tuh_audio_read_available(0, 0));
+
+  // one frame short of a full packet: stays paused
+  TEST_ASSERT_EQUAL_UINT32(CAP_NEEDED - 1, tuh_audio_read(0, 0, captured, CAP_NEEDED - 1));
+  TEST_ASSERT_NULL(deferred_func);
+
+  TEST_ASSERT_EQUAL_UINT32(1, tuh_audio_read(0, 0, captured + (CAP_NEEDED - 1) * CAP_FRAME, 1));
+  assert_capture_idle(CAP_FITTING); // armed by the host task, not by the reader
+  TEST_ASSERT_EQUAL_UINT32(1, tuh_audio_read(0, 0, captured + CAP_NEEDED * CAP_FRAME, 1)); // posts no second re-arm
+  run_deferred();
+  assert_capture_armed(CAP_FITTING + 1);
+
+  // the packets lost meanwhile are the newest: what was queued is intact and in order
+  capture_packet(CAP_FITTING + 1);
+  const uint32_t head = (CAP_NEEDED + 1) * CAP_FRAME;
+  TEST_ASSERT_EQUAL_UINT32(((CAP_FITTING + 1) * CAP_PACKET - head) / CAP_FRAME,
+                           tuh_audio_read(0, 0, captured + head, CAP_DEPTH / CAP_FRAME));
+  for (uint8_t i = 0; i < CAP_FITTING + 1; i++) {
+    TEST_ASSERT_EACH_EQUAL_UINT8(i + 1, captured + i * CAP_PACKET, CAP_PACKET);
+  }
+}
+
+// A read of a running capture with room never posts
+void test_audio_host_capture_read_while_armed_does_not_rearm(void) {
+  start_capture();
+  capture_packets(2);
+  read_all();
+  TEST_ASSERT_NULL(deferred_func);
+  assert_capture_armed(3);
+}
+
+// Task switch between usbh releasing the endpoint and audioh_xfer_cb() copying the packet: an idle endpoint does not
+// mean ep_buf is free
+void test_audio_host_capture_read_before_packet_is_copied_does_not_arm(void) {
+  start_capture();
+  capture_packets(CAP_FITTING - 1);
+  capture_release_edpt(CAP_FITTING);
+  read_all();
+  TEST_ASSERT_NULL(deferred_func);
+  assert_capture_idle(CAP_FITTING);
+
+  capture_run_xfer_cb();
+  assert_capture_armed(CAP_FITTING + 1);
+  TEST_ASSERT_EQUAL_UINT32(CAP_PACKET / CAP_FRAME, tuh_audio_read(0, 0, captured, CAP_DEPTH / CAP_FRAME));
+  TEST_ASSERT_EACH_EQUAL_UINT8(CAP_FITTING, captured, CAP_PACKET);
+}
+
+// The FIFO is emptied at each point around the completion's room check. A mark set apart from the check would stall
+// capture forever with an empty FIFO in the second case.
+void test_audio_host_capture_read_and_completion_interleaved_arm_once(void) {
+  const struct {
+    void (**hook)(void);
+    void (*preempting)(void);
+    void (*preempted)(void);
+    bool reader_posts;
+  } cases[] = {
+    {&before_spin_lock, read_all, capture_run_xfer_cb, false}, // after the copy, before the check: completion arms
+    {&after_spin_unlock, read_all, capture_run_xfer_cb, true}, // right after the endpoint was parked: reader posts
+    {&before_spin_lock, capture_run_xfer_cb, read_all, false}, // between the read and its check: completion arms
+  };
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(cases); i++) {
+    tearDown();
+    setUp();
+    start_capture();
+    capture_packets(CAP_FITTING - 1);
+    capture_release_edpt(CAP_FITTING);
+    *cases[i].hook = cases[i].preempting;
+    cases[i].preempted();
+    TEST_ASSERT_NULL(*cases[i].hook);
+    if (cases[i].reader_posts) {
+      assert_capture_idle(CAP_FITTING);
+      run_deferred();
+    }
+    TEST_ASSERT_NULL(deferred_func);
+    assert_capture_armed(CAP_FITTING + 1);
+  }
+}
+
+// A second reader makes no second post, and the host task re-checks the room before it arms
+void test_audio_host_capture_concurrent_readers_arm_once(void) {
+  start_capture();
+  capture_packets(CAP_FITTING);
+  before_spin_lock = read_all;
+  TEST_ASSERT_EQUAL_UINT32(CAP_NEEDED, tuh_audio_read(0, 0, captured, CAP_NEEDED));
+  run_deferred();
+  assert_capture_armed(CAP_FITTING + 1);
+  TEST_ASSERT_NULL(deferred_func);
+}
+
+// The host event queue is full when the reader posts the re-arm: a later read posts it again, though the FIFO is empty,
+// and so does the poll of an application that then waits for data before it reads
+void test_audio_host_capture_rearm_post_failure_is_retried(void) {
+  for (uint8_t retry_by_poll = 0; retry_by_poll < 2; retry_by_poll++) {
+    tearDown();
+    setUp();
+    start_capture();
+    capture_packets(CAP_FITTING);
+    defer_result = false;
+    read_all();
+    TEST_ASSERT_EQUAL_UINT32(0, tuh_audio_read(0, 0, captured, 1));
+    assert_capture_idle(CAP_FITTING);
+
+    defer_result = true;
+    TEST_ASSERT_EQUAL_UINT32(0, retry_by_poll ? tuh_audio_read_available(0, 0) : tuh_audio_read(0, 0, captured, 1));
+    run_deferred();
+    assert_capture_armed(CAP_FITTING + 1);
+    TEST_ASSERT_EQUAL_UINT32(0, tuh_audio_read(0, 0, captured, 1));
+    TEST_ASSERT_NULL(deferred_func);
+  }
+}
+
+static void poll_empty(void) {
+  TEST_ASSERT_EQUAL_UINT32(0, tuh_audio_read_available(0, 0));
+}
+
+// The usbh_defer_func() stub fails any post from the host task: on an RTOS it would wait there for room in the event
+// queue that only the host task makes. A read or poll from a host task callback arms the endpoint itself.
+void test_audio_host_capture_resume_from_host_task_does_not_post(void) {
+  for (uint8_t by_poll = 0; by_poll < 2; by_poll++) {
+    tearDown();
+    setUp();
+    start_capture();
+    capture_packets(CAP_FITTING);
+    defer_result = false;
+    if (by_poll) {
+      read_all(); // by the application task: its post fails
+      assert_capture_idle(CAP_FITTING);
+    }
+    run_in_host_task(by_poll ? poll_empty : read_all);
+    assert_capture_armed(CAP_FITTING + 1);
+  }
+}
+
+// The re-arm an application task posted before finds the endpoint busy
+void test_audio_host_capture_resume_from_host_task_with_post_pending_arms_once(void) {
+  start_capture();
+  capture_packets(CAP_FITTING);
+  TEST_ASSERT_EQUAL_UINT32(CAP_NEEDED, tuh_audio_read(0, 0, captured, CAP_NEEDED));
+  run_in_host_task(read_all);
+  assert_capture_armed(CAP_FITTING + 1);
+  run_deferred();
+  assert_capture_armed(CAP_FITTING + 1);
+}
+
+// The failed post of a refused stop marks a capture still in flight: a read from its own callback, with the endpoint
+// already released, arms it and the completion does not arm it again
+void test_audio_host_capture_resume_from_own_callback_arms_once(void) {
+  start_capture();
+  interface_set_result = false;
+  defer_result         = false;
+  TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+  data_cb_hook = read_all;
+  capture_packet(1);
+  TEST_ASSERT_NULL(data_cb_hook);
+  assert_capture_armed(2);
+}
+
+// The same for the re-arm of a refused stop during which the transfer completed: a later read or refused stop posts it
+void test_audio_host_refused_stop_rearm_post_failure_is_retried(void) {
+  start_capture();
+  interface_set_result = false;
+  for (uint8_t retry_by_stop = 0; retry_by_stop < 2; retry_by_stop++) {
+    interface_set_edpt_done = 0x81;
+    defer_result            = false;
+    TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+    assert_capture_idle(retry_by_stop + 1);
+
+    defer_result = true;
+    if (retry_by_stop) {
+      TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+    } else {
+      read_all();
+    }
+    run_deferred();
+    assert_capture_armed(retry_by_stop + 2);
+  }
+}
+
+// A re-arm lost with the host event queue does not keep the next device's capture from posting one
+void test_audio_host_capture_rearm_pending_is_cleared_by_close(void) {
+  start_capture();
+  capture_packets(CAP_FITTING);
+  read_all();
+  audioh_close(AUDIO_DEV_ADDR);
+  deferred_func   = NULL;
+  edpt_xfer_count = 0;
+  event_cb_count  = 0;
+
+  start_capture();
+  capture_packets(CAP_FITTING);
+  read_all();
+  run_deferred();
+  assert_capture_armed(CAP_FITTING + 1);
+}
+
+// A stop marked before the deferred re-arm runs keeps the endpoint idle
+void test_audio_host_capture_rearm_deferred_into_pending_stop(void) {
+  start_capture();
+  capture_packets(CAP_FITTING);
+  TEST_ASSERT_TRUE(tuh_audio_stop(0, 0));
+  read_all();
+  run_deferred();
+  assert_capture_idle(CAP_FITTING);
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+  TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_STOP_COMPLETE, event_cb_event);
+
+  // nothing left in flight or parked: the stream restarts
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  complete_interface_set(XFER_RESULT_SUCCESS);
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL_UINT8(CAP_FITTING + 1, edpt_xfer_count);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
+}
+
+// A refused stop re-arms idle endpoints, but not into a full FIFO: that stays with the reader
+void test_audio_host_refused_stop_keeps_paused_capture_paused(void) {
+  start_capture();
+  capture_packets(CAP_FITTING);
+  interface_set_result = false;
+  TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+  run_deferred();
+  assert_capture_idle(CAP_FITTING);
+
+  // refused again, with the reader making room while that re-arm is still pending: one post serves both
+  TEST_ASSERT_FALSE(tuh_audio_stop(0, 0));
+  read_all();
+  run_deferred();
+  assert_capture_armed(CAP_FITTING + 1);
+}
+
+void test_audio_host_capture_resume_submission_failure_is_reported(void) {
+  for (uint8_t from_host_task = 0; from_host_task < 2; from_host_task++) {
+    tearDown();
+    setUp();
+    start_capture();
+    capture_packets(CAP_FITTING);
+    edpt_xfer_result = false;
+    if (from_host_task) {
+      run_in_host_task(read_all);
+    } else {
+      read_all();
+      run_deferred();
+    }
+    TEST_ASSERT_EQUAL_UINT8(2, event_cb_count);
+    TEST_ASSERT_EQUAL(TUH_AUDIO_EVENT_XFER_FAILED, event_cb_event);
+    TEST_ASSERT_EQUAL_UINT32(0, tuh_audio_read(0, 0, captured, 1));
+  }
+}
+
+void test_audio_host_drops_capture_packet_above_whole_frame_fifo_depth(void) {
+  mount_descriptors(capture_packet_around_fifo_depth, sizeof(capture_packet_around_fifo_depth));
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_config_count(0, 0));
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 0));
+  TEST_ASSERT_EQUAL_UINT16(1020, tu_edpt_packet_size(&opened_ep[0]));
 }
 
 void test_audio_host_maps_duplex_fus_declared_before_usb_terminals(void) {
@@ -1944,9 +2312,7 @@ void test_audio_host_refused_stop_from_capture_callback_rearms_once(void) {
   TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
   TEST_ASSERT_EQUAL_UINT8(1, event_cb_count);
 
-  // The deferred re-arm finds it busy and arms nothing more.
-  run_deferred();
-  TEST_ASSERT_EQUAL_UINT8(2, edpt_xfer_count);
+  TEST_ASSERT_NULL(deferred_func);
 
   // A retried stop from the callback completes.
   interface_set_result = true;
@@ -1980,9 +2346,7 @@ void test_audio_host_refused_stop_from_playback_callback_rearms_once(void) {
   TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x01));
   TEST_ASSERT_TRUE(usbh_edpt_busy(AUDIO_DEV_ADDR, 0x81));
 
-  // The deferred re-arm finds both busy and arms nothing more.
-  run_deferred();
-  TEST_ASSERT_EQUAL_UINT8(3, edpt_xfer_count);
+  TEST_ASSERT_NULL(deferred_func);
 
   complete_feedback_xfer(45u << 16, 4);
   TEST_ASSERT_EQUAL_UINT8(4, edpt_xfer_count);
