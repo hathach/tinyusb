@@ -357,7 +357,12 @@ static void process_epin_isr(uint8_t rhport, musb_regs_t *musb_regs, uint8_t epn
 static bool pipe_read(musb_regs_t* musb_regs, pipe_state_t* pipe, uint8_t epnum) {
   musb_ep_csr_t* ep_csr = &musb_regs->indexed_csr; // index already set in process_epout_isr()
   const uint16_t mps = pipe->mps;
+#if defined(TUP_USBIP_MUSB_PY32)
+  const uint8_t rx_count_l = ep_csr->rx_count_l;
+  const uint16_t rx_count = tu_u16(ep_csr->rx_count_h, rx_count_l);
+#else
   const uint16_t rx_count = ep_csr->rx_count;
+#endif
   const uint16_t xact_len = tu_min16(tu_min16(pipe->remaining, mps), rx_count);
   volatile void *hwfifo = &musb_regs->fifo[epnum];
   if (xact_len) {
@@ -672,6 +677,9 @@ static void process_bus_reset_isr(uint8_t rhport) {
     hwfifo_reset(musb, i, 1);
   }
 #if defined(TUP_USBIP_MUSB_PY32)
+  // suspend is only detected with its enable bit set, and a bus reset masks its interrupt (PY32F07x RM 34.4.3, 34.4.4)
+  musb->power |= MUSB_POWER_ENSUSPEND;
+  musb->intr_usben |= MUSB_IE_SUSPND;
   dcd_event_bus_reset(rhport, TUSB_SPEED_FULL, true);
 #else
   dcd_event_bus_reset(rhport, (musb->power & MUSB_POWER_HSMODE) ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL, true);
@@ -759,6 +767,9 @@ void dcd_remote_wakeup(uint8_t rhport) {
   while (cnt--) __NOP();
 
   musb_regs->power &= ~MUSB_POWER_RESUME;
+
+  // a RESUME sent by the device raises no RESUME interrupt: the first SOF tells usbd that the bus is back
+  musb_regs->intr_usben |= MUSB_IE_SOF;
 }
 
 #if defined(TUP_USBIP_MUSB_PY32)
@@ -1031,14 +1042,16 @@ void dcd_int_handler(uint8_t rhport) {
   intr_usb &= musb_regs->intr_usben; /* Clear disabled interrupts */
   if (intr_usb & MUSB_IS_DISCON) {
   }
-  if (intr_usb & MUSB_IS_SOF) {
-    dcd_event_bus_signal(rhport, DCD_EVENT_SOF, true);
-  }
   if (intr_usb & MUSB_IS_RESET) {
     process_bus_reset_isr(rhport);
   }
   if (intr_usb & MUSB_IS_RESUME) {
     dcd_event_bus_signal(rhport, DCD_EVENT_RESUME, true);
+  }
+  // after RESUME: usbd reports a resume of its own for a SOF that finds it still suspended
+  if (intr_usb & MUSB_IS_SOF) {
+    musb_regs->intr_usben &= (uint8_t) ~MUSB_IE_SOF; // only used to end a remote wakeup
+    dcd_event_bus_signal(rhport, DCD_EVENT_SOF, true);
   }
   if (intr_usb & MUSB_IS_SUSPEND) {
     dcd_event_bus_signal(rhport, DCD_EVENT_SUSPEND, true);
