@@ -11,15 +11,18 @@
 
 // Simulated controller: a frame passes every FRAME_ACCESSES accesses. At its start the controller fetches one TD of
 // each enabled list, at its end it writes the TD's packet, as the last transaction of a frame does. A clear of
-// HcInterruptStatus takes CLEAR_DELAY accesses to show, as on LPC4088.
+// HcInterruptStatus takes CLEAR_DELAY accesses to show, as on LPC4088. TDs stay queued, unless `retire` is
+// set: then a TD is done after its packet. The done queue is handed over at the frame boundary if WDH is clear, and the
+// interrupt for it is taken from frame `irq_from` on.
 enum { FRAME_ACCESSES = 32, CLEAR_DELAY = 3, LIST_COUNT = 3, DMA_BYTE = 0xd5, CPU_BYTE = 0x55, MPS = 8 };
 #define STATUS_MARK TU_BIT(29) // reserved bit no write to HcInterruptStatus has: tells a write from an untouched value
 
 static ohci_registers_t regs;
 static uint32_t irq_status, irq_clear;
 static unsigned accesses, frames, clear_delay;
-static unsigned first_frame;
-static bool frozen;
+static unsigned first_frame, irq_from;
+static uint32_t irq_enable;
+static bool frozen, retire, irq_pending;
 static ohci_gtd_t* in_flight[LIST_COUNT];
 static uint8_t buffer[8][MPS];
 
@@ -51,16 +54,32 @@ static ohci_gtd_t* fetch_async(uint32_t enable, uint32_t filled, uint32_t head, 
   return td;
 }
 
+static void retire_td(ohci_gtd_t* td) {
+  ohci_ed_t* ed = gtd_get_ed(td);
+  ed->td_head.address = td->next | (ed->td_head.address & 0x0fu);
+  td->condition_code = OHCI_CCODE_NO_ERROR;
+  td->current_buffer_pointer = NULL;
+  td->next = regs.done_head;
+  regs.done_head = (uint32_t)(uintptr_t)td;
+}
+
 static void frame_boundary(void) {
   for (unsigned i = 0; i < LIST_COUNT; i++) {
     if (in_flight[i] != NULL && in_flight[i]->current_buffer_pointer != NULL) {
       memset(in_flight[i]->current_buffer_pointer, DMA_BYTE, MPS);
+      if (retire) { retire_td(in_flight[i]); }
     }
   }
   frames++;
   regs.frame_number = frames & 0xffff;
   ohci_data.hcca.frame_number = (uint16_t)frames;
   irq_status |= OHCI_INT_SOF_MASK;
+  if (regs.done_head != 0 && !(irq_status & OHCI_INT_WRITEBACK_DONEHEAD_MASK)) {
+    ohci_data.hcca.done_head = regs.done_head;
+    regs.done_head = 0;
+    irq_status |= OHCI_INT_WRITEBACK_DONEHEAD_MASK;
+    irq_pending = true;
+  }
   in_flight[0] = fetch_async(OHCI_CONTROL_LIST_CONTROL_ENABLE_MASK, TU_BIT(1), regs.control_head_ed,
                              &regs.control_current_ed);
   in_flight[1] = fetch_async(OHCI_CONTROL_LIST_BULK_ENABLE_MASK, TU_BIT(2), regs.bulk_head_ed, &regs.bulk_current_ed);
@@ -75,8 +94,15 @@ void* hc_access(void) {
     irq_clear = regs.interrupt_status;
     clear_delay = CLEAR_DELAY;
   }
+  irq_enable = (irq_enable | regs.interrupt_enable) & ~regs.interrupt_disable; // both write 1 to set or clear
+  regs.interrupt_enable = irq_enable;
+  regs.interrupt_disable = 0;
   if (!frozen && ++accesses % FRAME_ACCESSES == 0) { frame_boundary(); }
   regs.interrupt_status = irq_status | STATUS_MARK;
+  if (irq_pending && frames >= irq_from) {
+    irq_pending = false;
+    hcd_int_handler(0, true);
+  }
   return (void*)(uintptr_t)&regs;
 }
 
@@ -93,7 +119,8 @@ static void reset(void) {
   memset((void*)(uintptr_t)&regs, 0, sizeof(regs));
   memset(in_flight, 0, sizeof(in_flight));
   memset(buffer, CPU_BYTE, sizeof(buffer));
-  frozen = false;
+  frozen = retire = irq_pending = false;
+  irq_enable = irq_from = 0;
   irq_status = irq_clear = accesses = clear_delay = 0;
   frames = first_frame;
   assert(hcd_init(0, NULL));
@@ -148,6 +175,25 @@ static void test_other_device_continues(void) {
   }
 }
 
+// The device's transfer completes during the close, while the interrupt for another device's transfer is held off. Its
+// TD has left the done queue on return: else the ISR may find its ED reused, or a new control transfer overwrites it.
+static void test_retired_td(uint8_t daddr, uint8_t ep_addr, uint8_t type) {
+  reset();
+  retire = true;
+  open_ep(2, 0x81, TUSB_XFER_BULK, MPS);
+  assert(hcd_edpt_xfer(0, 2, 0x81, buffer[1], MPS));
+  run_frames(1);
+  open_ep(daddr, tu_edpt_number(ep_addr) ? ep_addr : 0, type, MPS);
+  assert(hcd_edpt_xfer(0, daddr, ep_addr, buffer[0], MPS));
+  irq_from = frames + 2;
+  run_frames(1);
+  assert(irq_pending && in_flight[type == TUSB_XFER_CONTROL ? 0 : 2] != NULL);
+
+  hcd_device_close(0, daddr);
+  assert_buffer(0, DMA_BYTE);
+  assert(regs.done_head == 0 && ohci_data.hcca.done_head == 0);
+}
+
 // EDs and TDs are free again on return
 static void test_no_leak(void) {
   reset();
@@ -179,6 +225,9 @@ int main(void) {
     test_buffer_released(1, 0x80, TUSB_XFER_CONTROL);
     test_buffer_released(0, 0x80, TUSB_XFER_CONTROL);
   }
+  test_retired_td(1, 0x82, TUSB_XFER_INTERRUPT);
+  test_retired_td(1, 0x80, TUSB_XFER_CONTROL);
+  test_retired_td(0, 0x80, TUSB_XFER_CONTROL);
   test_other_device_continues();
   test_no_leak();
   test_no_frames();

@@ -277,15 +277,26 @@ tusb_speed_t hcd_port_speed_get(uint8_t hostid)
   return OHCI_REG->rhport_status_bit[hostid].low_speed_device_attached ? TUSB_SPEED_LOW : TUSB_SPEED_FULL;
 }
 
-// Wait up to 1 ms for the next frame. The controller writes HccaFrameNumber after the last packet of the old frame and
-// before it reads an ED for the new one (OHCI 1.0a 4.4.2.2). From then on it no longer uses the TDs and buffers of an
-// ED skipped or unlinked before, nor processes a list disabled before (5.2.7.1.2, 5.2.7.1.3, 7.1.2). Clearing and
-// polling HcInterruptStatus.SF does not work: on LPC4088 it still reads 1 right after the clear.
+// Wait for the next frame. The controller writes HccaFrameNumber after the last packet of the old frame and before it
+// reads an ED for the new one (OHCI 1.0a 4.4.2.2). From then on it no longer uses the TDs and buffers of an ED skipped
+// or unlinked before, nor processes a list disabled before (5.2.7.1.2, 5.2.7.1.3, 7.1.2). Clearing and polling
+// HcInterruptStatus.SF does not work: on LPC4088 it still reads 1 right after the clear.
 // The guard ends it when no frame starts: the controller should then process no list, but nothing here proves it.
 static void wait_next_frame(void) {
+  TU_MEMORY_BARRIER(); // the ED and list changes reach the controller before the frame number is read
   const uint16_t frame = hcd_dcache_uncached(&ohci_data.hcca)->frame_number;
   for (uint32_t guard = 0; guard < 0x100000u; guard++) {
     if (hcd_dcache_uncached(&ohci_data.hcca)->frame_number != frame) { break; }
+  }
+}
+
+// Wait until the controller no longer uses EDs skipped or unlinked before, and has handed over their retired TDs. The
+// ISR still reads the ED of such a TD, and a control TD has to leave the done queue before it is used again. The queue
+// is written at the frame boundary (DelayInterrupt is 0), or at the next one if WDH was not acknowledged yet (6.4.5.1).
+static void wait_ed_release(void) {
+  wait_next_frame();
+  if (OHCI_REG->done_head != 0) {
+    wait_next_frame();
   }
 }
 
@@ -298,7 +309,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   if (dev_addr == 0) {
     ohci_ed_t* ed = ed_control(0);
     ed->w0.skip = 1;
-    wait_next_frame();
+    wait_ed_release();
     ed->td_head.address = 0;
     return;
   }
@@ -310,7 +321,7 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   ed_list_remove_by_addr(p_ed_head[TUSB_XFER_INTERRUPT], dev_addr); // remove interrupt
   // TODO remove ISO
   OHCI_REG->control &= ~list_enable;
-  wait_next_frame();
+  wait_ed_release();
 
   ed_reclaim_by_addr(dev_addr);
 
