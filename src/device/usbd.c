@@ -666,35 +666,41 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   tu_varclr(&_usbd_dev);
   _usbd_unplugged = false;
 
-  osal_spin_init(&_usbd_spin);
+  // Already set up when dcd_init() failed before: another task may use a class driver's mutex by now
+  if (_usbd_q == NULL) {
+    osal_spin_init(&_usbd_spin);
 
-#if OSAL_MUTEX_REQUIRED
-  // Init device mutex
-  _usbd_mutex = osal_mutex_create(&_ubsd_mutexdef);
-  tu_sysview_name_resource(_usbd_mutex, "usbd_mutex");
-  TU_ASSERT(_usbd_mutex);
-#endif
+  #if OSAL_MUTEX_REQUIRED
+    // Init device mutex
+    _usbd_mutex = osal_mutex_create(&_ubsd_mutexdef);
+    tu_sysview_name_resource(_usbd_mutex, "usbd_mutex");
+    TU_ASSERT(_usbd_mutex);
+  #endif
 
-  // Init device queue & task
-  _usbd_q = osal_queue_create(&_usbd_qdef);
-  TU_ASSERT(_usbd_q);
+    // Init device queue & task
+    _usbd_q = osal_queue_create(&_usbd_qdef);
+    TU_ASSERT(_usbd_q);
 
-  // Get application driver if available
-  _app_driver = usbd_app_driver_get_cb(&_app_driver_count);
-  TU_ASSERT(_app_driver_count + _builtin_driver_count <= UINT8_MAX);
+    // Get application driver if available
+    _app_driver = usbd_app_driver_get_cb(&_app_driver_count);
+    TU_ASSERT(_app_driver_count + _builtin_driver_count <= UINT8_MAX);
 
-  // Init class drivers
-  for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
-    usbd_class_driver_t const* driver = get_driver(i);
-    TU_ASSERT(driver && driver->init);
-    TU_LOG_USBD("%s init\r\n", driver->name);
-    driver->init();
+    // Init class drivers
+    for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
+      usbd_class_driver_t const* driver = get_driver(i);
+      TU_ASSERT(driver && driver->init);
+      TU_LOG_USBD("%s init\r\n", driver->name);
+      driver->init();
+    }
   }
 
   _usbd_rhport = rhport;
 
   // Init device controller driver
-  TU_ASSERT(dcd_init(rhport, rh_init));
+  if (!dcd_init(rhport, rh_init)) {
+    _usbd_rhport = RHPORT_INVALID; // or a retry is skipped as already initialized
+    TU_ASSERT(false);
+  }
   dcd_int_enable(rhport);
 
   return true;
@@ -1972,6 +1978,10 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
 //--------------------------------------------------------------------+
 
 void usbd_int_set(bool enabled) {
+  if (!tud_inited()) {
+    return; // no controller, but class APIs may be called after dcd_init() failed
+  }
+
   if (enabled) {
     dcd_int_enable(_usbd_rhport);
   } else {

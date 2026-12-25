@@ -45,6 +45,7 @@ bool tud_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param);
 
 // New API to replace tud_init() to init device stack on specific roothub port
 // Must be called in the same task/context as tud_task() if RTOS is used
+// Return false if the controller fails to start: it is left as its driver left it, and the call can be repeated
 bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init);
 
 // Init device stack on roothub port
