@@ -406,7 +406,7 @@ static void port_removed(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port) {
   TEST_ASSERT_TRUE(usbh_process_event(&remove, false));
 }
 
-// the hub, behind a parent hub, is unplugged: the parent reports its port, which leaves the failed child to the stage
+// the hub, behind a parent hub, is unplugged: the parent reports its port, not the child's
 enum {
   PARENT_HUB_ADDR = HUB2_ADDR,
   PARENT_HUB_PORT = 2,
@@ -421,18 +421,22 @@ static void hub_unplugged(void) {
   TEST_ASSERT_FALSE(tuh_connected(HUB_ADDR));
 }
 
-// the hub's removal cancelled or found the port disable pending: no finish from its cancel callback, the retry timer
-// gives up from the usbh task. Nothing more is sent, the gone hub is not polled, dev0 is closed and the attach held on
-// RHPORT + 1 enumerates
-static void assert_hub_removal_ends_stage(uint8_t sent) {
-  assert_port_disable_retry_armed();
-  TEST_ASSERT_EQUAL(sent, setup_count);
+// the hub's removal ended the enumeration of the child at address 0 at once: dev0 is closed, no delay left armed and
+// nothing left in flight or queued. Past the longest enumeration delay nothing more was sent, the gone hub was not
+// polled, and the attach held on RHPORT + 1 enumerates
+static void assert_hub_removal_ends_dev0(uint8_t sent) {
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_NULL(_usbh_data.call_after.func);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(1, dev0_close_count);
 
-  run_port_disable_retry();
+  now_ms += ENUM_DEBOUNCING_DELAY_MS + 1;
+  TEST_ASSERT_TRUE(tuh_task_event_ready());
+  (void) tuh_task_ext(0, false);
   TEST_ASSERT_EQUAL(sent, setup_count);
   TEST_ASSERT_FALSE(hub_status_polled());
   assert_attach_ran(RHPORT + 1, 0, 0);
-  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
   TEST_ASSERT_EQUAL(0, breakpoint_count);
 }
 
@@ -1305,37 +1309,36 @@ void test_hub_child_port_disable_holds_hub_child_on_other_rhport(void) {
   assert_attach_ran(RHPORT + 1, HUB2_ADDR, HUB_PORT);
 }
 
-// the hub is unplugged while the port disable is in flight: its cancel only arms the retry, which gives up
+// the hub is unplugged while the port disable is in flight: the failed child goes with it, its cancel is dropped
 void test_hub_removed_with_port_disable_in_flight_ends_stage(void) {
   fail_child_at_dev0();
   other_rhport_attached_held();
 
   hub_unplugged();
   TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
-  assert_hub_removal_ends_stage(1);
+  assert_hub_removal_ends_dev0(1);
 }
 
-// the hub is unplugged while the port disable waits in the pending queue: it is cancelled unsent, arming the retry
+// the hub is unplugged while the port disable waits in the pending queue: it is cancelled unsent
 void test_hub_removed_with_port_disable_queued_ends_stage(void) {
   fail_child_at_dev0_queued();
   other_rhport_attached_held();
 
   hub_unplugged();
   TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
-  assert_hub_removal_ends_stage(1);
+  assert_hub_removal_ends_dev0(1);
 }
 
-// the hub is unplugged while the port disable waits for its retry delay: the retry finds the hub gone
+// the hub is unplugged while the port disable waits for its retry delay: the retry is dropped
 void test_hub_removed_with_port_disable_waiting_retry_ends_stage(void) {
   fail_child_port_disable(XFER_RESULT_STALLED);
   other_rhport_attached_held();
 
   hub_unplugged();
-  assert_hub_removal_ends_stage(1);
+  assert_hub_removal_ends_dev0(1);
 }
 
-// the hub is unplugged while the last attempt is in flight: its cancel still arms the retry rather than finish from the
-// callback, and the retry gives up
+// the hub is unplugged while the last attempt is in flight: its cancel does not end the enumeration a second time
 void test_hub_removed_with_last_port_disable_in_flight_ends_stage(void) {
   fail_child_at_dev0();
   for (uint8_t sent = 2; sent <= ENUM_XFER_ATTEMPT_MAX; sent++) {
@@ -1346,7 +1349,7 @@ void test_hub_removed_with_last_port_disable_in_flight_ends_stage(void) {
   other_rhport_attached_held();
 
   hub_unplugged();
-  assert_hub_removal_ends_stage(ENUM_XFER_ATTEMPT_MAX);
+  assert_hub_removal_ends_dev0(ENUM_XFER_ATTEMPT_MAX);
 }
 
 // the whole root port is unplugged mid-stage, the port disable in flight or waiting for its retry: dev0 goes with it at
@@ -1362,23 +1365,13 @@ void test_root_port_removed_mid_port_disable_closes_dev0(void) {
     other_rhport_attached_held();
 
     port_removed(RHPORT, 0, 0);
-    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
-    TEST_ASSERT_NULL(_usbh_data.call_after.func);
-    TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
     TEST_ASSERT_FALSE(tuh_connected(HUB_ADDR));
-    TEST_ASSERT_FALSE(hub_status_polled());
-
-    now_ms += ENUM_XFER_RETRY_DELAY_MS + 1;
-    TEST_ASSERT_TRUE(tuh_task_event_ready());
-    (void) tuh_task_ext(0, false);
-    TEST_ASSERT_EQUAL(1, setup_count);
-    assert_attach_ran(RHPORT + 1, 0, 0);
-    TEST_ASSERT_EQUAL(0, breakpoint_count);
+    assert_hub_removal_ends_dev0(1);
   }
 }
 
-// the hub is unplugged while the last attempt waits in the pending queue: cancelled unsent, it still arms the retry
-// rather than finish from the callback, and the retry gives up without a fourth request
+// the hub is unplugged while the last attempt waits in the pending queue: it is cancelled unsent, and no fourth request
+// follows
 void test_hub_removed_with_last_port_disable_queued_ends_stage(void) {
   fail_child_at_dev0();
   control_xfer_complete(XFER_RESULT_STALLED);
@@ -1395,7 +1388,7 @@ void test_hub_removed_with_last_port_disable_queued_ends_stage(void) {
 
   hub_unplugged();
   TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
-  assert_hub_removal_ends_stage(3); // two port disables, then the GET_STATUS
+  assert_hub_removal_ends_dev0(3); // two port disables, then the GET_STATUS
 }
 
 // the parent hub is enumerated, on RHPORT behind a grandparent hub that lies beyond this build's two hub addresses and
@@ -1423,8 +1416,8 @@ static void parent_hub_connected(void) {
   hub->bus_info.hub_port = PARENT_HUB_PORT;
 }
 
-// the parent hub's upstream port is unplugged, the port disable in flight or queued: remove_device_tree() reaches the
-// hub through the parent, and its cancel arms the retry, which gives up
+// the parent hub's upstream port is unplugged, the port disable in flight or queued: the failed child goes with the hub
+// it is behind, itself reached through the parent
 void test_ancestor_hub_removed_mid_port_disable_ends_stage(void) {
   for (uint8_t queued = 0; queued < 2; queued++) {
     setUp();
@@ -1440,7 +1433,7 @@ void test_ancestor_hub_removed_mid_port_disable_ends_stage(void) {
     TEST_ASSERT_FALSE(tuh_connected(PARENT_HUB_ADDR));
     TEST_ASSERT_FALSE(tuh_connected(HUB_ADDR));
     TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
-    assert_hub_removal_ends_stage(1);
+    assert_hub_removal_ends_dev0(1);
   }
 }
 
@@ -1683,6 +1676,96 @@ void test_hub_addressed_child_upstream_removed_frees_address(void) {
       assert_child_removal_ends_stage(sent);
     }
   }
+}
+
+// the child enumerates at address 0, waiting in a delay or for a request: to its hub, or to address 0
+enum {
+  DEV0_DEBOUNCING,
+  DEV0_HUB_REQUEST_IN_FLIGHT,
+  DEV0_HUB_REQUEST_QUEUED,
+  DEV0_REQUEST_IN_FLIGHT,
+  DEV0_REQUEST_RETRY_DELAY,
+  DEV0_STATE_COUNT,
+};
+
+static void enumerate_dev0_to(uint8_t state) {
+  switch (state) {
+    case DEV0_DEBOUNCING:
+      (void) usbh_defer_func_ms_async(ENUM_DEBOUNCING_DELAY_MS, enum_delay_async, ENUM_AFTER_DEBOUNCING_DELAY);
+      break;
+
+    case DEV0_HUB_REQUEST_QUEUED:
+      hold_control_slot(NULL);
+      control_xfer_start_next();
+      TU_ATTR_FALLTHROUGH;
+
+    case DEV0_HUB_REQUEST_IN_FLIGHT:
+      enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+      break;
+
+    default:
+      TEST_ASSERT_TRUE(tuh_descriptor_get_device(0, _usbh_epbuf.ctrl, 8, process_enumeration,
+                                                 enum_user_data(ENUM_SET_ADDR)));
+      break;
+  }
+  control_xfer_start_next();
+  if (state == DEV0_REQUEST_RETRY_DELAY) {
+    control_xfer_complete(XFER_RESULT_FAILED);
+    TEST_ASSERT_EQUAL(ENUM_AFTER_XFER_RETRY_DELAY, _usbh_data.call_after.arg);
+  }
+  TEST_ASSERT_EQUAL(state == DEV0_HUB_REQUEST_QUEUED ? 1 : 0, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+}
+
+// the hub a child enumerates behind at address 0, or that hub's parent, is unplugged: the event names neither the
+// child's port nor the whole root port, and still ends the enumeration at once (#4201)
+void test_hub_removed_ends_dev0_enumeration(void) {
+  for (uint8_t kind = 0; kind < REMOVE_KIND_COUNT; kind++) {
+    for (uint8_t state = 0; state < DEV0_STATE_COUNT; state++) {
+      setUp();
+      prepare_removal(kind);
+      enumerate_dev0_to(state);
+      other_rhport_attached_held();
+      const uint8_t sent = setup_count;
+
+      remove_upstream();
+      assert_hub_removal_ends_dev0(sent);
+    }
+  }
+}
+
+// the hub's removal was missed and its port reports a new attach: the child behind the old hub goes, and the new device
+// enumerates without being held
+void test_hub_replaced_ends_dev0_enumeration(void) {
+  parent_hub_connected();
+  enumerate_dev0_to(DEV0_REQUEST_IN_FLIGHT);
+
+  hcd_event_t attach = {
+    .rhport = RHPORT, .event_id = HCD_EVENT_DEVICE_ATTACH,
+    .connection = {.hub_addr = PARENT_HUB_ADDR, .hub_port = PARENT_HUB_PORT}
+  };
+  TEST_ASSERT_TRUE(usbh_process_event(&attach, false));
+  TEST_ASSERT_FALSE(tuh_connected(HUB_ADDR));
+  TEST_ASSERT_EQUAL(1, dev0_close_count);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  assert_attach_ran(RHPORT, PARENT_HUB_ADDR, PARENT_HUB_PORT);
+  TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
+}
+
+// a removal elsewhere in the tree, on another port of the child's hub, of its parent or on the other root port, leaves
+// the child enumerating
+void test_removal_elsewhere_keeps_dev0_enumeration(void) {
+  parent_hub_connected();
+  enumerate_dev0_to(DEV0_REQUEST_IN_FLIGHT);
+
+  port_removed(RHPORT, HUB_ADDR, HUB_PORT + 1);
+  port_removed(RHPORT, PARENT_HUB_ADDR, PARENT_HUB_PORT + 1);
+  port_removed(RHPORT + 1, 0, 0);
+
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(0, dev0_close_count);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_TRUE(tuh_connected(HUB_ADDR));
 }
 
 // tuh_deinit() during the retries: the failed child goes with the port, its address freed, and nothing more is sent
