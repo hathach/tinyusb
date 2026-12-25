@@ -91,7 +91,7 @@ typedef struct
 {
   bool         need_reset;     /* The device has not been reset after connection. */
   uint8_t      bmRequestType;
-  uint8_t      ctl_mps[7]; /* EP0 max packet size for each device */
+  uint8_t      ctl_mps[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1]; /* EP0 max packet size for each device address */
   pipe_state_t pipe0;
   pipe_state_t pipe[7][2];   /* pipe[pipe number - 1][direction 0:RX 1:TX] */
   pipe_addr_t  addr[7][2];   /* addr[pipe number - 1][direction 0:RX 1:TX] */

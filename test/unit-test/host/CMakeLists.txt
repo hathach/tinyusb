@@ -95,6 +95,8 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
+add_host_test(test_musb_hcd_ctl_mps ${CMAKE_CURRENT_LIST_DIR}/musb_hcd/test_ctl_mps.c)
+
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)
