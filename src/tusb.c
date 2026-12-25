@@ -240,6 +240,14 @@ bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex) {
   return ret;
 }
 
+void tu_edpt_rx_consume(volatile uint8_t* ep_state, osal_mutex_t mutex) {
+  (void) mutex;
+  TU_VERIFY((*ep_state & TU_EDPT_STATE_RX_PENDING) != 0,);
+  (void) osal_mutex_lock(mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  *ep_state &= (uint8_t) ~TU_EDPT_STATE_RX_PENDING;
+  (void) osal_mutex_unlock(mutex);
+}
+
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   const uint16_t max_packet_size = tu_edpt_packet_size(desc_ep);
   const bool     is_superspeed   = (speed == TUSB_SPEED_SUPER);
@@ -396,6 +404,16 @@ static bool stream_xfer(tu_edpt_stream_t *s, uint16_t count) {
   }
   return false;
 }
+
+#ifndef tu_edpt_stream_rx_consume
+void tu_edpt_stream_rx_consume(const tu_edpt_stream_t *s) {
+  if (s->is_host) {
+    usbh_edpt_rx_consume(s->hwid, s->ep_addr);
+  } else {
+    usbd_edpt_rx_consume(s->hwid, s->ep_addr);
+  }
+}
+#endif
 
 static bool stream_release(tu_edpt_stream_t *s) {
   if (s->is_host) {

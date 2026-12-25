@@ -31,7 +31,7 @@ extern tusb_role_t _tusb_rhport_role[TUP_USBIP_CONTROLLER_NUM];
 #define TU_EDPT_STATE_BUSY    0x01u
 #define TU_EDPT_STATE_STALLED 0x02u
 #define TU_EDPT_STATE_CLAIMED 0x04u
-#define TU_EDPT_STATE_RX_PENDING 0x08u // OUT xfer completed, ep buffer not yet consumed by the class (#1292)
+#define TU_EDPT_STATE_RX_PENDING 0x08u // rx xfer completed, ep buffer not yet consumed by the class (#1292, #3938)
 
 typedef struct {
   uint8_t  hwid;    // device: rhport, host: daddr
@@ -74,6 +74,9 @@ bool tu_edpt_claim(volatile uint8_t* ep_state, osal_mutex_t mutex);
 
 // Release an endpoint with provided mutex
 bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex);
+
+// End the RX_PENDING hold of an endpoint, if any, with provided mutex
+void tu_edpt_rx_consume(volatile uint8_t* ep_state, osal_mutex_t mutex);
 
 //--------------------------------------------------------------------+
 // Endpoint Stream
@@ -161,11 +164,24 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
 // Start an usb transfer if endpoint is not busy
 uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s);
 
+// Release a receive endpoint's RX_PENDING hold once its buffer is consumed, allowing it to be claimed
 #if CFG_TUD_ENABLED
-// Release an OUT endpoint's RX_PENDING hold once its buffer is consumed, allowing it to be claimed
 void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr);
 #else
   #define usbd_edpt_rx_consume(_rhport, _ep_addr)
+#endif
+
+#if CFG_TUH_ENABLED && CFG_TUSB_OS_HAS_SCHEDULER
+void usbh_edpt_rx_consume(uint8_t dev_addr, uint8_t ep_addr); // see usbh_edpt_claim()
+#else
+  #define usbh_edpt_rx_consume(_dev_addr, _ep_addr)
+#endif
+
+// The same for a stream's endpoint
+#if CFG_TUD_ENABLED || (CFG_TUH_ENABLED && CFG_TUSB_OS_HAS_SCHEDULER)
+void tu_edpt_stream_rx_consume(const tu_edpt_stream_t *s);
+#else
+  #define tu_edpt_stream_rx_consume(_s)
 #endif
 
 // Complete read transfer by writing EP -> FIFO. Must be called in the transfer complete callback
@@ -174,15 +190,14 @@ void tu_edpt_stream_read_xfer_complete(tu_edpt_stream_t* s, uint32_t xferred_byt
   if (s->ep_buf != NULL) {
     tu_fifo_write_n(&s->ff, s->ep_buf, (uint16_t)xferred_bytes);
   }
-  if (!s->is_host) {
-    usbd_edpt_rx_consume(s->hwid, s->ep_addr);
-  }
+  tu_edpt_stream_rx_consume(s);
 }
 
-// Complete read transfer with provided buffer
+// Complete read transfer whose data is only the part at buf of the EP buffer
 TU_ATTR_ALWAYS_INLINE static inline
 void tu_edpt_stream_read_xfer_complete_with_buf(tu_edpt_stream_t *s, const void *buf, uint32_t xferred_bytes) {
   tu_fifo_write_n(&s->ff, buf, (uint16_t)xferred_bytes);
+  tu_edpt_stream_rx_consume(s);
 }
 
 // Get the number of bytes available for reading

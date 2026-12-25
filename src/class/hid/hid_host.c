@@ -468,11 +468,14 @@ bool hidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t
     if (result == XFER_RESULT_SUCCESS) {
       TU_LOG_DRV("  [idx=%u] Get Report callback\r\n", idx);
       TU_LOG3_MEM(epbuf->epin, xferred_bytes, 2);
+      // before the callback, so a task it wakes can receive the next report at once: the report is not held
+      usbh_edpt_rx_consume(daddr, ep_addr);
       tuh_hid_report_received_cb(daddr, idx, epbuf->epin, (uint16_t) xferred_bytes);
     } else {
       // a failed transfer is not a report: the buffer holds stale data, and a zero length cannot tell it from
       // the legitimate zero-length reports some devices send
       TU_LOG_DRV("  [idx=%u] Get Report failed: result=%u\r\n", idx, result);
+      usbh_edpt_rx_consume(daddr, ep_addr);
       tuh_hid_report_failed_cb(daddr, idx, result);
     }
   } else {

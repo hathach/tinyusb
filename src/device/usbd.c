@@ -2071,12 +2071,7 @@ void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
-  volatile uint8_t *ep_state = &_usbd_dev.ep_status[epnum][dir];
-
-  TU_VERIFY((*ep_state & TU_EDPT_STATE_RX_PENDING) != 0,);
-  (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-  *ep_state &= (uint8_t) ~TU_EDPT_STATE_RX_PENDING;
-  (void) osal_mutex_unlock(_usbd_mutex);
+  tu_edpt_rx_consume(&_usbd_dev.ep_status[epnum][dir], _usbd_mutex);
 }
 
 bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr) {

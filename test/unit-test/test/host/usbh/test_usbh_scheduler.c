@@ -286,6 +286,9 @@ void setUp(void) {
   dev->bus_info.rhport = RHPORT;
   dev->connected       = 1;
   dev->addressed       = 1;
+
+  _app_driver       = NULL;
+  _app_driver_count = 0;
 }
 
 void tearDown(void) {
@@ -1485,6 +1488,228 @@ void test_ep0_abort_during_deinit_teardown_is_refused(void) {
   lock_hook                  = NULL;
   _usbh_data.deinit_teardown = false;
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+}
+
+//--------------------------------------------------------------------+
+// The received data of an IN endpoint is held for its class driver (#3938)
+//--------------------------------------------------------------------+
+enum {
+  EP_RX = 0x81,
+  EP_TX = 0x01,
+};
+
+static void (*drv_cb)(void); // what the class driver does with the completion, once
+static unsigned drv_cb_count;
+static xfer_result_t drv_cb_result;
+static uint8_t drv_buf[64];
+
+static bool drv_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t len) {
+  (void) daddr;
+  (void) ep_addr;
+  (void) len;
+  TEST_ASSERT_FALSE(mutex_held);
+  drv_cb_count++;
+  drv_cb_result = result;
+  run_hook_once(&drv_cb);
+  return true;
+}
+
+static const usbh_class_driver_t rx_driver = {.name = "RX", .xfer_cb = drv_xfer_cb};
+
+static uint8_t ep_state(uint8_t ep_addr) {
+  return get_device(DADDR)->ep_status[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)];
+}
+
+static bool app_task_claims(uint8_t ep_addr) {
+  const osal_task_handle_t caller = current_task;
+  current_task = APP_TASK;
+  const bool ok = usbh_edpt_claim(DADDR, ep_addr);
+  current_task = caller;
+  return ok;
+}
+
+// a transfer of the class driver on ep_addr is under way, armed by the usbh task
+static void driver_xfer(uint8_t ep_addr) {
+  _app_driver       = &rx_driver;
+  _app_driver_count = 1;
+  get_device(DADDR)->ep2drv[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)] = 0; // app drivers come first
+  current_task = USBH_TASK;
+  TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, ep_addr));
+  TEST_ASSERT_TRUE(usbh_edpt_xfer(DADDR, ep_addr, drv_buf, sizeof(drv_buf)));
+  drv_cb_count = 0;
+}
+
+static void complete_xfer(uint8_t ep_addr, xfer_result_t result) {
+  hcd_event_xfer_complete(DADDR, ep_addr, sizeof(drv_buf), result, false);
+  run_usbh_task();
+}
+
+static void drv_other_task_refused(void) {
+  TEST_ASSERT_FALSE(app_task_claims(EP_RX));
+}
+
+static void drv_claims_and_submits(void) {
+  drv_other_task_refused();
+  TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_RX));
+  TEST_ASSERT_EQUAL_HEX8(TU_EDPT_STATE_CLAIMED, ep_state(EP_RX));
+  TEST_ASSERT_TRUE(usbh_edpt_xfer(DADDR, EP_RX, drv_buf, sizeof(drv_buf)));
+}
+
+static void drv_submits_without_claim(void) {
+  TEST_ASSERT_TRUE(usbh_edpt_xfer(DADDR, EP_RX, drv_buf, sizeof(drv_buf)));
+}
+
+static void drv_consumes_then_other_task_claims(void) {
+  usbh_edpt_rx_consume(DADDR, EP_RX);
+  TEST_ASSERT_TRUE(app_task_claims(EP_RX));
+}
+
+// the next transfer completes while the callback of this one runs tuh_task()
+static void drv_rearms_and_runs_task(void) {
+  drv_claims_and_submits();
+  drv_cb = drv_other_task_refused;
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(2, drv_cb_count);
+  TEST_ASSERT_EQUAL_HEX8(0, ep_state(EP_RX));
+}
+
+// the device goes away during the callback, and a new one at its address has the endpoint claimed
+static void drv_device_replaced(void) {
+  close_device_as_usbh_task();
+  reconnect_device();
+  TEST_ASSERT_TRUE(app_task_claims(EP_RX));
+}
+
+// a failed transfer is held too, and an endpoint its driver leaves alone is free once the callback returns
+void test_rx_hold_until_driver_callback_returns(void) {
+  const xfer_result_t results[] = {XFER_RESULT_SUCCESS, XFER_RESULT_FAILED, XFER_RESULT_STALLED};
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(results); i++) {
+    driver_xfer(EP_RX);
+    drv_cb = drv_other_task_refused;
+    complete_xfer(EP_RX, results[i]);
+    TEST_ASSERT_EQUAL(1, drv_cb_count);
+    TEST_ASSERT_EQUAL(results[i], drv_cb_result);
+    TEST_ASSERT_EQUAL_HEX8(0, ep_state(EP_RX));
+  }
+  TEST_ASSERT_TRUE(app_task_claims(EP_RX));
+}
+
+void test_rx_hold_taken_over_by_own_callback(void) {
+  void (*const rearm[])(void) = {drv_claims_and_submits, drv_submits_without_claim};
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(rearm); i++) {
+    setUp();
+    driver_xfer(EP_RX);
+    drv_cb = rearm[i];
+    complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+    TEST_ASSERT_EQUAL(2, hcd_xfer_count);
+    TEST_ASSERT_TRUE(usbh_edpt_busy(DADDR, EP_RX)); // the end of the callback leaves the new transfer alone
+    TEST_ASSERT_FALSE(app_task_claims(EP_RX));
+    TEST_ASSERT_EQUAL(0, breakpoint_count);
+  }
+}
+
+void test_rx_hold_consumed_frees_endpoint_in_callback(void) {
+  driver_xfer(EP_RX);
+  drv_cb = drv_consumes_then_other_task_claims;
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, drv_cb_count);
+  TEST_ASSERT_EQUAL_HEX8(TU_EDPT_STATE_CLAIMED, ep_state(EP_RX)); // still the other task's
+}
+
+void test_rx_hold_of_transfer_completed_inside_callback(void) {
+  driver_xfer(EP_RX);
+  drv_cb = drv_rearms_and_runs_task;
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(2, drv_cb_count);
+  TEST_ASSERT_EQUAL_HEX8(0, ep_state(EP_RX));
+}
+
+void test_rx_hold_end_leaves_reused_address_alone(void) {
+  driver_xfer(EP_RX);
+  drv_cb = drv_device_replaced;
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, drv_cb_count);
+  TEST_ASSERT_EQUAL_HEX8(TU_EDPT_STATE_CLAIMED, ep_state(EP_RX));
+}
+
+static void other_task_claims_out(void) {
+  TEST_ASSERT_TRUE(app_task_claims(EP_TX));
+}
+
+// nothing to protect in an OUT buffer once it is sent
+void test_out_completion_not_held(void) {
+  driver_xfer(EP_TX);
+  drv_cb = other_task_claims_out;
+  complete_xfer(EP_TX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, drv_cb_count);
+  TEST_ASSERT_EQUAL_HEX8(TU_EDPT_STATE_CLAIMED, ep_state(EP_TX));
+}
+
+static void api_xfer_other_task_rearms(tuh_xfer_t *xfer) {
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, xfer->result);
+  async_complete_count++;
+  current_task = APP_TASK;
+  tuh_xfer_t next = {
+    .daddr = DADDR, .ep_addr = EP_RX, .buffer = drv_buf, .buflen = sizeof(drv_buf), .complete_cb = async_complete
+  };
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&next));
+  current_task = USBH_TASK;
+}
+
+static uintptr_t api_user_data[2];
+static uint8_t api_cb_count;
+
+static void api_record_user_data(tuh_xfer_t *xfer) {
+  TEST_ASSERT_LESS_THAN(TU_ARRAY_SIZE(api_user_data), api_cb_count);
+  api_user_data[api_cb_count++] = xfer->user_data;
+}
+
+static bool api_xfer(uintptr_t user_data) {
+  tuh_xfer_t xfer = {
+    .daddr = DADDR, .ep_addr = EP_RX, .buffer = drv_buf, .buflen = sizeof(drv_buf),
+    .complete_cb = api_record_user_data, .user_data = user_data
+  };
+  return tuh_edpt_xfer(&xfer);
+}
+
+static void other_task_submits_once_free(void) {
+  const osal_task_handle_t caller = current_task;
+  current_task = APP_TASK;
+  if (usbh_edpt_busy(DADDR, EP_RX)) {
+    unlock_hook = other_task_submits_once_free;
+  } else {
+    TEST_ASSERT_TRUE(api_xfer(0xB));
+  }
+  current_task = caller;
+}
+
+// another task submits as soon as the endpoint is free, before the completed transfer's callback runs: that one still
+// gets its own user_data
+void test_edpt_xfer_callback_gets_its_own_user_data(void) {
+  TEST_ASSERT_TRUE(api_xfer(0xA));
+  api_cb_count = 0;
+  unlock_hook  = other_task_submits_once_free;
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_NULL(unlock_hook);
+  TEST_ASSERT_EQUAL(1, api_cb_count);
+  TEST_ASSERT_EQUAL_HEX(0xA, api_user_data[0]);
+
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(2, api_cb_count);
+  TEST_ASSERT_EQUAL_HEX(0xB, api_user_data[1]);
+}
+
+// a tuh_edpt_xfer() callback may wake a task that submits again before it returns
+void test_edpt_xfer_callback_not_held(void) {
+  tuh_xfer_t xfer = {
+    .daddr = DADDR, .ep_addr = EP_RX, .buffer = drv_buf, .buflen = sizeof(drv_buf),
+    .complete_cb = api_xfer_other_task_rearms
+  };
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&xfer));
+  complete_xfer(EP_RX, XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(2, hcd_xfer_count);
+  TEST_ASSERT_TRUE(usbh_edpt_busy(DADDR, EP_RX));
 }
 
 //--------------------------------------------------------------------+

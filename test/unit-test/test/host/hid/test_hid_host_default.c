@@ -90,6 +90,8 @@ bool usbh_edpt_claim(uint8_t dev_addr, uint8_t ep_addr) {
   return true;
 }
 
+void usbh_edpt_rx_consume(uint8_t dev_addr, uint8_t ep_addr) { (void) dev_addr; (void) ep_addr; }
+
 bool usbh_edpt_release(uint8_t dev_addr, uint8_t ep_addr) {
   (void)dev_addr;
   (void)ep_addr;

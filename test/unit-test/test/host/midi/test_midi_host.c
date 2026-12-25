@@ -54,10 +54,8 @@ void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   (void)itf_num;
 }
 
-// tu_edpt_stream_read_xfer_complete() references it for device streams, a host stream never calls it
-void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
-  (void)rhport;
-  (void)ep_addr;
+void tu_edpt_stream_rx_consume(const tu_edpt_stream_t *s) {
+  (void)s;
 }
 
 bool tu_edpt_stream_init(tu_edpt_stream_t *s, bool is_host, bool is_tx, bool overwritable, void *ff_buf,

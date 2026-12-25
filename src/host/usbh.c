@@ -436,6 +436,12 @@ TU_ATTR_ALWAYS_INLINE static inline bool queue_event(hcd_event_t const * event, 
   return true;
 }
 
+// State of a completed IN endpoint while its class driver reads the data. Without a scheduler there is no other task to
+// hold it against
+enum {
+  EDPT_RX_HOLD = CFG_TUSB_OS_HAS_SCHEDULER ? TU_EDPT_STATE_RX_PENDING : 0
+};
+
 // without a scheduler there is one execution context
 TU_ATTR_ALWAYS_INLINE static inline bool usbh_in_task(void) {
 #if CFG_TUSB_OS_HAS_SCHEDULER
@@ -851,10 +857,10 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
           return false;
         }
 
-        // clear busy and claimed
-        dev->ep_status[epnum][ep_dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+        volatile uint8_t* ep_state = &dev->ep_status[epnum][ep_dir];
 
         if (0 == epnum) {
+          *ep_state &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
           usbh_control_xfer_cb(event->dev_addr, ep_addr, (xfer_result_t) event->xfer_complete.result, event->xfer_complete.len);
         } else {
           // Prefer application callback over built-in one if available. This occurs when tuh_edpt_xfer() is used
@@ -873,20 +879,28 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
                 .complete_cb = complete_cb,
                 .user_data   = dev->ep_callback[epnum][ep_dir].user_data
             };
+            // clear busy and claimed, only now: another task's next transfer replaces ep_callback
+            (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+            *ep_state &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+            (void) osal_mutex_unlock(_usbh_mutex);
             complete_cb(&xfer);
           }else
           #endif
           {
+            // clear busy and claimed; an IN endpoint is held until its data is read, see usbh_edpt_claim()
+            const uint8_t rx_hold = (ep_dir == TUSB_DIR_IN) ? (uint8_t) EDPT_RX_HOLD : 0u;
+            *ep_state = (uint8_t) ((*ep_state & ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED)) | rx_hold);
+
             uint8_t drv_id = dev->ep2drv[epnum][ep_dir];
             usbh_class_driver_t const* driver = get_driver(drv_id);
             if (driver != NULL) {
               TU_LOG_USBH("  %s xfer callback\r\n", driver->name);
               driver->xfer_cb(event->dev_addr, ep_addr, (xfer_result_t) event->xfer_complete.result,
                               event->xfer_complete.len);
-            } else {
-              // no driver/callback responsible for this transfer
-              TU_ASSERT(false, false);
             }
+            // only this completion's hold can be left: one handled inside the callback has already ended its own
+            usbh_edpt_rx_consume(event->dev_addr, ep_addr);
+            TU_ASSERT(driver != NULL, false); // no driver/callback responsible for this transfer
           }
         }
       }
@@ -1620,6 +1634,14 @@ void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
 // Endpoint API
 //--------------------------------------------------------------------+
 
+#if CFG_TUSB_OS_HAS_SCHEDULER
+void usbh_edpt_rx_consume(uint8_t dev_addr, uint8_t ep_addr) {
+  usbh_device_t* dev = get_device(dev_addr);
+  TU_VERIFY(dev, );
+  tu_edpt_rx_consume(&dev->ep_status[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)], _usbh_mutex);
+}
+#endif
+
 // Claim an endpoint for transfer
 bool usbh_edpt_claim(uint8_t dev_addr, uint8_t ep_addr) {
   // Note: addr0 only use tuh_control_xfer
@@ -1629,6 +1651,9 @@ bool usbh_edpt_claim(uint8_t dev_addr, uint8_t ep_addr) {
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
+  if (usbh_in_task()) {
+    usbh_edpt_rx_consume(dev_addr, ep_addr); // the hold is against other tasks
+  }
   TU_VERIFY(tu_edpt_claim(&dev->ep_status[epnum][dir], _usbh_mutex));
   TU_LOG_USBH("[%u] Claimed EP 0x%02x\r\n", dev_addr, ep_addr);
 
@@ -1687,7 +1712,7 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t* bu
 
   // Set busy first since the actual transfer can be complete before hcd_edpt_xfer()
   // could return and USBH task can preempt and clear the busy
-  *ep_state |= TU_EDPT_STATE_BUSY;
+  *ep_state = (uint8_t) ((*ep_state & ~EDPT_RX_HOLD) | TU_EDPT_STATE_BUSY);
 
 #if CFG_TUH_API_EDPT_XFER
   dev->ep_callback[epnum][dir].complete_cb = complete_cb;
