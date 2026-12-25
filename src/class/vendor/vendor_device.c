@@ -121,6 +121,35 @@ typedef struct {
 CFG_TUD_MEM_SECTION static vendord_iso_epbuf_t _vendord_iso_epbuf[CFG_TUD_VENDOR];
 #endif
 
+// Endpoints without a FIFO: a transfer goes straight from or into the endpoint buffer
+#define VENDORD_HAS_DIRECT_EP                                                                                          \
+  (!CFG_TUD_VENDOR_TXRX_BUFFERED || CFG_TUD_VENDOR_EP_INT_OUT || CFG_TUD_VENDOR_EP_INT_IN ||                           \
+   CFG_TUD_VENDOR_EP_ISO_OUT || CFG_TUD_VENDOR_EP_ISO_IN)
+
+#if VENDORD_HAS_DIRECT_EP && OSAL_MUTEX_REQUIRED
+static OSAL_MUTEX_DEF(_vendord_mutexdef);
+static osal_mutex_t _vendord_mutex;
+#else
+  // As usbd.c: osal_mutex_lock()/unlock() are macros that ignore their handle, and create/delete are not called
+  #define _vendord_mutex NULL
+#endif
+
+// The application's tasks and the usbd task share the direct endpoints. The lock makes selecting an endpoint, claiming
+// it, filling its buffer and submitting the transfer one step for an alternate setting change or vendord_reset(), which
+// would otherwise retire the endpoint in between. Not covered: a submission after the controller's own reset or
+// dcd_edpt_close_all(), but before vendord_reset(). Application callbacks are never called with it held.
+TU_ATTR_ALWAYS_INLINE static inline void vendord_lock(void) {
+#if VENDORD_HAS_DIRECT_EP
+  (void) osal_mutex_lock(_vendord_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+#endif
+}
+
+TU_ATTR_ALWAYS_INLINE static inline void vendord_unlock(void) {
+#if VENDORD_HAS_DIRECT_EP
+  (void) osal_mutex_unlock(_vendord_mutex);
+#endif
+}
+
 //--------------------------------------------------------------------+
 // Weak stubs: invoked if no strong implementation is available
 //--------------------------------------------------------------------+
@@ -225,13 +254,23 @@ void tud_vendor_n_read_flush(uint8_t idx) {
 // Shared non-buffered transfer helpers for the bulk / interrupt / isochronous endpoints, which are
 // identical apart from the endpoint, its epbuf and its buffer size. TU_ATTR_UNUSED: in buffered
 // mode with the int/iso gates off none is referenced, and clang/IAR error on an unused static.
-TU_ATTR_UNUSED static inline uint32_t vendord_ep_write(vendord_interface_t *p_itf, uint8_t ep, uint8_t *epbuf,
+// p_ep and p_xfer_len point into the interface, to be read under the lock; *p_ep is 0 while no endpoint is selected.
+// The first look at them saves the lock for an endpoint that is not opened (before init there is none) or is busy.
+TU_ATTR_UNUSED static inline uint32_t vendord_ep_write(vendord_interface_t *p_itf, const uint8_t *p_ep, uint8_t *epbuf,
                                                        uint32_t bufsize, const void *buffer, uint32_t len) {
-  TU_VERIFY(ep > 0, 0); // must be opened
-  TU_VERIFY(usbd_edpt_claim(p_itf->rhport, ep), 0);
-  const uint32_t xact_len = tu_min32(len, bufsize);
-  memcpy(epbuf, buffer, xact_len);
-  TU_ASSERT(usbd_edpt_xfer(p_itf->rhport, ep, epbuf, (uint16_t) xact_len, false), 0);
+  uint8_t ep = *p_ep;
+  TU_VERIFY(ep > 0 && !usbd_edpt_busy(p_itf->rhport, ep), 0);
+  uint32_t xact_len = 0;
+  vendord_lock();
+  ep = *p_ep;
+  if (ep > 0 && usbd_edpt_claim(p_itf->rhport, ep)) {
+    xact_len = tu_min32(len, bufsize);
+    memcpy(epbuf, buffer, xact_len);
+    if (!usbd_edpt_xfer(p_itf->rhport, ep, epbuf, (uint16_t) xact_len, false)) {
+      xact_len = 0;
+    }
+  }
+  vendord_unlock();
   return xact_len;
 }
 
@@ -240,11 +279,19 @@ TU_ATTR_UNUSED static inline uint32_t vendord_ep_write_available(vendord_interfa
   return usbd_edpt_busy(p_itf->rhport, ep) ? 0 : bufsize;
 }
 
-TU_ATTR_UNUSED static inline bool vendord_ep_read_xfer(vendord_interface_t *p_itf, uint8_t ep, uint8_t *epbuf, uint16_t xfer_len) {
-  TU_VERIFY(ep > 0); // must be opened
-  usbd_edpt_rx_consume(p_itf->rhport, ep); // arming a new receive relinquishes the previous data
-  TU_VERIFY(usbd_edpt_claim(p_itf->rhport, ep));
-  return usbd_edpt_xfer(p_itf->rhport, ep, epbuf, xfer_len, false);
+TU_ATTR_UNUSED static inline bool vendord_ep_read_xfer(vendord_interface_t *p_itf, const uint8_t *p_ep, uint8_t *epbuf,
+                                                       const uint16_t *p_xfer_len) {
+  uint8_t ep = *p_ep;
+  TU_VERIFY(ep > 0 && !usbd_edpt_busy(p_itf->rhport, ep));
+  bool armed = false;
+  vendord_lock();
+  ep = *p_ep;
+  if (ep > 0) {
+    usbd_edpt_rx_consume(p_itf->rhport, ep); // arming a new receive relinquishes the previous data
+    armed = usbd_edpt_claim(p_itf->rhport, ep) && usbd_edpt_xfer(p_itf->rhport, ep, epbuf, *p_xfer_len, false);
+  }
+  vendord_unlock();
+  return armed;
 }
 
   #if CFG_TUD_VENDOR_RX_MANUAL_XFER
@@ -257,7 +304,7 @@ bool tud_vendor_n_read_xfer(uint8_t idx) {
 
     #else
   // Non-FIFO mode (0 while an altsetting without a bulk OUT ep is active)
-  return vendord_ep_read_xfer(p_itf, p_itf->ep_out, _vendord_epbuf[idx].epout, p_itf->rx_xfer_len);
+  return vendord_ep_read_xfer(p_itf, &p_itf->ep_out, _vendord_epbuf[idx].epout, &p_itf->rx_xfer_len);
     #endif
 }
   #endif
@@ -275,7 +322,7 @@ uint32_t tud_vendor_n_write(uint8_t idx, const void *buffer, uint32_t bufsize) {
 
   #else
   // non-fifo mode: direct transfer (ep_in is 0 while an altsetting without a bulk IN ep is active)
-  return vendord_ep_write(p_itf, p_itf->ep_in, _vendord_epbuf[idx].epin, CFG_TUD_VENDOR_TX_EPSIZE, buffer, bufsize);
+  return vendord_ep_write(p_itf, &p_itf->ep_in, _vendord_epbuf[idx].epin, CFG_TUD_VENDOR_TX_EPSIZE, buffer, bufsize);
   #endif
 }
 
@@ -313,7 +360,7 @@ bool tud_vendor_n_write_clear(uint8_t idx) {
 bool tud_vendor_n_int_read_xfer(uint8_t idx) {
   TU_VERIFY(idx < CFG_TUD_VENDOR);
   vendord_interface_t *p_itf = &_vendord_itf[idx];
-  return vendord_ep_read_xfer(p_itf, p_itf->ep_int_out, _vendord_int_epbuf[idx].int_out, p_itf->int_rx_xfer_len);
+  return vendord_ep_read_xfer(p_itf, &p_itf->ep_int_out, _vendord_int_epbuf[idx].int_out, &p_itf->int_rx_xfer_len);
 }
 #endif
 
@@ -321,7 +368,7 @@ bool tud_vendor_n_int_read_xfer(uint8_t idx) {
 uint32_t tud_vendor_n_int_write(uint8_t idx, const void *buffer, uint32_t bufsize) {
   TU_VERIFY(idx < CFG_TUD_VENDOR, 0);
   vendord_interface_t *p_itf = &_vendord_itf[idx];
-  return vendord_ep_write(p_itf, p_itf->ep_int_in, _vendord_int_epbuf[idx].int_in, CFG_TUD_VENDOR_EP_INT_IN_BUFSIZE, buffer, bufsize);
+  return vendord_ep_write(p_itf, &p_itf->ep_int_in, _vendord_int_epbuf[idx].int_in, CFG_TUD_VENDOR_EP_INT_IN_BUFSIZE, buffer, bufsize);
 }
 
 uint32_t tud_vendor_n_int_write_available(uint8_t idx) {
@@ -338,7 +385,7 @@ uint32_t tud_vendor_n_int_write_available(uint8_t idx) {
 bool tud_vendor_n_iso_read_xfer(uint8_t idx) {
   TU_VERIFY(idx < CFG_TUD_VENDOR);
   vendord_interface_t *p_itf = &_vendord_itf[idx];
-  return vendord_ep_read_xfer(p_itf, p_itf->ep_iso_out, _vendord_iso_epbuf[idx].iso_out, p_itf->iso_rx_xfer_len);
+  return vendord_ep_read_xfer(p_itf, &p_itf->ep_iso_out, _vendord_iso_epbuf[idx].iso_out, &p_itf->iso_rx_xfer_len);
 }
 #endif
 
@@ -346,7 +393,7 @@ bool tud_vendor_n_iso_read_xfer(uint8_t idx) {
 uint32_t tud_vendor_n_iso_write(uint8_t idx, const void *buffer, uint32_t bufsize) {
   TU_VERIFY(idx < CFG_TUD_VENDOR, 0);
   vendord_interface_t *p_itf = &_vendord_itf[idx];
-  return vendord_ep_write(p_itf, p_itf->ep_iso_in, _vendord_iso_epbuf[idx].iso_in, CFG_TUD_VENDOR_EP_ISO_IN_BUFSIZE, buffer, bufsize);
+  return vendord_ep_write(p_itf, &p_itf->ep_iso_in, _vendord_iso_epbuf[idx].iso_in, CFG_TUD_VENDOR_EP_ISO_IN_BUFSIZE, buffer, bufsize);
 }
 
 uint32_t tud_vendor_n_iso_write_available(uint8_t idx) {
@@ -368,6 +415,11 @@ uint8_t tud_vendor_n_alt(uint8_t idx) {
 //--------------------------------------------------------------------+
 void vendord_init(void) {
   tu_memclr(_vendord_itf, sizeof(_vendord_itf));
+
+  #if VENDORD_HAS_DIRECT_EP && OSAL_MUTEX_REQUIRED
+  _vendord_mutex = osal_mutex_create(&_vendord_mutexdef);
+  TU_ASSERT(_vendord_mutex != NULL, );
+  #endif
 
   #if CFG_TUD_VENDOR_TXRX_BUFFERED
   for (uint8_t i = 0; i < CFG_TUD_VENDOR; i++) {
@@ -398,12 +450,22 @@ bool vendord_deinit(void) {
     tu_edpt_stream_deinit(&p_itf->tx_stream);
   }
   #endif
+
+  tu_memclr(_vendord_itf, sizeof(_vendord_itf)); // no endpoint left to submit on, nor to take the mutex for
+
+  #if VENDORD_HAS_DIRECT_EP && OSAL_MUTEX_REQUIRED
+  // TODO make sure there is no task waiting on this mutex
+  osal_mutex_delete(_vendord_mutex);
+  _vendord_mutex = NULL;
+  #endif
+
   return true;
 }
 
 void vendord_reset(uint8_t rhport) {
   (void) rhport;
 
+  vendord_lock();
   for(uint8_t i=0; i<CFG_TUD_VENDOR; i++) {
     vendord_interface_t* p_itf = &_vendord_itf[i];
     tu_memclr(p_itf, ITF_MEM_RESET_SIZE);
@@ -415,6 +477,7 @@ void vendord_reset(uint8_t rhport) {
     tu_edpt_stream_close(&p_itf->tx_stream);
   #endif
   }
+  vendord_unlock();
 }
 
 // Find vendor interface by endpoint address
@@ -567,7 +630,8 @@ static inline void vendord_abort_ep(uint8_t rhport, uint8_t ep_addr) {
 // SET_INTERFACE requires. Isochronous endpoints are (re)activated, which does the same.
 // Single pass: the current altsetting's endpoints are dropped only once the target altsetting
 // is confirmed present, so a SET_INTERFACE to an unknown alt leaves the interface intact.
-static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
+// Called with the lock held, by vendord_set_alt().
+static bool vendord_select_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
   vendord_interface_t *p_vendor = &_vendord_itf[idx];
   const uint8_t* p_desc = p_vendor->p_itf_desc;
   const uint8_t* desc_end = p_desc + p_vendor->itf_desc_len;
@@ -687,6 +751,13 @@ static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
   TU_VERIFY(alt_found); // unknown alt: endpoints were never cleared, current altsetting intact
   p_vendor->cur_alt = alt;
   return true;
+}
+
+static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
+  vendord_lock();
+  const bool ok = vendord_select_alt(rhport, idx, alt);
+  vendord_unlock();
+  return ok;
 }
 
 uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
@@ -838,8 +909,10 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
         if (!is_int_in) {
           TU_ASSERT(tu_edpt_packet_size(desc_ep) <= CFG_TUD_VENDOR_EP_INT_OUT_BUFSIZE, 0);
           TU_ASSERT(usbd_edpt_open(rhport, desc_ep));
+          vendord_lock();
           p_vendor->ep_int_out = desc_ep->bEndpointAddress;
           p_vendor->int_rx_xfer_len = tu_edpt_packet_size(desc_ep);
+          vendord_unlock();
         }
     #endif
         p_desc = tu_desc_next(p_desc);
@@ -870,8 +943,10 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
       if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
         p_vendor->ep_in     = desc_ep->bEndpointAddress;
       } else {
+        vendord_lock();
         p_vendor->ep_out     = desc_ep->bEndpointAddress;
         p_vendor->rx_xfer_len = rx_xfer_len; // the OUT endpoint's: an IN endpoint opened later must not replace it
+        vendord_unlock();
     #if CFG_TUD_VENDOR_RX_MANUAL_XFER == 0
         // Prepare for incoming data
         TU_ASSERT(usbd_edpt_xfer(rhport, p_vendor->ep_out, _vendord_epbuf[idx].epout, rx_xfer_len, false), 0);

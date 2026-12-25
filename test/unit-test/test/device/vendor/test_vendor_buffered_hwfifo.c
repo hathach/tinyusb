@@ -64,11 +64,6 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
   return true;
 }
 
-void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
-  (void) ep_addr;
-}
-
 void setUp(void) {
   opened_count  = 0;
   fifo_xfer_len = 0;
