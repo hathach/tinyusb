@@ -40,6 +40,9 @@
 #define SOF_THLD_FULL_SPEED ((711 + 41 + 48 + 7) / 8)
 #define SOF_THLD_LOW_SPEED  ((1394 + 48 + 7) / 8)
 
+/* Bus errors in a row after which a transaction is given up (USB 2.0 10.2.6) */
+#define BUS_ERROR_MAX 3
+
 typedef struct TU_ATTR_PACKED
 {
   union {
@@ -66,6 +69,7 @@ typedef struct TU_ATTR_PACKED
       uint8_t data : 1;
       uint8_t xfer : 2;
       uint8_t setup: 1; /* the transfer is a SETUP */
+      uint8_t errors: 2; /* bus errors in a row */
       uint8_t      : 0;
     };
   };
@@ -255,6 +259,17 @@ static void suspend_transfer(int pipenum)
   CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
 }
 
+/* Return false when the transfer has failed. With another OUT token queued it cannot go on: if only this packet's ACK
+ * was lost, the device takes the next packet too, and would then take this one again as new data. */
+static bool retry_after_bus_error(int pipenum)
+{
+  pipe_state_t *pipe = &_hcd.pipe[pipenum];
+  if (TUSB_XFER_ISOCHRONOUS == pipe->xfer || _hcd.tokens) return false;
+  if (++pipe->errors >= BUS_ERROR_MAX) return false;
+  suspend_transfer(pipenum);
+  return true;
+}
+
 static void process_tokdne(uint8_t rhport)
 {
   (void)rhport;
@@ -284,6 +299,7 @@ static void process_tokdne(uint8_t rhport)
 
   if (!dropped) {
     _hcd.result = XFER_RESULT_INVALID;
+    if (pid != TOK_PID_ERR && pid != TOK_PID_BUSTO) _hcd.pipe[pipenum].errors = 0;
     switch (pid) {
       default:
         if (continue_transfer(pipenum, bd))
@@ -298,7 +314,7 @@ static void process_tokdne(uint8_t rhport)
         break;
       case TOK_PID_ERR: /* mismatch toggle bit */
       case TOK_PID_BUSTO:
-        _hcd.result = XFER_RESULT_FAILED;
+        if (!retry_after_bus_error(pipenum)) _hcd.result = XFER_RESULT_FAILED;
         break;
     }
   }
@@ -513,6 +529,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
   pipe[0].length     = 8;
   pipe[0].remaining  = 8;
   pipe[0].setup      = 1;
+  pipe[0].errors     = 0;
   pipe[1].data       = 1;
 
   const unsigned ie = NVIC_GetEnableIRQ(CI_FS_IRQN);
@@ -578,6 +595,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
   pipe->length       = buflen;
   pipe->remaining    = buflen;
   pipe->setup        = 0;
+  pipe->errors       = 0;
   _hcd.in_progress  |= TU_BIT(pipenum);
   _hcd.pending      |= TU_BIT(pipenum); /* Send at the next Frame */
   CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
