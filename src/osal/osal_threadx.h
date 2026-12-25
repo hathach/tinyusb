@@ -181,6 +181,11 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send(osal_queue_t qhdl, void
   return 0 == tx_queue_send(qhdl, (VOID *)(uintptr_t) data, in_isr ? TX_NO_WAIT : TX_WAIT_FOREVER);
 }
 
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send_ext(osal_queue_t qhdl, void const *data, bool in_isr,
+                                                             bool wait) {
+  return osal_queue_send(qhdl, data, in_isr || !wait); // in_isr only selects no wait
+}
+
 TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_empty(osal_queue_t qhdl) {
   ULONG enqueued;
   tx_queue_info_get(qhdl, 0, &enqueued, 0, 0, 0, 0);

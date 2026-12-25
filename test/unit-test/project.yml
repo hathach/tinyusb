@@ -377,6 +377,8 @@
       - CFG_TUD_SPEED_SUPER=1
     :test_usbd_ss_companion:
       - CFG_TUD_SPEED_SUPER=1
+    :test_usbd_queue_full:
+      - CFG_TUD_MSC=0 # the test's own class driver
     :test_usbh:
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0
