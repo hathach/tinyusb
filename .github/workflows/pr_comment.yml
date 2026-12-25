@@ -659,13 +659,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # the code-size engine is agentrc's, at the default branch's pin; without it the
-      # comparison below fails and the comment says so
+      # agentrc at the default branch's pin: the code-size engine and gh_pr_comment.py; without it nothing can be posted
       - name: Get agentrc
-        continue-on-error: true
         run: python3 test/hil/helper/agentrc.py fetch
 
-      # every step up to the freshness check must succeed, even with nothing to compare:
+      # every step from here to the freshness check must succeed, even with nothing to compare:
       # a failed one would skip the post and leave an earlier push's table looking current
       - name: Download code size snapshots
         continue-on-error: true
