@@ -435,15 +435,19 @@ static bool usbhs_irq_enabled(void) {
 // a completion stays pending and is dropped here: taken for the new transfer, it would report data never received.
 // One still on the bus completes later: iso_out_received() tells it by the mark.
 static void arm_iso_out(uint8_t ep_num, xfer_ctl_t *xfer, bool is_isr) {
-  static uint32_t mark;
+  static uint32_t last_mark;
   const bool unmask = !is_isr && usbhs_irq_enabled(); // the caller may have masked it already
   if (unmask) {
     dcd_int_disable(0);
   }
 
+  // Arming another endpoint may preempt this: work on a copy, so that the mark saved is the one in the buffer. Two
+  // endpoints may share a mark.
+  uint32_t mark = last_mark;
   do {
     mark += 0x9E3779B1u; // varied, so that a stream of constant data does not keep matching it
   } while (mark == 0); // 0: nothing to check
+  last_mark            = mark;
   iso_out_mark[ep_num] = mark;
   memcpy(xfer->buffer, &mark, TU_MIN(xfer->total_len, sizeof(mark)));
   __asm volatile("" ::: "memory"); // the mark must be in the buffer before the controller can write to it
