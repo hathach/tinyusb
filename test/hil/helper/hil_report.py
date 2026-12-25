@@ -697,8 +697,8 @@ def _results(cfg: dict, boards: list, report: dict) -> list:
         # and must outrank it for the same reason.
         aborted = any(POOL_TIMEOUT_CELL in cells or RUN_ABORTED_CELL in cells
                       for cells in mine.values())
-        # the per-row wedge latch -- a confirmed hang, or one the battery could not rule out
-        # (sudo, an ambiguous or unreadable serial) -- distinct from `aborted` above, which
+        # the per-row wedge latch -- a confirmed hang, one the battery could not rule out (sudo,
+        # an ambiguous or unreadable serial), or an lm4flash timeout -- distinct from `aborted` above, which
         # is this run's pool-level outcome and never proof about one board. It outranks a
         # lock cell the same way: a wedged board must never be published as LOCKED, which
         # the caller re-runs.
@@ -742,7 +742,7 @@ def _results(cfg: dict, boards: list, report: dict) -> list:
         if locked:
             detail = 'held by another holder; not flashed'
         elif board_wedged:
-            detail = 'wedged; ' + '; '.join(bad)
+            detail = '; '.join(['wedged', *bad])
         elif bad:
             detail = '; '.join(bad) + (f'; skipped: {", ".join(skipped)}' if skipped else '')
         else:

@@ -1636,8 +1636,9 @@ class HungIcdiProbe(unittest.TestCase):
                 mock.patch.object(hil_test, 'board_test', {}), \
                 mock.patch.object(hil_test, 'max_retry', 1), \
                 mock.patch.object(hil_test, 'board_wedged', ''), \
-                mock.patch.object(hil_test, 'log_line'):
+                mock.patch.object(hil_test, 'log_line') as log_line:
             result = hil_test.test_board(board)
+            self.logged = [call.args[0] for call in log_line.call_args_list]
             hil_test.hil_report.accumulate_report([result], Path(tmp), True)
             report = json.loads((Path(tmp) / 'hil_report.json').read_text(encoding='utf-8'))
         summary = hil_test.hil_report.summarize({'boards': [board]}, ['b'], report)['results'][0]
@@ -1650,7 +1651,10 @@ class HungIcdiProbe(unittest.TestCase):
         self.assertEqual(flashed[-1], 'v1/device/board_test')
         self.assertEqual(counted, (1, []), 'one error, and the whole board re-runs')
         self.assertEqual(cells, {'v1': {**self.PASSED, hil_test.hil_report.WEDGED_CELL: 'fail'}, 'v2': self.PASSED})
-        self.assertEqual((summary['pass'], summary['wedged']), (False, True))
+        self.assertEqual((summary['pass'], summary['wedged'], summary['detail']), (False, True, 'wedged'))
+        reason = 'b: lm4flash timed out, its probe does not answer'
+        for line in (f'final park: {reason}', f'board not restored (not parked: the board is wedged: {reason})'):
+            self.assertTrue(any(line in got for got in self.logged), (line, self.logged))
 
     def test_a_park_timeout_after_a_failed_test_reruns_the_whole_board(self):
         counted, *_ = self._board({'v2/device/dfu': 1, 'v1/device/board_test': 124})
