@@ -82,10 +82,6 @@
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
 
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-#define CFG_TUD_ENDPOINT0_SIZE    64
-#endif
-
 //------------- CLASS -------------//
 #define CFG_TUD_HID               2 // 1 for boot keyboard, 1 for boot mouse
 #define CFG_TUD_CDC               0

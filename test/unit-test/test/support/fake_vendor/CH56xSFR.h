@@ -1,0 +1,90 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 TinyUSB contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c. Declares exactly the surface
+// portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c references, with the SDK's offsets and bit values: the USB2 device
+// registers, as RAM the test defines.
+#ifndef CH56XSFR_H
+#define CH56XSFR_H
+
+#include <stdint.h>
+
+extern uint32_t test_usb_regs[0x90 / 4];
+#define USB_BASE_ADDR ((uintptr_t) test_usb_regs)
+
+#define R8_USB_CTRL      (*(volatile uint8_t*) (USB_BASE_ADDR + 0x00))
+#define R8_USB_INT_EN    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x02))
+#define R8_USB_DEV_AD    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x03))
+#define R16_USB_FRAME_NO (*(volatile uint16_t*) (USB_BASE_ADDR + 0x04))
+#define R8_USB_SUSPEND   (*(volatile uint8_t*) (USB_BASE_ADDR + 0x06))
+#define R8_USB_MIS_ST    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x09))
+#define R8_USB_INT_FG    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x0a))
+#define R8_USB_INT_ST    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x0b))
+#define R16_USB_RX_LEN   (*(volatile uint16_t*) (USB_BASE_ADDR + 0x0c))
+#define R8_UEP4_1_MOD    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x10))
+#define R8_UEP2_3_MOD    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x11))
+#define R8_UEP5_6_MOD    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x12))
+#define R8_UEP7_MOD      (*(volatile uint8_t*) (USB_BASE_ADDR + 0x13))
+#define R32_UEP0_RT_DMA  (*(volatile uint32_t*) (USB_BASE_ADDR + 0x14))
+#define R16_UEP0_MAX_LEN (*(volatile uint16_t*) (USB_BASE_ADDR + 0x50))
+#define R16_UEP0_T_LEN   (*(volatile uint16_t*) (USB_BASE_ADDR + 0x70))
+#define R8_UEP0_TX_CTRL  (*(volatile uint8_t*) (USB_BASE_ADDR + 0x72))
+#define R8_UEP0_RX_CTRL  (*(volatile uint8_t*) (USB_BASE_ADDR + 0x73))
+
+#define RB_DEV_ENDP_MASK   0x0F
+#define RB_DEV_PU_EN       0x10
+#define RB_DEV_TOKEN_MASK  0x30
+#define RB_DEV_WAKEUP      0x02
+#define RB_UEP1_RX_EN      0x80
+#define RB_UEP1_TX_EN      0x40
+#define RB_UEP2_RX_EN      0x08
+#define RB_UEP2_TX_EN      0x04
+#define RB_UEP3_RX_EN      0x80
+#define RB_UEP3_TX_EN      0x40
+#define RB_UEP4_RX_EN      0x08
+#define RB_UEP4_TX_EN      0x04
+#define RB_UEP5_RX_EN      0x08
+#define RB_UEP5_TX_EN      0x04
+#define RB_UEP6_RX_EN      0x80
+#define RB_UEP6_TX_EN      0x40
+#define RB_UEP7_RX_EN      0x08
+#define RB_UEP7_TX_EN      0x04
+#define RB_UEP_RRES_MASK   0x03
+#define RB_UEP_RRES_NO     0x04
+#define RB_UEP_R_TOG_0     (0 << 3)
+#define RB_UEP_R_TOG_1     (1 << 3)
+#define RB_UEP_R_TOG_MASK  0x18
+#define RB_UEP_TRES_MASK   0x03
+#define RB_UEP_TRES_NO     0x04
+#define RB_UEP_T_TOG_0     (0 << 3)
+#define RB_UEP_T_TOG_1     (1 << 3)
+#define RB_UEP_T_TOG_MASK  0x18
+#define RB_USBBUS_SUSPEND  0x04
+#define RB_USB_CLR_ALL     0x02
+#define RB_USB_DMA_EN      0x01
+#define RB_USB_IE_BUSRST   0x01
+#define RB_USB_IE_SETUPACT 0x20
+#define RB_USB_IE_SOF      0x08
+#define RB_USB_IE_SUSPEND  0x04
+#define RB_USB_IE_TRANS    0x02
+#define RB_USB_IF_BUSRST   0x01
+#define RB_USB_IF_SETUOACT 0x20
+#define RB_USB_IF_SUSPEND  0x04
+#define RB_USB_IF_TRANSFER 0x02
+#define RB_USB_INT_BUSY    0x08
+#define RB_USB_RESET_SIE   0x04
+#define RB_USB_ST_TOGOK    0x40
+#define UCST_HS            0x20
+#define UEP_R_RES_ACK      0x00
+#define UEP_R_RES_NAK      0x02
+#define UEP_R_RES_STALL    0x03
+#define UEP_T_RES_ACK      0x00
+#define UEP_T_RES_NAK      0x02
+#define UEP_T_RES_STALL    0x03
+#define UIS_TOKEN_IN       0x20
+#define UIS_TOKEN_OUT      0x00
+#define UIS_TOKEN_SOF      0x10
+
+#endif

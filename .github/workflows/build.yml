@@ -16,6 +16,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # the runner signals a cancelled step 7.5 s before killing it: hil_test.py's stop grace ends
+  # inside that, so its report is written; the boards it leaves are waited for by the next step
+  HIL_STOP_GRACE_S: '5'
+
 jobs:
   # Check if the code changes and we need to run ci build
   # Cannot use paths filter in the on-event since we want this workflow to run even when there are no code changes, to register the commit chain
@@ -391,7 +396,8 @@ jobs:
 
   # ---------------------------------------
   # Hardware in the loop (HIL)
-  # Run on PR only (hil-tinyusb), hil-hfp-iar only run on non-forked PR
+  # A fork's PR only builds here: its code never gets a self-hosted runner. pr_comment.yml's hil-fork
+  # tests its firmware with the default branch's harness
   # ---------------------------------------
   hil-build:
     needs: [ check-paths, set-matrix ]
@@ -477,7 +483,7 @@ jobs:
       - name: Install membrowse
         # this runner holds MEMBROWSE_API_KEY: wheel-only runs no sdist setup script,
         # pinned runs no new release unreviewed
-        run: 'pip install --only-binary :all: membrowse==1.2.17'
+        run: 'pip install --only-binary :all: membrowse==1.5.1'
 
       - name: Membrowse identical upload
         continue-on-error: true
@@ -491,12 +497,30 @@ jobs:
           echo "$LEGS" | jq -r '.[]' |
             xargs -r -P 8 -L 1 python3 tools/build.py -s cmake --target examples-membrowse-upload -j 1
 
+  # The one check of this workflow the branch ruleset requires: red unless both selectors succeeded and no job
+  # in needs failed or was cancelled. With the selectors green a skipped build is their choice or the event's.
+  # Rig jobs and measurements stay out; any other new job joins needs.
+  ci-ok:
+    if: always()
+    needs: [ check-paths, set-matrix, cmake, cmake-required, build-os, hil-build, hil-build-esp, hfp-iar-build ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Required check
+        env:
+          SELECTORS: ${{ needs.check-paths.result }} ${{ needs.set-matrix.result }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "selectors: $SELECTORS"
+          [ "$SELECTORS" = 'success success' ]
+          jq -e '., all(. == "success" or . == "skipped")' <<<"$RESULTS"
+
   # ---------------------------------------
   # Hardware in the loop (HIL)
   # self-hosted on local VM, for attached hardware checkout HIL_JSON
   # ---------------------------------------
   hil-tinyusb:
     needs: [ hil-build, set-matrix ]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: hil-tinyusb (${{ matrix.display }})
     # Above hil_test.py's pool guard (HIL_POOL_TIMEOUT, 60 min) so the guard fires first
     # and still gets to write its report. The ~15 min on top is what the job pays OUTSIDE
@@ -542,6 +566,12 @@ jobs:
           SPEC="$HIL_REPORT_DIR/$(basename "${{ env.HIL_JSON }}").failed"
           RERUN_ARGS=""
           [ -f "$SPEC" ] && RERUN_ARGS=$(cat "$SPEC")
+          # hil_test.py writes it from roster board and test names, which a PR can edit: a newline here
+          # writes extra NAME=VALUE lines into GITHUB_ENV. Refuse rather than guess.
+          case "$RERUN_ARGS" in
+            *[!-A-Za-z0-9_/\ .=+:,]*)
+              echo "::error::unexpected characters in the re-run spec $SPEC"; exit 1 ;;
+          esac
           echo "RERUN_ARGS=$RERUN_ARGS"
           echo "RERUN_ARGS=$RERUN_ARGS" >> $GITHUB_ENV
 
@@ -604,7 +634,16 @@ jobs:
           # the self-hosted workspace still holds an earlier job's files when this job fails before "Clean workspace".
           SV_ARGS=''
           if [ "${{ github.run_attempt }}" = 1 ]; then SV_ARGS="--sysview-out $RUNNER_TEMP/sysview-out"; fi
-          python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS $SV_ARGS
+          exec python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS $SV_ARGS
+
+      - &hil_wait_boards
+        name: Wait for stopped HIL boards
+        # the runner SIGKILLs, at the job's end, every process left with the job's tracking id:
+        # board processes still ending their cleanup after a cancel or a stop get the time first
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 test/hil/helper/wait_job_processes.py --timeout 120
 
       - &hil_report_prepare
         name: Prepare HIL report
@@ -666,6 +705,7 @@ jobs:
   # ---------------------------------------
   hil-tinyusb-esp:
     needs: [ hil-build-esp, set-matrix ]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: hil-tinyusb (tinyusb-esp.json)
     runs-on: [ self-hosted, X64, hathach, hardware-in-the-loop ]
     # above hil_test.py's pool guard (60 min) with ~15 min for the pre-pool checkout
@@ -694,6 +734,12 @@ jobs:
           SPEC="$HIL_REPORT_DIR/$(basename "${{ env.HIL_JSON }}").failed"
           RERUN_ARGS=""
           [ -f "$SPEC" ] && RERUN_ARGS=$(cat "$SPEC")
+          # hil_test.py writes it from roster board and test names, which a PR can edit: a newline here
+          # writes extra NAME=VALUE lines into GITHUB_ENV. Refuse rather than guess.
+          case "$RERUN_ARGS" in
+            *[!-A-Za-z0-9_/\ .=+:,]*)
+              echo "::error::unexpected characters in the re-run spec $SPEC"; exit 1 ;;
+          esac
           echo "RERUN_ARGS=$RERUN_ARGS"
           echo "RERUN_ARGS=$RERUN_ARGS" >> $GITHUB_ENV
 
@@ -739,7 +785,9 @@ jobs:
           # that failed); -b/-bt accumulate, so keeping SEL_ARGS here would re-run the
           # entire original selection instead of just what failed
           if [ -n "$RERUN_ARGS" ]; then SEL_ARGS=''; fi
-          python3 test/hil/hil_test.py --retry 1 $TEST_ARGS $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS
+          exec python3 test/hil/hil_test.py --retry 1 $TEST_ARGS $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS
+
+      - *hil_wait_boards
 
       - *hil_report_prepare
 
@@ -914,7 +962,9 @@ jobs:
           # empty/absent on a non-PR event or a selector fallback -> full hfp matrix
           SEL_ARGS=$(cat hil_sel_args.txt 2>/dev/null || true)
           # one attempt per test, matching the other HIL legs
-          python3 test/hil/hil_test.py --retry 1 $SEL_ARGS hfp.json
+          exec python3 test/hil/hil_test.py --retry 1 $SEL_ARGS hfp.json
+
+      - *hil_wait_boards
 
       - *hil_report_prepare
 

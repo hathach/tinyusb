@@ -38,10 +38,12 @@ static bool    connected_at_first_umount[TOTAL_DEVICES + 1];
 static uint8_t umount_count_at_hcd_deinit;
 static bool    umount_runs_task;
 static bool    umount_runs_deinit;
+static bool    umount_deinit_ok;
 static bool    event_ready_in_umount;
 static uint8_t umount_sync_xfer_daddr;
 static bool    umount_sync_xfer_ok;
 static uint8_t setup_send_count;
+static bool    setup_send_refused;
 
 static bool sync_set_feature(uint8_t daddr) {
   static const tusb_control_request_t request = {
@@ -158,7 +160,7 @@ void remove_tree_umount_observer(uint8_t daddr) {
     (void) tuh_task_ext(0, false);
   }
   if (umount_runs_deinit) {
-    (void) tuh_deinit(RHPORT);
+    umount_deinit_ok = tuh_deinit(RHPORT);
   }
   if (umount_sync_xfer_daddr != 0) {
     umount_sync_xfer_ok = sync_set_feature(umount_sync_xfer_daddr);
@@ -173,7 +175,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
   (void) daddr;
   (void) setup_packet;
   setup_send_count++;
-  return true;
+  return !setup_send_refused;
 }
 
 void counted_hcd_device_close(uint8_t rhport, uint8_t daddr) {
@@ -226,6 +228,14 @@ static bool submit(uint8_t daddr, uintptr_t tag) {
   return tuh_control_xfer(&xfer);
 }
 
+// queued, then started by the usbh task's dispatch
+static void submit_in_flight(uint8_t daddr, uintptr_t tag) {
+  TEST_ASSERT_TRUE(submit(daddr, tag));
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(tag, _usbh_data.ctrl_xfer_info.data.user_data);
+}
+
 //--------------------------------------------------------------------+
 // Helpers
 //--------------------------------------------------------------------+
@@ -251,6 +261,7 @@ static void assert_removed(uint8_t daddr) {
 //--------------------------------------------------------------------+
 void setUp(void) {
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8; // no EP0 abort recorded
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
     clear_device(&_usbh_devices[i]);
   }
@@ -288,10 +299,12 @@ void setUp(void) {
   umount_count_at_hcd_deinit = 0xFF;
   umount_runs_task           = false;
   umount_runs_deinit         = false;
+  umount_deinit_ok           = true;
   event_ready_in_umount      = false;
   umount_sync_xfer_daddr     = 0;
   umount_sync_xfer_ok        = false;
   setup_send_count           = 0;
+  setup_send_refused         = false;
   tu_memclr(connected_at_first_umount, sizeof(connected_at_first_umount));
 }
 
@@ -355,12 +368,13 @@ void test_remove_nested_hub_marks_subtree_only(void) {
 // Every control request of the unplugged device fails, in flight first then queued in submit order, before its
 // tuh_umount_cb() and class close; another device's queued requests keep their order and still dispatch.
 void test_remove_fails_device_control_xfers_before_umount_and_close(void) {
+  _usbh_controller_id = RHPORT; // tuh_inited(): a deinited stack's removal leaves the queue to usbh_stack_deinit()
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
   attach(DEV_B, HUB_1, 2);
   close_daddr_filter = DEV_A;
 
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  submit_in_flight(DEV_A, 0xA1);
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
   TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA3));
@@ -377,19 +391,21 @@ void test_remove_fails_device_control_xfers_before_umount_and_close(void) {
   assert_removed(DEV_A);
 
   TEST_ASSERT_EQUAL(2, control_xfer_pending_count());
-  control_xfer_dispatch_pending();
+  TEST_ASSERT_EQUAL(1, setup_send_count); // the cancel started nothing: the usbh task's dispatch does
+  control_xfer_start_next();
   TEST_ASSERT_EQUAL(DEV_B, _usbh_data.ctrl_xfer_info.daddr);
-  TEST_ASSERT_EQUAL(0xB1, _usbh_data.ctrl_xfer_info.user_data);
+  TEST_ASSERT_EQUAL(0xB1, _usbh_data.ctrl_xfer_info.data.user_data);
   TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
 }
 
 // Another device's transfer in flight is left untouched while the unplugged device's queued requests fail
 void test_remove_keeps_other_device_xfer_in_flight(void) {
+  _usbh_controller_id = RHPORT; // tuh_inited(): a deinited stack's removal leaves the queue to usbh_stack_deinit()
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
   attach(DEV_B, HUB_1, 2);
 
-  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1)); // in flight
+  submit_in_flight(DEV_B, 0xB1);
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA1));
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
 
@@ -401,7 +417,134 @@ void test_remove_keeps_other_device_xfer_in_flight(void) {
   assert_event(2, EV_UMOUNT, DEV_A);
   TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
   TEST_ASSERT_EQUAL(DEV_B, _usbh_data.ctrl_xfer_info.daddr);
-  TEST_ASSERT_EQUAL(0xB1, _usbh_data.ctrl_xfer_info.user_data);
+  TEST_ASSERT_EQUAL(0xB1, _usbh_data.ctrl_xfer_info.data.user_data);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+}
+
+static uint8_t count_xfer_events(uintptr_t tag, xfer_result_t result) {
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < event_count; i++) {
+    if (events[i].kind == EV_XFER && events[i].value == tag) {
+      TEST_ASSERT_EQUAL(result, events[i].result);
+      count++;
+    }
+  }
+  return count;
+}
+
+// DEV_A's request in flight, DEV_B's queued behind it; the hook runs from DEV_A's callback
+static void queue_next_after_in_flight(xfer_hook_t hook) {
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  attach(DEV_B, HUB_1, 2);
+  submit_in_flight(DEV_A, 0xA1);
+  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
+  xfer_hook = hook;
+}
+
+static void remove_dev_b(const tuh_xfer_t *xfer) {
+  (void) xfer;
+  remove_device_tree(RHPORT, HUB_1, 2);
+}
+
+static void arm_remove_dev_b(const tuh_xfer_t *xfer) {
+  (void) xfer;
+  xfer_hook = remove_dev_b;
+}
+
+// the callback of a request the HCD refused removes its own device: it fails once, before the device's unmount
+void test_refused_request_removing_its_device_fails_once(void) {
+  _usbh_controller_id = RHPORT; // tuh_inited(), which control requests need
+  queue_next_after_in_flight(arm_remove_dev_b);
+  control_xfer_complete(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(1, setup_send_count);
+  setup_send_refused = true;
+
+  control_xfer_start_next();
+
+  TEST_ASSERT_EQUAL(3, event_count);
+  assert_event(0, EV_XFER, 0xA1);
+  assert_event(1, EV_XFER, 0xB1);
+  assert_event(2, EV_UMOUNT, DEV_B);
+  TEST_ASSERT_EQUAL(2, setup_send_count);
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+  assert_removed(DEV_B);
+}
+
+static bool deinit_in_cb_ok;
+
+static void deinit_from_cb(const tuh_xfer_t *xfer) {
+  (void) xfer;
+  deinit_in_cb_ok = tuh_deinit(RHPORT);
+}
+
+// the finished callback, run by tuh_task(), cannot deinit the host: the run goes on and starts the queued request
+void test_deinit_in_finished_callback_is_refused(void) {
+  _usbh_controller_id = RHPORT;
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  _usbh_daq           = osal_queue_create(&_usbh_daqdef);
+  queue_next_after_in_flight(deinit_from_cb);
+  deinit_in_cb_ok = true;
+  hcd_event_xfer_complete(DEV_A, 0x80, 0, XFER_RESULT_STALLED, false);
+
+  TEST_ASSERT_FALSE(tuh_task_ext(0, false));
+
+  TEST_ASSERT_FALSE(deinit_in_cb_ok);
+  TEST_ASSERT_TRUE(tuh_inited());
+  TEST_ASSERT_NOT_NULL(_usbh_q);
+  TEST_ASSERT_EQUAL(1, event_count);
+  TEST_ASSERT_EQUAL(EV_XFER, events[0].kind);
+  TEST_ASSERT_EQUAL(0xA1, events[0].value);
+  TEST_ASSERT_EQUAL(XFER_RESULT_STALLED, events[0].result);
+  TEST_ASSERT_EQUAL(2, setup_send_count);
+  TEST_ASSERT_EQUAL(DEV_B, _usbh_data.ctrl_xfer_info.daddr);
+  TEST_ASSERT_TRUE(tuh_connected(DEV_A));
+}
+
+// dev0's request is failed by the removal of the whole root port, run by tuh_task(): its callback cannot deinit the
+// host, and the removal goes on to the port's addressed devices
+void test_deinit_in_dev0_cancel_callback_is_refused(void) {
+  _usbh_controller_id = RHPORT;
+  _usbh_q             = osal_queue_create(&_usbh_qdef);
+  _usbh_daq           = osal_queue_create(&_usbh_daqdef);
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus = (tuh_bus_info_t) { .rhport = RHPORT, .hub_addr = HUB_1, .hub_port = 2 };
+  submit_in_flight(0, 0x01);
+  xfer_hook       = deinit_from_cb;
+  deinit_in_cb_ok = true;
+  hcd_event_device_remove(RHPORT, false);
+
+  TEST_ASSERT_FALSE(tuh_task_ext(0, false));
+
+  TEST_ASSERT_FALSE(deinit_in_cb_ok);
+  TEST_ASSERT_TRUE(tuh_inited());
+  TEST_ASSERT_EQUAL(2, event_count);
+  assert_event(0, EV_XFER, 0x01);
+  assert_event(1, EV_UMOUNT, DEV_A);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[0]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[DEV_A]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[HUB_1]);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  assert_removed(DEV_A);
+  assert_removed(HUB_1);
+}
+
+// tuh_deinit() ends the request in flight without starting the next one: the queued request fails unsent
+void test_deinit_starts_no_queued_request(void) {
+  _usbh_controller_id = RHPORT;
+  attach(DEV_A, 0, 0);
+  attach(DEV_B, 0, 0);
+  get_device(DEV_B)->bus_info.rhport = RHPORT_OTHER;
+  submit_in_flight(DEV_A, 0xA1);
+  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
+
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+
+  TEST_ASSERT_EQUAL(1, setup_send_count);
+  TEST_ASSERT_EQUAL(1, count_xfer_events(0xA1, XFER_RESULT_FAILED));
+  TEST_ASSERT_EQUAL(1, count_xfer_events(0xB1, XFER_RESULT_FAILED));
   TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
 }
 
@@ -417,14 +560,15 @@ static void resubmit_from_cancel(const tuh_xfer_t *xfer) {
   sync_b_ok = tuh_control_xfer(&sync_xfer);
 }
 
-// A cancel callback cannot queue for the closed device, nor wait on a blocking request; another device's request
-// takes the freed slot
+// A cancel callback cannot queue for the closed device, nor wait on a blocking request; another device's request is
+// queued, and takes the freed slot on the usbh task's next dispatch, not from the cancel
 void test_remove_cancel_callback_resubmit(void) {
+  _usbh_controller_id = RHPORT; // tuh_inited(): a deinited stack's removal leaves the queue to usbh_stack_deinit()
   attach(HUB_1, 0, 0);
   attach(DEV_A, HUB_1, 1);
   attach(DEV_B, HUB_1, 2);
 
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  submit_in_flight(DEV_A, 0xA1);
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
   resubmit_a_ok = true;
   xfer_hook     = resubmit_from_cancel;
@@ -436,8 +580,12 @@ void test_remove_cancel_callback_resubmit(void) {
   TEST_ASSERT_FALSE(sync_b_ok);
   assert_event(0, EV_XFER, 0xA1);
   assert_event(1, EV_XFER, 0xA2);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+
+  control_xfer_start_next();
   TEST_ASSERT_EQUAL(DEV_B, _usbh_data.ctrl_xfer_info.daddr);
-  TEST_ASSERT_EQUAL(0xB9, _usbh_data.ctrl_xfer_info.user_data);
+  TEST_ASSERT_EQUAL(0xB9, _usbh_data.ctrl_xfer_info.data.user_data);
   TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
 }
 
@@ -453,7 +601,7 @@ void test_remove_cancel_callback_drives_task(void) {
   attach(DEV_B, HUB_1, 2);
   _usbh_controller_id = RHPORT; // tuh_inited(), so tuh_task() would run
 
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  submit_in_flight(DEV_A, 0xA1);
   TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
   TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
   xfer_hook = drive_task_from_cancel;
@@ -510,7 +658,7 @@ void test_remove_cancel_callback_event_ready_is_false(void) {
   event_ready_in_cancel = true;
   event_ready_drained   = false;
 
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  submit_in_flight(DEV_A, 0xA1);
   TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
   xfer_hook = drain_task_from_cancel;
 
@@ -523,12 +671,139 @@ void test_remove_cancel_callback_event_ready_is_false(void) {
   TEST_ASSERT_TRUE(tuh_task_event_ready()); // after the cancel, the queued event is reported again
 }
 
+static bool    abort_b_ok;
+static uint8_t events_after_abort_b;
+
+static void abort_enumerating_b(const tuh_xfer_t *xfer) {
+  (void) xfer;
+  abort_b_ok           = tuh_edpt_abort_xfer(DEV_B, 0);
+  events_after_abort_b = event_count;
+}
+
+// A cancel callback aborting a sibling's enumeration is refused: carried out inline it would close the sibling nested
+// in this removal. Nothing of the sibling runs, its request stays in flight.
+void test_remove_cancel_callback_abort_of_sibling_is_refused(void) {
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  attach(DEV_B, HUB_1, 2);
+  get_device(DEV_B)->configured = 0;
+  get_device(DEV_B)->mounted    = 0;
+  _usbh_controller_id            = RHPORT; // tuh_inited(), for tuh_edpt_abort_xfer()
+  _usbh_q                        = osal_queue_create(&_usbh_qdef);
+  TEST_ASSERT_NOT_NULL(_usbh_q);
+  _usbh_data.enumerating_daddr = DEV_B;
+  _usbh_data.dev0_bus          = (tuh_bus_info_t) {.rhport = RHPORT, .hub_addr = HUB_1, .hub_port = 2};
+
+  usbh_ctrl_xfer_info_t *ctrl_info = &_usbh_data.ctrl_xfer_info;
+  _usbh_epbuf.request         = get_status;
+  ctrl_info->daddr            = DEV_B;
+  ctrl_info->stage            = CONTROL_STAGE_SETUP;
+  ctrl_info->data.complete_cb = process_enumeration;
+  ctrl_info->data.user_data   = enum_user_data(ENUM_GET_DEVICE_DESC);
+  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1));
+  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
+  TEST_ASSERT_TRUE(submit(DEV_A, 0xA2));
+  xfer_hook = abort_enumerating_b;
+
+  remove_device_tree(RHPORT, HUB_1, 1);
+
+  TEST_ASSERT_FALSE(abort_b_ok);
+  TEST_ASSERT_EQUAL(1, events_after_abort_b); // A1 only: nothing of B ran inside A's cancel
+  TEST_ASSERT_EQUAL(0, hcd_device_close_count[DEV_B]);
+  TEST_ASSERT_FALSE(_usbh_data.ctrl_cancelling);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+  assert_event(0, EV_XFER, 0xA1);
+  assert_event(1, EV_XFER, 0xA2);
+  assert_event(2, EV_UMOUNT, DEV_A);
+  TEST_ASSERT_EQUAL(DEV_B, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_TRUE(control_xfer_in_slot(DEV_B));
+  TEST_ASSERT_EQUAL(0, count_xfer_events(0xB1, XFER_RESULT_FAILED));
+  TEST_ASSERT_EQUAL(0, count_xfer_events(0xB1, XFER_RESULT_ABORTED));
+  TEST_ASSERT_EQUAL(1, control_xfer_pending_count()); // B1, still queued
+  TEST_ASSERT_TRUE(control_xfer_is_queued(DEV_B));
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+}
+
+// Another task's abort recorded for a sibling, carried out from the first tuh_umount_cb() driving tuh_task() while the
+// sibling is marked removing but not yet closed: its request ends once, ABORTED, and its close has nothing left to fail
+void test_remove_abort_of_marked_sibling_from_umount_task(void) {
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  attach(DEV_B, HUB_1, 2);
+  queue_func_event();
+  _usbh_daq = osal_queue_create(&_usbh_daqdef);
+  TEST_ASSERT_NOT_NULL(_usbh_daq);
+  TEST_ASSERT_TRUE(submit(DEV_B, 0xB1));
+  _usbh_data.ctrl_abort_daddr = DEV_B; // from this task it would be carried out inside the call
+  umount_task_tried           = true;
+
+  remove_device_tree(RHPORT, 0, 0);
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+  TEST_ASSERT_EQUAL(1, count_xfer_events(0xB1, XFER_RESULT_ABORTED));
+  TEST_ASSERT_EQUAL(0, setup_send_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+  assert_removed(DEV_A);
+  assert_removed(DEV_B);
+}
+
+static bool    cancelling_in_hub_cb;
+static uint8_t event_func_count_in_hub_cb;
+
+static void drive_task_from_hub_cb(const tuh_xfer_t *xfer) {
+  if (xfer->user_data != 0x21) {
+    xfer_hook = drive_task_from_hub_cb; // dev0's request, failed by the nested cancel
+    return;
+  }
+  cancelling_in_hub_cb = _usbh_data.ctrl_cancelling;
+  (void) tuh_task_ext(0, false);
+  event_func_count_in_hub_cb = event_func_count;
+}
+
+// A removed hub's request belongs to dev0's enumeration below it, its retries spent: failing it ends the enumeration,
+// whose teardown closes dev0, nesting dev0's cancel in the hub's. The hub's next callback still runs under the outer
+// cancel: tuh_task() it drives processes nothing
+void test_remove_hub_cancel_nests_dev0_cancel(void) {
+  attach(HUB_1, 0, 0);
+  attach(HUB_2, HUB_1, 1);
+  queue_func_event();
+  event_func_count             = 0;
+  event_func_count_in_hub_cb   = 0xFF;
+  cancelling_in_hub_cb         = false;
+  _usbh_data.enumerating_daddr = 0;
+  _usbh_data.dev0_bus          = (tuh_bus_info_t) {.rhport = RHPORT, .hub_addr = HUB_2, .hub_port = 1};
+  _usbh_data.enum_xfer_retry   = ENUM_XFER_ATTEMPT_MAX - 1;
+  _usbh_data.enum_attempt      = CFG_TUH_ENUM_ATTEMPT_MAX - 1;
+
+  usbh_ctrl_xfer_info_t *ctrl_info = &_usbh_data.ctrl_xfer_info;
+  _usbh_epbuf.request         = get_status;
+  ctrl_info->daddr            = HUB_2;
+  ctrl_info->stage            = CONTROL_STAGE_SETUP;
+  ctrl_info->data.complete_cb = process_enumeration;
+  ctrl_info->data.user_data   = enum_user_data(ENUM_HUB_RESET_COMPLETE);
+  TEST_ASSERT_TRUE(submit(0, 0x01));
+  TEST_ASSERT_TRUE(submit(HUB_2, 0x21));
+  xfer_hook = drive_task_from_hub_cb;
+
+  remove_device_tree(RHPORT, HUB_1, 1);
+  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[0]); // dev0 closed by the failed enumeration, inside the hub's cancel
+  assert_event(0, EV_XFER, 0x01);
+  assert_event(1, EV_XFER, 0x21);
+  TEST_ASSERT_TRUE(cancelling_in_hub_cb);
+  TEST_ASSERT_EQUAL(0, event_func_count_in_hub_cb);
+  TEST_ASSERT_FALSE(_usbh_data.ctrl_cancelling);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+}
+
 // dev0 unplugged while enumerating: its queued request fails with the one in flight
 void test_remove_dev0_fails_queued_xfers(void) {
+  _usbh_controller_id = RHPORT; // tuh_inited(): a deinited stack's removal leaves the queue to usbh_stack_deinit()
   _usbh_data.enumerating_daddr = 0;
   _usbh_data.dev0_bus.rhport   = RHPORT;
 
-  TEST_ASSERT_TRUE(submit(0, 0x01)); // in flight
+  submit_in_flight(0, 0x01);
   TEST_ASSERT_TRUE(submit(0, 0x02));
 
   hcd_event_t event = {.rhport = RHPORT, .event_id = HCD_EVENT_DEVICE_REMOVE};
@@ -573,7 +848,7 @@ void test_remove_refuses_edpt_open_from_cancel_and_umount_cb(void) {
   TEST_ASSERT_TRUE(tuh_edpt_open(DEV_A, &bulk_in_desc));
   TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
 
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  submit_in_flight(DEV_A, 0xA1);
   cancel_edpt_open_ok    = true;
   xfer_hook              = open_from_cancel;
   umount_edpt_open_tried = true;
@@ -667,7 +942,7 @@ void test_remove_stale_dispatch_callback_drives_task(void) {
   event_func_count             = 0;
   event_func_count_in_stale_cb = 0xFF;
 
-  TEST_ASSERT_TRUE(submit(DEV_A, 0xA1)); // in flight
+  submit_in_flight(DEV_A, 0xA1);
   TEST_ASSERT_TRUE(submit(DEV_B, 0xB1)); // queued, failed from dispatch in DEV_A's tuh_umount_cb()
   xfer_hook         = drive_task_from_stale_cb;
   umount_task_tried = true;
@@ -703,10 +978,10 @@ void test_remove_enumerating_device_set_config_ack_from_umount_task(void) {
     .bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1, .wIndex = 0, .wLength = 0};
   _usbh_epbuf.request = set_config;
   usbh_ctrl_xfer_info_t *ctrl_info = &_usbh_data.ctrl_xfer_info;
-  ctrl_info->daddr       = DEV_B;
-  ctrl_info->stage       = CONTROL_STAGE_ACK;
-  ctrl_info->complete_cb = process_enumeration;
-  ctrl_info->user_data   = enum_ud(ENUM_CONFIG_DRIVER);
+  ctrl_info->daddr            = DEV_B;
+  ctrl_info->stage            = CONTROL_STAGE_ACK;
+  ctrl_info->data.complete_cb = process_enumeration;
+  ctrl_info->data.user_data   = enum_user_data(ENUM_CONFIG_DRIVER);
   hcd_event_xfer_complete(DEV_B, 0x80, 0, XFER_RESULT_SUCCESS, false);
   umount_task_tried = true;
 
@@ -753,14 +1028,16 @@ void test_deinit_umount_task_skips_queued_removal(void) {
   assert_removed(DEV_A);
 }
 
-// tuh_deinit() from an unmount callback during tuh_deinit() must not remove the device being torn down again
-void test_deinit_from_umount_cb_is_ignored(void) {
+// tuh_deinit() from an unmount callback during tuh_deinit() is refused: the device being torn down is not removed again
+void test_deinit_from_umount_cb_is_refused(void) {
   _usbh_controller_id = RHPORT;
   attach(DEV_A, 0, 0);
   umount_runs_deinit = true;
 
   TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
 
+  TEST_ASSERT_FALSE(umount_deinit_ok);
+  TEST_ASSERT_FALSE(tuh_inited());
   TEST_ASSERT_EQUAL(1, umount_count);
   TEST_ASSERT_EQUAL(1, umount_count_at_hcd_deinit);
   assert_removed(DEV_A);
@@ -825,9 +1102,9 @@ void test_deinit_dev0_cb_sees_port_devices_removing(void) {
   attach(DEV_A, HUB_1, 1);
   _usbh_data.enumerating_daddr = 0;
   _usbh_data.dev0_bus = (tuh_bus_info_t) { .rhport = RHPORT, .hub_addr = HUB_1, .hub_port = 2 };
-  _usbh_data.ctrl_xfer_info.daddr       = 0;
-  _usbh_data.ctrl_xfer_info.stage       = CONTROL_STAGE_DATA;
-  _usbh_data.ctrl_xfer_info.complete_cb = dev0_fail_cb_sync_xfer;
+  _usbh_data.ctrl_xfer_info.daddr            = 0;
+  _usbh_data.ctrl_xfer_info.stage            = CONTROL_STAGE_DATA;
+  _usbh_data.ctrl_xfer_info.data.complete_cb = dev0_fail_cb_sync_xfer;
   dev0_cb_xfer_ok         = true;
   dev0_cb_dev_a_connected = true;
   dev0_cb_hub_connected   = true;

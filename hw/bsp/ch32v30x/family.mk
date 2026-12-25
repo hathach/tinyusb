@@ -20,6 +20,7 @@ ifeq ($(DUAL_ROLE_SINGLE_PORT),1)
   override WCH_HOST_USBIP = usbhs
   override SPEED = high
   override RHPORT_HOST = 0
+  CFLAGS += -DBOARD_DUAL_ROLE_SINGLE_PORT
 endif
 
 RHPORT_HOST ?= 1

@@ -90,7 +90,7 @@ jobs:
 
       - name: Post Membrowse PR comment
         if: steps.current.outputs.post == 'true'
-        uses: membrowse/membrowse-action/comment-action@v1.2.17
+        uses: membrowse/membrowse-action/comment-action@v1.5.1
         with:
           api_key: ${{ secrets.MEMBROWSE_API_KEY }}
           commit: ${{ inputs.commit || github.event.workflow_run.head_sha }}

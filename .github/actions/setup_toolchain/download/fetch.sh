@@ -7,7 +7,9 @@ manifest=$(dirname "$0")/../toolchain.json
 url=$(jq -ej --arg n "$name" '.[$n].url' "$manifest")
 sha256=$(jq -ej --arg n "$name" '.[$n].sha256' "$manifest")
 
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --connect-timeout 30 --speed-limit 1024 --speed-time 60 "$url" -o "$out"
+# TI's CDN answers curl's default User-Agent with 403 Access Denied
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+  -A 'tinyusb-ci' "$url" -o "$out"
 
 # macOS runners have shasum but no sha256sum
 if command -v sha256sum > /dev/null; then

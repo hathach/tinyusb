@@ -89,8 +89,6 @@ enum
   EDPT_MSC_IN   = 0x81,
 };
 
-uint8_t const rhport = 0;
-
 enum
 {
   ITF_NUM_MSC,
@@ -192,6 +190,9 @@ static uint32_t read10_busy;
 // calls of tud_msc_read10_cb()
 static uint32_t read10_calls;
 
+// bytes tud_msc_read10_cb() claims beyond the bufsize it was asked for, as a misbehaving application would
+static uint32_t read10_excess;
+
 // Callback invoked when received READ10 command.
 // Copy disk's data to buffer (up to bufsize) and return number of copied bytes.
 // how read10/write10 callbacks fail: not at all, after setting MEDIUM ERROR sense, or without setting a sense
@@ -225,7 +226,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buff
     return TUD_MSC_RET_ASYNC;
   }
 
-  return bufsize;
+  return (int32_t) (bufsize + read10_excess);
 }
 
 // times tud_msc_write10_cb() answers TUD_MSC_RET_BUSY before it writes
@@ -236,6 +237,9 @@ static uint32_t write10_accept;
 
 // tud_msc_write10_cb() answers TUD_MSC_RET_ASYNC, for a background write completed by tud_msc_async_io_done()
 static bool write10_async;
+
+// tud_msc_write10_cb() call (counted from 1) that fails with MEDIUM ERROR / WRITE ERROR (0: none)
+static uint32_t write10_fail_call;
 
 // calls of tud_msc_write10_cb(), with the lba, offset, bufsize and buffer contents of the last one
 static uint32_t write10_calls;
@@ -258,6 +262,11 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* 
   write10_last_bufsize = bufsize;
   TEST_ASSERT_LESS_OR_EQUAL_UINT32(sizeof(write10_last_buf), bufsize);
   memcpy(write10_last_buf, buffer, bufsize);
+
+  if (write10_calls == write10_fail_call) {
+    (void) tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+    return TUD_MSC_RET_ERROR;
+  }
 
   if (write10_busy > 0) {
     write10_busy--;
@@ -361,10 +370,12 @@ void setUp(void)
   read10_async = false;
   read10_busy = 0;
   read10_calls = 0;
+  read10_excess = 0;
   write10_busy = 0;
   write10_async = false;
   write10_accept = 0;
   write10_calls = 0;
+  write10_fail_call = 0;
 }
 
 void tearDown(void)
@@ -372,6 +383,21 @@ void tearDown(void)
   TEST_ASSERT_EQUAL_UINT(0, sv_depth);
   io_mode = IO_OK;
   capacity_block_size = DISK_BLOCK_SIZE;
+}
+
+// SET_CONFIGURATION, with the first CBW buffer armed to receive cbw
+static void configure_msc(msc_cbw_t const* cbw) {
+  desc_configuration = data_desc_configuration;
+  uint8_t const* desc_ep = tu_desc_next(tu_desc_next(desc_configuration));
+
+  dcd_event_setup_received(rhport, (uint8_t*) &request_set_configuration, false);
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) desc_ep, true);
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep), true);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, MSC_EP_MPS, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_edpt_xfer_ReturnMemThruPtr_buffer((uint8_t*) cbw, sizeof(msc_cbw_t));
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  tud_task();
 }
 
 //--------------------------------------------------------------------+
@@ -460,35 +486,13 @@ void test_msc_read10_block_size_over_16bit(void)
 
   memcpy(cbw_read10.command, &cmd_read10, cbw_read10.cmd_len);
 
-  desc_configuration = data_desc_configuration;
-  uint8_t const* desc_ep = tu_desc_next(tu_desc_next(desc_configuration));
-
-  dcd_event_setup_received(rhport, (uint8_t*) &request_set_configuration, false);
-
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) desc_ep, true);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep), true);
-
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, MSC_EP_MPS, false, true);
-  dcd_edpt_xfer_IgnoreArg_buffer();
-  dcd_edpt_xfer_ReturnMemThruPtr_buffer( (uint8_t*) &cbw_read10, sizeof(msc_cbw_t));
-
+  configure_msc(&cbw_read10);
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, sizeof(msc_cbw_t), 0, true);
-
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
 
   // case 4 (Hi > Dn): no data, STALL Bulk-In, then a failed CSW with full residue after the host clears it
   dcd_edpt_stall_Expect(rhport, EDPT_MSC_IN);
 
   tud_task();
-
-  tusb_control_request_t const request_clear_halt =
-  {
-    .bmRequestType = 0x02,
-    .bRequest      = TUSB_REQ_CLEAR_FEATURE,
-    .wValue        = TUSB_REQ_FEATURE_EDPT_HALT,
-    .wIndex        = EDPT_MSC_IN,
-    .wLength       = 0
-  };
 
   msc_csw_t const csw =
   {
@@ -498,8 +502,7 @@ void test_msc_read10_block_size_over_16bit(void)
     .status       = MSC_CSW_STATUS_FAILED
   };
 
-  dcd_event_setup_received(rhport, (uint8_t const*) &request_clear_halt, false);
-  dcd_edpt_clear_stall_Expect(rhport, EDPT_MSC_IN);
+  clear_halt(EDPT_MSC_IN);
   dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &csw, sizeof(msc_csw_t), sizeof(msc_csw_t), false, true);
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
 
@@ -531,21 +534,8 @@ void test_msc_write10_length_over_lun_block_size(void)
 
   memcpy(cbw_write10.command, &cmd_write10, cbw_write10.cmd_len);
 
-  desc_configuration = data_desc_configuration;
-  uint8_t const* desc_ep = tu_desc_next(tu_desc_next(desc_configuration));
-
-  dcd_event_setup_received(rhport, (uint8_t*) &request_set_configuration, false);
-
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) desc_ep, true);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep), true);
-
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, MSC_EP_MPS, false, true);
-  dcd_edpt_xfer_IgnoreArg_buffer();
-  dcd_edpt_xfer_ReturnMemThruPtr_buffer( (uint8_t*) &cbw_write10, sizeof(msc_cbw_t));
-
+  configure_msc(&cbw_write10);
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, sizeof(msc_cbw_t), 0, true);
-
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
 
   // case 11 (Ho > Do): no data, STALL Bulk-Out, then a failed CSW with full residue
   msc_csw_t const csw =
@@ -578,32 +568,8 @@ static msc_cbw_t const cbw_read10_2blocks =
 
 // SET_CONFIGURATION, then the CBW of a 2-block READ10
 static void read10_2blocks_received(void) {
-  desc_configuration = data_desc_configuration;
-  uint8_t const* desc_ep = tu_desc_next(tu_desc_next(desc_configuration));
-
-  dcd_event_setup_received(rhport, (uint8_t*) &request_set_configuration, false);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) desc_ep, true);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep), true);
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, MSC_EP_MPS, false, true);
-  dcd_edpt_xfer_IgnoreArg_buffer();
-  dcd_edpt_xfer_ReturnMemThruPtr_buffer((uint8_t*) &cbw_read10_2blocks, sizeof(msc_cbw_t));
+  configure_msc(&cbw_read10_2blocks);
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, sizeof(msc_cbw_t), 0, true);
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
-}
-
-// SET_CONFIGURATION, with the first CBW buffer armed to receive cbw
-static void configure_msc(msc_cbw_t const* cbw) {
-  desc_configuration = data_desc_configuration;
-  uint8_t const* desc_ep = tu_desc_next(tu_desc_next(desc_configuration));
-
-  dcd_event_setup_received(rhport, (uint8_t*) &request_set_configuration, false);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) desc_ep, true);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep), true);
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, MSC_EP_MPS, false, true);
-  dcd_edpt_xfer_IgnoreArg_buffer();
-  dcd_edpt_xfer_ReturnMemThruPtr_buffer((uint8_t*) cbw, sizeof(msc_cbw_t));
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
-  tud_task();
 }
 
 // A whole chunk ends in a full packet: the Data Stage goes on with the next chunk
@@ -737,20 +703,6 @@ static tusb_control_request_t const request_bot_reset =
   .wIndex        = ITF_NUM_MSC,
   .wLength       = 0
 };
-
-static void clear_halt(uint8_t ep_addr) {
-  tusb_control_request_t const request_clear_halt =
-  {
-    .bmRequestType = 0x02,
-    .bRequest      = TUSB_REQ_CLEAR_FEATURE,
-    .wValue        = TUSB_REQ_FEATURE_EDPT_HALT,
-    .wIndex        = ep_addr,
-    .wLength       = 0
-  };
-
-  dcd_event_setup_received(rhport, (uint8_t const*) &request_clear_halt, false);
-  dcd_edpt_clear_stall_Expect(rhport, ep_addr);
-}
 
 static void expect_cbw_receive(void) {
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, MSC_EP_MPS, false, true);
@@ -1106,6 +1058,53 @@ void test_msc_write10_partial_accept_retries_left_over(void)
   TEST_ASSERT_EQUAL_UINT8_ARRAY(payload + accepted, write10_last_buf, DISK_BLOCK_SIZE - accepted);
 }
 
+static void configure_and_send_io_cbw(uint8_t cmd_code, uint32_t lba, uint16_t block_count);
+
+// A partial accept of a chunk that is not the last: the retry is sized by the bytes left over in the buffer, not
+// clamped by the rest of the Data Stage, and the next chunk follows it
+void test_msc_write10_partial_accept_multi_chunk_retries_left_over(void)
+{
+  TEST_ASSERT_EQUAL_UINT32(DISK_BLOCK_SIZE, CFG_TUD_MSC_EP_BUFSIZE);
+  uint32_t const accepted = 100;
+  write10_accept = accepted;
+
+  uint8_t payload[2 * DISK_BLOCK_SIZE];
+  for (size_t i = 0; i < sizeof(payload); i++) {
+    payload[i] = (uint8_t) (i * 3);
+  }
+
+  configure_and_send_io_cbw(SCSI_CMD_WRITE_10, 0, 2); // two CFG_TUD_MSC_EP_BUFSIZE chunks
+
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, DISK_BLOCK_SIZE, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_edpt_xfer_ReturnMemThruPtr_buffer(payload, DISK_BLOCK_SIZE);
+  tud_task();
+
+  // the retry consumes the left over of the first chunk, then the second chunk is armed
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, DISK_BLOCK_SIZE, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_edpt_xfer_ReturnMemThruPtr_buffer(payload + DISK_BLOCK_SIZE, DISK_BLOCK_SIZE);
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, DISK_BLOCK_SIZE, 0, true);
+  tud_task();
+
+  TEST_ASSERT_EQUAL_UINT32(2, write10_calls);
+  TEST_ASSERT_EQUAL_UINT32(0, write10_last_lba);
+  TEST_ASSERT_EQUAL_UINT32(accepted, write10_last_offset);
+  TEST_ASSERT_EQUAL_UINT32(DISK_BLOCK_SIZE - accepted, write10_last_bufsize);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(payload + accepted, write10_last_buf, DISK_BLOCK_SIZE - accepted);
+
+  msc_csw_t const csw = csw_with_residue(0);
+  dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &csw, sizeof(msc_csw_t), sizeof(msc_csw_t), false, true);
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, DISK_BLOCK_SIZE, 0, true);
+  tud_task();
+
+  TEST_ASSERT_EQUAL_UINT32(3, write10_calls);
+  TEST_ASSERT_EQUAL_UINT32(1, write10_last_lba);
+  TEST_ASSERT_EQUAL_UINT32(0, write10_last_offset);
+  TEST_ASSERT_EQUAL_UINT32(DISK_BLOCK_SIZE, write10_last_bufsize);
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(payload + DISK_BLOCK_SIZE, write10_last_buf, DISK_BLOCK_SIZE);
+}
+
 // SET_CONFIGURATION, the CBW of a 1-block WRITE10 and its host data (payload, if not NULL): tud_msc_write10_cb()
 // answers TUD_MSC_RET_ASYNC, the write stays pending in the application
 static void write10_1block_async_pending(uint8_t* payload) {
@@ -1232,13 +1231,19 @@ static void host_request_sense(uint8_t sense_key, uint8_t asc, uint8_t ascq)
   dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &sense, sizeof(sense), sizeof(sense), false, true);
 }
 
-// No data moved before the failure, so the CSW reports the whole transfer as residue
-static void expect_failed_io_csw(void)
+// The failed CSW reports `residue`: the bytes of the transfer that were not processed
+static void expect_failed_io_csw_with_residue(uint32_t residue)
 {
   static msc_csw_t csw;
-  csw = csw_with_residue(cbw_io.total_bytes);
+  csw = csw_with_residue(residue);
   csw.status = MSC_CSW_STATUS_FAILED;
   dcd_edpt_xfer_ExpectWithArrayAndReturn(rhport, EDPT_MSC_IN, (uint8_t*) &csw, sizeof(csw), sizeof(csw), false, true);
+}
+
+// Nothing was processed before the failure, so the CSW reports the whole transfer as residue
+static void expect_failed_io_csw(void)
+{
+  expect_failed_io_csw_with_residue(cbw_io.total_bytes);
 }
 
 static void check_read10_error_sense(uint32_t lba, uint16_t block_count, uint8_t sense_key, uint8_t asc, uint8_t ascq)
@@ -1265,7 +1270,57 @@ static void check_write10_error_sense(uint8_t sense_key, uint8_t asc, uint8_t as
   dcd_edpt_xfer_IgnoreArg_buffer();
   tud_task();
 
-  // the callback fails the data: Bulk-Out stalls and the failed CSW goes out at once
+  // the callback fails the last data: all of it has been received (case 12, Ho = Do), so the failed CSW goes out
+  // at once and Bulk-Out is not stalled
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  expect_failed_io_csw();
+  tud_task();
+
+  // the next CBW is received without a clear-halt
+  dcd_event_xfer_complete(rhport, EDPT_MSC_IN, sizeof(msc_csw_t), 0, true);
+  expect_cbw_xfer(&cbw_sense);
+  host_request_sense(sense_key, asc, ascq);
+  tud_task();
+}
+
+// The callback writes the first chunk of a 2-block WRITE10 and fails the last one: all the data has arrived (case 12,
+// Ho = Do), so Bulk-Out is not stalled, the failed CSW reports the unwritten chunk as residue, and the next CBW is
+// received without a clear-halt
+void test_msc_write10_error_on_last_chunk_after_progress(void)
+{
+  write10_fail_call = 2;
+  configure_and_send_io_cbw(SCSI_CMD_WRITE_10, 0, 2);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
+  // the first chunk is written and the second one requested
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
+  // the last chunk fails
+  dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
+  expect_failed_io_csw_with_residue(DISK_BLOCK_SIZE);
+  tud_task();
+  TEST_ASSERT_EQUAL_UINT32(2, write10_calls);
+
+  dcd_event_xfer_complete(rhport, EDPT_MSC_IN, sizeof(msc_csw_t), 0, true);
+  expect_cbw_xfer(&cbw_sense);
+  host_request_sense(SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+  tud_task();
+}
+
+// The callback fails the first chunk of a 2-block WRITE10: the host still has data to send (case 11, Ho > Do), so
+// Bulk-Out stalls, the failed CSW goes out, and the next CBW waits for the clear-halt
+static void check_write10_error_before_last_chunk_stalls(uint8_t sense_key, uint8_t asc, uint8_t ascq)
+{
+  configure_and_send_io_cbw(SCSI_CMD_WRITE_10, 0, 2);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, NULL, 512, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  tud_task();
+
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, 512, 0, true);
   dcd_edpt_stall_Expect(rhport, EDPT_MSC_OUT);
   expect_failed_io_csw();
@@ -1280,6 +1335,18 @@ static void check_write10_error_sense(uint8_t sense_key, uint8_t asc, uint8_t as
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   host_request_sense(sense_key, asc, ascq);
   tud_task();
+}
+
+void test_msc_write10_error_before_last_chunk_stalls(void)
+{
+  io_mode = IO_ERROR_WITH_SENSE;
+  check_write10_error_before_last_chunk_stalls(SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x5A);
+}
+
+void test_msc_write10_error_before_last_chunk_stalls_default_sense(void)
+{
+  io_mode = IO_ERROR_NO_SENSE;
+  check_write10_error_before_last_chunk_stalls(SCSI_SENSE_NOT_READY, 0x3A, 0x00);
 }
 
 // A read10/write10 error keeps the sense the callback set instead of reporting MEDIUM NOT PRESENT
@@ -1306,6 +1373,29 @@ void test_msc_write10_error_default_sense(void)
 {
   io_mode = IO_ERROR_NO_SENSE;
   check_write10_error_sense(SCSI_SENSE_NOT_READY, 0x3A, 0x00);
+}
+
+// A read10 result larger than the chunk asked for fails the command instead of sending past the request
+void test_msc_read10_oversized_result_fails(void)
+{
+  read10_excess = 1;
+  check_read10_error_sense(0, 1, SCSI_SENSE_NOT_READY, 0x3A, 0x00);
+}
+
+void test_msc_read10_async_oversized_completion_fails(void)
+{
+  read10_async = true;
+  configure_and_send_io_cbw(SCSI_CMD_READ_10, 0, 1);
+  tud_task(); // tud_msc_read10_cb() answers TUD_MSC_RET_ASYNC: nothing armed on Bulk-In
+
+  TEST_ASSERT_TRUE(tud_msc_async_io_done(DISK_BLOCK_SIZE + 1, false));
+  dcd_edpt_stall_Expect(rhport, EDPT_MSC_IN);
+  tud_task();
+
+  clear_halt(EDPT_MSC_IN);
+  expect_failed_io_csw();
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  tud_task();
 }
 
 //--------------------------------------------------------------------+

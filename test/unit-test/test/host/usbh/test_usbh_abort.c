@@ -150,6 +150,7 @@ static void process_ep_in_complete(uint32_t len) {
 //--------------------------------------------------------------------+
 void setUp(void) {
   tu_memclr(&_usbh_data, sizeof(_usbh_data));
+  _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8; // no EP0 abort recorded
   for (uint8_t i = 0; i < TOTAL_DEVICES; i++) {
     clear_device(&_usbh_devices[i]);
   }
@@ -243,4 +244,27 @@ void test_abort_removing_device_skips_hcd(void) {
   TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));
   TEST_ASSERT_FALSE(usbh_edpt_xfer(DADDR, EP_IN, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
+}
+
+static xfer_result_t ctrl_cb_result;
+static void ctrl_cb(tuh_xfer_t *xfer) {
+  ctrl_cb_result = xfer->result;
+}
+
+// An EP0 abort reaches the HCD on the endpoint the request's stage is active on, not the EP0 address the caller named:
+// samd and stm32_fsdev abort only the direction given. Without an RTOS it is carried out inside the call.
+void test_abort_control_uses_active_stage_endpoint(void) {
+  static const tusb_control_request_t get_status = {
+    .bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_STATUS, .wValue = 0, .wIndex = 0, .wLength = 2};
+  _usbh_epbuf.request                         = get_status;
+  _usbh_data.ctrl_xfer_info.daddr             = DADDR;
+  _usbh_data.ctrl_xfer_info.stage             = CONTROL_STAGE_DATA;
+  _usbh_data.ctrl_xfer_info.data.complete_cb  = ctrl_cb;
+  ctrl_cb_result                              = XFER_RESULT_INVALID;
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, 0x00));
+  TEST_ASSERT_EQUAL(1, hcd_abort_count);
+  TEST_ASSERT_EQUAL_HEX8(0x80, hcd_abort_ep);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, ctrl_cb_result);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, _usbh_data.ctrl_xfer_info.stage);
 }

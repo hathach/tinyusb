@@ -200,6 +200,15 @@ def strip_workflow_markers(line: str) -> str:
     return provider().hil_process.strip_workflow_markers(line)
 
 
+def glob_serial_links(id, suffix):
+    """(pattern, links) of a serial's tty links; a J-Link prints its serial zero-padded to 12 digits."""
+    pattern = f'/dev/serial/by-id/usb-*_{id}-if{suffix}'
+    links = glob.glob(pattern)
+    if not links and id.isdecimal():
+        links = glob.glob(f'/dev/serial/by-id/usb-SEGGER_*_{id.zfill(12)}-if{suffix}')
+    return pattern, links
+
+
 # get usb serial by id
 def get_serial_dev(id, vendor_str, product_str, ifnum):
     if vendor_str and product_str:
@@ -209,15 +218,13 @@ def get_serial_dev(id, vendor_str, product_str, ifnum):
         return f'/dev/serial/by-id/usb-{vendor_str}_{product_str}_{id}-if{ifnum:02d}'
     elif ifnum is None:
         # just use id: mostly for cp210x/ftdi flasher
-        pattern = f'/dev/serial/by-id/usb-*_{id}-if*'
-        port_list = glob.glob(pattern)
+        pattern, port_list = glob_serial_links(id, '*')
         if len(port_list) == 0:
             raise RuntimeError(f'No serial device found for {pattern}')
         return port_list[0]
     else:
         # a bridge with several ports (FT2232H: if00 JTAG, if01 UART), its links ending -ifNN or -ifNN-portM
-        pattern = f'/dev/serial/by-id/usb-*_{id}-if{ifnum:02d}*'
-        port_list = glob.glob(pattern)
+        pattern, port_list = glob_serial_links(id, f'{ifnum:02d}*')
         if len(port_list) != 1:
             raise RuntimeError(f'want one serial device for {pattern}, found {port_list or "none"}')
         return port_list[0]

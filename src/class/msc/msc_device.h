@@ -82,6 +82,7 @@ bool tud_msc_async_io_done(int32_t bytes_io, bool in_isr);
         Application is buys e.g disk I/O not ready. Callback will be invoked again with the same parameters later on.
     - TUD_MSC_RET_ERROR
         error such as invalid address. This request will be STALLed and scsi command will be failed
+    - READ10 ret > bufsize (or bytes_io > bufsize in tud_msc_async_io_done()) is treated as TUD_MSC_RET_ERROR
     - TUD_MSC_RET_ASYNC
         Data I/O will be done asynchronously in a background task. Application should return immediately.
         tud_msc_async_io_done() must be called once IO/ is done to signal completion.

@@ -278,6 +278,15 @@ static void set_config_to_report_desc(void) {
   TEST_ASSERT_EQUAL(0, config_complete_count);
 }
 
+// Interface mounted without a report descriptor and its enumeration step completed
+static void assert_mounted_without_report_desc(void) {
+  TEST_ASSERT_EQUAL(1, mount_cb_count);
+  TEST_ASSERT_NULL(mount_cb_desc);
+  TEST_ASSERT_EQUAL(0, mount_cb_len);
+  TEST_ASSERT_EQUAL(1, config_complete_count);
+  TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
+}
+
 void test_hidh_set_config_report_desc(void) {
   set_config_to_report_desc();
   complete_ctrl_xfer(XFER_RESULT_SUCCESS);
@@ -311,11 +320,7 @@ void test_hidh_set_config_report_desc_failed(void) {
     set_config_to_report_desc();
     complete_ctrl_xfer(results[i]);
 
-    TEST_ASSERT_EQUAL(1, mount_cb_count);
-    TEST_ASSERT_NULL(mount_cb_desc);
-    TEST_ASSERT_EQUAL(0, mount_cb_len);
-    TEST_ASSERT_EQUAL(1, config_complete_count);
-    TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
+    assert_mounted_without_report_desc();
 
     mount_cb_count        = 0;
     config_complete_count = 0;
@@ -330,11 +335,7 @@ void test_hidh_set_config_report_desc_rejected(void) {
   ctrl_xfer_reject = true;
   complete_ctrl_xfer(XFER_RESULT_SUCCESS);
 
-  TEST_ASSERT_EQUAL(1, mount_cb_count);
-  TEST_ASSERT_NULL(mount_cb_desc);
-  TEST_ASSERT_EQUAL(0, mount_cb_len);
-  TEST_ASSERT_EQUAL(1, config_complete_count);
-  TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
+  assert_mounted_without_report_desc();
 }
 
 void test_hidh_set_config_set_protocol_rejected(void) {
@@ -343,21 +344,50 @@ void test_hidh_set_config_set_protocol_rejected(void) {
   ctrl_xfer_reject = true;
   complete_ctrl_xfer(XFER_RESULT_STALLED); // SET_IDLE completes, SET_PROTOCOL fails to queue
 
-  TEST_ASSERT_EQUAL(1, mount_cb_count);
-  TEST_ASSERT_NULL(mount_cb_desc);
-  TEST_ASSERT_EQUAL(0, mount_cb_len);
-  TEST_ASSERT_EQUAL(1, config_complete_count);
-  TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
+  assert_mounted_without_report_desc();
 }
 
 void test_hidh_set_config_set_idle_rejected(void) {
   ctrl_xfer_reject = true;
   hidh_set_config(HID_DEV_ADDR, HID_ITF_NUM);
 
+  assert_mounted_without_report_desc();
+}
+
+// SET_IDLE accepted, then FAILED (usbh reports a request the HCD refused this way): enumeration goes on to SET_PROTOCOL
+void test_hidh_set_config_set_idle_failed_continues(void) {
+  hidh_set_config(HID_DEV_ADDR, HID_ITF_NUM);
+  TEST_ASSERT_EQUAL(HID_REQ_CONTROL_SET_IDLE, ctrl_setup.bRequest);
+  complete_ctrl_xfer(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(HID_REQ_CONTROL_SET_PROTOCOL, ctrl_setup.bRequest);
+  complete_ctrl_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(TUSB_REQ_GET_DESCRIPTOR, ctrl_setup.bRequest);
+
+  complete_ctrl_xfer(XFER_RESULT_SUCCESS);
   TEST_ASSERT_EQUAL(1, mount_cb_count);
-  TEST_ASSERT_NULL(mount_cb_desc);
+  TEST_ASSERT_EQUAL_PTR(usbh_get_enum_buf(), mount_cb_desc);
+  TEST_ASSERT_EQUAL(63, mount_cb_len);
   TEST_ASSERT_EQUAL(1, config_complete_count);
   TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
+}
+
+// SET_PROTOCOL accepted, then FAILED: enumeration goes on to the report descriptor, the protocol left as it was
+void test_hidh_set_config_set_protocol_failed_continues(void) {
+  hidh_set_config(HID_DEV_ADDR, HID_ITF_NUM);
+  complete_ctrl_xfer(XFER_RESULT_STALLED); // SET_IDLE
+  TEST_ASSERT_EQUAL(HID_REQ_CONTROL_SET_PROTOCOL, ctrl_setup.bRequest);
+  TEST_ASSERT_EQUAL(HID_PROTOCOL_BOOT, tu_le16toh(ctrl_setup.wValue));
+  complete_ctrl_xfer(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(TUSB_REQ_GET_DESCRIPTOR, ctrl_setup.bRequest);
+  TEST_ASSERT_EQUAL(HID_PROTOCOL_REPORT, tuh_hid_get_protocol(HID_DEV_ADDR, 0));
+
+  complete_ctrl_xfer(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, mount_cb_count);
+  TEST_ASSERT_EQUAL_PTR(usbh_get_enum_buf(), mount_cb_desc);
+  TEST_ASSERT_EQUAL(63, mount_cb_len);
+  TEST_ASSERT_EQUAL(1, config_complete_count);
+  TEST_ASSERT_EQUAL(HID_ITF_NUM, config_complete_itf);
+  TEST_ASSERT_EQUAL(HID_PROTOCOL_REPORT, tuh_hid_get_protocol(HID_DEV_ADDR, 0));
 }
 
 // An END_COLLECTION without a matching COLLECTION must be ignored, not wrap the depth counter

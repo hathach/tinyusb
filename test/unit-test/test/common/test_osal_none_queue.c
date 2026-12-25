@@ -115,7 +115,7 @@ static void step(osal_queue_def_t* qdef, model_t* m, bool send, bool in_isr, uin
 static void model_init(osal_queue_def_t* qdef, model_t* m) {
   memset(m, 0, sizeof(*m));
   m->depth = qdef->depth;
-  m->size = qdef->item_len * (unsigned) sizeof(intptr_t);
+  m->size = qdef->item_len * (unsigned) sizeof(osal_queue_copy_unit_t);
   osal_queue_create(qdef);
 }
 
@@ -128,9 +128,9 @@ void tearDown(void) {
 }
 
 void test_queue_definition_matches_the_type(void) {
-  TEST_ASSERT_EQUAL_UINT16(sizeof(event_item_t) / sizeof(intptr_t), ev_q3.item_len);
+  TEST_ASSERT_EQUAL_UINT16(sizeof(event_item_t) / sizeof(osal_queue_copy_unit_t), ev_q3.item_len);
   TEST_ASSERT_EQUAL_UINT16(3, ev_q3.depth);
-  TEST_ASSERT_EQUAL_UINT16(1, pk_q3.item_len); // the packed struct fits one element
+  TEST_ASSERT_EQUAL_UINT16(sizeof(packed_item_t) / sizeof(osal_queue_copy_unit_t), pk_q3.item_len);
   TEST_ASSERT_TRUE(osal_queue_empty(osal_queue_create(&ev_q16)));
 }
 
@@ -177,7 +177,12 @@ void test_queue_keeps_function_and_data_pointers(void) {
   TEST_ASSERT_TRUE(osal_queue_send(q, &in, true));
   event_item_t out = {0};
   TEST_ASSERT_TRUE(osal_queue_receive(q, &out, 0));
-  TEST_ASSERT_EQUAL_MEMORY(&in, &out, sizeof(in));
+  // Fields, not bytes: a memcmp passes even when the compiler keeps the zeros
+  TEST_ASSERT_EQUAL_HEX8(1, out.id);
+  TEST_ASSERT_EQUAL_HEX8(2, out.kind);
+  TEST_ASSERT_EQUAL_HEX16(0xBEEF, out.len16);
+  TEST_ASSERT_EQUAL_HEX32(0x12345678u, out.len);
+  TEST_ASSERT_EQUAL_PTR((void*) deferred_call, out.ptr);
   TEST_ASSERT_TRUE(osal_queue_empty(q));
 }
 

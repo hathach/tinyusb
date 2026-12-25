@@ -287,7 +287,7 @@ TU_VERIFY_STATIC(TU_ARRAY_SIZE(serial_drivers) == SERIAL_DRIVER_COUNT, "Serial d
 //--------------------------------------------------------------------+
 // INTERNAL OBJECT & FUNCTION DECLARATION
 //--------------------------------------------------------------------+
-static bool open_ep_stream_pair(cdch_interface_t *p_cdc, const tusb_desc_endpoint_t *desc_ep);
+static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end);
 
 TU_ATTR_ALWAYS_INLINE static inline cdch_interface_t * get_itf(uint8_t idx) {
   TU_ASSERT(idx < CFG_TUH_CDC, NULL);
@@ -369,13 +369,13 @@ static cdch_interface_t * make_new_itf(uint8_t daddr, tusb_desc_interface_t cons
   for(uint8_t i=0; i<CFG_TUH_CDC; i++) {
     if (cdch_data[i].daddr == 0) {
       cdch_interface_t * p_cdc = &cdch_data[i];
+      // a freed slot keeps its previous device's state: clear all but the stream storage cdch_init() set up
+      tu_memclr(p_cdc, offsetof(cdch_interface_t, stream));
       open_new_itf              = p_cdc;
       p_cdc->daddr              = daddr;
       p_cdc->bInterfaceNumber   = itf_desc->bInterfaceNumber;
       p_cdc->bInterfaceSubClass = itf_desc->bInterfaceSubClass;
       p_cdc->bInterfaceProtocol = itf_desc->bInterfaceProtocol;
-      p_cdc->line.coding        = (cdc_line_coding_t) { 0, 0, 0, 0 };
-      p_cdc->line.control_state.value = 0;
       return p_cdc;
     }
   }
@@ -520,6 +520,19 @@ bool tuh_cdc_read_clear (uint8_t idx) {
 // Control Endpoint API
 //--------------------------------------------------------------------+
 
+// A non-blocking request completes through cdch_internal_control_complete(), leaving *result untouched. A blocking one
+// (complete_cb NULL) has completed on return: its result goes to *result, and to a non-zero user_data as documented
+static bool cdch_driver_request(cdch_interface_t *p_cdc, serial_driver_func_t request, tuh_xfer_cb_t complete_cb,
+                                uintptr_t user_data, xfer_result_t *result) {
+  const bool blocking = (complete_cb == NULL);
+  TU_VERIFY(request(p_cdc, blocking ? NULL : cdch_internal_control_complete,
+                    blocking ? (uintptr_t) result : user_data));
+  if (blocking && user_data != 0) {
+    *((xfer_result_t *) user_data) = *result;
+  }
+  return true;
+}
+
 bool tuh_cdc_set_control_line_state(uint8_t idx, uint16_t line_state, tuh_xfer_cb_t complete_cb, uintptr_t user_data) {
   cdch_interface_t * p_cdc = get_itf(idx);
   TU_VERIFY(p_cdc && p_cdc->serial_drid < SERIAL_DRIVER_COUNT);
@@ -528,10 +541,10 @@ bool tuh_cdc_set_control_line_state(uint8_t idx, uint16_t line_state, tuh_xfer_c
 
   p_cdc->requested_line.control_state.value = (uint8_t) line_state;
   p_cdc->user_complete_cb = complete_cb;
-  TU_VERIFY(driver->set_control_line_state(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TU_VERIFY(cdch_driver_request(p_cdc, driver->set_control_line_state, complete_cb, user_data, &result));
 
-  if (!complete_cb) {
-    // blocking, update line state if request was successful
+  if (result == XFER_RESULT_SUCCESS) {
     p_cdc->line.control_state.value = (uint8_t) line_state;
   }
 
@@ -547,9 +560,10 @@ bool tuh_cdc_set_baudrate(uint8_t idx, uint32_t baudrate, tuh_xfer_cb_t complete
   p_cdc->requested_line = p_cdc->line; // keep current line coding
   p_cdc->requested_line.coding.bit_rate = baudrate;
   p_cdc->user_complete_cb = complete_cb;
-  TU_VERIFY(driver->set_baudrate(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TU_VERIFY(cdch_driver_request(p_cdc, driver->set_baudrate, complete_cb, user_data, &result));
 
-  if (!complete_cb) {
+  if (result == XFER_RESULT_SUCCESS) {
     p_cdc->line.coding.bit_rate = baudrate;
   }
 
@@ -571,10 +585,10 @@ bool tuh_cdc_set_data_format(uint8_t idx, uint8_t stop_bits, uint8_t parity, uin
   p_cdc->requested_line.coding.data_bits = data_bits;
 
   p_cdc->user_complete_cb = complete_cb;
-  TU_VERIFY(driver->set_data_format(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+  xfer_result_t result = XFER_RESULT_INVALID;
+  TU_VERIFY(cdch_driver_request(p_cdc, driver->set_data_format, complete_cb, user_data, &result));
 
-  if (!complete_cb) {
-    // blocking
+  if (result == XFER_RESULT_SUCCESS) {
     p_cdc->line.coding.stop_bits = stop_bits;
     p_cdc->line.coding.parity    = parity;
     p_cdc->line.coding.data_bits = data_bits;
@@ -594,12 +608,13 @@ bool tuh_cdc_set_line_coding(uint8_t idx, cdc_line_coding_t const *line_coding,
   cdch_serial_driver_t const *driver = &serial_drivers[p_cdc->serial_drid];
   p_cdc->requested_line.coding = *line_coding;
   p_cdc->user_complete_cb = complete_cb;
+  xfer_result_t result = XFER_RESULT_INVALID;
 
   if (driver->set_line_coding != NULL) {
     // driver support set_line_coding request
-    TU_VERIFY(driver->set_line_coding(p_cdc, complete_cb ? cdch_internal_control_complete : NULL, user_data));
+    TU_VERIFY(cdch_driver_request(p_cdc, driver->set_line_coding, complete_cb, user_data, &result));
 
-    if (!complete_cb) {
+    if (result == XFER_RESULT_SUCCESS) {
       p_cdc->line.coding = *line_coding;
     }
   } else {
@@ -609,20 +624,11 @@ bool tuh_cdc_set_line_coding(uint8_t idx, cdc_line_coding_t const *line_coding,
       TU_VERIFY(driver->set_baudrate(p_cdc, cdch_set_line_coding_stage1_baudrate_complete, user_data));
     } else {
       // blocking
-      xfer_result_t result = XFER_RESULT_INVALID;
-
-      TU_VERIFY(driver->set_baudrate(p_cdc, NULL, (uintptr_t) &result));
-      if (user_data != 0) {
-        *((xfer_result_t *) user_data) = result;
-      }
+      TU_VERIFY(cdch_driver_request(p_cdc, driver->set_baudrate, NULL, user_data, &result));
       TU_VERIFY(result == XFER_RESULT_SUCCESS);
       p_cdc->line.coding.bit_rate = p_cdc->requested_line.coding.bit_rate; // update baudrate
 
-      result = XFER_RESULT_INVALID;
-      TU_VERIFY(driver->set_data_format(p_cdc, NULL, (uintptr_t) &result));
-      if (user_data != 0) {
-        *((xfer_result_t *) user_data) = result;
-      }
+      TU_VERIFY(cdch_driver_request(p_cdc, driver->set_data_format, NULL, user_data, &result));
       TU_VERIFY(result == XFER_RESULT_SUCCESS);
       p_cdc->line.coding = p_cdc->requested_line.coding; // update data format
     }
@@ -664,7 +670,9 @@ void cdch_close(uint8_t daddr) {
     cdch_interface_t *p_cdc = &cdch_data[idx];
     if (p_cdc->daddr == daddr) {
       TU_LOG_CDC(p_cdc, "close");
-      tuh_cdc_umount_cb(idx); // invoke callback
+      if (p_cdc->mounted) {
+        tuh_cdc_umount_cb(idx); // only an interface the application got tuh_cdc_mount_cb() for
+      }
 
       p_cdc->daddr            = 0;
       p_cdc->bInterfaceNumber = 0;
@@ -723,23 +731,35 @@ bool cdch_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t 
 // Enumeration
 //--------------------------------------------------------------------+
 
-static bool open_ep_stream_pair(cdch_interface_t *p_cdc, tusb_desc_endpoint_t const *desc_ep) {
-  for (size_t i = 0; i < 2; i++) {
-    // pin bLength so tu_desc_next() below cannot walk the second endpoint past a caller-checked bound
-    TU_ASSERT(TUH_VALIDATE_BASIC(sizeof(tusb_desc_endpoint_t) == desc_ep->bLength) &&
-                TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_BULK == desc_ep->bmAttributes.xfer,
-              0);
-    TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep));
-    const uint8_t     ep_dir = tu_edpt_dir(desc_ep->bEndpointAddress);
-    tu_edpt_stream_t *stream = (ep_dir == TUSB_DIR_IN) ? &p_cdc->stream.rx : &p_cdc->stream.tx;
-    // fits the endpoint buffer: tuh_edpt_open() bounds a bulk size to TUH_EPSIZE_BULK_MAX, see TU_VERIFY_STATIC above
-    tu_edpt_stream_open(stream, p_cdc->daddr, desc_ep, tu_edpt_packet_size(desc_ep));
-    tu_edpt_stream_clear(stream);
+// Open the two bulk endpoints at p_desc, OUT then IN; returns the descriptor after them, or NULL.
+// Every failure asserts here, so callers use TU_VERIFY. Same for open_ep_notif().
+static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
+  const tusb_desc_endpoint_t *ep_out;
+  const tusb_desc_endpoint_t *ep_in;
+  p_desc = tu_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in);
+  TU_VERIFY(p_desc, NULL); // the parser asserted
 
-    desc_ep = (const tusb_desc_endpoint_t *)tu_desc_next(desc_ep);
-  }
+  // fits the endpoint buffer: tuh_edpt_open() bounds a bulk size to TUH_EPSIZE_BULK_MAX, see TU_VERIFY_STATIC above
+  TU_ASSERT(tuh_edpt_open(p_cdc->daddr, ep_out), NULL);
+  tu_edpt_stream_open(&p_cdc->stream.tx, p_cdc->daddr, ep_out, tu_edpt_packet_size(ep_out));
+  tu_edpt_stream_clear(&p_cdc->stream.tx);
 
-  return true;
+  TU_ASSERT(tuh_edpt_open(p_cdc->daddr, ep_in), NULL);
+  tu_edpt_stream_open(&p_cdc->stream.rx, p_cdc->daddr, ep_in, tu_edpt_packet_size(ep_in));
+  tu_edpt_stream_clear(&p_cdc->stream.rx);
+
+  return p_desc;
+}
+
+// Open the interrupt notification endpoint at p_desc; returns the descriptor after it, or NULL.
+static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
+  TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
+  const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
+  TU_ASSERT(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
+  TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep), NULL);
+  p_cdc->ep_notif = desc_ep->bEndpointAddress;
+  return tu_desc_next(p_desc);
 }
 
 static uint16_t open_itf(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
@@ -1051,8 +1071,6 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
   const uint8_t *p_desc   = (const uint8_t *)itf_desc;
   const uint8_t *desc_end = p_desc + max_len;
 
-  TU_ASSERT(TUH_VALIDATE_BASIC(tu_desc_len(p_desc) <= max_len), 0);
-
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
   p_cdc->serial_drid = SERIAL_DRIVER_ACM;
@@ -1079,29 +1097,19 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
 
   // Open notification endpoint of control interface if any
   if (itf_desc->bNumEndpoints == 1) {
-    // whole endpoint descriptor must fit: tuh_edpt_open reads the full struct regardless of bLength
-    TU_ASSERT(TUH_VALIDATE_BASIC((size_t)(desc_end - p_desc) >= sizeof(tusb_desc_endpoint_t)), 0);
-    TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
-    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-    TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
-    p_cdc->ep_notif = desc_ep->bEndpointAddress;
-
-    // advance by the fixed struct size, not device-supplied bLength, so p_desc stays inside the checked window
-    p_desc += sizeof(tusb_desc_endpoint_t);
+    p_desc = open_ep_notif(p_cdc, p_desc, desc_end);
+    TU_VERIFY(p_desc, 0);
   }
 
   //------------- Data Interface (if any) -------------//
-  if (TUH_VALIDATE_BASIC((size_t)(desc_end - p_desc) >= sizeof(tusb_desc_interface_t)) &&
+  if (tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
       TUSB_DESC_INTERFACE == tu_desc_type(p_desc)) {
     const tusb_desc_interface_t *data_itf = (const tusb_desc_interface_t *)p_desc;
     if (data_itf->bInterfaceClass == TUSB_CLASS_CDC_DATA) {
-      p_desc += sizeof(tusb_desc_interface_t); // fixed struct size to endpoint descriptor, not device bLength
-
-      // open_ep_stream_pair consumes exactly two endpoints; require that count and that both fit before reading them
+      // open_ep_stream_pair consumes exactly two endpoints
       TU_ASSERT(TUH_VALIDATE_BASIC(data_itf->bNumEndpoints == 2), 0);
-      TU_ASSERT(TUH_VALIDATE_BASIC((size_t)(desc_end - p_desc) >= 2 * sizeof(tusb_desc_endpoint_t)), 0);
-      TU_ASSERT(open_ep_stream_pair(p_cdc, (const tusb_desc_endpoint_t *)p_desc), 0);
-      p_desc += 2 * sizeof(tusb_desc_endpoint_t);
+      p_desc = open_ep_stream_pair(p_cdc, tu_desc_next(p_desc), desc_end);
+      TU_VERIFY(p_desc, 0);
     }
   }
 
@@ -1243,10 +1251,13 @@ static uint16_t ftdi_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, 
   TU_VERIFY(itf_desc->bInterfaceSubClass == 0xff && itf_desc->bInterfaceProtocol == 0xff &&
               itf_desc->bNumEndpoints == 2,
             0);
-  TU_VERIFY(TUH_VALIDATE_BASIC(itf_desc->bLength == sizeof(tusb_desc_interface_t)), 0);
-  const uint16_t drv_len =
-    (uint16_t)(sizeof(tusb_desc_interface_t) + itf_desc->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
-  TU_VERIFY(drv_len <= max_len, 0);
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
+
+  /* NOTE: Some users have programmed FT232R/FT245R devices
+   * with an endpoint size of 0 !!! */
+  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
+  TU_ASSERT(((const tusb_desc_endpoint_t *)p_desc)->wMaxPacketSize != 0, 0);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
@@ -1254,15 +1265,10 @@ static uint16_t ftdi_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, 
   p_cdc->serial_drid = SERIAL_DRIVER_FTDI;
 
   // endpoint pair
-  const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)tu_desc_next(itf_desc);
+  p_desc = open_ep_stream_pair(p_cdc, p_desc, desc_end);
+  TU_VERIFY(p_desc, 0);
 
-  /* NOTE: Some users have programmed FT232R/FT245R devices
-   * with an endpoint size of 0 !!! */
-  TU_ASSERT(desc_ep->wMaxPacketSize != 0, 0);
-
-  TU_ASSERT(open_ep_stream_pair(p_cdc, desc_ep), 0);
-
-  return drv_len;
+  return (uint16_t)(p_desc - (const uint8_t *)itf_desc);
 }
 
 static bool ftdi_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
@@ -1631,10 +1637,8 @@ enum {
 static uint16_t cp210x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
   // CP210x Interface includes 1 vendor interface + 2 bulk endpoints
   TU_VERIFY(itf_desc->bInterfaceSubClass == 0 && itf_desc->bInterfaceProtocol == 0 && itf_desc->bNumEndpoints == 2, 0);
-  TU_VERIFY(TUH_VALIDATE_BASIC(itf_desc->bLength == sizeof(tusb_desc_interface_t)), 0);
-  const uint16_t drv_len =
-    (uint16_t)(sizeof(tusb_desc_interface_t) + itf_desc->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
-  TU_VERIFY(drv_len <= max_len, 0);
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
@@ -1642,10 +1646,10 @@ static uint16_t cp210x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc
   p_cdc->serial_drid = SERIAL_DRIVER_CP210X;
 
   // data endpoints expected to be in pairs
-  const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)tu_desc_next(itf_desc);
-  TU_ASSERT(open_ep_stream_pair(p_cdc, desc_ep));
+  p_desc = open_ep_stream_pair(p_cdc, p_desc, desc_end);
+  TU_VERIFY(p_desc, 0);
 
-  return drv_len;
+  return (uint16_t)(p_desc - (const uint8_t *)itf_desc);
 }
 
 static bool cp210x_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
@@ -1803,28 +1807,25 @@ enum {
 static uint16_t ch34x_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
   // CH34x Interface includes 1 vendor interface + 2 bulk + 1 interrupt endpoints
   TU_VERIFY(itf_desc->bNumEndpoints == 3, 0);
-  TU_VERIFY(TUH_VALIDATE_BASIC(itf_desc->bLength == sizeof(tusb_desc_interface_t)), 0);
-  const uint16_t drv_len =
-    (uint16_t)(sizeof(tusb_desc_interface_t) + itf_desc->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
-  TU_VERIFY(drv_len <= max_len, 0);
+  // endpoints open as they are parsed: refuse a span too short for three minimum-size ones before opening any
+  TU_VERIFY(sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t) <= max_len, 0);
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   cdch_interface_t * p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
 
   p_cdc->serial_drid = SERIAL_DRIVER_CH34X;
 
-  const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)tu_desc_next(itf_desc);
-
   // data endpoints expected to be in pairs
-  TU_ASSERT(open_ep_stream_pair(p_cdc, desc_ep), 0);
-  desc_ep = (const tusb_desc_endpoint_t *)((uintptr_t)desc_ep + 2 * sizeof(tusb_desc_endpoint_t));
+  p_desc = open_ep_stream_pair(p_cdc, p_desc, desc_end);
+  TU_VERIFY(p_desc, 0);
 
   // Interrupt endpoint: not used for now
-  TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(desc_ep) && TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, 0);
-  TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
-  p_cdc->ep_notif = desc_ep->bEndpointAddress;
+  p_desc = open_ep_notif(p_cdc, p_desc, desc_end);
+  TU_VERIFY(p_desc, 0);
 
-  return drv_len;
+  return (uint16_t)(p_desc - (const uint8_t *)itf_desc);
 }
 
 static bool ch34x_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {
@@ -2142,30 +2143,25 @@ enum {
 static uint16_t pl2303_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
   // PL2303 Interface includes 1 vendor interface + 1 interrupt endpoints + 2 bulk
   TU_VERIFY(itf_desc->bNumEndpoints == 3, 0);
-  TU_VERIFY(TUH_VALIDATE_BASIC(itf_desc->bLength == sizeof(tusb_desc_interface_t)), 0);
-  const uint16_t drv_len =
-    (uint16_t)(sizeof(tusb_desc_interface_t) + itf_desc->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
-  TU_VERIFY(drv_len <= max_len, 0);
+  // endpoints open as they are parsed: refuse a span too short for three minimum-size ones before opening any
+  TU_VERIFY(sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t) <= max_len, 0);
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
 
   cdch_interface_t *p_cdc = make_new_itf(daddr, itf_desc);
   TU_VERIFY(p_cdc, 0);
 
   p_cdc->serial_drid = SERIAL_DRIVER_PL2303;
-  p_cdc->pl2303.quirks = 0;
-  p_cdc->pl2303.supports_hx_status = false;
-
-  tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
 
   // Interrupt endpoint: not used for now
-  TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(desc_ep) && TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, 0);
-  TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
-  p_cdc->ep_notif = desc_ep->bEndpointAddress;
-  desc_ep += 1;
+  p_desc = open_ep_notif(p_cdc, p_desc, desc_end);
+  TU_VERIFY(p_desc, 0);
 
   // data endpoints expected to be in pairs
-  TU_ASSERT(open_ep_stream_pair(p_cdc, desc_ep), 0);
+  p_desc = open_ep_stream_pair(p_cdc, p_desc, desc_end);
+  TU_VERIFY(p_desc, 0);
 
-  return drv_len;
+  return (uint16_t)(p_desc - (const uint8_t *)itf_desc);
 }
 
 static bool pl2303_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer) {

@@ -122,8 +122,8 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
     the selector, ci_set_matrix and git stubbed."""
     BUDGET = 2000000
 
-    def _run_set_matrix(self, matrix, example_map, fork=False):
-        """Returns (config2.yml example-map default, generated job count, stdout)."""
+    def _generate(self, matrix, example_map, fork=False):
+        """Returns (the config2.yml the step wrote, stdout)."""
         with open(os.path.join(CIRCLECI, 'config.yml'), encoding='utf-8') as fh:
             config = fh.read()
         i = config.index('command: |\n', config.index('name: Set matrix')) + len('command: |\n')
@@ -159,11 +159,23 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             with open(os.path.join(d, '.circleci', 'config2.yml'), encoding='utf-8') as fh:
-                config2 = fh.read()
+                return fh.read(), r.stdout
+
+    def _run_set_matrix(self, matrix, example_map, fork=False):
+        """Returns (config2.yml example-map default, generated job count, stdout)."""
+        config2, out = self._generate(matrix, example_map, fork)
         default = re.search(rf"default: '(.*)'  # {SENTINEL}$", config2, re.M).group(1)
         # jq pretty-prints each family list over several lines
         jobs = sum(len(json.loads(f)) for f in re.findall(r'^ {14}family: (\[.*?\])', config2, re.M | re.S))
-        return json.loads(default.replace("''", "'")), jobs, r.stdout
+        return json.loads(default.replace("''", "'")), jobs, out
+
+    def _gate(self, matrix):
+        """(the build aliases the generated workflow holds, those its last job ci-ok requires)."""
+        jobs, workflow = self._generate(matrix, {})[0].split('\nworkflows:\n')
+        self.assertRegex(jobs, r'(?m)^  ci-ok:$')
+        gate = re.search(r'^      - ci-ok:\n          requires: \[(.*)\]\n\Z', workflow, re.M)
+        self.assertTrue(gate, workflow[-300:])
+        return re.findall(r'^            alias: (\S+)$', workflow, re.M), re.findall(r'[^, ]+', gate.group(1))
 
     @staticmethod
     def _map_of(size):
@@ -199,6 +211,18 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
         kept, jobs, out = self._run_set_matrix({'arm-gcc': [], 'arm-clang': []}, example_map)
         self.assertEqual((kept, jobs), (example_map, 0))
         self.assertIn('example map: ', out)
+
+    def test_ci_ok_requires_every_generated_build(self):
+        # `ci/circleci: ci-ok` is the status the branch ruleset requires, and CircleCI starts a job only once the
+        # jobs it requires succeeded: a build left out of requires could fail under a green required status
+        built, required = self._gate({'arm-gcc': ['stm32f4'], 'arm-clang': [], 'riscv-gcc': ['ch32v30x']})
+        self.assertIn('build-cmake-arm-gcc', built)
+        self.assertIn('build-make-riscv-gcc', built)
+        self.assertNotIn('build-cmake-arm-clang', built)
+        self.assertEqual(required, built)
+
+    def test_ci_ok_runs_alone_when_no_family_is_selected(self):
+        self.assertEqual(self._gate({'arm-gcc': [], 'arm-clang': []}), ([], []))
 
 
 class TestWorkflowSelectionHandOff(unittest.TestCase):
@@ -450,7 +474,7 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                                               'espressif/idf:tinyusb bash -c'))
             self.assertEqual(log[1:4], ['git config --global --add safe.directory /project',
                                         'git config --global --add safe.directory /project/lib/agentrc',
-                                        'pip install --only-binary :all: membrowse==1.2.17'])
+                                        'pip install --only-binary :all: membrowse==1.5.1'])
             self.assertEqual(log[4], 'python [tools/code_size.py] [snapshot] [--symbols] [--build-outcome] [success] '
                                      '[-o] [code-size] [-b] [espressif_s3_devkitm] [$(touch] [pwned)] [;id]')
             self.assertEqual(run('stm32f4', toolchain='arm-gcc'),  # every other toolchain sizes on the runner
@@ -710,6 +734,47 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
                 if name in ('new branch push', 'push without before', 'dispatch', 'release', 'suites fail'):
                     self.assertIsNone(argv)
 
+    GATED = ('check-paths', 'set-matrix', 'cmake', 'cmake-required', 'build-os', 'hil-build', 'hil-build-esp',
+             'hfp-iar-build')
+    # the jobs ci-ok leaves out: itself, the rig jobs, the measurements and the disabled zephyr
+    UNGATED = {'ci-ok', 'hil-tinyusb', 'hil-tinyusb-esp', 'hil-hfp-iar', 'code-size-scope', 'membrowse-identical',
+               'zephyr'}
+
+    def _ci_ok(self, results):
+        results = {**dict.fromkeys(self.GATED, 'success'), **results}
+        env = {**os.environ, 'SELECTORS': f"{results['check-paths']} {results['set-matrix']}",
+               'RESULTS': json.dumps(list(results.values()))}
+        return run_bash(['-e', '-c', step_script('Required check', 'build.yml')], env=env,
+                        capture_output=True).returncode == 0
+
+    @unittest.skipIf(NO_JQ, NO_JQ)
+    def test_ci_ok_is_red_unless_the_selectors_succeed_and_no_job_fails(self):
+        skipped = dict.fromkeys(self.GATED[2:], 'skipped')
+        for name, results, green in (
+                ('every build ran', {}, True),
+                ('builds the selectors left empty', {**skipped, 'cmake': 'success', 'build-os': 'success'}, True),
+                ('no code change', skipped, True),
+                ('a failed build', {'hil-build-esp': 'failure'}, False),
+                ('a cancelled build', {'cmake': 'cancelled'}, False),
+                ('a failed selector', {**skipped, 'check-paths': 'failure'}, False),
+                ('a skipped selector', {**skipped, 'set-matrix': 'skipped'}, False)):
+            with self.subTest(name):
+                self.assertEqual(self._ci_ok(results), green)
+
+    def test_ci_ok_needs_every_job_it_does_not_name_as_left_out(self):
+        # a job in neither list could fail without turning the required check red
+        keys = re.findall(r'^  ([^ #].*)$', self.build.split('\njobs:\n', 1)[1], re.M)
+        # only bare keys, which setUp's split also needs: `name:  # note` would escape both
+        self.assertEqual([k for k in keys if not re.fullmatch(r'[a-z][\w-]*:', k)], [])
+        names = [k[:-1] for k in keys]
+        self.assertEqual(set(names) - self.UNGATED, set(self.GATED))
+        gate = self.jobs['ci-ok']
+        self.assertEqual(set(re.search(r'    needs: \[ (.*) \]\n', gate)[1].split(', ')), set(self.GATED))
+        self.assertIn('    if: always()\n', gate)
+        # what _ci_ok stands in for
+        self.assertIn('SELECTORS: ${{ needs.check-paths.result }} ${{ needs.set-matrix.result }}\n', gate)
+        self.assertIn('RESULTS: ${{ toJSON(needs.*.result) }}\n', gate)
+
     ALL_RUN = {'run_tinyusb': 'true', 'run_tinyusb_esp': 'true', 'run_hfp': 'true'}
 
     def test_rig_outputs_skip_an_unselected_rig(self):
@@ -830,6 +895,18 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         self.assertIn('--expect-built', line)
         step = self.util[self.util.index('- name: Membrowse Upload'):]
         self.assertIn("if: ${{ !cancelled() && inputs.upload-membrowse }}", step.split('run: |')[0])
+
+    def test_the_esp_upload_trusts_the_mounted_checkout_before_membrowse_runs(self):
+        # the image's git refuses the runner-owned /project mount, so membrowse's git metadata needs it trusted
+        step = self.util[self.util.index('- name: Membrowse Upload'):]
+        step = step[:step.index('\n      - name: ')]
+        docker = [l for l in step.splitlines() if l.strip().startswith('docker run ')]
+        self.assertEqual(len(docker), 1)
+        inner = re.search(r'bash -c "([^"]*)"\s*$', docker[0])
+        self.assertIsNotNone(inner, docker[0])
+        self.assertTrue(inner.group(1).startswith('git config --global --add safe.directory /project && '
+                                                  'pip install --only-binary :all: membrowse==1.5.1 '),
+                        inner.group(1))
 
     def test_the_build_step_stays_scoped_by_the_pr_filter(self):
         # the fix above only touches the Membrowse Upload step - the Build step

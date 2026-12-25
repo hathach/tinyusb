@@ -1,6 +1,9 @@
 include($ENV{IDF_PATH}/tools/cmake/version.cmake)
-if ("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_LESS "5.3")
-  message(FATAL_ERROR "ESP-IDF >= 5.3 is required, found ${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}")
+# Before 5.3.4 and 5.4.2, usb_new_phy() given a speed aborts in host role, and in device role overrides the D+/D- pulls,
+# which breaks enumeration (#2943)
+if ("$ENV{IDF_VERSION}" VERSION_LESS "5.3.4" OR
+    ("$ENV{IDF_VERSION}" VERSION_GREATER_EQUAL "5.4" AND "$ENV{IDF_VERSION}" VERSION_LESS "5.4.2"))
+  message(FATAL_ERROR "ESP-IDF >= 5.3.4 is required (>= 5.4.2 on the 5.4 branch), found $ENV{IDF_VERSION}")
 endif ()
 
 # Apply board specific content i.e IDF_TARGET must be set before project.cmake is included

@@ -109,6 +109,7 @@ static void endpoint(uint8_t ch, bool in, uint16_t bytes, bool iso) {
   ep->buflen = bytes;
   _hcd_data.xfer[ch].allocated = true;
   _hcd_data.xfer[ch].ep_id = ch;
+  test_regs.haintmsk |= TU_BIT(ch); // as channel_xfer_start() leaves a started channel
   test_regs.channel[ch].hcchar = ep->hcchar;
   test_regs.channel[ch].hcsplt = ep->hcsplt;
   dwc2_channel_tsize_t ts = {.value = 0};
@@ -1378,6 +1379,27 @@ void test_abort_retires_a_native_bulk_channel_at_its_halt_without_a_retry(void) 
   }
 }
 
+void test_slave_abort_retires_at_a_halt_arriving_with_a_nak_and_ignores_the_released_channel(void) {
+  // slave IN, slave OUT: the halt the abort's disable brings, with the NAK of the transaction it cut short, in one pass
+  for (unsigned i = 0; i < 2; i++) {
+    variant_setup(i);
+    const uint8_t ep_addr = abort_bulk_endpoint(false, i == 0, false);
+    on_int_enable         = isr_halts_aborted_dma_channel;
+
+    TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, ep_addr));
+    TEST_ASSERT_EQUAL(1, isr_runs);
+    TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
+    TEST_ASSERT_BITS_LOW(1u, test_regs.haintmsk);
+
+    // a cause still latched in HAINT for the released channel, seen in another channel's interrupt: not dispatched,
+    // which would retry the aborted transfer
+    channel0_irq(HCINT_HALTED);
+    TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
+    TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
+    TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, ep_addr, payload, 64));
+  }
+}
+
 void test_abort_waits_for_the_halt_of_a_native_bulk_channel_only_while_the_port_sends_sof(void) {
   // the port suspended, disabled, resuming or in reset, so HFNUM stands still: the abort returns at once, the
   // endpoint refusing a replacement until the halt retires the channel; or the halt arrives while the abort runs
@@ -1769,4 +1791,26 @@ void test_iso_split_slot_full_window_fails(void) {
   TEST_ASSERT_EQUAL(NO_SLOT, iso_slot(0x0f, 1, TUSB_DIR_IN));
   TEST_ASSERT_EQUAL(NO_SLOT, iso_slot(0x05, 376, TUSB_DIR_IN));
   TEST_ASSERT_EQUAL(NO_SLOT, iso_slot(0x02, 564, TUSB_DIR_IN));
+}
+
+static bool lowspeed_bus_info(uint8_t daddr, tuh_bus_info_t* info, int cmock_num_calls) {
+  (void) daddr;
+  (void) cmock_num_calls;
+  memset(info, 0, sizeof(*info));
+  info->speed = TUSB_SPEED_LOW;
+  return true;
+}
+
+// A mouse's 1-frame interval on the root port, no split: raised to the 10-frame lowspeed minimum
+void test_edpt_open_raises_a_short_low_speed_interrupt_interval(void) {
+  test_regs.hprt = (uint32_t) HPRT_SPEED_LOW << HPRT_SPEED_Pos;
+  tuh_bus_info_get_Stub(lowspeed_bus_info);
+  const tusb_desc_endpoint_t desc = {.bLength          = sizeof(tusb_desc_endpoint_t),
+                                     .bDescriptorType  = TUSB_DESC_ENDPOINT,
+                                     .bEndpointAddress = 0x81,
+                                     .bmAttributes     = {.xfer = TUSB_XFER_INTERRUPT},
+                                     .wMaxPacketSize   = 8,
+                                     .bInterval        = 1};
+  TEST_ASSERT_TRUE(hcd_edpt_open(0, 1, &desc));
+  TEST_ASSERT_EQUAL(80, _hcd_data.edpt[0].uframe_interval);
 }

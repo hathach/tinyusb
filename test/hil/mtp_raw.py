@@ -92,12 +92,19 @@ class UsbLink:
         self.dev, self.itf, self.ep_in, self.ep_out, self.mps = dev, itf, ep_in, ep_out, mps
 
     @classmethod
-    def open(cls, busnum, devnum):
+    def open(cls, busnum, devnum, serial):
         import usb.core
         import usb.util
         dev = usb.core.find(bus=busnum, address=devnum)
         if dev is None:
             raise RawError(f'no usb device at bus {busnum} address {devnum}')
+        # the address came from before libmtp let go: a re-enumeration can hand it to another board
+        try:
+            found = dev.serial_number
+        except (usb.core.USBError, ValueError) as e:
+            raise RawError(f'serial unreadable at bus {busnum} address {devnum}: {e}') from e
+        if (found or '').lower() != serial.lower():
+            raise RawError(f'bus {busnum} address {devnum} is now serial {found!r}, not {serial!r}')
         for itf in dev.get_active_configuration().interfaces():
             if (itf.bInterfaceClass, itf.bInterfaceSubClass, itf.bInterfaceProtocol) == (6, 1, 1):
                 break
@@ -507,10 +514,10 @@ def run_cases(m, baseline, log=print):
     return failures
 
 
-def run_raw_session(busnum, devnum, log=print):
+def run_raw_session(busnum, devnum, serial, log=print):
     """The objects present before the first case are the example's built-in files; anything
     else at the end of a case is that case's leak, whether or not it saw the creating response."""
-    link = UsbLink.open(busnum, devnum)
+    link = UsbLink.open(busnum, devnum, serial)
     try:
         m = RawMtp(link)
         m.open_session()
@@ -521,6 +528,6 @@ def run_raw_session(busnum, devnum, log=print):
 
 
 if __name__ == '__main__':
-    # manual use: python3 mtp_raw.py BUS DEV
-    fails = run_raw_session(int(sys.argv[1]), int(sys.argv[2]))
+    # manual use: python3 mtp_raw.py BUS DEV SERIAL
+    fails = run_raw_session(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3])
     sys.exit(1 if fails else 0)

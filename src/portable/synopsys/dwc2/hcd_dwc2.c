@@ -1534,7 +1534,7 @@ bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 
 // Initialize controller to host mode
 bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
-  dwc2_clock_init(rhport, rh_init->role);
+  TU_ASSERT(dwc2_clock_init(rhport, rh_init->role));
 
   tu_memclr(&_hcd_data, sizeof(_hcd_data));
   _hcd_port_resetting = false;
@@ -3476,7 +3476,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
     pass_uframe = uframe;
 #endif
 
-    if (tu_bit_test(dwc2->haint, ch_id)) {
+    // HAINT keeps a released channel's latched cause, which channel_xfer_start() clears before unmasking it again
+    const uint32_t haint = dwc2->haint; // read HAINT before HAINTMSK: no unsequenced volatile reads (IAR Pa082)
+    if (tu_bit_test(haint & dwc2->haintmsk, ch_id)) {
 #if HCD_SPLIT
       handled = true;
 #endif

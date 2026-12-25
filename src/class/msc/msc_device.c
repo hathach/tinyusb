@@ -68,7 +68,7 @@ typedef struct {
 #endif
   uint16_t ep_in_mps; // Bulk-In max packet size: a shorter READ10 chunk ends the Data Stage on the wire
   uint16_t ep_out_mps; // Bulk-Out max packet size: a CBW is armed as whole packets
-  uint16_t write_len; // host data bytes in the buffer handed to tud_msc_write10_cb(), kept for an async completion
+  uint16_t write_len; // host data bytes in the buffer for tud_msc_write10_cb(), kept for an async completion or a retry
   uint16_t block_size; // LUN block size of the current READ10/WRITE10, set by rdwr10_validate_cmd()
 
   // Below is not cleared by a bus reset (ITF_MEM_RESET_SIZE): an async I/O the reset abandoned stays pending, and
@@ -90,7 +90,8 @@ TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE >= 64, "CFG_TUD_MSC_EP_BUFSIZE must be a
 // packets (TUP_DCD_EDPT_OUT_WHOLE_PACKET). A compliant bulk size divides TUD_EPSIZE_BULK_MAX, mscd_open() still checks
 // the endpoints the configuration opens
 TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE % TUD_EPSIZE_BULK_MAX == 0,
-                 "CFG_TUD_MSC_EP_BUFSIZE must be a multiple of the bulk packet size (512 high speed, 64 full speed)");
+                 "CFG_TUD_MSC_EP_BUFSIZE must be a multiple of the bulk packet size "
+                 "(1024 SuperSpeed, 512 high speed, 64 full speed)");
 
 //--------------------------------------------------------------------+
 // INTERNAL OBJECT & FUNCTION DECLARATION
@@ -131,7 +132,9 @@ TU_ATTR_ALWAYS_INLINE static inline void set_sense_medium_not_present(uint8_t lu
   }
 }
 
-static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
+// Fails the command. `bus_bytes` is how much of the Data Stage has crossed the bus, which can be more than the
+// xferred_len that the residue reports: data received from the host but not processed
+static void fail_scsi_op_after(mscd_interface_t* p_msc, uint8_t status, uint32_t bus_bytes) {
   msc_cbw_t const * p_cbw = &p_msc->cbw;
   msc_csw_t       * p_csw = &p_msc->csw;
   uint8_t rhport = p_msc->rhport;
@@ -145,14 +148,20 @@ static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
     (void) tud_msc_set_sense(p_cbw->lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
   }
 
-  // If there is data stage and not yet complete, stall it
-  if (p_cbw->total_bytes && p_csw->data_residue) {
+  // If there is data stage and not yet complete on the bus, stall it. Once the host has sent or received all of it,
+  // the failed CSW alone reports the error (BOT 6.7.2 and 6.7.3, case Hi = Di / Ho = Do): a stall now would hit the
+  // host's next CBW, which BOT 6.6.1 reserves for an invalid CBW
+  if (p_cbw->total_bytes && bus_bytes < p_cbw->total_bytes) {
     if (is_data_in(p_cbw->dir)) {
       usbd_edpt_stall(rhport, p_msc->ep_in);
     } else {
       usbd_edpt_stall(rhport, p_msc->ep_out);
     }
   }
+}
+
+static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
+  fail_scsi_op_after(p_msc, status, p_msc->xferred_len);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline uint32_t rdwr10_get_lba(uint8_t const command[]) {
@@ -408,7 +417,10 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   TU_VERIFY(TUSB_CLASS_MSC    == itf_desc->bInterfaceClass &&
             MSC_SUBCLASS_SCSI == itf_desc->bInterfaceSubClass &&
             MSC_PROTOCOL_BOT  == itf_desc->bInterfaceProtocol, 0);
-  uint16_t const drv_len = sizeof(tusb_desc_interface_t) + 2*sizeof(tusb_desc_endpoint_t);
+  const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
+  uint16_t drv_len = sizeof(tusb_desc_interface_t) + 2*sizeof(tusb_desc_endpoint_t);
+  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
+  drv_len += usbd_ss_ep_companion_len(tu_desc_next(itf_desc), desc_end, 2);
   TU_ASSERT(max_len >= drv_len, 0); // Max length must be at least 1 interface + 2 endpoints
 
   // A full READ10 chunk must end on a packet boundary of the Bulk-In endpoint this configuration opens: one ending in a
@@ -416,7 +428,8 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   // one, and a whole-packet controller (e.g. dwc2 DMA) stores a longer last packet in full. A failure fails the open, so
   // SET_CONFIGURATION stalls; checked before the endpoints are opened, so it leaves nothing opened, like the checks above
   tusb_desc_endpoint_t const* desc_in  = (tusb_desc_endpoint_t const*) tu_desc_next(itf_desc);
-  tusb_desc_endpoint_t const* desc_out = (tusb_desc_endpoint_t const*) tu_desc_next(desc_in);
+  tusb_desc_endpoint_t const* desc_out =
+    (tusb_desc_endpoint_t const*) usbd_skip_ss_ep_companion(tu_desc_next(desc_in), desc_end);
   if (tu_edpt_dir(desc_in->bEndpointAddress) != TUSB_DIR_IN) {
     tusb_desc_endpoint_t const* tmp = desc_in;
     desc_in  = desc_out;
@@ -432,7 +445,7 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   p_msc->rhport = rhport;
 
   // Open endpoint pair
-  TU_ASSERT(usbd_open_edpt_pair(rhport, tu_desc_next(itf_desc), 2, TUSB_XFER_BULK, &p_msc->ep_out, &p_msc->ep_in), 0);
+  TU_ASSERT(usbd_open_edpt_pair(rhport, tu_desc_next(itf_desc), desc_end, 2, TUSB_XFER_BULK, &p_msc->ep_out, &p_msc->ep_in), 0);
   p_msc->ep_in_mps = ep_in_mps;
   p_msc->ep_out_mps = ep_out_mps;
 
@@ -975,14 +988,15 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
 // Retry a READ10/WRITE10 chunk the application answered with TUD_MSC_RET_BUSY or, for WRITE10, consumed only in part.
 // A reset processed meanwhile ended the Data Stage: the retry is then dropped, where a faked transfer completion would
 // have been taken for the next CBW.
-static void proc_io_retry(void* left_over) {
+static void proc_io_retry(void* param) {
+  (void) param;
   mscd_interface_t* p_msc = &_mscd_itf;
   TU_VERIFY(p_msc->stage == MSC_STAGE_DATA, );
 
   if (SCSI_CMD_READ_10 == p_msc->cbw.command[0]) {
     proc_read10_cmd(p_msc);
   } else {
-    proc_write10_host_data(p_msc, (uint32_t) (uintptr_t) left_over);
+    proc_write10_host_data(p_msc, p_msc->write_len);
   }
 
   if (p_msc->stage == MSC_STAGE_STATUS) {
@@ -1011,10 +1025,15 @@ static void proc_read10_cmd(mscd_interface_t* p_msc) {
 
 static void proc_read_io_data(mscd_interface_t* p_msc, int32_t nbytes) {
   const uint8_t rhport = p_msc->rhport;
+  uint16_t const chunk = (uint16_t) tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_msc->cbw.total_bytes - p_msc->xferred_len);
+  if (nbytes > (int32_t) chunk) {
+    TU_LOG_DRV("  IO read() returned more than requested\r\n");
+    nbytes = TUD_MSC_RET_ERROR;
+  }
+
   if (nbytes > 0) {
     uint16_t xfer_len = (uint16_t) nbytes;
   #if CFG_TUD_MSC_PAD_SHORT_REPLY
-    uint16_t const chunk = (uint16_t) tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_msc->cbw.total_bytes - p_msc->xferred_len);
     if ((0 != (xfer_len % p_msc->ep_in_mps)) && (xfer_len < chunk)) {
       // A partial chunk ending in a short packet would end the Data Stage: fill the rest of the host's length with
       // zeros instead of the case-5 STALL (CFG_TUD_MSC_PAD_SHORT_REPLY). The residue counts only the data read.
@@ -1090,10 +1109,10 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
     // nbytes is status
     switch (nbytes) {
       case TUD_MSC_RET_ERROR:
-        // IO error -> failed this scsi op
+        // IO error -> failed this scsi op. The bytes in the buffer have been received from the host already.
         TU_LOG_DRV("  IO write() failed\r\n");
         set_sense_medium_not_present(p_msc->cbw.lun);
-        fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+        fail_scsi_op_after(p_msc, MSC_CSW_STATUS_FAILED, p_msc->xferred_len + xferred_bytes);
         break;
 
       default: break; // nothing to do
@@ -1110,7 +1129,8 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
       }
 
       // invoke the callback again later with the bytes left over
-      usbd_defer_func(proc_io_retry, (void*) (uintptr_t) left_over, false);
+      p_msc->write_len = (uint16_t) left_over;
+      usbd_defer_func(proc_io_retry, NULL, false);
     } else {
       // Application consume all bytes in our buffer
       p_msc->xferred_len += xferred_bytes;

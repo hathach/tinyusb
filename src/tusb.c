@@ -70,7 +70,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     // init device stack CFG_TUSB_RHPORTx_MODE must be defined
     const tusb_rhport_init_t dev_init = {
       .role = TUSB_ROLE_DEVICE,
-      .speed = TUD_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL
+      .speed = CFG_TUD_SPEED_SUPER ? TUSB_SPEED_SUPER : (TUD_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL)
     };
     TU_ASSERT ( tud_rhport_init(TUD_OPT_RHPORT, &dev_init) );
     _tusb_rhport_role[TUD_OPT_RHPORT] = TUSB_ROLE_DEVICE;
@@ -82,7 +82,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
       .role = TUSB_ROLE_HOST,
       .speed = TUH_OPT_HIGH_SPEED ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL
     };
-    TU_ASSERT( tuh_rhport_init(TUH_OPT_RHPORT, &host_init) );
+    TU_VERIFY(tuh_rhport_init(TUH_OPT_RHPORT, &host_init)); // asserts on its own failures, refused from a teardown
     _tusb_rhport_role[TUH_OPT_RHPORT] = TUSB_ROLE_HOST;
     #endif
 
@@ -102,7 +102,7 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   #if CFG_TUH_ENABLED
   if (rh_init->role == TUSB_ROLE_HOST) {
-    TU_ASSERT(tuh_rhport_init(rhport, rh_init));
+    TU_VERIFY(tuh_rhport_init(rhport, rh_init)); // asserts on its own failures, refused from a teardown
   }
   #endif
 
@@ -162,7 +162,7 @@ bool tusb_deinit(uint8_t rhport) {
 
   #if CFG_TUH_ENABLED
   if (_tusb_rhport_role[rhport] == TUSB_ROLE_HOST) {
-    TU_ASSERT(tuh_deinit(rhport));
+    TU_VERIFY(tuh_deinit(rhport)); // refused from a callback of the stack, see tuh_deinit()
     _tusb_rhport_role[rhport] = TUSB_ROLE_INVALID;
     ret = true;
   }
@@ -242,51 +242,75 @@ bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex) {
 
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   const uint16_t max_packet_size = tu_edpt_packet_size(desc_ep);
-  const bool     is_highspeed    = (speed == TUSB_SPEED_HIGH);
+  const bool     is_superspeed   = (speed == TUSB_SPEED_SUPER);
+  const bool     above_fullspeed = (speed == TUSB_SPEED_HIGH) || is_superspeed;
   uint16_t       spec_max;
   bool           compliant = true;
+  bool           interval_ok = true;
+  // USB 2.0 Table 9-13, USB 3.2 §9.6.6: the exponent of an isochronous, or a highspeed/superspeed interrupt, interval
+  const bool     interval_exp = (desc_ep->bInterval >= 1 && desc_ep->bInterval <= 16);
   TU_LOG2("  Open EP %02X with Size = %u\r\n", desc_ep->bEndpointAddress, max_packet_size);
 
   switch (desc_ep->bmAttributes.xfer) {
     case TUSB_XFER_ISOCHRONOUS:
-      spec_max = is_highspeed ? 1024 : 1023;
+      spec_max = above_fullspeed ? 1024 : 1023;
+      // USB 2.0 §5.6.4: no lowspeed isochronous
+      interval_ok = (speed != TUSB_SPEED_LOW && interval_exp);
       break;
 
     case TUSB_XFER_BULK:
-      spec_max = is_highspeed ? 512 : 64;
-      // Bulk highspeed must be exactly 512, fullspeed 8, 16, 32 or 64
-      compliant = is_highspeed ? (max_packet_size == 512)
-                               : (max_packet_size == 8 || max_packet_size == 16 || max_packet_size == 32 ||
-                                  max_packet_size == 64);
+      spec_max = is_superspeed ? 1024 : above_fullspeed ? 512 : 64;
+      // Bulk superspeed must be exactly 1024, highspeed 512, fullspeed 8, 16, 32 or 64. A smaller fullspeed power of 2 is
+      // non-compliant but accepted as Linux does, e.g. USB-MIDI bulk 4 (Moog Slim Phatty, #4457); whole packets need a
+      // power of 2
+      compliant = above_fullspeed ? (max_packet_size == spec_max) : tu_is_power_of_two(max_packet_size);
       break;
 
     case TUSB_XFER_INTERRUPT:
-      spec_max = is_highspeed ? 1024 : 64;
-      // Interrupt lowspeed is at most 8, above that only non-compliant: buffers are sized to the fullspeed bound
-      compliant = (speed != TUSB_SPEED_LOW) || (max_packet_size <= 8);
+      spec_max = above_fullspeed ? 1024 : (speed == TUSB_SPEED_LOW ? 8 : 64);
+      // USB 2.0 Table 9-13: fullspeed/lowspeed 1..255 frames. A lowspeed one below 10 (§5.7.4) is the HCD's to raise
+      interval_ok = above_fullspeed ? interval_exp : (desc_ep->bInterval > 0);
       break;
 
     default:
       return false;
   }
 
-  // endpoint buffers are sized to the spec maximum: a larger size can never be accepted
-  if (max_packet_size == 0 || max_packet_size > spec_max) {
+  if (max_packet_size == 0 || max_packet_size > spec_max || !compliant) {
     TU_LOG1("  EP %02X max packet size %u is invalid\r\n", desc_ep->bEndpointAddress, max_packet_size);
     return false;
   }
 
-  // Some devices report a non-compliant size (e.g. USB-MIDI bulk 4, one event packet): accept it with a warning as
-  // Linux does, keeping the reported size so the host never sends the device a packet larger than it can take.
-  // Transfers on such an endpoint are not guaranteed: a bulk size that is not a power of 2 breaks the whole-packet
-  // counting of streams and receive buffers
-  if (!compliant) {
-    TU_LOG1("  WARN: EP %02X max packet size %u is non-compliant\r\n", desc_ep->bEndpointAddress, max_packet_size);
+  if (!interval_ok) {
+    TU_LOG1("  EP %02X bInterval %u is invalid\r\n", desc_ep->bEndpointAddress, desc_ep->bInterval);
+    return false;
   }
 
   return true;
 }
 
+const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
+                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+  TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
+  *ep_out = NULL;
+  *ep_in  = NULL;
+  for (uint8_t i = 0; i < ep_count; i++) {
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
+    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
+    const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
+    TU_ASSERT(*slot == NULL, NULL);
+    *slot = desc_ep;
+    // class-specific and companion descriptors extend the endpoint they follow (USB 2.0 9.5, USB 3.2 9.6.7)
+    do {
+      p_desc = tu_desc_next(p_desc);
+    } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
+             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  }
+  return p_desc;
+}
+
+// refuses without trapping: on the host the descriptors are a device's, and a refused binding is unwound
 bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t itf2drv[], uint8_t itf_max,
                               uint8_t ep_max, const uint8_t *p_desc, uint16_t desc_len) {
   const uint8_t *desc_end = p_desc + desc_len;
@@ -294,17 +318,17 @@ bool tu_bind_driver_to_ep_itf(uint8_t driver_id, uint8_t ep2drv[][2], uint8_t it
     const uint8_t desc_type = tu_desc_type(p_desc);
 
     if (desc_type == TUSB_DESC_ENDPOINT) {
-      TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
+      TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
       const uint8_t ep_addr  = ((const tusb_desc_endpoint_t *)p_desc)->bEndpointAddress;
       const uint8_t ep_num   = tu_edpt_number(ep_addr);
       const uint8_t ep_dir   = tu_edpt_dir(ep_addr);
-      TU_ASSERT(ep_num < ep_max);
+      TU_VERIFY(ep_num < ep_max);
       ep2drv[ep_num][ep_dir] = driver_id;
     } else if (desc_type == TUSB_DESC_INTERFACE) {
-      TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t));
+      TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t));
       const tusb_desc_interface_t *desc_itf = (const tusb_desc_interface_t *)p_desc;
       if (desc_itf->bAlternateSetting == 0) {
-        TU_ASSERT(desc_itf->bInterfaceNumber < itf_max);
+        TU_VERIFY(desc_itf->bInterfaceNumber < itf_max);
         itf2drv[desc_itf->bInterfaceNumber] = driver_id;
       }
     }
@@ -537,7 +561,7 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
 #include <ctype.h>
 
 #if CFG_TUSB_DEBUG >= CFG_TUH_LOG_LEVEL || CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
-char const* const tu_str_speed[] = {"Full", "Low", "High"};
+char const* const tu_str_speed[] = {"Full", "Low", "High", "Super"};
 char const* const tu_str_std_request[] = {
     "Get Status",
     "Clear Feature",

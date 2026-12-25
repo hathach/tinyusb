@@ -9,7 +9,6 @@
 
 #if CFG_TUH_ENABLED && CFG_TUH_MSC
 
-#include "host/hcd.h"
 #include "host/usbh.h"
 #include "host/usbh_pvt.h"
 
@@ -111,7 +110,7 @@ static uint16_t data_xfer_len(const msch_interface_t* p_msc, const msc_cbw_t* cb
   if (!MSCH_BOUNCE || (cbw->dir & TUSB_DIR_IN_MASK) == 0 || len < mps) {
     return len;
   }
-  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (msch_open())
+  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (tu_edpt_validate())
 }
 
 static bool data_stage_xfer(uint8_t daddr, msch_interface_t* p_msc, const msc_cbw_t* cbw) {
@@ -545,6 +544,13 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
         submitted = false;
         break;
       }
+      // BOT 1.0 6.3: neither an invalid CSW (6.5: needs Reset Recovery) nor one that is not meaningful is reported
+      if (csw->signature != MSC_CSW_SIGNATURE || csw->tag != cbw->tag || csw->status > MSC_CSW_STATUS_PHASE_ERROR ||
+          (csw->status != MSC_CSW_STATUS_PHASE_ERROR && csw->data_residue > cbw->total_bytes)) {
+        TU_LOG_DRV("  MSCh invalid CSW\r\n");
+        submitted = false;
+        break;
+      }
       // BOT 1.0 §5.3.3.1: a Phase Error needs Reset Recovery, which an unmounted interface cannot run.
       // Once mounted, a device Phase Error is #3985.
       if (csw->status == MSC_CSW_STATUS_PHASE_ERROR && !p_msc->mounted) {
@@ -591,8 +597,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   TU_VERIFY(dev_addr <= CFG_TUH_DEVICE_MAX, 0); // per-device arrays have no slot for hub addresses
   const uint8_t *desc_end = (const uint8_t *) desc_itf + max_len;
 
-  TU_VERIFY(tu_desc_in_bounds((const uint8_t *) desc_itf, desc_end) &&
-              tu_desc_len(desc_itf) >= sizeof(tusb_desc_interface_t), 0);
+  TU_VERIFY(tu_desc_len_valid((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass && MSC_PROTOCOL_BOT == desc_itf->bInterfaceProtocol, 0);
   TU_VERIFY(desc_itf->bNumEndpoints >= 2, 0);
 
@@ -603,57 +608,36 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     return 0;
   }
 
-  // Use the first bulk IN and OUT endpoints (MSC BOT 3.1). An interface may advertise additional endpoints for other
-  // capabilities. Validate every advertised endpoint before opening either selected one. A descriptor longer than
-  // defined is valid and its extra bytes are skipped (USB 2.0 9.5), so walk by bLength within max_len.
-  const tusb_desc_endpoint_t *ep_first = NULL;
-  const tusb_desc_endpoint_t *ep_in    = NULL;
-  const tusb_desc_endpoint_t *ep_out   = NULL;
+  // Use the first Bulk-In and Bulk-Out (MSC BOT 3.1), the interface may have endpoints for other capabilities
+  const tusb_desc_endpoint_t *ep_in  = NULL;
+  const tusb_desc_endpoint_t *ep_out = NULL;
   const uint8_t              *p_desc = tu_desc_next(desc_itf);
-  for (uint32_t i = 0; i < desc_itf->bNumEndpoints; i++) {
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
-    const tusb_desc_endpoint_t *ep = (const tusb_desc_endpoint_t *) p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == ep->bDescriptorType, 0);
-    // usbh binds every endpoint in the claimed span, including endpoints this class does not open.
-    TU_ASSERT(tu_edpt_number(ep->bEndpointAddress) < CFG_TUH_ENDPOINT_MAX, 0);
-    if (TUSB_XFER_BULK == ep->bmAttributes.xfer) {
-      if (TUSB_DIR_IN == tu_edpt_dir(ep->bEndpointAddress)) {
-        if (ep_in == NULL) {
-          if (ep_first == NULL) {
-            ep_first = ep;
-          }
-          ep_in = ep;
-        }
-      } else {
-        if (ep_out == NULL) {
-          if (ep_first == NULL) {
-            ep_first = ep;
-          }
-          ep_out = ep;
-        }
-      }
-    }
-    p_desc = tu_desc_next(p_desc);
-  }
-  TU_ASSERT(ep_in != NULL && ep_out != NULL, 0);
-  const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
-  // The device's Bulk-In size. With MSCH_BOUNCE a data stage is cut to whole packets by masking, which a size of zero
-  // would turn into an endless run of zero-length transfers and one that is not a power of 2 (non-compliant) into a
-  // transfer that is not whole packets, letting the last packet write past the caller's buffer; a packet larger than
-  // the endpoint buffer would write past it. Failing here leaves the interface unopened, so the device is not mounted;
-  // its other interfaces still open
-  TU_ASSERT(ep_in_mps > 0, 0);
-  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX && (!MSCH_BOUNCE || tu_is_power_of_two(ep_in_mps))),
-            0);
+  for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
+    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *) p_desc;
+    // usbh binds every endpoint in the claimed length, also the ones not opened here
+    const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
+    TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX, 0);
 
-  // open in descriptor order: OUT-first devices opened IN first stalled their first READ10 on the
-  // espressif_s3_devkitm DWC2 DMA host (#4511)
-  TU_ASSERT(tuh_edpt_open(dev_addr, ep_first), 0);
-  const tusb_desc_endpoint_t *ep_second = (ep_first == ep_in) ? ep_out : ep_in;
-  if (!tuh_edpt_open(dev_addr, ep_second)) {
-    (void) tuh_edpt_close(dev_addr, ep_first->bEndpointAddress);
-    return 0;
+    const uint8_t               xfer_type = desc_ep->bmAttributes.xfer;
+    const tusb_desc_endpoint_t *out;
+    const tusb_desc_endpoint_t *in;
+    p_desc = tu_edpt_pair_parse(p_desc, desc_end, 1, xfer_type, &out, &in);
+    TU_VERIFY(p_desc, 0);
+    if (TUSB_XFER_BULK == xfer_type) {
+      ep_out = (ep_out == NULL) ? out : ep_out;
+      ep_in  = (ep_in == NULL) ? in : ep_in;
+    }
   }
+  TU_VERIFY(ep_in != NULL && ep_out != NULL, 0);
+
+  // With MSCH_BOUNCE a Bulk-In packet lands in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
+  const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
+  TU_ASSERT(ep_in_mps > 0, 0);
+  TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
+
+  TU_ASSERT(tuh_edpt_open(dev_addr, ep_out), 0);
+  TU_ASSERT(tuh_edpt_open(dev_addr, ep_in), 0);
 
   p_msc->ep_in            = ep_in->bEndpointAddress;
   p_msc->ep_out           = ep_out->bEndpointAddress;

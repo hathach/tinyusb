@@ -140,7 +140,7 @@ static void receive_packets(const uint8_t *data, uint16_t len) {
 // Tests
 //--------------------------------------------------------------------+
 void setUp(void) {
-  rx_ep_buf = NULL;
+  rx_ep_buf    = NULL;
   umount_count = 0;
   TEST_ASSERT_TRUE(midih_init());
   TEST_ASSERT_NOT_NULL(rx_ep_buf);

@@ -588,7 +588,8 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t 
   const uint8_t ptd_index = ptd_find_free(xfer_type);
   TU_ASSERT(ptd_index != TUSB_INDEX_INVALID_8);
 
-  uint16_t mps = ep_desc->wMaxPacketSize;
+  const uint16_t max_packet_size = tu_le16toh(ep_desc->wMaxPacketSize);
+  uint16_t mps = tu_edpt_packet_size(ep_desc);
   uint8_t uframe = 0;
   uint8_t uframe_active = 0;
   uint8_t uframe_complete = 0;
@@ -599,6 +600,9 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t 
       // must target a different frame, so its power-of-two limit is 16 ms.
       const uint8_t max_binterval = high_speed ? 9 : 5;
       TU_VERIFY(ep_desc->bInterval > 0 && ep_desc->bInterval <= max_binterval);
+      // Reserved bits 15:13 zero; Mult 1 per erratum "HS host: one transaction per micro-frame for isochronous
+      // IN" (LPC55S6x USB.7, LPC55S1x/LPC55S2x/LPC540xx USB.6, LPC546xx USB.17, LPC54018JxM USB.5)
+      TU_VERIFY((max_packet_size >> 11) == 0);
       const uint16_t interval = (uint16_t)(1u << (ep_desc->bInterval - 1u + (high_speed ? 0u : 3u)));
       uint8_t split_slot = 0;
       uframe_active = 1; // Non-split ISO gets its actual frame/slot at submission.
@@ -619,7 +623,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t 
       }
       #endif
       _iso_ep[ptd_index].interval = interval;
-      _iso_ep[ptd_index].max_packet_size = ep_desc->wMaxPacketSize;
+      _iso_ep[ptd_index].max_packet_size = max_packet_size;
       _iso_ep[ptd_index].split_slot = split_slot;
       _iso_ep[ptd_index].uframe_active = uframe_active;
       _iso_ep[ptd_index].uframe_complete = uframe_complete;

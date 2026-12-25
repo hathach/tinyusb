@@ -142,7 +142,10 @@
       - CFG_TUH_ENABLED=1
       - CFG_TUH_CDC=1
       - CFG_TUH_CDC_FTDI=1
+      - CFG_TUH_CDC_CH34X=1
+      - CFG_TUH_CDC_PL2303=1
       - CFG_TUSB_DEBUG=0
+      - CFG_TUSB_DEBUG_BREAKPOINT=cdc_breakpoint_hook
     :test_audio_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_AUDIO=2
@@ -161,12 +164,39 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_hcd_max3421:
+      - CFG_TUSB_MCU=OPT_MCU_NONE
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - CFG_TUH_MAX3421=1
+      - TUP_MCU_MULTIPLE_CORE=1 # osal_none's mutexes: OSAL_MUTEX_REQUIRED
     :test_hcd_wch_usbfs:
       - CFG_TUSB_MCU=OPT_MCU_CH32V20X
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
       - CFG_TUD_ENABLED=0
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_DEVICE_MAX=1 # the default endpoint table: one device, no hub
+      - CFG_TUH_HUB=0
+    :test_dcd_wch_usbfs:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V20X
+      - CFG_TUD_WCH_USBIP_USBFS=1
+      - CFG_TUSB_DEBUG=0
+    :test_dcd_ch56x_usbhs:
+      - CFG_TUSB_MCU=OPT_MCU_CH569
+      - CFG_TUD_WCH_USBIP_USBHS=1
+      - CFG_TUSB_DEBUG=0
+    :test_dcd_wch_ss2:
+      - CFG_TUSB_MCU=OPT_MCU_CH32H417
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
+    # not named test_hcd_wch_usbfs_*, which the matcher above would also match
+    :test_wch_usbfs_device31:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V20X
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - CFG_TUH_DEVICE_MAX=31
       - CFG_TUH_HUB=0
     :test_osal_none_queue_mc:
       - TUP_MCU_MULTIPLE_CORE=1
@@ -176,6 +206,9 @@
     :test_cdc_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_CDC=1
+      - CFG_TUD_SPEED_SUPER=1
+      # SuperSpeed bulk must be 1024 (tu_edpt_validate): the RX FIFO must hold one packet to arm it
+      - CFG_TUD_CDC_RX_BUFSIZE=1024
     :test_hid_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=1
@@ -185,6 +218,13 @@
       - CFG_TUH_HID=1
       - CFG_TUSB_DEBUG=0
       - CFG_TUSB_DEBUG_BREAKPOINT=hid_breakpoint_hook
+    :test_midi_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_MIDI=2 # two interfaces, each needs its own slot
+      - CFG_TUD_MIDI_RX_BUFSIZE=1024
+      - CFG_TUD_MIDI_TX_BUFSIZE=1024
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     :test_midi_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_MIDI=1
@@ -247,6 +287,12 @@
     :test_mtp_fs_example:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1
+    # SuperSpeed MTP, with a 2048-byte buffer; not named test_mtp_device_*, which the matcher above would also match
+    :test_mtp_ss_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_MTP=1
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_CONFIG_FILE=<tusb_config_mtp_ss.h>
     # tusb.c's SystemView body (and the TU_SYSVIEW_ISR_ENTER/EXIT declarations it needs) only
     # compile in when CFG_TUSB_SYSVIEW is nonzero with a stack enabled; every other test
     # leaves it at the tusb_option.h default of 0 (undefined here) so this test is fully isolated.
@@ -273,6 +319,32 @@
     :test_audio_device_close_api:
       - TUP_DCD_EDPT_CLOSE_API
       - CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP=1
+    # keys match by substring: this also configures test_vendor_device_alt
+    :test_vendor_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_RX_EPSIZE=64
+      - CFG_TUD_VENDOR_RX_BUFSIZE=0
+      - CFG_TUD_VENDOR_TX_BUFSIZE=0
+    :test_vendor_device_alt:
+      - CFG_TUD_VENDOR_ALT_SETTINGS=1
+    # buffered, on the suite's default dedicated HW FIFO: no RX endpoint buffer
+    :test_vendor_buffered_hwfifo:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_RX_EPSIZE=64
+      - CFG_TUD_VENDOR_RX_BUFSIZE=1024
+      - CFG_TUD_VENDOR_TX_BUFSIZE=1024
+    :test_ncm_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUSB_DEBUG=0
+    # two receive NTBs, so tud_network_recv_hold() can keep one while the other receives
+    :test_ncm_recv_hold:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUD_NCM_OUT_NTB_N=2
+      - CFG_TUSB_DEBUG=0
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1
@@ -301,12 +373,31 @@
     :test_usbd:
       - TUP_DCD_MEM_ALIGN=4 # a device controller that needs aligned buffers, for the alignment check tests
       - CFG_TUD_EDPT_XFER_FIFO=1
+    # this file only: test_usbd_fshs builds it a second time at the full/high-speed default
+    :test_usbd.c:
+      - CFG_TUD_SPEED_SUPER=1
+    :test_usbd_ss_companion:
+      - CFG_TUD_SPEED_SUPER=1
     :test_usbh:
       - CFG_TUH_ENABLED=1
       - CFG_TUD_ENABLED=0
       - CFG_TUSB_DEBUG=0
+    # this file only: count TU_ASSERT() hits in tusb.c and usbh.c
+    :test_usbh.c:
+      - CFG_TUSB_DEBUG_BREAKPOINT=usbh_breakpoint_hook
     :test_usbh_task_ready:
       - CFG_TUH_HUB=1
+    # a SuperSpeed build with an 8-byte USB2 EP0: the first device descriptor is cut to one packet only on USB2
+    :test_usbd_ss_ep0_8:
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUD_ENDPOINT0_SIZE=8
+    # tasks and mutex hooked in the test: the paths a preemptive RTOS reaches, on osal_none
+    :test_usbh_scheduler:
+      - CFG_TUSB_OS_HAS_SCHEDULER=1
+      - CFG_TUH_DEVICE_MAX=2 # a second device, for EP0 aborts across devices
+    # osal_none's real mutex, for _usbh_mutex's lifetime
+    :test_usbh_mutex:
+      - TUP_MCU_MULTIPLE_CORE=1
   :release: []
 
   # Enable to inject name of a test as a unique compilation symbol into its respective executable build.
@@ -318,6 +409,9 @@
     :compile:
       :test_mtp_fs_example: # bsp/board_api.h for the example it compiles in place
         - -I../../hw
+      :test_osal_none_queue: # as an integrator may build: the queue copy must not need -fno-strict-aliasing
+        - -O2
+        - -fstrict-aliasing
 # :flags:
 #   :release:
 #     :compile:         # Add '-Wall' and '--02' to compilation of all files in release target

@@ -429,6 +429,32 @@
             }
         },
         {
+            "name": "hydrausb3_v1",
+            "uid": "40983B263B38B6F6",
+            "probe": "D3008F0657DB",
+            "toolchain": "riscv-gcc",
+            "tests": {
+                "device": true,
+                "host": false,
+                "dual": false
+            }
+        },
+        {
+            "name": "ch32h417_r0",
+            "uid": "C82016647F9C5D2139E339E3",
+            "probe": "FBF38F0681FB",
+            "toolchain": "riscv-gcc",
+            "variant": [
+                {"name": "ch32h417_r0", "defines": ["SPEED=super"]},
+                {"name": "ch32h417_r0-high", "defines": ["SPEED=high"]}
+            ],
+            "tests": {
+                "device": true,
+                "host": false,
+                "dual": false
+            }
+        },
+        {
             "name": "mimxrt1064_evk",
             "uid": "BAE96FB95AFA6DBB8F00005002001200",
             "probe": "000725299165",
@@ -442,13 +468,18 @@
             "name": "nrf54lm20dk",
             "uid": "899C3DE5B0F4D5CA",
             "probe": "1051856258",
+            "uart_if": 2,
             "tests": {
                 "device": true,
-                "host": false,
+                "host": true,
                 "dual": false,
                 "skip": ["device/audio_test_freertos"],
-                "note": "board new to HIL: audio_test_freertos never reaches dcd_init (FreeRTOS itself runs; cdc_msc_freertos and usbtest pass) - example-level issue on nRF54L, fix separately"
-            }
+                "note": "one HS port, TS3USB30 on P1.00: high = PC, low = powered hub; audio_test_freertos skipped: wrong samples at high speed, on master too"
+            },
+            "variant": [
+                { "name": "nrf54lm20dk", "flags": "" },
+                { "name": "nrf54lm20dk-DMA", "flags": "-DCFG_TUD_DWC2_DMA_ENABLE=1 -DCFG_TUH_DWC2_DMA_ENABLE=1" }
+            ]
         },
         {
             "name": "nrf5340dk",
