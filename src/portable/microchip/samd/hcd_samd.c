@@ -50,7 +50,7 @@ CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static volatile usb_pipe_status_t usb_pipe
 
 CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static volatile uint32_t fake_fnum;
 
-static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
+static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr, bool is_setup)
 {
   uint8_t pipe;
   uint8_t token;
@@ -59,9 +59,9 @@ static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
   bool same_ep_addr = false;
 
   // evaluate pipe token
-  token = (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) ? USB_HOST_PCFG_PTOKEN_IN
-        : tu_edpt_number(ep_addr) == 0          ? USB_HOST_PCFG_PTOKEN_SETUP
-                                                : USB_HOST_PCFG_PTOKEN_OUT;
+  token = is_setup                              ? USB_HOST_PCFG_PTOKEN_SETUP
+        : tu_edpt_dir(ep_addr) == TUSB_DIR_IN ? USB_HOST_PCFG_PTOKEN_IN
+                                              : USB_HOST_PCFG_PTOKEN_OUT;
 
   TU_LOG3("samd_configure_pipe(token=%02X, dev_addr=%02X, ep_addr=%02X)=", token, dev_addr, ep_addr);
 
@@ -532,7 +532,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
                               ((ep_desc->bmAttributes.usage) << 4);
 
   // configure the pipe
-  pipe = samd_configure_pipe(dev_addr, ep_addr);
+  pipe = samd_configure_pipe(dev_addr, ep_addr, false);
   if (pipe >= USB_PIPE_NUM) {
     return false;
   }
@@ -561,7 +561,7 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
   volatile usb_pipe_status_t* pipe_status;
 
   // configure the pipe
-  pipe = samd_configure_pipe(dev_addr, 0);
+  pipe = samd_configure_pipe(dev_addr, 0, true);
   if (pipe >= USB_PIPE_NUM) {
     return false;
   }
@@ -593,7 +593,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t* b
   volatile usb_pipe_status_t* pipe_status;
 
   // configure the pipe
-  pipe = samd_configure_pipe(dev_addr, ep_addr);
+  pipe = samd_configure_pipe(dev_addr, ep_addr, false);
   if (pipe >= USB_PIPE_NUM) {
     return false;
   }
@@ -612,6 +612,10 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t* b
   usb_pipe_table[pipe].HostDescBank[0].ADDR.reg = (uint32_t) buffer;
   pipe_status->xfer_remaining = buflen;
   pipe_status->xfer_length = 0;
+  // data and status stage both start with DATA1, whatever toggle the stage before left
+  if (tu_edpt_number(ep_addr) == 0) {
+    USB->HOST.HostPipe[pipe].PSTATUSSET.reg = USB_HOST_PSTATUSSET_DTGL;
+  }
   // receive data
   if (tu_edpt_dir(pipe_status->ep_addr) == TUSB_DIR_IN) {
     usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.BYTE_COUNT = 0;
