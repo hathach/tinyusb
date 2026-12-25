@@ -120,12 +120,20 @@ buffer valid, correctly aligned, cache coherent, and accessible to the USB
 controller until the ``tuh_msc_complete_cb_t`` callback runs.  Check
 ``tuh_msc_ready()`` before starting another command and check
 ``cb_data->csw->status`` in the completion callback.  The callback has no
-separate USB transfer result: a failed CBW or CSW transfer is reported through
-the CSW status, as below.
+separate USB transfer result: a failed CBW, data or CSW transfer is reported
+through the CSW status, as below.
 
-If a command's data or status stage cannot be queued on the host controller
-after its CBW was sent, or the CBW transfer fails, or the CSW transfer fails
-or is short, or the CSW is not valid or not meaningful (BOT section
+A device may STALL the data stage to end a command early, for example a read
+past the end of the disk.  The driver then clears the halt of that endpoint and
+reads the CSW, so the callback gets the device's own status.  If the CSW read
+STALLs, the driver clears Bulk-In and reads it once more (BOT sections 6.7.2
+and 6.7.3).  A host controller that cannot reset the data toggle of the halted
+endpoint cannot clear the halt.
+
+If clearing a halt fails, or the CSW STALLs again, or a command's data or
+status stage cannot be queued on the host controller after its CBW was sent, or
+the CBW or data transfer fails, or the CSW transfer fails or is short, or the
+CSW is not valid or not meaningful (BOT section
 6.3: a wrong ``dCSWSignature`` or ``dCSWTag``, a ``bCSWStatus`` above
 Phase Error, or a Passed or Failed CSW whose ``dCSWDataResidue``
 exceeds the CBW's ``dCBWDataTransferLength``), the driver completes
@@ -135,10 +143,10 @@ unknown state, so the driver refuses further commands: ``tuh_msc_ready()``
 stays ``false`` and every command API returns ``false`` until
 ``tuh_msc_reset()`` succeeds or the device is re-enumerated.  The failed
 command is not retried: for a write, the device may have stored part of it.
-A Phase Error CSW that a mounted device sends itself is passed to the callback
-as is and does not fence the interface.  If the device answers an enumeration
-command with a Phase Error CSW, the interface stays unmounted and refuses
-commands until it is re-enumerated.
+A Phase Error CSW that the device sends itself is passed to the callback as is,
+and the interface refuses commands in the same way.  If the device answers an
+enumeration command with a Phase Error CSW, the interface stays unmounted and
+refuses commands until it is re-enumerated.
 
 .. list-table::
    :header-rows: 1
@@ -157,10 +165,9 @@ commands until it is re-enumerated.
    * - ``tuh_msc_read10()`` / ``tuh_msc_write10()``
      - Queues an integral number of logical blocks and completes through the
        supplied callback.  Returns ``false`` without queuing if the device is
-       not mounted or is refusing commands after a failed stage submit, a
-       failed CBW/CSW transfer or an invalid or not meaningful CSW, the
-       LUN is not below ``tuh_msc_get_maxlun()``, or ``block_count`` x block
-       size exceeds the 32-bit CBW data length.
+       not mounted or is refusing commands after a transport failure or a
+       Phase Error, the LUN is not below ``tuh_msc_get_maxlun()``, or
+       ``block_count`` x block size exceeds the 32-bit CBW data length.
    * - ``tuh_msc_inquiry()`` / ``tuh_msc_request_sense()``
      - Queues standard SCSI identification or detailed-error requests into an
        application-owned response buffer.
