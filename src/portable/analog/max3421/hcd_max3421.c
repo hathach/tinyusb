@@ -219,6 +219,7 @@ typedef struct {
   bool xact_busy; // transaction in flight or handler owns starting the next one
   bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
+  bool bus_hold; // start no transaction: from an unplug or hcd_port_reset() to hcd_port_reset_end()
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
@@ -517,6 +518,41 @@ static max3421_ep_t * find_next_pending_ep(max3421_ep_t * cur_ep) {
   return NULL;
 }
 
+static void handle_xfer_done(uint8_t rhport, bool in_isr);
+
+// Start a bus reset and forget the transaction in flight: a transaction that meets a bus reset may never get its HXFRDN
+// (measured on revision 3). Its transfer stays queued.
+static void bus_reset_start(uint8_t rhport, bool in_isr) {
+  if (_hcd_data.hxfrdn_pending) {
+    max3421_ep_t* ep = _hcd_data.xact_ep;
+    if (ep != NULL && !_hcd_data.xact_aborted && ep->state == EP_STATE_COMPLETE) {
+      ep->state = EP_STATE_ATTEMPT_1; // data received, only HXFRDN was missing
+    }
+    _hcd_data.hxfrdn_pending = false;
+    _hcd_data.xact_ep = NULL;
+    _hcd_data.xact_aborted = false;
+    _hcd_data.xact_busy = false;
+  }
+  _hcd_data.bus_hold = true;
+  reg_write(rhport, HCTL_ADDR, HCTL_BUSRST, in_isr);
+}
+
+// Drop the data and result of a forgotten transaction that the handler has not taken yet: they must not reach the next
+// one. The guide does not say that a bus reset clears them.
+static void xact_drop_leftover(uint8_t rhport, bool in_isr) {
+  for (uint8_t page = 0; page < 2 && (reg_read(rhport, HIRQ_ADDR, in_isr) & HIRQ_RCVDAV_IRQ); page++) {
+    for (uint8_t count = reg_read(rhport, RCVBC_ADDR, in_isr); count > 0; count--) {
+      (void) reg_read(rhport, RCVVFIFO_ADDR, in_isr);
+    }
+    hirq_write(rhport, HIRQ_RCVDAV_IRQ, in_isr);
+  }
+
+  if (reg_read(rhport, HIRQ_ADDR, in_isr) & HIRQ_HXFRDN_IRQ) {
+    hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
+    handle_xfer_done(rhport, in_isr);
+  }
+}
+
 //--------------------------------------------------------------------+
 // Controller API
 //--------------------------------------------------------------------+
@@ -661,12 +697,18 @@ bool hcd_port_connect_status(uint8_t rhport) {
 // Reset USB bus on the port. Return immediately, bus reset sequence may not be complete.
 // Some port would require hcd_port_reset_end() to be invoked after 10ms to complete the reset sequence.
 void hcd_port_reset(uint8_t rhport) {
-  reg_write(rhport, HCTL_ADDR, HCTL_BUSRST, false);
+  max3421_driver_lock(rhport);
+  bus_reset_start(rhport, true);
+  max3421_driver_unlock(rhport);
 }
 
 // Complete bus reset sequence, may be required by some controllers
 void hcd_port_reset_end(uint8_t rhport) {
-  reg_write(rhport, HCTL_ADDR, 0, false);
+  max3421_driver_lock(rhport);
+  reg_write(rhport, HCTL_ADDR, 0, true);
+  xact_drop_leftover(rhport, true);
+  _hcd_data.bus_hold = false; // the next FRAME starts what is queued
+  max3421_driver_unlock(rhport);
 }
 
 // Get port link speed
@@ -830,7 +872,7 @@ static void xfer_start(uint8_t rhport, max3421_ep_t *ep) {
   ep->xferred_len = 0;
   ep->state = EP_STATE_ATTEMPT_1;
 
-  if (!_hcd_data.xact_busy) {
+  if (!_hcd_data.xact_busy && !_hcd_data.bus_hold) {
     _hcd_data.xact_busy = true;
     xact_generic(rhport, ep, true, true); // in_isr = true: max3421_driver_lock() holds spi_mutex and masks INT
   }
@@ -926,7 +968,7 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
       mode_write(rhport, new_mode, in_isr);
 
       // port reset anyway, this will help to stable bus signal for next connection
-      reg_write(rhport, HCTL_ADDR, HCTL_BUSRST, in_isr);
+      bus_reset_start(rhport, in_isr);
       handler_unlock(in_isr); // see xfer_complete_isr()
       hcd_event_device_remove(rhport, in_isr);
       handler_lock(in_isr);
@@ -966,11 +1008,11 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
 
 // Start the next pending endpoint after cur_ep, or release the bus if there is none
 static void xact_next_pending(uint8_t rhport, max3421_ep_t *cur_ep, bool in_isr) {
-  max3421_ep_t * next_ep = find_next_pending_ep(cur_ep);
+  max3421_ep_t * next_ep = _hcd_data.bus_hold ? NULL : find_next_pending_ep(cur_ep);
   if (next_ep) {
     xact_generic(rhport, next_ep, true, in_isr);
   }else {
-    // no more pending
+    // no more pending, or a bus reset began while the last completion was posted
     _hcd_data.xact_busy = false;
   }
 }
@@ -1015,6 +1057,9 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
     // closed or aborted while in flight: its buffer may be released and an aborted ep may hold a new transfer, so drop
     // the result and keep scheduling. Its SNDFIFO owner is released when a transfer on its (daddr, hxfr) starts.
     _hcd_data.xact_aborted = false;
+    if (hresult == HRSL_SUCCESS && (hxfr_type & (HXFR_SETUP | HXFR_OUT_NIN | HXFR_HS)) == HXFR_OUT_NIN) {
+      sndfifo_owner_clear(); // sent: a transfer that bus_reset_start() left queued has to load its packet again
+    }
     if (ep != NULL && ep_num != 0) {
       save_data_toggle(ep, hrsl); // keep the toggle in sync; a control transfer sets its own per stage
     }
@@ -1137,7 +1182,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     max3421_ep_t* ep_retry = NULL;
     for (size_t i = 0; i < CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
       max3421_ep_t* ep = &_hcd_data.ep[i];
-      if (ep->packet_size && ep->state > EP_STATE_ATTEMPT_1) {
+      if (ep->packet_size && ep->state >= EP_STATE_ATTEMPT_1) {
         ep->state = EP_STATE_ATTEMPT_1;
 
         if (ep_retry == NULL) {
@@ -1147,7 +1192,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
 
     // start usb transfer if not busy
-    if (ep_retry != NULL && !_hcd_data.xact_busy) {
+    if (ep_retry != NULL && !_hcd_data.xact_busy && !_hcd_data.bus_hold) {
       _hcd_data.xact_busy = true;
       xact_generic(rhport, ep_retry, true, in_isr);
     }
