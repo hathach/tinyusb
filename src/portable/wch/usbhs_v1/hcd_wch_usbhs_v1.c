@@ -1018,7 +1018,8 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buff
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   hcd_int_disable(rhport);
   hcd_ep_t *ep = ep_find(daddr, ep_addr);
-  if (ep) {
+  bool const aborted = ep && ep->pending; // else its completion, if any, is already queued
+  if (aborted) {
     bool accepted = false;
     if (_hcd.active >= 0 && ep == &_hcd.ep[_hcd.active]) {
       accepted = engine_stop(true);
@@ -1039,7 +1040,7 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
     engine_kick();
   }
   hcd_int_enable(rhport);
-  return ep != NULL;
+  return aborted;
 }
 
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {

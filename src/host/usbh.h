@@ -162,7 +162,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool tuh_init(uint8_t rhport) {
 }
 
 // Deinit host stack on rhport, from the task that runs tuh_task() once it returned (see tuh_task_stop()). Refused
-// (false) from a callback of the stack: inside tuh_task(), a sync control transfer's wait, or tuh_deinit() itself
+// (false) from a callback of the stack: inside tuh_task(), a sync control transfer's wait, or tuh_deinit() itself.
+// No other task may be inside tuh_edpt_abort_xfer() or tuh_edpt_close() meanwhile: both use the event queue deleted here
 bool tuh_deinit(uint8_t rhport);
 
 // Check if host stack is already initialized with any roothub ports
@@ -294,20 +295,23 @@ bool tuh_control_xfer(tuh_xfer_t* xfer);
 
 // Submit a bulk/interrupt transfer without waiting for its completion. With CFG_TUH_API_EDPT_XFER, the complete
 // callback is invoked when it finishes, with an RTOS possibly before this returns: set any state it reads before
-// submitting. A NULL callback (or CFG_TUH_API_EDPT_XFER 0) leaves the completion to the class driver owning the
-// endpoint.
+// submitting. The callback of a removed device's transfer comes with XFER_RESULT_FAILED before tuh_umount_cb(), or, if
+// a task aborted it just before the removal, with XFER_RESULT_ABORTED possibly after: keep what it uses until it has
+// come. A NULL callback (or CFG_TUH_API_EDPT_XFER 0) leaves the completion to the class driver owning the endpoint.
 bool tuh_edpt_xfer(tuh_xfer_t* xfer);
 
 // Open a non-control endpoint
 bool tuh_edpt_open(uint8_t daddr, tusb_desc_endpoint_t const * desc_ep);
 
-// Close a non-control endpoint, it will abort any pending transfer
+// Close a non-control endpoint, it will abort any pending transfer: its complete callback gets XFER_RESULT_ABORTED.
+// Return false if the HCD cannot close it, if another task is submitting to it, or if the transfer cannot be aborted,
+// e.g. it has already completed: the endpoint stays open, close it again after that transfer's callback.
 bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr);
 
-// Abort a queued transfer. Return false if there is no transfer to abort or a non-control endpoint's HCD cannot abort
-// it: the transfer may still be active, so do not reuse its buffer until it completes (the endpoint stays busy until
-// then). True does not guarantee the transfer has stopped: one that finished just before the abort may still be
-// reported.
+// Abort a transfer. True for a non-control endpoint: its callback (or the class driver's, unless the device is being
+// removed) is called once by the host task with XFER_RESULT_ABORTED, inside this call if made there, and cannot submit
+// to that endpoint again. False: there is none, or the HCD cannot abort it or has already completed it. It then ends on
+// its own, keep its buffer until its callback.
 // EP0 (ep_addr 0): aborts the device's control request in progress (in the HCD), else its oldest queued one, ending it
 // with XFER_RESULT_ABORTED unless it completes first with its own result; the request ends whether or not the HCD abort
 // succeeds. A request still queued when the abort is carried out ends unsent. Callbacks run in the host task: there

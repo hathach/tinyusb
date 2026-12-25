@@ -12,18 +12,20 @@ enum {
   HID_DEV_ADDR = 1,
   HID_ITF_NUM  = 2, // nonzero, so it differs from the interface index (0)
   HID_EP_IN    = 0x81,
+  HID_EP_OUT   = 0x01,
   HID_EP_SIZE  = 8,
 };
 
 #define TEST_HID_ITF_DESC                                                                                    \
-  9, TUSB_DESC_INTERFACE, HID_ITF_NUM, 0, 1, TUSB_CLASS_HID, HID_SUBCLASS_BOOT, HID_ITF_PROTOCOL_KEYBOARD, 0
+  9, TUSB_DESC_INTERFACE, HID_ITF_NUM, 0, 2, TUSB_CLASS_HID, HID_SUBCLASS_BOOT, HID_ITF_PROTOCOL_KEYBOARD, 0
 
 #define TEST_HID_DESC       9, HID_DESC_TYPE_HID, U16_TO_U8S_LE(0x0111), 0, 1, HID_DESC_TYPE_REPORT, U16_TO_U8S_LE(63)
 
-#define TEST_HID_EP_IN_DESC 7, TUSB_DESC_ENDPOINT, HID_EP_IN, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(HID_EP_SIZE), 10
+#define TEST_HID_EP_DESC(_epaddr) 7, TUSB_DESC_ENDPOINT, _epaddr, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(HID_EP_SIZE), 10
 
-// Boot keyboard: interface, HID descriptor and one interrupt IN endpoint
-static const uint8_t hid_itf_desc[] = {TEST_HID_ITF_DESC, TEST_HID_DESC, TEST_HID_EP_IN_DESC};
+// Boot keyboard: interface, HID descriptor, interrupt IN and OUT endpoints
+static const uint8_t hid_itf_desc[] = {TEST_HID_ITF_DESC, TEST_HID_DESC, TEST_HID_EP_DESC(HID_EP_IN),
+                                       TEST_HID_EP_DESC(HID_EP_OUT)};
 
 static uint8_t *edpt_xfer_buffer; // buffer the driver queued on the IN endpoint
 
@@ -32,6 +34,8 @@ static uint8_t        report_cb_daddr;
 static uint8_t        report_cb_idx;
 static const uint8_t *report_cb_report;
 static uint16_t       report_cb_len;
+
+static uint8_t sent_cb_count;
 
 static uint8_t       failed_cb_count;
 static uint8_t       failed_cb_daddr;
@@ -164,6 +168,14 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
   report_cb_len    = len;
 }
 
+void tuh_hid_report_sent_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report, uint16_t len) {
+  (void) dev_addr;
+  (void) idx;
+  (void) report;
+  (void) len;
+  sent_cb_count++;
+}
+
 void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t idx, xfer_result_t result) {
   failed_cb_count++;
   failed_cb_daddr  = dev_addr;
@@ -182,6 +194,7 @@ void setUp(void) {
   report_cb_idx    = TUSB_INDEX_INVALID_8;
   report_cb_report = NULL;
   report_cb_len    = 0xFFFF;
+  sent_cb_count    = 0;
   failed_cb_count  = 0;
   failed_cb_daddr  = 0;
   failed_cb_idx    = TUSB_INDEX_INVALID_8;
@@ -246,6 +259,11 @@ void test_hidh_report_failed(void) {
     TEST_ASSERT_EQUAL(0, failed_cb_idx);
     TEST_ASSERT_EQUAL(results[i], failed_cb_result);
   }
+}
+
+void test_hidh_aborted_report_is_not_sent(void) {
+  TEST_ASSERT_TRUE(hidh_xfer_cb(HID_DEV_ADDR, HID_EP_OUT, XFER_RESULT_ABORTED, 0));
+  TEST_ASSERT_EQUAL(0, sent_cb_count);
 }
 
 // Complete the control request the driver queued last with the given result and data stage length

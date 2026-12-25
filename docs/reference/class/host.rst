@@ -159,6 +159,19 @@ Core API and callbacks
        ``CFG_TUH_API_EDPT_XFER`` is ``1`` (default ``0``).  Application class
        drivers normally use their class-specific wrappers instead.  Limited
        to 65535 bytes per transfer.
+   * - ``tuh_edpt_abort_xfer()``
+     - Aborts a transfer.  When it returns ``true`` for a bulk or interrupt
+       endpoint, the host task calls the transfer's callback once with
+       ``XFER_RESULT_ABORTED``, inside the call if made from that task.  The
+       callback cannot submit to that endpoint again.  A transfer without a
+       callback is reported to its class driver, unless the device is being
+       removed or is gone.  ``false`` means there is nothing to abort or the
+       controller driver cannot: a transfer still in progress calls back on
+       its own.  ``SET_CONFIGURATION`` and ``tuh_edpt_close()`` abort
+       transfers the same way, but a close does not tell the class driver.
+       An unplug ends an application transfer with ``XFER_RESULT_FAILED``.
+       Keep what the callback uses until it has come, which can be after
+       ``tuh_umount_cb()`` when another task aborted the transfer.
 
 Synchronous host control calls are forbidden from the host task when
 ``CFG_TUSB_OS_HAS_SCHEDULER`` is true: that task is needed to make the same

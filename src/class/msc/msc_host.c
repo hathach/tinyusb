@@ -523,6 +523,10 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
       break;
 
     case MSC_STAGE_DATA: {
+      if (event == XFER_RESULT_ABORTED) {
+        submitted = false; // the host cancelled the command: do not go on to its status stage
+        break;
+      }
       const uint16_t armed = data_xfer_len(p_msc, cbw); // the data bytes this transfer was for
       if (p_msc->bounce_len != 0) {
         // keep what was asked, bytes past the tail are not data

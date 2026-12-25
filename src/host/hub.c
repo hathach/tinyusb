@@ -450,6 +450,7 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
     }
   } else {
     p_hub->poll_failed_count = 0;
+    return true; // aborted: no re-arm
   }
 
   // If new status event is processed: next status pool is queued by usbh.c after handled this request

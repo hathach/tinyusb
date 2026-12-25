@@ -24,6 +24,11 @@ static uint8_t  hcd_abort_ep;
 uint8_t         hcd_close_count;
 static uint8_t  xfer_cb_count;
 static uint32_t xfer_cb_len;
+static xfer_result_t xfer_cb_result;
+static bool     xfer_cb_resubmits;
+static bool     xfer_cb_resubmit_ok;
+static uint8_t  hcd_xfer_count;
+static uint8_t  hcd_close_count_at_cb;
 
 //--------------------------------------------------------------------+
 // HCD stubs
@@ -94,6 +99,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buff
   (void) ep_addr;
   (void) buffer;
   (void) buflen;
+  hcd_xfer_count++;
   return true;
 }
 
@@ -117,11 +123,13 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 // Fake class driver owning EP_IN
 //--------------------------------------------------------------------+
 static bool fake_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
-  (void) dev_addr;
-  (void) ep_addr;
-  (void) result;
+  static uint8_t buf[8];
   xfer_cb_count++;
-  xfer_cb_len = xferred_bytes;
+  xfer_cb_len    = xferred_bytes;
+  xfer_cb_result = result;
+  if (xfer_cb_resubmits) {
+    xfer_cb_resubmit_ok = usbh_edpt_claim(dev_addr, ep_addr) && usbh_edpt_xfer(dev_addr, ep_addr, buf, sizeof(buf));
+  }
   return true;
 }
 
@@ -164,6 +172,11 @@ void setUp(void) {
   hcd_close_count  = 0;
   xfer_cb_count    = 0;
   xfer_cb_len      = 0;
+  xfer_cb_result   = XFER_RESULT_INVALID;
+  xfer_cb_resubmits     = false;
+  xfer_cb_resubmit_ok   = false;
+  hcd_xfer_count        = 0;
+  hcd_close_count_at_cb = 0xFF;
 
   usbh_device_t *dev   = get_device(DADDR);
   dev->bus_info.rhport = RHPORT;
@@ -188,8 +201,173 @@ void test_abort_pending_transfer_releases_endpoint(void) {
 
   TEST_ASSERT_EQUAL(1, hcd_abort_count);
   TEST_ASSERT_EQUAL_HEX8(EP_IN, hcd_abort_ep);
+  TEST_ASSERT_EQUAL(1, xfer_cb_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, xfer_cb_result);
+  TEST_ASSERT_EQUAL(0, xfer_cb_len);
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
   TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));
+}
+
+// hcd_lpc_ip3516.c may return true for a transfer whose completion is already queued: one callback all the same
+void test_abort_drops_completion_already_queued(void) {
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  process_ep_in_complete(64);
+
+  TEST_ASSERT_EQUAL(1, xfer_cb_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, xfer_cb_result);
+}
+
+// A callback that submits again whatever the result must not undo the abort
+void test_abort_callback_cannot_resubmit(void) {
+  xfer_cb_resubmits = true;
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+
+  TEST_ASSERT_EQUAL(1, xfer_cb_count);
+  TEST_ASSERT_FALSE(xfer_cb_resubmit_ok);
+  TEST_ASSERT_EQUAL(0, hcd_xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
+
+  // outside it the endpoint works again
+  static uint8_t buf[8];
+  TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));
+  TEST_ASSERT_TRUE(usbh_edpt_xfer(DADDR, EP_IN, buf, sizeof(buf)));
+}
+
+static uint8_t    app_cb_count;
+static tuh_xfer_t app_cb_xfer;
+
+static void app_cb(tuh_xfer_t *xfer) {
+  app_cb_count++;
+  app_cb_xfer           = *xfer;
+  hcd_close_count_at_cb = hcd_close_count;
+}
+
+static void submit_app_xfer(void) {
+  static uint8_t buf[8];
+  *ep_in_status() = 0;
+  app_cb_count    = 0;
+  tuh_xfer_t xfer = {
+    .daddr = DADDR, .ep_addr = EP_IN, .buflen = sizeof(buf), .buffer = buf, .complete_cb = app_cb, .user_data = 0x1234};
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&xfer));
+}
+
+static void assert_app_cb_aborted(void) {
+  TEST_ASSERT_EQUAL(1, app_cb_count);
+  TEST_ASSERT_EQUAL(DADDR, app_cb_xfer.daddr);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, app_cb_xfer.ep_addr);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, app_cb_xfer.result);
+  TEST_ASSERT_EQUAL(0, app_cb_xfer.actual_len);
+  TEST_ASSERT_EQUAL_HEX32(0x1234, app_cb_xfer.user_data);
+  TEST_ASSERT_EQUAL(0, xfer_cb_count); // instead of the class driver's
+}
+
+enum { EP_IN2 = 0x82 };
+static bool nested_resubmit_ok[2]; // to EP_IN and to EP_IN2
+
+static void submit_both_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  for (uint8_t i = 0; i < 2; i++) {
+    tuh_xfer_t next = {.daddr = DADDR, .ep_addr = (i == 0) ? EP_IN : EP_IN2, .complete_cb = submit_both_cb};
+    nested_resubmit_ok[i] = tuh_edpt_xfer(&next);
+  }
+}
+
+static void abort_other_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN2));
+  TEST_ASSERT_FALSE(usbh_edpt_claim(DADDR, EP_IN));
+  TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN2)); // its own callback has returned
+  TEST_ASSERT_TRUE(usbh_edpt_release(DADDR, EP_IN2));
+}
+
+// An aborted callback aborts a second endpoint, whose callback submits to both: each is refused during its own callback
+void test_nested_abort_callbacks_cannot_resubmit(void) {
+  *ep_in_status() = 0;
+  nested_resubmit_ok[0] = nested_resubmit_ok[1] = true;
+  tuh_xfer_t outer = {.daddr = DADDR, .ep_addr = EP_IN, .complete_cb = abort_other_cb};
+  tuh_xfer_t inner = {.daddr = DADDR, .ep_addr = EP_IN2, .complete_cb = submit_both_cb};
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&outer));
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&inner));
+
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  TEST_ASSERT_FALSE(nested_resubmit_ok[0]);
+  TEST_ASSERT_FALSE(nested_resubmit_ok[1]);
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&outer));
+}
+
+void test_abort_calls_application_callback(void) {
+  submit_app_xfer();
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  assert_app_cb_aborted();
+}
+
+// #2682: an abort from tuh_umount_cb() ends the wait of a task blocked on the transfer
+void test_abort_of_removing_device_calls_application_callback(void) {
+  submit_app_xfer();
+  get_device(DADDR)->removing = 1;
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  assert_app_cb_aborted();
+}
+
+// Once the HCD has let go of the buffer
+void test_close_calls_application_callback(void) {
+  submit_app_xfer();
+  TEST_ASSERT_TRUE(tuh_edpt_close(DADDR, EP_IN));
+  assert_app_cb_aborted();
+  TEST_ASSERT_EQUAL(1, hcd_close_count_at_cb);
+}
+
+// The HCD dropped the transfer at a root port detach and queued only the removal: the abort finds nothing, no
+// completion follows, and the removal ends the transfer, before tuh_umount_cb()
+void test_removal_ends_transfer_the_hcd_dropped(void) {
+  hcd_abort_result = false;
+  submit_app_xfer();
+  TEST_ASSERT_FALSE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  TEST_ASSERT_EQUAL(0, app_cb_count);
+
+  usbh_device_close(RHPORT, DADDR);
+  TEST_ASSERT_EQUAL(1, app_cb_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, app_cb_xfer.result);
+  TEST_ASSERT_EQUAL_HEX32(0x1234, app_cb_xfer.user_data);
+  TEST_ASSERT_EQUAL(0, xfer_cb_count);
+  TEST_ASSERT_FALSE(tuh_edpt_abort_xfer(DADDR, EP_IN)); // from tuh_umount_cb(): already over
+  TEST_ASSERT_EQUAL(1, app_cb_count);
+}
+
+static uint8_t ctrl_stage_at_cb;
+static bool    set_config_done_at_cb;
+static bool    set_config_done;
+
+static void app_cb_in_set_config(tuh_xfer_t *xfer) {
+  app_cb(xfer);
+  ctrl_stage_at_cb      = _usbh_data.ctrl_xfer_info.stage;
+  set_config_done_at_cb = set_config_done;
+}
+
+static void set_config_cb(tuh_xfer_t *xfer) {
+  (void) xfer;
+  set_config_done = true;
+}
+
+// SET_CONFIGURATION aborts the device's transfers: their callbacks run with the control slot free and before the
+// request's own callback
+void test_set_configuration_calls_aborted_callbacks(void) {
+  static const tusb_control_request_t set_config = {.bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION,
+                                                    .wValue = 1};
+  submit_app_xfer();
+  get_device(DADDR)->ep_callback[tu_edpt_number(EP_IN)][TUSB_DIR_IN].complete_cb = app_cb_in_set_config;
+  _usbh_epbuf.request                        = set_config;
+  _usbh_data.ctrl_xfer_info.daddr            = DADDR;
+  _usbh_data.ctrl_xfer_info.stage            = CONTROL_STAGE_ACK;
+  _usbh_data.ctrl_xfer_info.data.complete_cb = set_config_cb;
+  set_config_done = false;
+
+  TEST_ASSERT_TRUE(usbh_control_xfer_cb(DADDR, 0x80, XFER_RESULT_SUCCESS, 0));
+
+  assert_app_cb_aborted();
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_IDLE, ctrl_stage_at_cb);
+  TEST_ASSERT_FALSE(set_config_done_at_cb);
+  TEST_ASSERT_TRUE(set_config_done);
 }
 
 // The transfer completed before the abort: its event is still queued. The endpoint must stay busy until that event
@@ -206,9 +384,16 @@ void test_abort_completed_transfer_leaves_endpoint_to_its_event(void) {
   process_ep_in_complete(64);
 
   TEST_ASSERT_EQUAL(1, xfer_cb_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, xfer_cb_result);
   TEST_ASSERT_EQUAL(64, xfer_cb_len);
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
-  TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));
+
+  // the next transfer gets its own completion
+  submit_app_xfer();
+  TEST_ASSERT_EQUAL(0, app_cb_count);
+  process_ep_in_complete(8);
+  TEST_ASSERT_EQUAL(1, app_cb_count);
+  TEST_ASSERT_EQUAL(1, xfer_cb_count);
 }
 
 void test_abort_idle_endpoint_returns_false(void) {
@@ -218,16 +403,14 @@ void test_abort_idle_endpoint_returns_false(void) {
   TEST_ASSERT_EQUAL(0, hcd_abort_count);
 }
 
-// Closing releases the endpoint even when the HCD had no transfer to abort. The abort must reach the HCD before the
-// close: MAX3421 clears the endpoint record in close, after which its abort no longer finds the endpoint.
-void test_close_releases_endpoint_without_transfer_to_abort(void) {
-  hcd_abort_result = false;
-
+// Closing aborts first: MAX3421 clears the endpoint record in close, after which its abort no longer finds the endpoint.
+void test_close_aborts_before_closing(void) {
   TEST_ASSERT_TRUE(tuh_edpt_close(DADDR, EP_IN));
 
   TEST_ASSERT_EQUAL(1, hcd_abort_count);
   TEST_ASSERT_EQUAL_HEX8(EP_IN, hcd_abort_ep);
   TEST_ASSERT_EQUAL(1, hcd_close_count);
+  TEST_ASSERT_EQUAL(0, xfer_cb_count); // the class driver closes its own endpoints: it is not told
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
 }
 
@@ -239,6 +422,7 @@ void test_abort_removing_device_skips_hcd(void) {
 
   TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
   TEST_ASSERT_EQUAL(0, hcd_abort_count);
+  TEST_ASSERT_EQUAL(0, xfer_cb_count); // the class driver is closed next, or already
   TEST_ASSERT_EQUAL_HEX8(0, *ep_in_status());
 
   TEST_ASSERT_TRUE(usbh_edpt_claim(DADDR, EP_IN));

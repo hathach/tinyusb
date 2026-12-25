@@ -268,6 +268,7 @@
     :test_usbh_abort:
       - CFG_TUD_ENABLED=0
       - CFG_TUH_ENABLED=1
+      - CFG_TUH_API_EDPT_XFER=1
       - CFG_TUSB_DEBUG=0
     :test_usbh_enum_xfer_retry:
       - CFG_TUD_ENABLED=0
@@ -394,6 +395,7 @@
     :test_usbh_scheduler:
       - CFG_TUSB_OS_HAS_SCHEDULER=1
       - CFG_TUH_DEVICE_MAX=2 # a second device, for EP0 aborts across devices
+      - CFG_TUH_API_EDPT_XFER=1
     # osal_none's real mutex, for _usbh_mutex's lifetime
     :test_usbh_mutex:
       - TUP_MCU_MULTIPLE_CORE=1

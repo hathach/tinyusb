@@ -599,6 +599,14 @@ void test_recovery_streak_broken_by_other_results(void) {
   TEST_ASSERT_EQUAL(0, ctrl_count);
 }
 
+void test_aborted_poll_is_not_rearmed(void) {
+  configure_hub(HUB_A, 4);
+  const uint8_t polls = poll_count;
+  TEST_ASSERT_TRUE(hub_xfer_cb(HUB_A, EP_IN, XFER_RESULT_ABORTED, 0));
+  TEST_ASSERT_EQUAL(polls, poll_count);
+  TEST_ASSERT_EQUAL(0, ctrl_count);
+}
+
 void test_recovery_rotates_ports_then_hub(void) {
   configure_hub(HUB_A, 2);
   const uint8_t expected_ports[] = {1, 2, 0, 1};

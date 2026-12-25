@@ -2193,8 +2193,6 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
   return true;
 }
 
-// Abort a queued transfer. Note: it can only abort transfer that has not been started
-// Return true if a queued transfer is aborted, false if there is no transfer to abort
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   const uint8_t ep_num = tu_edpt_number(ep_addr);
@@ -2214,7 +2212,8 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
     }
     const uint8_t ch_id = channel_find_enabled(dwc2, dev_addr, ep_num, ep_dir);
     if (ch_id >= DWC2_CHANNEL_COUNT_MAX) {
-      break;
+      hcd_int_enable(rhport);
+      return false; // its completion, if any, is already queued
     }
     const channel_teardown_t teardown = channel_teardown(dwc2, ch_id, false);
     if (teardown != CHANNEL_TEARDOWN_WAIT) {
