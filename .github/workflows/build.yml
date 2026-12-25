@@ -665,6 +665,7 @@ jobs:
           rm -rf "$UNPREPARED"
           mkdir -p "$UNPREPARED"
           touch "$UNPREPARED/hil_report.unprepared"
+          echo "$GITHUB_RUN_ATTEMPT" > "$UNPREPARED/hil_report.run_attempt"
           echo "dir=$UNPREPARED" >> "$GITHUB_OUTPUT"
           exit 1
 
@@ -679,6 +680,7 @@ jobs:
             ${{ steps.prepare.outputs.dir }}/hil_report.json
             ${{ steps.prepare.outputs.dir }}/hil_report.attempts/
             ${{ steps.prepare.outputs.dir }}/hil_report.unprepared
+            ${{ steps.prepare.outputs.dir }}/hil_report.run_attempt
             ${{ steps.prepare.outputs.dir }}/audio/
           if-no-files-found: ignore
           overwrite: true

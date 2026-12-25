@@ -1486,6 +1486,46 @@ class EveryAttemptIsKept(unittest.TestCase):
         self.assertFalse((self.rd / hil_report.REPORT_ATTEMPTS).exists())
         self.assertEqual(self.meta()['termination'], 'timeout')
 
+    def test_the_report_names_the_run_attempt_that_published_it(self):
+        stamp = self.rd / hil_report.REPORT_RUN_ATTEMPT
+        with mock.patch.dict(os.environ):
+            os.environ.pop('GITHUB_RUN_ATTEMPT', None)
+            self.run_once(False, 'fail')
+            self.assertFalse(stamp.exists(), 'no workflow run')
+            os.environ['GITHUB_RUN_ATTEMPT'] = '1'
+            self.run_once(False, 'fail')
+            self.assertEqual(stamp.read_text(encoding='utf-8'), '1\n')
+            os.environ['GITHUB_RUN_ATTEMPT'] = '2'
+            hil_report.start_attempt(self.rd, True, self.cfg, ['b'])
+            self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+            self.assertEqual(stamp.read_text(encoding='utf-8'), '1\n', 'a re-run that published nothing')
+            self.run_once(True, 'pass')
+            self.assertEqual(stamp.read_text(encoding='utf-8'), '2\n')
+
+    def test_a_notice_whose_run_attempt_cannot_be_written_is_still_prepared(self):
+        (self.rd / hil_report.REPORT_RUN_ATTEMPT).mkdir()
+        with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
+            self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+        self.assertIn('HIL report unavailable', (self.rd / hil_report.REPORT_MD).read_text(encoding='utf-8'))
+
+    def test_a_report_whose_run_attempt_cannot_be_written_is_still_published(self):
+        (self.rd / hil_report.REPORT_RUN_ATTEMPT).mkdir()
+        with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.run_once(False, 'pass')
+        self.assertIn(f'warning: cannot write {hil_report.REPORT_RUN_ATTEMPT}', err.getvalue())
+        self.assertEqual(self.meta()['termination'], 'completed')
+
+    def test_a_notice_for_an_unreadable_report_names_the_run_attempt_that_prepared_it(self):
+        stamp = self.rd / hil_report.REPORT_RUN_ATTEMPT
+        for outcome, text in (('corrupt', '{'), ('unsupported', '{"_hil": {"version": 99}}')):
+            with self.subTest(outcome), mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
+                stamp.write_text('1\n', encoding='utf-8')
+                (self.rd / hil_report.REPORT_JSON).write_text(text, encoding='utf-8')
+                self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+                self.assertIn(f'{hil_report.REPORT_JSON} is {outcome}',
+                              (self.rd / hil_report.REPORT_MD).read_text(encoding='utf-8'))
+                self.assertEqual(stamp.read_text(encoding='utf-8'), '2\n')
+
     def test_a_legacy_report_is_archived_and_linked(self):
         (self.rd / hil_report.REPORT_JSON).write_text(json.dumps({'rows': [], 'scope': '', 'caveat': ''}), encoding='utf-8')
         self.run_once(True, 'pass')
@@ -1742,6 +1782,15 @@ class AFailedPublishNeverLeavesThePredecessorAsThisRuns(unittest.TestCase):
     def refuse(self, *a, **k):
         raise self.c.ReportError('replace', 'disk full')
 
+    def markdown_fails(self):
+        real = self.c.publish
+
+        def publish(report_dir, schema, body, meta):
+            jpath, mpath = real(report_dir, schema, body, meta)
+            mpath.write_text('a stale table', encoding='utf-8')
+            raise self.c.ReportError('markdown', 'not replaced', published=(str(jpath),))
+        return publish
+
     def test_the_predecessor_is_withdrawn_and_never_prepared_as_this_runs_pass(self):
         out = self.abort(publish=self.refuse)
         self.assertIn('withdrawn: this run published no report', out)
@@ -1762,18 +1811,63 @@ class AFailedPublishNeverLeavesThePredecessorAsThisRuns(unittest.TestCase):
         self.assertEqual(seq['rows'][0]['verdict'], 'blocker', 'an attempt without a report blocks the sequence')
 
     def test_a_json_published_before_its_markdown_failed_is_kept(self):
-        real = self.c.publish
-
-        def markdown_fails(report_dir, schema, body, meta):
-            jpath, mpath = real(report_dir, schema, body, meta)
-            mpath.write_text('a stale table', encoding='utf-8')
-            raise self.c.ReportError('markdown', 'not replaced', published=(str(jpath),))
-        self.abort(publish=markdown_fails)
+        self.abort(publish=self.markdown_fails())
         meta = self.meta()
         self.assertEqual((meta['attempt_id'], meta['termination']), (self.second, 'timeout'))
         doc = json.loads((self.rd / hil_report.REPORT_JSON).read_text(encoding='utf-8'))
         self.assertEqual((self.rd / hil_report.REPORT_MD).read_text(encoding='utf-8'),
                          hil_report.render_report(doc) + '\n')
+
+    def test_what_a_failed_publish_leaves_as_its_own_names_its_run_attempt(self):
+        stamp = self.rd / hil_report.REPORT_RUN_ATTEMPT
+        real = self.c._replace_one
+
+        def notice_fails(path, data):
+            if path.name == hil_report.REPORT_MD:
+                raise OSError('disk full')
+            real(path, data)
+        for name, outcome, patches in (
+                ('repaired', 'valid', {'publish': self.markdown_fails()}),
+                ('withdrawn', 'withdrawn', {'publish': self.refuse}),
+                ('withdrawn without its notice', 'withdrawn', {'publish': self.refuse, '_replace_one': notice_fails})):
+            with self.subTest(name):
+                stamp.write_text('1\n', encoding='utf-8')
+                hil_report.start_attempt(self.rd, True, self.cfg, ['a'])
+                with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
+                    self.abort(**patches)
+                    self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+                self.assertEqual(self.reading().outcome, outcome)
+                self.assertEqual(stamp.read_text(encoding='utf-8'), '2\n')
+                with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='3'):
+                    self.assertEqual(hil_report.main(['prepare', '--report-dir', str(self.rd)]), 0)
+                self.assertEqual(stamp.read_text(encoding='utf-8'), '2\n', 'attempt 3 only read it')
+
+    def test_an_earlier_report_a_failed_publish_leaves_keeps_its_run_attempt(self):
+        stamp = self.rd / hil_report.REPORT_RUN_ATTEMPT
+        stamp.write_text('1\n', encoding='utf-8')
+        with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'):
+            with self.subTest('neither withdrawn nor removed'), \
+                    mock.patch.object(Path, 'unlink', side_effect=OSError('read-only')):
+                self.abort(publish=self.refuse, _withdraw=self.refuse)
+                self.assertEqual(self.meta()['attempt_id'], self.first)
+                self.assertEqual(stamp.read_text(encoding='utf-8'), '1\n')
+            with self.subTest('another writer published it'):
+                other = self.c.start_attempt(self.rd, hil_report.schema(), False)
+                self.c.publish(self.rd, hil_report.schema(), {'rows': [], 'scope': '', 'caveat': ''},
+                               self.c.make_meta(hil_report.schema(), other, termination='completed', invocation=[],
+                                                selection=[], host='h', roster={}))
+                self.assertIn('another writer published it', self.abort(publish=self.refuse))
+                self.assertEqual(stamp.read_text(encoding='utf-8'), '1\n')
+
+    def test_a_run_attempt_that_cannot_be_written_never_masks_the_publish_error(self):
+        (self.rd / hil_report.REPORT_RUN_ATTEMPT).unlink(missing_ok=True)   # setUp's, inside a workflow run
+        (self.rd / hil_report.REPORT_RUN_ATTEMPT).mkdir()
+        with mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'), mock.patch.object(self.c, 'publish', self.refuse), \
+                redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(hil_report.main(['no-selection', str(self.cfg), 'skipped', '--report-dir', str(self.rd)]), 1)
+        self.assertIn(f'warning: cannot write {hil_report.REPORT_RUN_ATTEMPT}', err.getvalue())
+        self.assertIn('error: replace: disk full', err.getvalue())
+        self.assertEqual(self.reading().outcome, 'withdrawn')
 
     def test_a_one_shot_write_whose_markdown_failed_is_repaired_as_its_own_attempt(self):
         real = self.c.publish
@@ -2159,7 +2253,8 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                 self.assertIn('hil_report.py prepare', prepare['run'])
                 self.assertTrue(upload['with']['overwrite'], 'a later attempt replaces the earlier artifact')
                 paths = upload['with']['path']
-                for f in ('hil_report.md', 'hil_report.json', 'hil_report.attempts/', 'hil_report.unprepared'):
+                for f in ('hil_report.md', 'hil_report.json', 'hil_report.attempts/', 'hil_report.unprepared',
+                          'hil_report.run_attempt'):
                     self.assertIn(f'${{{{ steps.prepare.outputs.dir }}}}/{f}', paths)
 
     @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
@@ -2198,12 +2293,61 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                     self.assertNotEqual(out.resolve(), report_dir.resolve())
                     artifact = root / 'hil-reports' / f'hil-report-{name}'
                     self.upload(next(st for st in steps if st.get('name') == 'Upload HIL report'), out, artifact)
-                    # the marker alone: pr_comment.yml says the report is unavailable from it
-                    self.assertEqual(sorted(p.name for p in artifact.iterdir()), ['hil_report.unprepared'])
-                    self.run_step(root, self.script(combine), {})
+                    # no report file: pr_comment.yml says the report is unavailable from the marker
+                    self.assertEqual(sorted(p.name for p in artifact.iterdir()),
+                                     ['hil_report.run_attempt', 'hil_report.unprepared'])
+                    self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
                     posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
-                    self.assertIn('the latest attempt could not prepare it', posted)
+                    self.assertNotIn('earlier attempt', posted, "the failure is this attempt's")
+                    self.assertIn('the attempt that ran this rig could not prepare it', posted)
                     self.assertNotIn('✅', posted)
+
+    @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
+    def test_a_rerun_that_published_nothing_uploads_the_earlier_report_as_such(self):
+        """A re-run that dies before hil_test.py reports still prepares and uploads the persistent report dir."""
+        legs = self.legs()   # skips without PyYAML
+        import yaml
+        comment = yaml.safe_load((REPO / '.github/workflows/pr_comment.yml').read_text(encoding='utf-8'))
+        combine = next(st for st in comment['jobs']['hil-comment']['steps'] if st.get('id') == 'combine')
+        steps = legs['hil-tinyusb']['steps']
+        prepare, upload = (next(st for st in steps if st.get('name') == n)
+                           for n in ('Prepare HIL report', 'Upload HIL report'))
+        root = self.sandbox()
+        report_dir, artifact = root / 'report', root / 'hil-reports' / 'hil-report-tinyusb.json'
+        for published in (1, 2):
+            with self.subTest(published=published), mock.patch.dict(os.environ, GITHUB_RUN_ATTEMPT=str(published)):
+                begin(report_dir, False)
+                hil_report.accumulate_report([('b', 0, 0, [('b', {'t': 'pass'}, '1s')], 0)], report_dir, True)
+                shutil.rmtree(artifact, ignore_errors=True)
+                self.run_step(root, self.script(prepare), {'HIL_REPORT_DIR': str(report_dir)})
+                self.upload(upload, self.output_dir(root), artifact)
+                self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
+                posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
+                self.assertIn('✅', posted)
+                self.assertEqual('_From an earlier attempt:' in posted, published == 1, posted)
+
+    @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
+    def test_a_rerun_with_no_report_uploads_its_own_unavailable_notice(self):
+        legs = self.legs()   # skips without PyYAML
+        import yaml
+        comment = yaml.safe_load((REPO / '.github/workflows/pr_comment.yml').read_text(encoding='utf-8'))
+        combine = next(st for st in comment['jobs']['hil-comment']['steps'] if st.get('id') == 'combine')
+        steps = legs['hil-tinyusb']['steps']
+        prepare, upload = (next(st for st in steps if st.get('name') == n)
+                           for n in ('Prepare HIL report', 'Upload HIL report'))
+        for leftover in (None, '1\n'):
+            with self.subTest(leftover=leftover):
+                root = self.sandbox()
+                report_dir, artifact = root / 'report', root / 'hil-reports' / 'hil-report-tinyusb.json'
+                report_dir.mkdir()
+                if leftover is not None:
+                    (report_dir / hil_report.REPORT_RUN_ATTEMPT).write_text(leftover, encoding='utf-8')
+                self.run_step(root, self.script(prepare), {'HIL_REPORT_DIR': str(report_dir)})
+                self.upload(upload, self.output_dir(root), artifact)
+                self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
+                posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
+                self.assertIn('HIL report unavailable', posted)
+                self.assertNotIn('earlier attempt', posted, "the notice is this attempt's")
 
     @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')
     def test_a_skipped_leg_uploads_a_no_selection_report(self):
