@@ -830,7 +830,7 @@ class DeviceMtp(_MtpFakeRig, unittest.TestCase):
         exc = self._timed_out_session(lambda pidfile: 'pid 4242')
         self.assertIn('MTP session pid 4242 outlived SIGKILL', str(exc))
         self.assertEqual(hil_test.board_wedged, 'fakeboard: MTP session pid 4242 outlived SIGKILL and holds the device')
-        self.assertFalse(hil_test._should_park(self.board, False), 'no park through the held node')
+        self.assertIn('the board is wedged', hil_test._park_refusal(self.board), 'no park through the held node')
 
 
 
@@ -1671,16 +1671,18 @@ class WedgedBoardCosts(unittest.TestCase):
         and skipped every test for exactly that reason."""
         board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd'}}
         hil_test.board_wedged = ''
-        self.assertTrue(hil_test._should_park(board, False), 'a healthy board must still park')
+        self.assertEqual(hil_test._park_refusal(board), '', 'a healthy board must still park')
+        usbtest_harness.patch(self, hil_test, 'skip_flash', True)
+        self.assertEqual(hil_test._park_refusal(board), '--skip-flash')
+        usbtest_harness.patch(self, hil_test, 'skip_flash', False)
         hil_test.board_wedged = 'usbtest HUNG'
-        self.assertFalse(hil_test._should_park(board, False),
+        self.assertEqual(hil_test._park_refusal(board), 'the board is wedged: usbtest HUNG',
                          'the teardown park would flash through the poisoned node')
-        self.assertFalse(hil_test._should_park(board, True), '--skip-flash must still suppress it')
 
 
 class CleanupPendingAtTheVariantBoundary(unittest.TestCase):
     """A one-test, two-variant board repeats its PID across the boundary, whose park
-    _should_park refuses beside a pending openocd_esp cleanup: that is no missing binary."""
+    _park_refusal refuses beside a pending openocd_esp cleanup: that is no missing binary."""
 
     def test_the_next_variant_reports_cleanup_pending_not_a_boundary_failure(self):
         from unittest import mock

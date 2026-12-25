@@ -266,6 +266,12 @@ class ABoardResult(FakeBoards):
         self.assertEqual(self.run_boards([{'name': 'big'}], time.monotonic() + 30, lambda board: row), [row])
 
 
+class NeedsTwoArguments(Exception):
+    """Pickles, but its one stored argument does not rebuild it."""
+    def __init__(self, board, why):
+        super().__init__(f'{board}: {why}')
+
+
 class ABoardProcessThatDies(FakeBoards):
     def test_is_a_failed_row_at_once_and_the_run_goes_on(self):
         def task(board):
@@ -282,6 +288,21 @@ class ABoardProcessThatDies(FakeBoards):
         self.assertEqual(died[3], [('dies-a', {hil_report.RUN_ABORTED_CELL: cell}, None),
                                    ('dies-b', {hil_report.RUN_ABORTED_CELL: cell}, None)])
         self.assertEqual(sorted(r[0] for r in rows), ['dies', 'next'])
+
+    def test_by_a_signal_without_a_name_is_a_failed_row_too(self):
+        def task(board):
+            if board['name'] == 'dies':
+                os.kill(os.getpid(), signal.SIGRTMIN + 1)
+            return (board['name'], 0, [], [], None)
+        rows = self.run_boards([{'name': 'dies'}, {'name': 'next'}], time.monotonic() + 60, task, width=1)
+        self.assertEqual([(r[0], r[1]) for r in rows], [('dies', 1), ('next', 0)])
+        self.assertIn(f'killed by signal {signal.SIGRTMIN + 1}', rows[0][3][0][1][hil_report.RUN_ABORTED_CELL])
+
+    def test_an_exception_that_cannot_be_rebuilt_is_named(self):
+        def task(board):
+            raise NeedsTwoArguments(board['name'], 'no answer')
+        with self.assertRaisesRegex(RuntimeError, 'NeedsTwoArguments: b: no answer'):
+            self.run_boards([{'name': 'b'}], time.monotonic() + 60, task)
 
     def test_killed_holding_the_print_lock_never_stalls_the_other_boards_logging(self):
         tmp = TemporaryDirectory()

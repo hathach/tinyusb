@@ -143,6 +143,14 @@ class SysviewCapture(unittest.TestCase):
                                 r'openocd_esp session, receipt /x/receipt\.json')
         self.assertEqual(self.events, [])
 
+    def test_a_refusal_that_clears_while_it_is_reported_still_refuses(self):
+        # an earlier run's operation can end between two reads of its record: one answer decides and is reported
+        answers = iter(['USJ 1 has 1 operation(s) not proven ended'])
+        patch(self, hil_test, 'cleanup_pending', lambda board: next(answers, ''))
+        self.assertEqual(hil_test._sysview_capture(self.board, BOARD),
+                         (None, 'skipped: USJ 1 has 1 operation(s) not proven ended', False))
+        self.assertEqual(self.events, [])
+
     def test_a_capture_that_fits_before_the_pool_guard_runs(self):
         need = sysview_ci.capture_bound_s(self.board) + hil_test.park_bound_s() + hil_test.SYSVIEW_MARGIN_S
         patch(self, hil_test, 'pool_deadline', time.monotonic() + need + 30)

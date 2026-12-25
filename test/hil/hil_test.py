@@ -2412,15 +2412,15 @@ def _board_battery(board: Board, parked: list) -> tuple:
             # -bt run has nothing to swap with). Park on board_test first: it disables
             # the board's USB, so the next flash must re-enumerate to be seen.
             park_ec, park_status, _ = (
-                test_example(board, vname, 'device/board_test') if _should_park(board, skip_flash)
-                else (0, 'skip', None))
+                (0, 'skip', None) if board_wedged
+                else test_example(board, vname, 'device/board_test'))
             if park_ec or park_status == 'skip':
                 # Boundary not cleared: the previous variant may still be enumerated
                 # under the same PID, so this variant's tests could pass against ITS
                 # firmware. Skip them and record the boundary as the failure, so the
                 # report matches the exit code instead of rendering all-green.
                 # A 'skip' here has two very different causes: no board_test build, or
-                # _should_park refusing to flash a WEDGED board. Reporting the latter as
+                # the refusal to flash a WEDGED board. Reporting the latter as
                 # a missing binary sends the operator hunting a build that exists.
                 wedge_skip = park_status == 'skip' and bool(board_wedged)
                 why = ('the board is wedged' if wedge_skip else
@@ -2489,7 +2489,8 @@ def _board_battery(board: Board, parked: list) -> tuple:
         # park: flash board_test last to disable the board's usb, after the capture too and when
         # it is interrupted; teardown, not a test, so it is not recorded in the report.
         park_error = None
-        if _should_park(board, skip_flash):
+        refusal = _park_refusal(board)
+        if not refusal:
             park_ec, park_status, _ = test_example(board, variants[0]['name'], 'device/board_test')
             if park_ec == 0 and park_status == 'pass':
                 parked.append(True)
@@ -2497,7 +2498,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
                           'no park (device/board_test) firmware' if park_status == 'skip' else None)
         elif sv_capture and sv_capture[2]:
             # the capture left the board wedged or a provider cleanup pending
-            park_error = f'not parked: {_park_refusal(board)}'
+            park_error = f'not parked: {refusal}'
     if sv_capture:
         capture, error, flashed = sv_capture
         try:
@@ -2515,7 +2516,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
     elif skip_flash and not park_error:
         unrestored = ''     # nothing flashed: no park owed
     else:
-        unrestored = park_error or f'not parked: {_park_refusal(board)}'
+        unrestored = park_error or f'not parked: {refusal}'
     return err_count, failed_tests, board_wide_fail, rows, unrestored
 
 
@@ -2597,7 +2598,8 @@ def _board_process(board: Board, rfd: int, wfd: int, lock, seed) -> None:
         result = (False, e)
     try:
         payload = pickle.dumps(result)
-    except Exception as e:  # noqa: BLE001 - an exception that does not pickle
+        pickle.loads(payload)
+    except Exception as e:  # noqa: BLE001 - an exception that does not pickle, or not back
         unpicklable = f'{type(result[1]).__name__}: {result[1]} ({type(e).__name__}: {e})'
         payload = pickle.dumps((False, RuntimeError(unpicklable)))
     frame = memoryview(_RESULT_HEADER.pack(len(payload)) + payload)
@@ -2629,9 +2631,16 @@ def _aborted_row(board: Board, cell: str) -> tuple:
                                    for v in hil_report.board_variants(board)], None)
 
 
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:   # a real-time signal between SIGRTMIN and SIGRTMAX has no name
+        return f'signal {signum}'
+
+
 def _died_row(board: Board, exitcode) -> tuple:
     """The failed row of a board whose process ended without sending one."""
-    how = f'killed by {signal.Signals(-exitcode).name}' if exitcode and exitcode < 0 else f'exit code {exitcode}'
+    how = f'killed by {_signal_name(-exitcode)}' if exitcode and exitcode < 0 else f'exit code {exitcode}'
     cell = f'{hil_report.REPORT_CELL["fail"]} board process died ({how})'
     log_line(f'{board["name"]:25} {cell}')
     return _aborted_row(board, cell)
@@ -2751,7 +2760,9 @@ def _exit_past_left_boards(code: int, why: str = '') -> None:
 
 
 def _park_refusal(board: Board) -> str:
-    """Why _should_park() refuses, for a caller that reports it."""
+    """Why not to flash the teardown park (device/board_test, to switch the DUT's USB off), or '' to park. A flash
+    through a wedged board's held node blocks and survives SIGKILL, and test_example's guard stops only retries.
+    A pending cleanup can end between two calls: decide and report on one answer."""
     return ('--skip-flash' if skip_flash else f'the board is wedged: {board_wedged}' if board_wedged else
             cleanup_pending(board))
 
@@ -2797,16 +2808,14 @@ def _sysview_entry_problem(sv) -> str | None:
 
 def _sysview_capture(board: Board, park_variant: str) -> tuple:
     """(capture, error, flashed): capture_result's capture and error for this board's roster SystemView capture, run under the board lock;
-    test_board parks after it. Refused, without flashing, where the park would be (_should_park), with no park image
+    test_board parks after it. Refused, without flashing, where the park would be (_park_refusal), with no park image
     to restore the board with, or when the capture and park may not finish before the pool guard, whose abort would
     void the whole run's report."""
     name = board['name']
-    why = None
-    if not _should_park(board, skip_flash):
-        why = _park_refusal(board)
-    elif not hil_flash.find_firmware(park_variant, 'device/board_test', board['flasher']['name']):
+    why = _park_refusal(board)
+    if not why and not hil_flash.find_firmware(park_variant, 'device/board_test', board['flasher']['name']):
         why = 'no park (device/board_test) firmware to restore the board with'
-    else:
+    if not why:
         need = sysview_ci.capture_bound_s(board) + park_bound_s() + SYSVIEW_MARGIN_S
         if pool_deadline is not None and pool_deadline - time.monotonic() < need:
             why = f'less than the {need:.0f} s the capture and park may take is left before the pool guard'
@@ -2820,18 +2829,6 @@ def _sysview_capture(board: Board, park_variant: str) -> tuple:
     capture, err = sysview_ci.capture_one(board, fw, manifest, sysview_out)
     log_line(f'{name:25} SystemView capture: {err or "captured"}')
     return capture, err, True
-
-
-def _should_park(board: Board, skip_flash: bool) -> bool:
-    """Flash the teardown park (device/board_test, to switch the DUT's USB off)?
-
-    Not on a wedged board. The latch has just skipped every remaining test precisely
-    because flashing through a D-state-held node blocks, survives SIGKILL and leaves a
-    stray -- and the park is a flash like any other. test_example's own guard does not stop
-    it either: that one only suppresses RETRIES, and the park is always attempt 0. Nor beside
-    what an openocd_esp operation left not proven ended (cleanup_pending).
-    """
-    return not skip_flash and not board_wedged and not cleanup_pending(board)
 
 
 def _read_controller_cache() -> dict:
