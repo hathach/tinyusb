@@ -56,8 +56,8 @@ TU_ATTR_BIT_FIELD_ORDER_END
 
 typedef struct {
   pipe_state_t pipe[PIPE_COUNT];
-  uint8_t      ep[4][2][15]; /* a lookup table for a pipe index from an endpoint address */
-  uint8_t      ctl_mps[5];   /* EP0 max packet size for each device */
+  uint8_t      ep[5][2][15]; /* a lookup table for a pipe index from an endpoint address, device addresses 1 to 5 */
+  uint8_t      ctl_mps[6];   /* EP0 max packet size for each device address, 0 to 5 */
 } hcd_data_t;
 
 //--------------------------------------------------------------------+

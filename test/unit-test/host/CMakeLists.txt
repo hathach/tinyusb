@@ -134,3 +134,17 @@ foreach (variant IN ITEMS generic disabled enabled cached nohub)
     target_link_options(${name} PRIVATE -no-pie)
   endif ()
 endforeach ()
+
+# the driver's controller table holds a register address in 32 bits
+foreach (fixture IN ITEMS tables)
+  set(name test_rusb2_${fixture})
+  add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/rusb2/test_${fixture}.c)
+  target_compile_options(${name} PRIVATE -Wno-int-to-pointer-cast -fsanitize=bounds
+    -fsanitize-undefined-trap-on-error)
+  if (WIN32)
+    target_link_options(${name} PRIVATE -Wl,--image-base,0x400000,--disable-dynamicbase)
+  else ()
+    target_compile_options(${name} PRIVATE -fno-pie)
+    target_link_options(${name} PRIVATE -no-pie)
+  endif ()
+endforeach ()
