@@ -2225,16 +2225,18 @@ void usbd_edpt_abort(uint8_t rhport, uint8_t ep_addr) {
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
-  if (!usbd_edpt_stalled(rhport, ep_addr) && dcd_edpt_abort_xfer(rhport, ep_addr)) {
-    // no completion will release the aborted transfer's claim
-    _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
-    return;
+  if (!dcd_edpt_abort_xfer(rhport, ep_addr)) {
+    // not supported: a stall drops the transfer too, but is visible on the wire until the clear
+    usbd_edpt_stall(rhport, ep_addr);
   }
-
-  // A stalled endpoint, or a DCD without dcd_edpt_abort_xfer(): the stall drops the transfer and the clear leaves the
-  // endpoint idle. The stall is visible on the wire meanwhile, and the clear resets the data toggle.
-  usbd_edpt_stall(rhport, ep_addr);
-  usbd_edpt_clear_stall(rhport, ep_addr);
+  if (usbd_edpt_stalled(rhport, ep_addr)) {
+    // after the abort: a DCD that keeps a transfer over a halt arms it again here
+    usbd_edpt_clear_stall(rhport, ep_addr);
+  } else {
+    // no completion will release the aborted transfer's claim. Not after a clear: it has released the endpoint, and
+    // another task may have claimed it since
+    _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+  }
 }
 
 bool usbd_edpt_stalled(uint8_t rhport, uint8_t ep_addr) {
