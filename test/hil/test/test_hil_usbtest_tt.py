@@ -222,9 +222,9 @@ class StaleEnumeration(unittest.TestCase):
     """Consecutive examples share a by-id tty name (#4699): the test must not start on the previous image's node."""
 
     def run_example(self, leaves_after, flash_rc=0, serial_readable=True):
-        """(events, output) of a run whose old enumeration, inode 7, ends at the `leaves_after`th look after
-        the flash."""
-        events, looks = [], itertools.count(1)
+        """(events, output) of a run, on a fake clock, whose old enumeration, inode 7, ends at the `leaves_after`th
+        look after the flash."""
+        events, looks, now = [], itertools.count(1), [0.0]
         dev = {'busport': '1-1', 'dir': os.path.join(hil_test.usb_observe.SYS_USB_DEVICES, '1-1'), 'ino': 7}
 
         def enumeration_id(d):
@@ -243,7 +243,8 @@ class StaleEnumeration(unittest.TestCase):
                 (hil_test.usb_observe, 'usb_scan', lambda vid=None, **k: [dev] if vid and serial_readable else []),
                 (hil_test, '_dut_port', {'U': ('1-1', '12')}),
                 (hil_test.usb_observe, 'enumeration_id', enumeration_id),
-                (hil_test, 'ENUM_TIMEOUT', 0.2),
+                (hil_test.time, 'monotonic', lambda: now[0]),
+                (hil_test.time, 'sleep', lambda s: now.__setitem__(0, now[0] + s)),
                 (hil_test, 'test_device_cdc_msc', lambda b: events.append('test')),
                 (hil_test, 'skip_flash', False), (hil_test, 'max_retry', 1),
                 (hil_test, 'log_line', lambda m, **k: events.append(m))):
