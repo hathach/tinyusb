@@ -116,10 +116,10 @@ void tud_resume_cb(void) {
 //--------------------------------------------------------------------+
 #define FRAMEBUF_SIZE (FRAME_WIDTH * FRAME_HEIGHT * 16 / 8)
 
-static unsigned frame_num[CFG_TUD_VIDEO_STREAMING] = {1};
+static unsigned frame_num[CFG_TUD_VIDEO_STREAMING] = {1, 1};
 static unsigned tx_busy = 0;
 static unsigned tx_requeue = 0; // per stream, set by a resend: the next callback may be the old frame's
-static unsigned interval_ms[CFG_TUD_VIDEO_STREAMING] = {1000 / FRAME_RATE};
+static unsigned interval_ms[CFG_TUD_VIDEO_STREAMING] = {1000 / FRAME_RATE, 1000 / FRAME_RATE};
 
 #if CFG_TUSB_OS == OPT_OS_FREERTOS
 // video_task and the frame callback in the usbd task test and change the frame state under this lock
