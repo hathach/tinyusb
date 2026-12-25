@@ -12,6 +12,7 @@ enum {
   HID_DEV_ADDR = 1,
   HID_ITF_NUM  = 2, // nonzero, so it differs from the interface index (0)
   HID_EP_IN    = 0x81,
+  HID_EP_OUT   = 0x02,
   HID_EP_SIZE  = 8,
 };
 
@@ -32,6 +33,10 @@ static uint8_t        report_cb_daddr;
 static uint8_t        report_cb_idx;
 static const uint8_t *report_cb_report;
 static uint16_t       report_cb_len;
+
+static uint8_t  sent_cb_count;
+static uint8_t  sent_cb_first;
+static uint16_t sent_cb_len;
 
 static uint8_t       failed_cb_count;
 static uint8_t       failed_cb_daddr;
@@ -171,6 +176,14 @@ void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t idx, xfer_result_t resul
   failed_cb_result = result;
 }
 
+void tuh_hid_report_sent_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report, uint16_t len) {
+  TEST_ASSERT_EQUAL(HID_DEV_ADDR, dev_addr);
+  TEST_ASSERT_EQUAL(0, idx);
+  sent_cb_count++;
+  sent_cb_first = report[0];
+  sent_cb_len   = len;
+}
+
 //--------------------------------------------------------------------+
 // Tests
 //--------------------------------------------------------------------+
@@ -182,6 +195,8 @@ void setUp(void) {
   report_cb_idx    = TUSB_INDEX_INVALID_8;
   report_cb_report = NULL;
   report_cb_len    = 0xFFFF;
+  sent_cb_count    = 0;
+  sent_cb_len      = 0xFFFF;
   failed_cb_count  = 0;
   failed_cb_daddr  = 0;
   failed_cb_idx    = TUSB_INDEX_INVALID_8;
@@ -246,6 +261,40 @@ void test_hidh_report_failed(void) {
     TEST_ASSERT_EQUAL(0, failed_cb_idx);
     TEST_ASSERT_EQUAL(results[i], failed_cb_result);
   }
+}
+
+// Interrupt OUT: the callback always runs, so an application waiting for it goes on, and its length tells a failed
+// transfer from a sent report even when some packets were moved (#4524)
+void test_hidh_report_sent(void) {
+  const uint8_t hid_inout_desc[] = {
+    9, TUSB_DESC_INTERFACE, HID_ITF_NUM, 0, 2, TUSB_CLASS_HID, 0, 0, 0,
+    TEST_HID_DESC, TEST_HID_EP_IN_DESC,
+    7, TUSB_DESC_ENDPOINT, HID_EP_OUT, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(HID_EP_SIZE), 10};
+  hidh_close(HID_DEV_ADDR);
+  TEST_ASSERT_EQUAL(sizeof(hid_inout_desc),
+                    hidh_open(0, HID_DEV_ADDR, (const tusb_desc_interface_t *)hid_inout_desc, sizeof(hid_inout_desc)));
+
+  const struct {
+    xfer_result_t result;
+    uint32_t      xferred;
+    uint16_t      len;
+  } cases[] = {
+    {XFER_RESULT_SUCCESS, 12, 12},
+    {XFER_RESULT_FAILED, 0, 0},
+    {XFER_RESULT_FAILED, HID_EP_SIZE, 0},
+    {XFER_RESULT_STALLED, HID_EP_SIZE, 0},
+    {XFER_RESULT_TIMEOUT, HID_EP_SIZE, 0},
+    {XFER_RESULT_ABORTED, HID_EP_SIZE, 0},
+  };
+  const uint8_t report[12] = {0xA5};
+  for (uint8_t i = 0; i < TU_ARRAY_SIZE(cases); i++) {
+    TEST_ASSERT_TRUE(tuh_hid_send_report(HID_DEV_ADDR, 0, 0, report, sizeof(report)));
+    TEST_ASSERT_TRUE(hidh_xfer_cb(HID_DEV_ADDR, HID_EP_OUT, cases[i].result, cases[i].xferred));
+    TEST_ASSERT_EQUAL(i + 1, sent_cb_count);
+    TEST_ASSERT_EQUAL_HEX8(0xA5, sent_cb_first);
+    TEST_ASSERT_EQUAL_MESSAGE(cases[i].len, sent_cb_len, "a failed transfer is reported as sent");
+  }
+  TEST_ASSERT_EQUAL(0, failed_cb_count);
 }
 
 // Complete the control request the driver queued last with the given result and data stage length
