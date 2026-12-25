@@ -7,6 +7,10 @@ on:
       - 'src/**'
       - 'examples/**'
       - 'hw/bsp/**'
+      - 'tools/build.py'
+      - 'tools/check_isr_context.py'
+      - 'tools/get_deps.py'
+      - '.github/actions/setup_toolchain/**'
       - '.github/workflows/static_analysis.yml'
   pull_request:
     branches: [ master ]
@@ -14,6 +18,10 @@ on:
       - 'src/**'
       - 'examples/**'
       - 'hw/bsp/**'
+      - 'tools/build.py'
+      - 'tools/check_isr_context.py'
+      - 'tools/get_deps.py'
+      - '.github/actions/setup_toolchain/**'
       - '.github/workflows/static_analysis.yml'
 
 permissions:
@@ -88,6 +96,31 @@ jobs:
         with:
           name: codeql-${{ matrix.board }}
           path: ${{ steps.analyze.outputs.sarif-output }}
+
+  ISR-Context:
+    runs-on: ubuntu-latest
+    env:
+      BOARD: stm32f723disco
+    steps:
+      - name: Checkout TinyUSB
+        uses: actions/checkout@v6
+
+      - name: Get Dependencies
+        uses: ./.github/actions/get_deps
+        with:
+          arg: -b${{ env.BOARD }}
+
+      - name: Setup Toolchain
+        uses: ./.github/actions/setup_toolchain
+        with:
+          toolchain: 'arm-gcc'
+
+      - name: Look for blocking calls in the USB interrupt
+        run: |
+          EXAMPLES="device/cdc_msc_freertos device/audio_test_freertos host/cdc_msc_hid_freertos"
+          python tools/build.py -b $BOARD --cflag=-fcallgraph-info $(printf -- '-e %s ' $EXAMPLES)
+          cd cmake-build/cmake-build-$BOARD
+          python ../../tools/check_isr_context.py $EXAMPLES
 
   PVS-Studio:
     # Only run on non-forked PR since secrets token is required

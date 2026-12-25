@@ -1222,6 +1222,7 @@ class TestTheHarnessTestsAreNotTheHarness(unittest.TestCase):
             'test/hil/test/stubs/hid.py',
             'test/hil/test/stubs/pymtp.py',
             'test/hil/test/test_change_impact.py',
+            'test/hil/test/test_check_isr_context.py',
             'test/hil/test/test_ci_boards.py',
             'test/hil/test/test_ci_metrics.py',
             'test/hil/test/test_code_size.py',
