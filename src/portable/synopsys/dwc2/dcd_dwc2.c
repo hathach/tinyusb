@@ -512,6 +512,11 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
       while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {}
 
       edpt_disable_in_nak(dep, stall_mask);
+      if (stall) {
+        // Without its NAK the core takes a packet once the stall is cleared. In DMA mode that one stays at the head of
+        // the RX FIFO, as the endpoint is not enabled, and blocks all others, SETUP included.
+        dep->doepctl |= DOEPCTL_SNAK;
+      }
 
       // Allow other OUT endpoints to keep receiving.
       dwc2->dctl |= DCTL_CGONAK;

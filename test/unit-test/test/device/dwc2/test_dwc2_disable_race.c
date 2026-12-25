@@ -14,6 +14,12 @@
 #include "device/usbd_pvt.h"
 #include "dcd_dwc2_test.h"
 
+// The global OUT NAK is lifted: what the endpoint would answer from here on
+static uint32_t ctl_at_cgonak;
+static uint32_t lift_gonak(void);
+#undef DCTL_CGONAK
+#define DCTL_CGONAK lift_gonak()
+
 // Compile the driver itself, against the registers above.
 #include "../../../../../src/portable/synopsys/dwc2/dcd_dwc2.c"
 
@@ -26,6 +32,11 @@ enum {
 static uint8_t           buf[4 * MPS];
 static dwc2_dep_t* const epin  = &test_regs.epin[EPNUM];
 static dwc2_dep_t* const epout = &test_regs.epout[EPNUM];
+
+static uint32_t lift_gonak(void) {
+  ctl_at_cgonak = epout->ctl;
+  return DCTL_CGONAK_Msk;
+}
 
 static unsigned xfer_events;
 
@@ -90,6 +101,7 @@ void setUp(void) {
   const dwc2_ghwcfg2_t ghwcfg2 = {.num_dev_ep = DWC2_EP_MAX - 1};
   test_regs.ghwcfg2 = ghwcfg2.value;
   xfer_events       = 0;
+  ctl_at_cgonak     = 0;
 }
 
 void tearDown(void) {
@@ -132,6 +144,7 @@ typedef enum {
 static core_mode_t core_mode;
 static uint8_t     core_dir;
 static unsigned    core_ticks;
+static uint32_t    disable_ctl; // at the disable
 
 static void core_interrupt(int sig) {
   (void) sig;
@@ -152,6 +165,7 @@ static void core_interrupt(int sig) {
     case 1: // endpoint disabled, and an interrupt that clears EPDISD
       TEST_ASSERT_BITS_HIGH_MESSAGE(EPCTL_EPDIS, dep->ctl, "edpt_disable() waits for a bit that never comes");
       TEST_ASSERT_EQUAL(XFER_GOES_ON, core_mode);
+      disable_ctl = dep->ctl;
       dep->ctl &= ~(EPCTL_EPENA | EPCTL_EPDIS);
       dep->intr = 0;
       break;
@@ -200,5 +214,19 @@ void test_disable_out_when_the_transfer_completes_first_dma(void) {
 void test_stall_out_when_the_transfer_goes_on_dma(void) {
   use_dma();
   check_disable(TUSB_DIR_OUT, XFER_GOES_ON, true);
+}
+
+// Programming Guide v4.20a 7.5.2: STALL instead of SNAK in the disable. Without the NAK, the core takes a packet once
+// the stall is cleared. In DMA mode nothing drains it from the RX FIFO, and it blocks the next SETUP
+void test_cleared_stall_leaves_the_nak_of_an_out_endpoint_dma(void) {
+  use_dma();
+  check_disable(TUSB_DIR_OUT, XFER_GOES_ON, true);
+  TEST_ASSERT_BITS_HIGH(EPCTL_STALL, disable_ctl);
+  TEST_ASSERT_BITS_LOW(EPCTL_SNAK, disable_ctl);
+  TEST_ASSERT_BITS_HIGH(EPCTL_STALL | EPCTL_SNAK, ctl_at_cgonak);
+
+  dcd_edpt_clear_stall(RHPORT, EPNUM);
+  TEST_ASSERT_BITS_HIGH(EPCTL_SNAK | EPCTL_USBAEP, epout->ctl);
+  TEST_ASSERT_BITS_LOW(EPCTL_STALL | EPCTL_EPENA, epout->ctl);
 }
 #endif
