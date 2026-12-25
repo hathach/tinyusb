@@ -114,6 +114,8 @@ typedef struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE);
 } videod_streaming_epbuf_t;
 
+TU_VERIFY_STATIC(CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE <= UINT16_MAX, "usbd_edpt_xfer() length is 16-bit");
+
 /* video control interface */
 typedef struct TU_ATTR_PACKED {
   const uint8_t*beg;                     /* The head of the first video control interface descriptor */
