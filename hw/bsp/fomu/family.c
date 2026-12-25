@@ -108,7 +108,7 @@ int board_uart_write(void const * buf, int len)
   int count = 0;
   while (count < len)
   {
-    if (messible_status_read() & CSR_MESSIBLE_STATUS_FULL_OFFSET)
+    if (messible_status_read() & (1u << CSR_MESSIBLE_STATUS_FULL_OFFSET))
     {
       break;
     }
