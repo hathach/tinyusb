@@ -40,6 +40,9 @@ typedef struct
   uint8_t ep[2][16];   /* a lookup table for a pipe index from an endpoint address */
   // Track whether sof has been manually enabled
   bool sof_enabled;
+#ifdef RUSB2_USBFS_PIPE4567_ONLY
+  uint16_t pipe0_fifosel; /* the CFIFOSEL setting of the control pipe, see fifo_deselect() */
+#endif
 } dcd_data_t;
 
 static dcd_data_t _dcd;
@@ -200,6 +203,23 @@ static inline bool cfifo_wait_for_ready(rusb2_reg_t *rusb) {
   return true;
 }
 
+// Take the pipe off the FIFO port of the data pipes. The mini module has a single port: hand it back to the control
+// pipe, whose interrupts read its direction and access the FIFO at its width.
+static void fifo_deselect(rusb2_reg_t *rusb) {
+#ifdef RUSB2_USBFS_PIPE4567_ONLY
+  const uint16_t fifo_sel = _dcd.pipe0_fifosel;
+#else
+  const uint16_t fifo_sel = 0;
+#endif
+  rusb->D0FIFOSEL = fifo_sel;
+  // CURPIPE and ISEL have to be read back before the port is used (RA2A1 UM 26.2.5). That takes a few bus cycles,
+  // but bound it: this runs with the USB IRQ masked, where a stuck spin freezes the whole stack
+  uint32_t spin = RUSB2_FIFO_READY_SPIN;
+  while ((rusb->D0FIFOSEL ^ fifo_sel) & (RUSB2_CFIFOSEL_CURPIPE_Msk | RUSB2_CFIFOSEL_ISEL_WRITE)) {
+    if (!spin--) { break; }
+  }
+}
+
 // Write `clr` (SQCLR and/or ACLRM, or 0 to only quiesce) to pipe `num` (not 0), leaving PID = NAK;
 // USB IRQ masked by the caller. Both bits need PID = NAK and PBUSY = 0, ACLRM also the pipe in no
 // FIFO port's CURPIPE; STALL 11b reaches NAK through 10b (RA4M1 UM 27.2.30, p641 and notes 2-3).
@@ -215,7 +235,7 @@ static bool pipe_reset(rusb2_reg_t *rusb, unsigned num, uint16_t clr) {
     *ctr = RUSB2_PIPE_CTR_PID_NAK;
   }
   if (rusb->D0FIFOSEL_b.CURPIPE == num) {
-    rusb->D0FIFOSEL = 0;
+    fifo_deselect(rusb);
   }
   uint32_t spin = RUSB2_FIFO_READY_SPIN;
   while (rusb->D0FIFOSEL_b.CURPIPE == num || (*ctr & RUSB2_PIPE_CTR_PBUSY_Msk)) {
@@ -374,7 +394,7 @@ static bool pipe_xfer_in(rusb2_reg_t* rusb, unsigned num)
   if (!pipe_wait_for_ready(rusb, num)) {
     // Buffer never came ready (double-buffered IN pipe full, host not draining). Drop this load;
     // the transfer stays pending and is retried when a BRDY frees a plane or the pipe is re-armed.
-    rusb->D0FIFOSEL = 0;
+    fifo_deselect(rusb);
     return false;
   }
   uint16_t len = tu_min16(rem, mps);
@@ -398,8 +418,7 @@ static bool pipe_xfer_in(rusb2_reg_t* rusb, unsigned num)
     rusb->D0FIFOCTR = RUSB2_CFIFOCTR_BVAL_Msk;
   }
 
-  rusb->D0FIFOSEL = 0;
-  while (rusb->D0FIFOSEL_b.CURPIPE) {} /* if CURPIPE bits changes, check written value */
+  fifo_deselect(rusb);
 
   pipe->remaining = rem - len;
   if (pipe->remaining == 0 && pipe_in_completes_on_bemp(rusb, num)) {
@@ -424,7 +443,7 @@ static bool pipe_xfer_out(rusb2_reg_t* rusb, unsigned num)
 
   const uint16_t mps = edpt_max_packet_size(rusb, num);
   if (!pipe_wait_for_ready(rusb, num)) {
-    rusb->D0FIFOSEL = 0;
+    fifo_deselect(rusb);
     return false; // FIFO not ready; leave the receive pending (BRDY re-enters when data arrives)
   }
 
@@ -450,8 +469,7 @@ static bool pipe_xfer_out(rusb2_reg_t* rusb, unsigned num)
     rusb->D0FIFOCTR = RUSB2_CFIFOCTR_BCLR_Msk;
   }
 
-  rusb->D0FIFOSEL = 0;
-  while (rusb->D0FIFOSEL_b.CURPIPE) {} /* if CURPIPE bits changes, check written value */
+  fifo_deselect(rusb);
 
   pipe->remaining = rem - len;
   if ((len < mps) || (rem == len)) {
@@ -515,6 +533,9 @@ static bool process_pipe0_xfer(uint8_t rhport, rusb2_reg_t *rusb, int buffer_typ
     fifo_sel |= RUSB2_CFIFOSEL_ISEL_WRITE;
   }
   rusb->CFIFOSEL = fifo_sel;
+#ifdef RUSB2_USBFS_PIPE4567_ONLY
+  _dcd.pipe0_fifosel = fifo_sel;
+#endif
   while ((rusb->CFIFOSEL & RUSB2_CFIFOSEL_ISEL_WRITE) != (fifo_sel & RUSB2_CFIFOSEL_ISEL_WRITE)) {
     // wait until ISEL_WRITE take effect
   }
@@ -590,13 +611,7 @@ static bool pipe_zlp_in(rusb2_reg_t *rusb, unsigned num) {
   if (ready) {
     rusb->D0FIFOCTR = RUSB2_CFIFOCTR_BVAL_Msk;
   }
-  rusb->D0FIFOSEL = 0;
-  // deselect completes within a few bus cycles (not host-dependent), but bound it anyway: this
-  // runs with the USB IRQ masked, where any stuck spin freezes the whole stack
-  uint32_t spin = RUSB2_FIFO_READY_SPIN;
-  while (rusb->D0FIFOSEL_b.CURPIPE) {
-    if (!spin--) { break; }
-  }
+  fifo_deselect(rusb);
   return ready;
 }
 
