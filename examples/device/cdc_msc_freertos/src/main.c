@@ -123,7 +123,7 @@ static void usb_device_task(void *param) {
 
   msc_disk_init();
   // RTOS forever loop
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // put this thread to waiting state until there is new events
     tud_task();
 
@@ -229,7 +229,7 @@ void led_blinking_task(void* param) {
   (void) param;
     static bool led_state = false;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // Blink every interval ms
     vTaskDelay(blink_interval_ms / portTICK_PERIOD_MS);
 

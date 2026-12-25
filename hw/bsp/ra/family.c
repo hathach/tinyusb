@@ -219,7 +219,7 @@ void usbfs_interrupt_handler(void) {
   tusb_int_handler(0, true);
 }
 
-void usbfs_resume_handler(void) {
+void usbfs_resume_handler(void) { //-V524 same action, a separate event
   IRQn_Type irq = R_FSP_CurrentIrqGet();
   R_BSP_IrqStatusClear(irq);
 

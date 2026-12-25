@@ -125,7 +125,7 @@ static void timer_init(void) {
   *temp_addr = 0;
 
   /* begin run timer */
-  temp = 0x01 << 0;
+  temp = 0x01 << 0; //-V1048 set again for this register
   temp_addr = (uint32_t*) (0x01C20C00 + 0x10);
   *temp_addr |= temp;
 

@@ -418,7 +418,7 @@ static uint16_t advance_index(uint16_t depth, uint16_t idx, uint16_t offset) {
 // write pointer is unchanged and the fifo is still full, holding the last depth items in order.
 static uint16_t advance_write_index(uint16_t depth, uint16_t wr_idx, uint16_t rd_idx, uint16_t n) {
   const uint16_t new_idx = advance_index(depth, wr_idx, n);
-  if (tu_ff_overflow_count(depth, wr_idx, rd_idx) + n >= 2 * depth) {
+  if (tu_ff_overflow_count(depth, wr_idx, rd_idx) + n >= 2 * depth) { //-V1051 counts from the old index
     return advance_index(depth, new_idx, depth);
   }
   return new_idx;

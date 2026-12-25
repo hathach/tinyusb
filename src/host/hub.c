@@ -334,7 +334,7 @@ static void config_get_hub_descriptor(tuh_xfer_t* xfer) {
     .wLength  = tu_htole16(sizeof(hub_desc_cs_t))
   };
 
-  xfer->setup       = &request;
+  xfer->setup       = &request; //-V506 tuh_control_xfer() copies the request
   xfer->buffer      = get_hub_epbuf(daddr)->ctrl_buf;
   xfer->complete_cb = config_set_port_power;
 

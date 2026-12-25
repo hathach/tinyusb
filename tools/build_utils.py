@@ -53,7 +53,7 @@ _CMAKE_CASE_RE = re.compile(r'string\s*\(\s*(TOUPPER|TOLOWER)\s+(\S+)\s+([A-Za-z
 # IDF targets without native USB: src/common/tusb_mcu.h rejects CFG_TUD_ENABLED on them
 _ESP_NO_NATIVE_USB = frozenset({'ESP32', 'ESP32C2', 'ESP32C3', 'ESP32C5', 'ESP32C6', 'ESP32C61', 'ESP32H2'})
 _TUD_ENABLED_RE = re.compile(r'^[ \t]*#[ \t]*define[ \t]+CFG_TUD_ENABLED\b(.*)$', re.M)
-_C_COMMENT_RE = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+C_COMMENT_RE = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
 
 
 
@@ -317,7 +317,7 @@ def _enables_device(ex_dir):
         text = (pathlib.Path(ex_dir) / 'src' / 'tusb_config.h').read_text(**_TEXT)
     except OSError:
         return False
-    return [v.strip() for v in _TUD_ENABLED_RE.findall(_C_COMMENT_RE.sub('', text))] == ['1']
+    return [v.strip() for v in _TUD_ENABLED_RE.findall(C_COMMENT_RE.sub('', text))] == ['1']
 
 
 @_cwd_cache

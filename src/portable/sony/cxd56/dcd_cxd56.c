@@ -92,14 +92,15 @@ static int _dcd_bind(FAR struct usbdevclass_driver_s *driver, FAR struct usbdev_
   #ifdef EP_ALLOCREQ
   // SDK v2
   usbdcd_driver.req[0] = EP_ALLOCREQ(usbdcd_driver.ep[0]);
-  if (usbdcd_driver.req[0] != NULL) {
-    usbdcd_driver.req[0]->len = 64;
-    usbdcd_driver.req[0]->buf = EP_ALLOCBUFFER(usbdcd_driver.ep[0], 64);
-    if (!usbdcd_driver.req[0]->buf) {
-      EP_FREEREQ(usbdcd_driver.ep[0], usbdcd_driver.req[0]);
-      usbdcd_driver.req[0] = NULL;
-      return ENOMEM;
-    }
+  if (usbdcd_driver.req[0] == NULL) {
+    return ENOMEM;
+  }
+  usbdcd_driver.req[0]->len = 64;
+  usbdcd_driver.req[0]->buf = EP_ALLOCBUFFER(usbdcd_driver.ep[0], 64);
+  if (!usbdcd_driver.req[0]->buf) {
+    EP_FREEREQ(usbdcd_driver.ep[0], usbdcd_driver.req[0]);
+    usbdcd_driver.req[0] = NULL;
+    return ENOMEM;
   }
   #else
   // SDK v3
@@ -198,7 +199,8 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   usbdcd_driver.setup_processed = true;
   usbdcd_driver.setup_queue = osal_queue_create(&_setup_queue_def);
 
-  usbdev_register(&usbdcd_driver.usbdevclass_driver);
+  // a failed _dcd_bind() comes back as its positive errno
+  TU_ASSERT(usbdev_register(&usbdcd_driver.usbdevclass_driver) == 0);
 
   return true;
 }

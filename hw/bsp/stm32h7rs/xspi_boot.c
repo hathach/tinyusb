@@ -243,7 +243,7 @@ BOOT_FUNC void Reset_Handler(void) {
 
   __libc_init_array();
   (void) main();
-  while (1) {}
+  while (1) {} //-V776 halts, nothing to return to
 }
 
 #endif

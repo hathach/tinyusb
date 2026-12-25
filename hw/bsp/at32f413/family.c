@@ -42,7 +42,7 @@ void uart_print_init(uint32_t baudrate);
 void USBFS_H_CAN1_TX_IRQHandler(void) {
   tud_int_handler(0);
 }
-void USBFS_L_CAN1_RX0_IRQHandler(void) {
+void USBFS_L_CAN1_RX0_IRQHandler(void) { //-V524 USB vectors share one handler
   tud_int_handler(0);
 }
 void USBFS_MAPH_IRQHandler(void) {

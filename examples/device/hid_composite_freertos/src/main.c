@@ -144,7 +144,7 @@ void usb_device_task(void* param)
   board_init_after_tusb();
 
   // RTOS forever loop
-  while (1)
+  while (1) //-V776 an RTOS task never returns
   {
     // put this thread to waiting state until there is new events
     tud_task();

@@ -397,6 +397,10 @@
     # osal_none's real mutex, for _usbh_mutex's lifetime
     :test_usbh_mutex:
       - TUP_MCU_MULTIPLE_CORE=1
+    :test_bth_descriptor.c: # full name: the substring would also match test_bth_descriptor_no_voice
+      - CFG_TUD_BTH_ISO_ALT_COUNT=2
+    :test_bth_descriptor_no_voice:
+      - CFG_TUD_BTH_ISO_ALT_COUNT=0
   :release: []
 
   # Enable to inject name of a test as a unique compilation symbol into its respective executable build.

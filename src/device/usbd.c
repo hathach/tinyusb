@@ -416,7 +416,7 @@ TU_ATTR_ALWAYS_INLINE static inline usbd_class_driver_t const * get_driver(uint8
     driver = &_app_driver[drvid];
   } else{
     drvid -= _app_driver_count;
-    if (_builtin_driver_count > 0 && drvid < _builtin_driver_count) {
+    if (drvid < _builtin_driver_count) {
       driver = &_usbd_driver[drvid];
     }
   }
@@ -435,7 +435,7 @@ static uint8_t _usbd_rhport = RHPORT_INVALID;
 static OSAL_SPINLOCK_DEF(_usbd_spin, usbd_int_set);
 
 // Event queue: usbd_int_set() is used as mutex in OS NONE config
-OSAL_QUEUE_DEF(usbd_int_set, _usbd_qdef, CFG_TUD_TASK_QUEUE_SZ, dcd_event_t);
+OSAL_QUEUE_DEF(usbd_int_set, _usbd_qdef, CFG_TUD_TASK_QUEUE_SZ, dcd_event_t); //-V1063 the copy unit is one byte on some MCUs
 static osal_queue_t _usbd_q;
 
 // held by usbd_defer_func_after_queue(), set and run by the usbd task only
@@ -636,7 +636,7 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   TU_ASSERT(rh_init);
   tu_sysview_init(); // no-op unless a SYSVIEW level is set; here so tud_init() alone starts recording
  #if CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
-  char const* speed_str = 0;
+  char const* speed_str = "Unknown";
   switch (rh_init->speed) {
     case TUSB_SPEED_HIGH:
       speed_str = "High";
@@ -715,7 +715,7 @@ bool tud_deinit(uint8_t rhport) {
   TU_ASSERT(dcd_deinit(rhport));
 
   // Deinit class drivers
-  for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
+  for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) { //-V779 reachable when the port overrides the weak dcd_deinit
     usbd_class_driver_t const* driver = get_driver(i);
     if(driver && driver->deinit) {
       TU_LOG_USBD("%s deinit\r\n", driver->name);
@@ -873,8 +873,8 @@ static void usbd_process_event(dcd_event_t* event) {
           TU_LOG_USBD("  Control stage not continued\r\n");
         }
       } else {
-        TU_LOG_USBD("  %s xfer callback\r\n", driver->name);
-        driver->xfer_cb(event->rhport, ep_addr, (xfer_result_t) event->xfer_complete.result, event->xfer_complete.len);
+        TU_LOG_USBD("  %s xfer callback\r\n", driver->name); //-V522 checked above when epnum is not 0
+        driver->xfer_cb(event->rhport, ep_addr, (xfer_result_t) event->xfer_complete.result, event->xfer_complete.len); //-V522 checked above when epnum is not 0
       }
       break;
     }
@@ -1507,7 +1507,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
         TU_VERIFY(TUSB_REQ_TYPE_STANDARD == p_request->bmRequestType_bit.type);
 
         // Clear complete callback if driver set since it can also stall the request.
-        ctrl_xfer->complete_cb = NULL;
+        ctrl_xfer->complete_cb = NULL; //-V1048 a driver callback may have set it
 
         switch (p_request->bRequest) { //-V2520
           case TUSB_REQ_GET_INTERFACE: {
@@ -1587,7 +1587,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
       uint8_t const ep_num  = tu_edpt_number(ep_addr);
       uint8_t const ep_dir  = tu_edpt_dir(ep_addr);
 
-      TU_ASSERT(ep_num < TU_ARRAY_SIZE(_usbd_dev.ep2drv) );
+      TU_ASSERT(ep_num < TU_ARRAY_SIZE(_usbd_dev.ep2drv) ); //-V547 constant in this configuration
       usbd_class_driver_t const * driver = get_driver(_usbd_dev.ep2drv[ep_num][ep_dir]);
 
       if (TUSB_REQ_TYPE_STANDARD != p_request->bmRequestType_bit.type) {
@@ -1621,7 +1621,7 @@ static bool process_setup_received(uint8_t rhport, tusb_control_request_t const 
             // Some classes such as USBTMC need to clear/re-init their buffer on CLEAR_FEATURE.
             // Clear complete callback if driver set since it can also stall the request.
             (void) invoke_class_control(rhport, driver, p_request);
-            ctrl_xfer->complete_cb = NULL;
+            ctrl_xfer->complete_cb = NULL; //-V1048 invoke_class_control may have set it
 
             // STD request must always be ACKed; skip ZLP status if driver already did that.
             if (!(_usbd_dev.ep_status[0][TUSB_DIR_IN] & TU_EDPT_STATE_BUSY)) {
@@ -2041,7 +2041,7 @@ bool usbd_defer_func_after_queue(osal_task_func_t func, void* param) {
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
   rhport = _usbd_rhport;
 
-  TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX);
+  TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX); //-V547 constant in this configuration
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
   return dcd_edpt_open(rhport, desc_ep);
@@ -2290,7 +2290,7 @@ bool usbd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packe
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
   rhport = _usbd_rhport;
 
-  TU_ASSERT(tu_edpt_number(ep_addr) < CFG_TUD_ENDPPOINT_MAX);
+  TU_ASSERT(tu_edpt_number(ep_addr) < CFG_TUD_ENDPPOINT_MAX); //-V547 constant in this configuration
   return dcd_edpt_iso_alloc(rhport, ep_addr, largest_packet_size);
 #else
   (void) rhport; (void) ep_addr; (void) largest_packet_size;
@@ -2305,7 +2305,7 @@ bool usbd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep)
   uint8_t const epnum = tu_edpt_number(desc_ep->bEndpointAddress);
   uint8_t const dir = tu_edpt_dir(desc_ep->bEndpointAddress);
 
-  TU_ASSERT(epnum < CFG_TUD_ENDPPOINT_MAX);
+  TU_ASSERT(epnum < CFG_TUD_ENDPPOINT_MAX); //-V547 constant in this configuration
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
   _usbd_dev.ep_status[epnum][dir] = 0;

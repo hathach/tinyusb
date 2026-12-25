@@ -321,7 +321,7 @@ void led_blinking_task(void* param) {
   static uint32_t start_ms = 0;
   static bool led_state = false;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     #if CFG_TUSB_OS == OPT_OS_FREERTOS
     vTaskDelay(blink_interval_ms / portTICK_PERIOD_MS);
     #else
@@ -383,7 +383,7 @@ void usb_device_task(void* param) {
   board_init_after_tusb();
 
   // RTOS forever loop
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     tud_task(); // put thread to waiting state until there is a new event
   }
 }

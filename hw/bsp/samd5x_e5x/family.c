@@ -76,7 +76,7 @@ TU_ATTR_ALWAYS_INLINE static inline void USB_Any_Handler(void) {
 }
 
 void USB_0_Handler(void) { USB_Any_Handler(); }
-void USB_1_Handler(void) { USB_Any_Handler(); }
+void USB_1_Handler(void) { USB_Any_Handler(); } //-V524 USB vectors share one handler
 void USB_2_Handler(void) { USB_Any_Handler(); }
 void USB_3_Handler(void) { USB_Any_Handler(); }
 
