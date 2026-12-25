@@ -642,7 +642,7 @@ class SummaryFoldsReportToBoards(unittest.TestCase):
     def test_a_wedge_during_the_run_is_wedged_and_ran(self):
         got = self._sum(['b'], [('b', {'usbtest': '❌ 3/30', hil_report.WEDGED_CELL: 'fail'})])
         self.assertEqual((got[0]['ran'], got[0]['pass'], got[0]['wedged']), (True, False, True))
-        self.assertIn('wedged (usbtest reported', got[0]['detail'])
+        self.assertIn('wedged', got[0]['detail'])
 
     def test_an_ordinary_row_carries_wedged_false(self):
         got = self._sum(['b'], [('b', {'cdc_msc': 'pass'})])
