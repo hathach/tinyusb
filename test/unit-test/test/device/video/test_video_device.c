@@ -186,6 +186,8 @@ void test_video_clear_on_nonhalted_endpoint_keeps_pending_payload(void) {
 }
 
 void test_video_rejected_commit_keeps_payload_size(void) {
+  open_iso_stream();
+  set_interface(1);
   TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
   const uint16_t committed_length = payload_length;
   accept_commit                   = false;
@@ -206,6 +208,7 @@ void test_video_rejected_commit_keeps_payload_size(void) {
 
 // #4427: the values of a COMMIT the application rejects are not stored.
 void test_video_rejected_commit_keeps_committed_values(void) {
+  open_iso_stream(); // whose payload size follows the interval
   accept_commit = false;
   commit_interval(10000000);
   video_probe_and_commit_control_t committed = vs_get_cur(1, VIDEO_VS_CTL_COMMIT);
@@ -222,6 +225,7 @@ void test_video_rejected_commit_keeps_committed_values(void) {
 // A host probes the settings it then commits. Rejecting that COMMIT keeps the last accepted settings: the PROBE before
 // it must not have replaced them, while PROBE still reports what was probed.
 void test_video_rejected_commit_after_probe_keeps_committed_values(void) {
+  open_iso_stream();
   accept_commit = true;
   commit_interval(10000000);
 
@@ -460,9 +464,9 @@ void test_video_commit_rejects_unresolved_parameters(void) {
   TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_COMMIT, 0));
   in_commit = false;
 
-  // the earlier COMMIT (100 ms frames) still sizes the payloads
+  // the earlier COMMIT still sizes the payloads
   TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
-  TEST_ASSERT_EQUAL(8, payload_length);
+  TEST_ASSERT_EQUAL(64, payload_length);
 }
 
 // A zero-size frame resolves every field but sizes the payload to its header alone, which carries no frame data.
@@ -475,4 +479,73 @@ void test_video_commit_rejects_payload_no_larger_than_header(void) {
   in_commit = true;
   TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_COMMIT, 1000000));
   in_commit = false;
+}
+
+// #2139: Linux streams bulk only when a payload is larger than one packet, so it must not follow the frame interval as
+// an isochronous one does.
+void test_video_bulk_payload_ignores_the_frame_interval(void) {
+  for (uint32_t interval = 1000000; interval <= 10000000; interval += 9000000) {
+    TEST_ASSERT_TRUE(vs_set_cur(1, VIDEO_VS_CTL_PROBE, interval));
+    TEST_ASSERT_EQUAL_UINT32(64, vs_get_cur(1, VIDEO_VS_CTL_PROBE).dwMaxPayloadTransferSize);
+    commit_interval(interval);
+    TEST_ASSERT_EQUAL_UINT32(64, vs_get_cur(1, VIDEO_VS_CTL_COMMIT).dwMaxPayloadTransferSize);
+  }
+}
+
+// A last payload of whole packets, shorter than the committed size, ends with a zero-length packet.
+void test_video_bulk_frame_ending_on_a_packet_boundary_sends_zlp(void) {
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, 62 + 30));
+  uint16_t const lengths[] = {64, 32, 0};
+  for (unsigned i = 0; i < 3; ++i) {
+    TEST_ASSERT_EQUAL(i + 1, submitted);
+    TEST_ASSERT_EQUAL(lengths[i], payload_length);
+    TEST_ASSERT_EQUAL(0, completed);
+    claimed = false;
+    TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  }
+  TEST_ASSERT_EQUAL(3, submitted);
+  TEST_ASSERT_EQUAL(1, completed);
+}
+
+// A payload of the committed size, or one ending in a short packet, needs none.
+void test_video_bulk_frame_ending_otherwise_sends_no_zlp(void) {
+  size_t const sizes[] = {62, 62 + 31, 29};
+  for (unsigned i = 0; i < 3; ++i) {
+    submitted = completed = 0;
+    TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizes[i]));
+    while (!completed) {
+      claimed = false;
+      TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+      TEST_ASSERT_NOT_EQUAL(0, payload_length);
+    }
+    TEST_ASSERT_EQUAL((sizes[i] + 61) / 62, submitted);
+  }
+}
+
+// Sends a frame of one whole 32-byte packet, whose completion must queue the zero-length packet.
+static void submit_frame_needing_zlp(void) {
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, 30));
+  TEST_ASSERT_EQUAL(32, payload_length);
+  claimed = false;
+}
+
+void test_video_refused_zlp_aborts_the_frame(void) {
+  submit_frame_needing_zlp();
+  refuse_xfer = true;
+  TEST_ASSERT_FALSE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  refuse_xfer = false;
+  TEST_ASSERT_EQUAL(1, aborted);
+  TEST_ASSERT_EQUAL(0, completed);
+  deliver_frame();
+}
+
+// Every byte of the frame went out, so a COMMIT before the zero-length packet completes does not abort it.
+void test_video_recommit_with_zlp_pending_completes_normally(void) {
+  submit_frame_needing_zlp();
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  commit();
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, 0));
+  TEST_ASSERT_EQUAL(1, completed);
+  TEST_ASSERT_EQUAL(0, aborted);
 }

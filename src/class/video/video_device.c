@@ -536,6 +536,24 @@ static inline void const *_find_desc_frame(void const *beg, void const *end, uin
   return end;
 }
 
+/** Whether video data flows over a bulk endpoint, which alternate setting 0 then holds (UVC 1.5 2.4.3) */
+static bool _is_bulk_stream(videod_streaming_interface_t const *stm, tusb_desc_vs_itf_t const *vs) {
+  void const *end = _videod_itf[stm->index_vc].beg + stm->desc.end;
+  void const *ep  = _find_desc_ep(_next_desc(vs, end), end);
+  return (ep != end) && (vs->stm.bEndpointAddress == _desc_ep_addr(ep));
+}
+
+/** Largest payload transfer, including its header. An isochronous payload is one millisecond's share of a video
+ * frame. A bulk one has no rate and spans packets: a whole video frame if the buffer holds it. */
+static uint32_t _max_payload_size(videod_streaming_interface_t const *stm, tusb_desc_vs_itf_t const *vs,
+                                  uint32_t frame_size, uint32_t interval_ms) {
+  uint32_t size = frame_size;
+  if ((0 != interval_ms) && !_is_bulk_stream(stm, vs)) {
+    size = (frame_size + interval_ms - 1) / interval_ms;
+  }
+  return TU_MIN(size + sizeof(tusb_video_payload_header_t), CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE);
+}
+
 /** Set uniquely determined values to variables that have not been set
  *
  * @param[in,out] param       Target */
@@ -629,11 +647,7 @@ static bool _update_streaming_parameters(videod_streaming_interface_t const *stm
   }
   uint_fast32_t interval_ms = interval / 10000;
   TU_ASSERT(interval_ms != 0);
-  uint_fast32_t payload_size = (frame_size + interval_ms - 1) / interval_ms + 2;
-  if (CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE < payload_size) {
-    payload_size = CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE;
-  }
-  param->dwMaxPayloadTransferSize = payload_size;
+  param->dwMaxPayloadTransferSize = _max_payload_size(stm, vs, frame_size, interval_ms);
   return true;
 }
 
@@ -792,17 +806,7 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
     if (0 == interval) {
       param->dwMaxPayloadTransferSize = 0;
     } else {
-      uint_fast32_t frame_size = param->dwMaxVideoFrameSize;
-      uint_fast32_t payload_size;
-      if (0 == interval_ms) {
-        payload_size = frame_size + 2;
-      } else {
-        payload_size = (frame_size + interval_ms - 1) / interval_ms + 2;
-      }
-      if (CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE < payload_size) {
-        payload_size = CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE;
-      }
-      param->dwMaxPayloadTransferSize = payload_size;
+      param->dwMaxPayloadTransferSize = _max_payload_size(stm, vs, param->dwMaxVideoFrameSize, interval_ms);
     }
     return true;
   }
@@ -1670,9 +1674,16 @@ bool videod_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_
   return false;
 }
 
-bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
-  (void)xferred_bytes;
+/* Whether a bulk payload of `len` bytes, below the committed maximum, ended on a packet boundary: the host cannot tell
+ * that it ended, and would append the next frame. */
+static bool _need_zlp(videod_streaming_interface_t const *stm, uint32_t len) {
+  tusb_desc_endpoint_t const *ep =
+    (tusb_desc_endpoint_t const *)(_videod_itf[stm->index_vc].beg + stm->desc.ep[0]);
+  return (TUSB_XFER_BULK == ep->bmAttributes.xfer) && (0 != len) && (len < stm->max_payload_transfer_size) &&
+         (0 == (len & (tu_edpt_packet_size(ep) - 1u)));
+}
 
+bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   uint_fast8_t const itf = _find_stm_by_ep(ep_addr);
   TU_ASSERT(itf < CFG_TUD_VIDEO_STREAMING);
   videod_streaming_interface_t *stm = &_videod_streaming_itf[itf];
@@ -1684,10 +1695,10 @@ bool videod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint3
   }
   if (result != XFER_RESULT_SUCCESS || stm->frame_abort_pending) {
     _finish_frame(stm, true);
-  } else if (stm->offset < stm->bufsize) {
+  } else if (stm->offset < stm->bufsize || _need_zlp(stm, xferred_bytes)) {
     bool queued = usbd_edpt_claim(rhport, ep_addr);
     if (queued) {
-      uint_fast16_t const pkt_len = _prepare_in_payload(stm, stm_epbuf->buf);
+      uint_fast16_t const pkt_len = (stm->offset < stm->bufsize) ? _prepare_in_payload(stm, stm_epbuf->buf) : 0;
       queued = usbd_edpt_xfer(rhport, ep_addr, stm_epbuf->buf, (uint16_t) pkt_len, false);
     }
     if (!queued) {
