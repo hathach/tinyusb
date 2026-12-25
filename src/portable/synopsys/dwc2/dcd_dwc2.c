@@ -484,9 +484,9 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
     if (!edpt_is_enabled(dep)) {
       dep->diepctl |= DIEPCTL_SNAK | stall_mask;
     } else {
-      // Stop transmitting packets and NAK IN xfers.
+      // Stop transmitting packets and NAK IN xfers. INEPNE need not come if the transfer completes first
       dep->diepctl |= DIEPCTL_SNAK;
-      while ((dep->diepint & DIEPINT_INEPNE) == 0) {}
+      while ((dep->diepint & DIEPINT_INEPNE) == 0 && edpt_is_enabled(dep)) {}
 
       edpt_disable_in_nak(dep, stall_mask);
     }

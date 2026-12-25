@@ -138,6 +138,7 @@ void test_out_irq_clears_all_dma(void) {
 // SIGALRM is the core, and the USB interrupt that hits edpt_disable() in a wait
 typedef enum {
   XFER_COMPLETES, // the last packet is acknowledged before the NAK takes effect
+  XFER_COMPLETES_NO_INEPNE,
   XFER_GOES_ON,   // TXFE: the endpoint stays enabled until the EPDIS
 } core_mode_t;
 
@@ -154,11 +155,14 @@ static void core_interrupt(int sig) {
     case 0: { // NAK in effect
       test_regs.gintsts = GINTSTS_BOUTNAKEFF;
       uint32_t latched = 0;
-      if (core_mode == XFER_COMPLETES) {
-        dep->ctl &= ~EPCTL_EPENA;
-        latched = DIEPINT_XFRC;
+      if (core_dir == TUSB_DIR_IN && core_mode != XFER_COMPLETES_NO_INEPNE) {
+        latched |= DIEPINT_INEPNE;
       }
-      ep_irq(core_dir, latched | (core_dir == TUSB_DIR_IN ? DIEPINT_INEPNE : 0u));
+      if (core_mode != XFER_GOES_ON) {
+        dep->ctl &= ~EPCTL_EPENA;
+        latched |= DIEPINT_XFRC;
+      }
+      ep_irq(core_dir, latched);
       break;
     }
 
@@ -185,7 +189,7 @@ static void check_disable(uint8_t dir, core_mode_t mode, bool stall) {
   test_watchdog_arm(core_interrupt, 1);
 
   edpt_disable(RHPORT, ep_addr, stall, false);
-  TEST_ASSERT_EQUAL(mode == XFER_COMPLETES ? 1 : 2, core_ticks);
+  TEST_ASSERT_EQUAL(mode == XFER_GOES_ON ? 2 : 1, core_ticks);
   TEST_ASSERT_BITS_LOW(EPCTL_EPENA | EPCTL_EPDIS, dep->ctl);
   if (stall) {
     TEST_ASSERT_BITS_HIGH(EPCTL_STALL, dep->ctl);
@@ -200,6 +204,11 @@ void test_disable_in_when_the_transfer_completes_first(void) {
 
 void test_stall_in_when_the_transfer_completes_first(void) {
   check_disable(TUSB_DIR_IN, XFER_COMPLETES, true);
+}
+
+void test_stall_in_when_the_transfer_completes_without_inepne_dma(void) {
+  use_dma();
+  check_disable(TUSB_DIR_IN, XFER_COMPLETES_NO_INEPNE, true);
 }
 
 void test_stall_in_when_the_transfer_goes_on(void) {
