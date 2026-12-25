@@ -154,8 +154,10 @@ void remove_tree_hcd_deinit_observer(void) {}
 bool test_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   (void) rhport;
   (void) daddr;
-  TEST_ASSERT_EQUAL_PTR(USBH_TASK, current_task); // another task's EP0 abort only records it
-  TEST_ASSERT_FALSE(mutex_held);
+  if (tu_edpt_number(ep_addr) == 0) {
+    TEST_ASSERT_EQUAL_PTR(USBH_TASK, current_task); // another task's EP0 abort only records it
+    TEST_ASSERT_FALSE(mutex_held);
+  }
   hcd_abort_count++;
   abort_ep_addr        = ep_addr;
   setup_count_at_abort = setup_send_count;
@@ -1515,4 +1517,145 @@ void test_task_invokes_due_delayed_func_with_its_arg(void) {
   TEST_ASSERT_EQUAL(1, taken_arg);
   TEST_ASSERT_EQUAL_PTR(taken_after, _usbh_data.call_after.func);
   TEST_ASSERT_EQUAL(2, _usbh_data.call_after.arg);
+}
+
+//--------------------------------------------------------------------+
+// Non-control abort from another task
+//--------------------------------------------------------------------+
+enum { EP_IN = 0x81 };
+
+static void submit_edpt_xfer(void) {
+  static uint8_t buf[8];
+  tuh_xfer_t xfer = {
+    .daddr = DADDR, .ep_addr = EP_IN, .buflen = sizeof(buf), .buffer = buf, .complete_cb = async_complete};
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&xfer));
+}
+
+// The callback runs once, in the usbh task; the endpoint is free as soon as the abort returns, as it always was
+void test_edpt_abort_from_app_task_calls_back_in_usbh_task(void) {
+  submit_edpt_xfer();
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  TEST_ASSERT_EQUAL(0, async_complete_count);
+  submit_edpt_xfer();
+
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, async_result);
+  TEST_ASSERT_EQUAL_PTR(USBH_TASK, async_task);
+
+  // the new transfer is still in progress and completes on its own
+  TEST_ASSERT_TRUE(usbh_edpt_busy(DADDR, EP_IN));
+  hcd_event_xfer_complete(DADDR, EP_IN, 8, XFER_RESULT_SUCCESS, false);
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(2, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, async_result);
+}
+
+// The device is removed before the usbh task gets to the callback: it still runs
+void test_edpt_abort_callback_survives_removal(void) {
+  submit_edpt_xfer();
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  current_task = USBH_TASK;
+  remove_device_tree(RHPORT, 0, 0);
+  current_task = APP_TASK;
+
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, async_result);
+}
+
+// #4178: closed with its completion still queued, and reopened, the endpoint keeps the old transfer until that event: a
+// new one cannot be completed by it
+void test_edpt_close_waits_for_queued_completion(void) {
+  static const tusb_desc_endpoint_t desc = {
+    .bLength = sizeof(tusb_desc_endpoint_t), .bDescriptorType = TUSB_DESC_ENDPOINT, .bEndpointAddress = EP_IN,
+    .bmAttributes = {.xfer = TUSB_XFER_BULK}, .wMaxPacketSize = 64};
+  tuh_xfer_t next = {.daddr = DADDR, .ep_addr = EP_IN, .complete_cb = async_complete};
+  submit_edpt_xfer();
+  hcd_event_xfer_complete(DADDR, EP_IN, 8, XFER_RESULT_SUCCESS, false);
+  hcd_abort_result = false;
+  TEST_ASSERT_FALSE(tuh_edpt_close(DADDR, EP_IN));
+  TEST_ASSERT_TRUE(tuh_edpt_open(DADDR, &desc));
+  TEST_ASSERT_FALSE(tuh_edpt_xfer(&next));
+
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, async_result);
+
+  TEST_ASSERT_TRUE(tuh_edpt_close(DADDR, EP_IN));
+  TEST_ASSERT_TRUE(tuh_edpt_open(DADDR, &desc));
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&next));
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+}
+
+extern void (*hcd_edpt_close_hook)(void); // usbh_test_hcd_stubs.c
+static bool submit_in_close_ok;
+
+static void submit_in_close(void) {
+  tuh_xfer_t xfer = {.daddr = DADDR, .ep_addr = EP_IN, .complete_cb = async_complete};
+  submit_in_close_ok = tuh_edpt_xfer(&xfer);
+}
+
+// Another task submits while the HCD closes the endpoint, busy or idle before: accepted, the transfer would be lost
+// with the endpoint and never call back
+void test_edpt_close_keeps_other_tasks_out(void) {
+  submit_in_close_ok  = true;
+  hcd_edpt_close_hook = submit_in_close;
+  submit_edpt_xfer();
+  TEST_ASSERT_TRUE(tuh_edpt_close(DADDR, EP_IN));
+  TEST_ASSERT_FALSE(submit_in_close_ok);
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, async_result);
+
+  submit_in_close_ok  = true;
+  hcd_edpt_close_hook = submit_in_close;
+  TEST_ASSERT_TRUE(tuh_edpt_close(DADDR, EP_IN));
+  TEST_ASSERT_FALSE(submit_in_close_ok);
+
+  submit_edpt_xfer(); // free again
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+}
+
+static bool usbh_task_claim_ok;
+static bool app_task_claim_ok;
+
+static void claim_in_aborted_cb(tuh_xfer_t *xfer) {
+  usbh_task_claim_ok = usbh_edpt_claim(xfer->daddr, xfer->ep_addr);
+  current_task       = APP_TASK;
+  app_task_claim_ok  = usbh_edpt_claim(xfer->daddr, xfer->ep_addr);
+  current_task       = USBH_TASK;
+}
+
+// Only the usbh task is refused the endpoint during the callback: a stream another task writes then would not be sent
+void test_edpt_abort_callback_refuses_only_usbh_task(void) {
+  tuh_xfer_t xfer = {.daddr = DADDR, .ep_addr = EP_IN, .complete_cb = claim_in_aborted_cb};
+  TEST_ASSERT_TRUE(tuh_edpt_xfer(&xfer));
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  run_usbh_task();
+  TEST_ASSERT_FALSE(usbh_task_claim_ok);
+  TEST_ASSERT_TRUE(app_task_claim_ok);
+}
+
+// The usbh task processes the completion while the abort waits for the mutex: there is nothing left to abort
+void test_edpt_abort_losing_to_completion_calls_back_once(void) {
+  submit_edpt_xfer();
+  hcd_event_xfer_complete(DADDR, EP_IN, 8, XFER_RESULT_SUCCESS, false);
+  lock_hook = run_usbh_task;
+  TEST_ASSERT_FALSE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  TEST_ASSERT_EQUAL(0, hcd_abort_count);
+
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, async_result);
+}
+
+// tuh_deinit() before the usbh task got to the callback: it runs then
+void test_edpt_abort_callback_runs_at_deinit(void) {
+  submit_edpt_xfer();
+  TEST_ASSERT_TRUE(tuh_edpt_abort_xfer(DADDR, EP_IN));
+  current_task = USBH_TASK;
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_ABORTED, async_result);
 }

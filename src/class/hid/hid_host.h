@@ -145,7 +145,8 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
 // transaction error or the device is gone. The default calls tuh_hid_receive_report() again after a transient
 // error (XFER_RESULT_FAILED, XFER_RESULT_TIMEOUT), so polling goes on as it does when the application re-arms from
 // tuh_hid_report_received_cb(). It does not re-arm after XFER_RESULT_STALLED, since the endpoint stays halted until
-// a CLEAR_FEATURE(ENDPOINT_HALT), nor after XFER_RESULT_ABORTED. Override it to change that.
+// a CLEAR_FEATURE(ENDPOINT_HALT). Override it to change that. XFER_RESULT_ABORTED (tuh_hid_receive_abort()) cannot be
+// re-armed from this callback.
 void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t idx, xfer_result_t result);
 
 // Invoked when sent report to device successfully via interrupt endpoint

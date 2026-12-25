@@ -142,13 +142,11 @@ typedef struct {
   uint8_t ep2drv[CFG_TUH_ENDPOINT_MAX][2]; // map endpoint to driver ( 0xff is invalid ), can use only 4-bit each
 
   volatile uint8_t ep_status[CFG_TUH_ENDPOINT_MAX][2];
+  uint16_t ep_aborted[2]; // per direction, bitmask of the endpoints whose aborted transfer's callback is running
 
 #if CFG_TUH_API_EDPT_XFER
   // TODO array can be CFG_TUH_ENDPOINT_MAX-1
-  struct {
-    tuh_xfer_cb_t complete_cb;
-    uintptr_t user_data;
-  }ep_callback[CFG_TUH_ENDPOINT_MAX][2];
+  volatile usbh_edpt_cb_t ep_callback[CFG_TUH_ENDPOINT_MAX][2]; // volatile: written before BUSY is set
 #endif
 
 } usbh_device_t;
@@ -411,6 +409,11 @@ static void control_xfer_cancel_device(uint8_t daddr);
 static void control_xfer_process_abort(void);
 static void control_xfer_abort(xfer_result_t result);
 
+static bool edpt_xfer_end(usbh_device_t* dev, uint8_t ep_addr, usbh_edpt_cb_t* cb);
+static bool edpt_xfer_callback(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t len,
+                               const usbh_edpt_cb_t* cb);
+static void edpt_aborted_callback(uint8_t daddr, uint8_t ep_addr, const usbh_edpt_cb_t* cb);
+
 TU_ATTR_ALWAYS_INLINE static inline usbh_device_t* get_device(uint8_t dev_addr) {
   TU_VERIFY(dev_addr > 0 && dev_addr <= TOTAL_DEVICES, NULL);
   return &_usbh_devices[dev_addr-1];
@@ -528,6 +531,19 @@ static void usbh_device_close(uint8_t rhport, uint8_t daddr) {
   }
 
   control_xfer_cancel_device(daddr);
+
+#if CFG_TUH_API_EDPT_XFER
+  // The application's transfers too. Not left to a completion: an HCD may drop them at a detach without one
+  for (uint8_t epnum = 1; dev != NULL && epnum < CFG_TUH_ENDPOINT_MAX; epnum++) {
+    for (uint8_t dir = 0; dir < 2; dir++) {
+      const uint8_t  ep_addr = tu_edpt_addr(epnum, dir);
+      usbh_edpt_cb_t cb;
+      if (dev->ep_callback[epnum][dir].complete_cb != NULL && edpt_xfer_end(dev, ep_addr, &cb)) {
+        (void) edpt_xfer_callback(daddr, ep_addr, XFER_RESULT_FAILED, 0, &cb);
+      }
+    }
+  }
+#endif
 }
 
 //--------------------------------------------------------------------+
@@ -621,6 +637,16 @@ static void usbh_stack_deinit(void) {
     control_xfer_cancel_pending(&pending, XFER_RESULT_FAILED);
   }
   tu_fifo_clear(&_usbh_pending_ctrl_q);
+
+  #if CFG_TUSB_OS_HAS_SCHEDULER
+  // the callbacks of transfers other tasks aborted since the last tuh_task()
+  hcd_event_t event = { 0 };
+  while (usbh_queue_receive(_usbh_q, &event, 0)) {
+    if (event.event_id == USBH_EVENT_XFER_ABORTED) {
+      edpt_aborted_callback(event.dev_addr, event.ep_addr, &event.xfer_aborted);
+    }
+  }
+  #endif
 
   // Class drivers
   for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
@@ -836,7 +862,6 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
     case HCD_EVENT_XFER_COMPLETE: {
       uint8_t const ep_addr = event->xfer_complete.ep_addr;
       uint8_t const epnum = tu_edpt_number(ep_addr);
-      uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
 
       TU_LOG_USBH("[:%u] on EP %02X with %u bytes: %s\r\n",
                   event->dev_addr, ep_addr, (unsigned int) event->xfer_complete.len, tu_str_xfer_result[event->xfer_complete.result]);
@@ -851,42 +876,16 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
           return false;
         }
 
-        // clear busy and claimed
-        dev->ep_status[epnum][ep_dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
-
         if (0 == epnum) {
           usbh_control_xfer_cb(event->dev_addr, ep_addr, (xfer_result_t) event->xfer_complete.result, event->xfer_complete.len);
         } else {
-          // Prefer application callback over built-in one if available. This occurs when tuh_edpt_xfer() is used
-          // with enabled driver e.g HID endpoint
-          #if CFG_TUH_API_EDPT_XFER
-          tuh_xfer_cb_t const complete_cb = dev->ep_callback[epnum][ep_dir].complete_cb;
-          if (complete_cb != NULL) {
-            // re-construct xfer info
-            tuh_xfer_t xfer = {
-                .daddr       = event->dev_addr,
-                .ep_addr     = ep_addr,
-                .result      = (xfer_result_t)event->xfer_complete.result,
-                .actual_len  = event->xfer_complete.len,
-                .buflen      = 0,    // not available
-                .buffer      = NULL, // not available
-                .complete_cb = complete_cb,
-                .user_data   = dev->ep_callback[epnum][ep_dir].user_data
-            };
-            complete_cb(&xfer);
-          }else
-          #endif
-          {
-            uint8_t drv_id = dev->ep2drv[epnum][ep_dir];
-            usbh_class_driver_t const* driver = get_driver(drv_id);
-            if (driver != NULL) {
-              TU_LOG_USBH("  %s xfer callback\r\n", driver->name);
-              driver->xfer_cb(event->dev_addr, ep_addr, (xfer_result_t) event->xfer_complete.result,
-                              event->xfer_complete.len);
-            } else {
-              // no driver/callback responsible for this transfer
-              TU_ASSERT(false, false);
-            }
+          usbh_edpt_cb_t cb;
+          if (edpt_xfer_end(dev, ep_addr, &cb)) {
+            TU_ASSERT(edpt_xfer_callback(event->dev_addr, ep_addr, (xfer_result_t) event->xfer_complete.result,
+                                         event->xfer_complete.len, &cb),
+                      false); // no driver/callback responsible for this transfer
+          } else {
+            TU_LOG_USBH("  dropped, the transfer was aborted\r\n");
           }
         }
       }
@@ -898,6 +897,12 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
         event->func_call.func(event->func_call.param);
       }
       break;
+
+  #if CFG_TUSB_OS_HAS_SCHEDULER
+    case USBH_EVENT_XFER_ABORTED:
+      edpt_aborted_callback(event->dev_addr, event->ep_addr, &event->xfer_aborted);
+      break;
+  #endif
 
     default:
       // unknown event
@@ -1331,20 +1336,9 @@ static bool usbh_control_xfer_cb (uint8_t daddr, uint8_t ep_addr, xfer_result_t 
             break;
           }
 
-        case CONTROL_STAGE_ACK: {
-          // Abort all pending transfers if SET_CONFIGURATION request
-          // NOTE: should we force closing all non-control endpoints in the future?
-          if (request->bRequest == TUSB_REQ_SET_CONFIGURATION && request->bmRequestType == 0x00) {
-            for(uint8_t epnum=1; epnum<CFG_TUH_ENDPOINT_MAX; epnum++) {
-              for(uint8_t dir=0; dir<2; dir++) {
-                tuh_edpt_abort_xfer(daddr, tu_edpt_addr(epnum, dir));
-              }
-            }
-          }
-
+        case CONTROL_STAGE_ACK:
           control_xfer_complete(result);
           break;
-        }
 
         default: return false; // unsupported stage
       }
@@ -1375,6 +1369,17 @@ static void control_xfer_complete(xfer_result_t result) {
   };
 
   control_xfer_release_slot();
+
+  // Abort all pending transfers if SET_CONFIGURATION request, with the slot free: their callbacks may use it
+  // NOTE: should we force closing all non-control endpoints in the future?
+  if (result == XFER_RESULT_SUCCESS && request.bRequest == TUSB_REQ_SET_CONFIGURATION &&
+      request.bmRequestType == 0x00) {
+    for (uint8_t epnum = 1; epnum < CFG_TUH_ENDPOINT_MAX; epnum++) {
+      for (uint8_t dir = 0; dir < 2; dir++) {
+        tuh_edpt_abort_xfer(xfer_temp.daddr, tu_edpt_addr(epnum, dir));
+      }
+    }
+  }
 
   if (xfer_temp.complete_cb != NULL) {
     xfer_temp.complete_cb(&xfer_temp);
@@ -1526,17 +1531,124 @@ bool tuh_edpt_xfer(tuh_xfer_t* xfer) {
   return true;
 }
 
-static void edpt_release_busy(usbh_device_t* dev, uint8_t epnum, uint8_t dir) {
-  dev->ep_status[epnum][dir] &= (uint8_t) ~TU_EDPT_STATE_BUSY; // clear busy
-  tu_edpt_release(&dev->ep_status[epnum][dir], _usbh_mutex);
+// Under _usbh_mutex, on a busy endpoint: free it and hand the transfer's callback to the caller, who owes it one call
+static void edpt_xfer_take(usbh_device_t* dev, uint8_t ep_addr, usbh_edpt_cb_t* cb) {
+  const uint8_t epnum = tu_edpt_number(ep_addr);
+  const uint8_t dir   = tu_edpt_dir(ep_addr);
+#if CFG_TUH_API_EDPT_XFER
+  *cb = dev->ep_callback[epnum][dir];
+#else
+  *cb = (usbh_edpt_cb_t) {0};
+#endif
+  dev->ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+}
+
+// The transfer on ep_addr is over: take it. False if another task or a completion already has
+static bool edpt_xfer_end(usbh_device_t* dev, uint8_t ep_addr, usbh_edpt_cb_t* cb) {
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  const bool busy = (dev->ep_status[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)] & TU_EDPT_STATE_BUSY) != 0;
+  if (busy) {
+    edpt_xfer_take(dev, ep_addr, cb);
+  }
+  (void) osal_mutex_unlock(_usbh_mutex);
+  return busy;
+}
+
+// Abort the transfer on ep_addr and take it. In one lock: the usbh task must not complete it, and its callback start the
+// next one, in between. keep_claimed: the endpoint is not free afterwards but claimed by the caller
+static bool edpt_xfer_abort(usbh_device_t* dev, uint8_t daddr, uint8_t ep_addr, bool keep_claimed, usbh_edpt_cb_t* cb) {
+  volatile uint8_t* ep_state = &dev->ep_status[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)];
+  TU_VERIFY(*ep_state & TU_EDPT_STATE_BUSY); // skip if not busy, also before the first init creates the mutex
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  // removing: hcd_device_close() ran or is about to and drops the transfer; nothing new is admitted before it
+  const bool aborted = (!CFG_TUSB_OS_HAS_SCHEDULER || (*ep_state & TU_EDPT_STATE_BUSY)) &&
+                       (dev->removing || hcd_edpt_abort_xfer(dev->bus_info.rhport, daddr, ep_addr));
+  if (aborted) {
+    edpt_xfer_take(dev, ep_addr, cb);
+    if (keep_claimed) {
+      *ep_state |= TU_EDPT_STATE_CLAIMED;
+    }
+  }
+  (void) osal_mutex_unlock(_usbh_mutex);
+  return aborted;
+}
+
+// false without CFG_TUH_API_EDPT_XFER, so that the compiler leaves out what it guards
+TU_ATTR_ALWAYS_INLINE static inline bool edpt_has_app_cb(const usbh_edpt_cb_t* cb) {
+  return CFG_TUH_API_EDPT_XFER && cb->complete_cb != NULL;
+}
+
+// Usbh task only. Prefer the application callback over the class driver's if available. This occurs when
+// tuh_edpt_xfer() is used with enabled driver e.g HID endpoint. False if there is neither
+static bool edpt_xfer_callback(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t len,
+                               const usbh_edpt_cb_t* cb) {
+  if (edpt_has_app_cb(cb)) {
+    tuh_xfer_t xfer = {
+      .daddr       = daddr,
+      .ep_addr     = ep_addr,
+      .result      = result,
+      .actual_len  = len,
+      .buflen      = 0,    // not available
+      .buffer      = NULL, // not available
+      .complete_cb = cb->complete_cb,
+      .user_data   = cb->user_data
+    };
+    cb->complete_cb(&xfer);
+    return true;
+  }
+  const usbh_device_t* dev = get_device(daddr);
+  TU_VERIFY(dev != NULL);
+  usbh_class_driver_t const* driver = get_driver(dev->ep2drv[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)]);
+  TU_VERIFY(driver != NULL);
+  TU_LOG_USBH("  %s xfer callback\r\n", driver->name);
+  driver->xfer_cb(daddr, ep_addr, result, len);
+  return true;
+}
+
+// Usbh task only. The endpoint is refused to this task during the callback: one that submits again whatever the result,
+// as many do, does not undo the abort
+static void edpt_aborted_callback(uint8_t daddr, uint8_t ep_addr, const usbh_edpt_cb_t* cb) {
+  TU_VERIFY(edpt_has_app_cb(cb) || tuh_connected(daddr), ); // the class driver of a removed device is closed
+
+  usbh_device_t* dev = get_device(daddr);
+  if (dev == NULL) {
+    return; // not reached: daddr had an endpoint
+  }
+  // one callback may abort another endpoint: both stay refused until their own has returned
+  uint16_t*      ep_aborted = &dev->ep_aborted[tu_edpt_dir(ep_addr)];
+  const uint16_t outer      = *ep_aborted;
+  *ep_aborted = (uint16_t) (outer | TU_BIT(tu_edpt_number(ep_addr)));
+  (void) edpt_xfer_callback(daddr, ep_addr, XFER_RESULT_ABORTED, 0, cb);
+  *ep_aborted = outer;
+}
+
+// Run an aborted transfer's callback: here in the usbh task, else queued for it
+static void edpt_aborted_notify(uint8_t daddr, uint8_t ep_addr, const usbh_edpt_cb_t* cb) {
+  if (usbh_in_task()) {
+    _usbh_data.task_depth++; // the callback runs as the usbh task's: tuh_deinit() is refused from it
+    edpt_aborted_callback(daddr, ep_addr, cb);
+    _usbh_data.task_depth--;
+    return;
+  }
+#if CFG_TUSB_OS_HAS_SCHEDULER
+  const hcd_event_t event = {
+    .rhport       = _usbh_controller_id,
+    .event_id     = USBH_EVENT_XFER_ABORTED,
+    .dev_addr     = daddr,
+    .ep_addr      = ep_addr,
+    .xfer_aborted = *cb,
+  };
+  while (!usbh_queue_send(_usbh_q, &event, false)) {
+    usbh_sync_wait(); // full: the usbh task drains it
+  }
+  tuh_event_hook_cb(event.rhport, event.event_id, false);
+#endif
 }
 
 bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   TU_LOG_USBH("[%u] Abort requested on EP %02X\r\n", daddr, ep_addr);
-  const uint8_t epnum = tu_edpt_number(ep_addr);
-  const uint8_t dir   = tu_edpt_dir(ep_addr);
 
-  if (epnum == 0) {
+  if (tu_edpt_number(ep_addr) == 0) {
     // Only the usbh task touches the HCD's EP0 and runs control callbacks: carried out here in its context, else
     // recorded for its next pass
     TU_VERIFY(tuh_inited() && !_usbh_data.deinit_teardown); // no request to abort, or tuh_deinit() fails them all
@@ -1560,18 +1672,12 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
   } else {
     usbh_device_t* dev = get_device(daddr);
     TU_VERIFY(dev);
-
-    TU_VERIFY(dev->ep_status[epnum][dir] & TU_EDPT_STATE_BUSY); // non-control skip if not busy
-    if (dev->removing) {
-      // hcd_device_close() ran or is about to and drops the transfer; nothing new is admitted before it
-      edpt_release_busy(dev, epnum, dir);
-      return true;
-    }
-    // Abort, then mark as ready and release the endpoint. A transfer the HCD no longer has (completed, its event still
-    // queued) is not aborted: that event releases the endpoint. Released here, a new transfer could start into the
-    // same buffer, and the stale event would complete it with whatever that buffer holds by then.
-    TU_VERIFY(hcd_edpt_abort_xfer(dev->bus_info.rhport, daddr, ep_addr));
-    edpt_release_busy(dev, epnum, dir);
+    // A transfer the HCD no longer has (completed, its event still queued) is not aborted: that event releases the
+    // endpoint. Released here, a new transfer could start into the same buffer, and the stale event would complete it
+    // with whatever that buffer holds by then.
+    usbh_edpt_cb_t cb;
+    TU_VERIFY(edpt_xfer_abort(dev, daddr, ep_addr, false, &cb));
+    edpt_aborted_notify(daddr, ep_addr, &cb);
   }
 
   return true;
@@ -1629,6 +1735,7 @@ bool usbh_edpt_claim(uint8_t dev_addr, uint8_t ep_addr) {
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
+  TU_VERIFY(!(tu_bit_test(dev->ep_aborted[dir], epnum) && usbh_in_task())); // see edpt_aborted_callback()
   TU_VERIFY(tu_edpt_claim(&dev->ep_status[epnum][dir], _usbh_mutex));
   TU_LOG_USBH("[%u] Claimed EP 0x%02x\r\n", dev_addr, ep_addr);
 
@@ -1685,14 +1792,15 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t* bu
   TU_ASSERT(aligned);
 #endif
 
-  // Set busy first since the actual transfer can be complete before hcd_edpt_xfer()
-  // could return and USBH task can preempt and clear the busy
-  *ep_state |= TU_EDPT_STATE_BUSY;
-
 #if CFG_TUH_API_EDPT_XFER
+  // before BUSY: another task's abort takes the callback of a busy endpoint
   dev->ep_callback[epnum][dir].complete_cb = complete_cb;
   dev->ep_callback[epnum][dir].user_data   = user_data;
 #endif
+
+  // Set busy first since the actual transfer can be complete before hcd_edpt_xfer()
+  // could return and USBH task can preempt and clear the busy
+  *ep_state |= TU_EDPT_STATE_BUSY;
 
   if (hcd_edpt_xfer_traced(dev->bus_info.rhport, dev_addr, ep_addr, buffer, total_bytes)) {
     TU_LOG_USBH("OK\r\n");
@@ -1744,21 +1852,25 @@ bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
 }
 
 bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {
-  const uint8_t epnum = tu_edpt_number(ep_addr);
-  const uint8_t dir   = tu_edpt_dir(ep_addr);
-  TU_VERIFY(0 != epnum); // cannot close EP0
+  TU_VERIFY(0 != tu_edpt_number(ep_addr)); // cannot close EP0
   TU_VERIFY(tuh_inited()); // tuh_deinit() closed every endpoint before hcd_deinit()
   usbh_device_t* dev = get_device(daddr);
-  if (!tuh_edpt_abort_xfer(daddr, ep_addr)) { // abort any pending transfer
-    // the HCD had none to abort, but the endpoint is closing: release it all the same
-    if (dev != NULL && (dev->ep_status[epnum][dir] & TU_EDPT_STATE_BUSY)) {
-      edpt_release_busy(dev, epnum, dir);
-    }
+  TU_VERIFY(dev);
+  volatile uint8_t* ep_state = &dev->ep_status[tu_edpt_number(ep_addr)][tu_edpt_dir(ep_addr)];
+  usbh_edpt_cb_t    cb;
+  // Keep the endpoint claimed until it is closed: a transfer another task submits before would be lost with it. Refused
+  // while it is busy or claimed by another task: a completion that is queued or still to come releases it. Closed now,
+  // that completion could be lost, or taken for a transfer started after a reopen (#4178)
+  const bool aborted = edpt_xfer_abort(dev, daddr, ep_addr, true, &cb);
+  TU_VERIFY(aborted || tu_edpt_claim(ep_state, _usbh_mutex));
+  // removing: hcd_device_close() ran or is about to and closes the endpoint
+  const bool closed = (dev->removing || hcd_edpt_close(dev->bus_info.rhport, daddr, ep_addr));
+  (void) tu_edpt_release(ep_state, _usbh_mutex);
+  // after the HCD let go of the buffer. A class driver closes its own endpoints: it is not told
+  if (aborted && edpt_has_app_cb(&cb)) {
+    edpt_aborted_notify(daddr, ep_addr, &cb);
   }
-  if (dev != NULL && dev->removing) {
-    return true; // hcd_device_close() ran or is about to and closes the endpoint
-  }
-  return hcd_edpt_close(usbh_get_rhport(daddr), daddr, ep_addr);
+  return closed;
 }
 
 bool usbh_edpt_busy(uint8_t dev_addr, uint8_t ep_addr) {

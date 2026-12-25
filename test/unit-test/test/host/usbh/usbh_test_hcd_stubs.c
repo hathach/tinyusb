@@ -64,10 +64,17 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep
   return true;
 }
 
+void (*hcd_edpt_close_hook)(void); // runs once inside the next close
+
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   (void) rhport;
   (void) daddr;
   (void) ep_addr;
+  if (hcd_edpt_close_hook != NULL) {
+    void (*hook)(void) = hcd_edpt_close_hook;
+    hcd_edpt_close_hook = NULL;
+    hook();
+  }
   return true;
 }
 
