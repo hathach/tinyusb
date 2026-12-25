@@ -123,6 +123,13 @@ void tuh_midi_umount_cb(uint8_t idx) {
   umount_count++;
 }
 
+static uint8_t tx_cb_count;
+void tuh_midi_tx_cb(uint8_t idx, uint32_t xferred_bytes) {
+  (void) idx;
+  (void) xferred_bytes;
+  tx_cb_count++;
+}
+
 uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
   read_xfer_ep_addr = s->ep_addr;
   return 0;
@@ -464,4 +471,16 @@ void test_stream_read_rejects_buffer_smaller_than_event(void) {
   uint8_t cable_num = 0;
   TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL(sizeof(packet), tuh_midi_read_available(0));
+}
+
+void test_aborted_receive_is_not_rearmed(void) {
+  read_xfer_ep_addr = 0;
+  (void) midih_xfer_cb(MIDI_DEV_ADDR, MIDI_EP_IN, XFER_RESULT_ABORTED, 0);
+  TEST_ASSERT_EQUAL_HEX8(0, read_xfer_ep_addr);
+}
+
+void test_aborted_send_is_not_reported(void) {
+  tx_cb_count = 0;
+  (void) midih_xfer_cb(MIDI_DEV_ADDR, MIDI_EP_OUT, XFER_RESULT_ABORTED, 0);
+  TEST_ASSERT_EQUAL(0, tx_cb_count);
 }

@@ -20,9 +20,12 @@ void NVIC_DisableIRQ(IRQn_Type IRQn) {
   (void) IRQn;
 }
 
-// usbh and OS hooks the driver links against; the endpoint-open tests reach none of them
+// usbh and OS hooks the driver links against
+static unsigned event_count;
+
 void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
   (void) event;
+  event_count++;
   (void) in_isr;
 }
 
@@ -39,6 +42,8 @@ void tusb_time_delay_ms_api(uint32_t ms) {
 void setUp(void) {
   memset(&test_usbfsh, 0, sizeof(test_usbfsh));
   memset(&_hcd, 0, sizeof(_hcd));
+  _hcd.cur_idx = -1;
+  event_count  = 0;
 }
 
 void tearDown(void) {
@@ -106,4 +111,26 @@ void test_iso_interval_0_or_above_8_is_rejected(void) {
     TEST_ASSERT_FALSE(open_ep(1, 0x81, TUSB_XFER_ISOCHRONOUS, 64, rejected[i]));
     TEST_ASSERT_NULL(iso_in_ep());
   }
+}
+
+//--------------------------------------------------------------------+
+// Abort
+//--------------------------------------------------------------------+
+
+// #4178: only a transfer the driver still has is aborted. The event of a completed one is already queued, and usbh must
+// not release the endpoint before it.
+void test_abort_reports_whether_a_transfer_was_active(void) {
+  static uint8_t buf[8];
+  TEST_ASSERT_TRUE(open_ep(1, 0x81, TUSB_XFER_INTERRUPT, 8, 1));
+  TEST_ASSERT_FALSE(hcd_edpt_abort_xfer(0, 1, 0x81)); // nothing submitted yet
+
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf, sizeof(buf)));
+  TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, 0x81));
+  TEST_ASSERT_FALSE(hcd_edpt_abort_xfer(0, 1, 0x81)); // already aborted
+  TEST_ASSERT_EQUAL(0, event_count);
+
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf, sizeof(buf)));
+  xfer_complete((int8_t) (ep_find(1, 1, TUSB_DIR_IN) - _hcd.ep), XFER_RESULT_SUCCESS, true);
+  TEST_ASSERT_EQUAL(1, event_count);
+  TEST_ASSERT_FALSE(hcd_edpt_abort_xfer(0, 1, 0x81));
 }

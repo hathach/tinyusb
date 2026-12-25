@@ -1071,3 +1071,12 @@ void test_set_interface_unplug_does_not_mount(void) {
   TEST_ASSERT_EQUAL(1, config_complete_count); // Audio Control passed through only
   TEST_ASSERT_EQUAL(0, closed_count);
 }
+
+void test_midi2_aborted_receive_is_not_rearmed(void) {
+  reset_records();
+  enumerate(1, desc_same_addr_int_both, sizeof(desc_same_addr_int_both));
+  const uint8_t submitted = xfer_count;
+  TEST_ASSERT_GREATER_THAN(0, submitted); // the IN endpoint is armed
+  (void) midih2_xfer_cb(1, EP_IN, XFER_RESULT_ABORTED, 0);
+  TEST_ASSERT_EQUAL(submitted, xfer_count);
+}

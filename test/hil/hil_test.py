@@ -819,6 +819,71 @@ def check_msc_info(text, msc_devs):
             f'MSC capacity mismatch: reported {count} {size}-byte blocks, declared (count, size) {declared}')
 
 
+# Boards whose host controller driver cannot abort a transfer: hcd_edpt_abort_xfer() always returns false
+NO_ABORT_BOARDS = {
+    'ea4088_quickstart': 'ohci.c',
+    'frdm_k64f': 'hcd_ci_fs.c',
+}
+ABORT_TEST_TIME = 60   # s, host/abort_test: up to 25 s for the drive, 7 s for a second device, then the phases
+ABORT_VERDICT_RE = re.compile(rb'ABORT_TEST (?:PASS|FAIL[^\r\n]*)\r*\n')
+ABORT_COUNT_RE = re.compile(r'(idle|active|split): (\d+) of (\d+) aborted')
+
+
+def run_abort_test(ser) -> tuple:
+    """(report, all output) of host/abort_test. The firmware echoes the token typed here as "run <token>": only what
+    follows is this boot's, whatever the console still holds of an earlier one."""
+    token = os.urandom(4).hex().encode()
+    data = started = report = b''
+    type_at = time.monotonic()
+    deadline = type_at + enum_timeout() + ABORT_TEST_TIME
+    while time.monotonic() < deadline and not ABORT_VERDICT_RE.search(report):
+        assert not getattr(ser, 'eof', False), 'RTT console died (its server exited or the probe dropped off USB)'
+        if not started and time.monotonic() >= type_at:   # again: the board may not have been listening yet
+            serial_write_all(ser, token + b'\n')
+            type_at = time.monotonic() + 0.5
+        data += ser.read(ser.in_waiting or 1)
+        _, started, report = data.partition(b'run ' + token)
+    return report, data
+
+
+def check_abort_report(text, can_abort):
+    """Verify the firmware's verdict and the number of aborts the driver carried out; return the counts to print."""
+    assert not re.search(r'starts in \d+ s|^run ', text, re.M), 'abort_test: the board restarted during the test'
+    verdict = re.search(r'ABORT_TEST (PASS|FAIL.*)', text)
+    assert verdict, 'abort_test gave no verdict'
+    assert verdict.group(1) == 'PASS', f'abort_test: {verdict.group(1).strip()}'
+    counts = {phase: (int(done), int(rounds)) for phase, done, rounds in ABORT_COUNT_RE.findall(text)}
+    split_not_run = 'split: not run' in text   # a full-speed hub or host: the roster does not say which
+    assert {'idle', 'active'} <= counts.keys() and ('split' in counts) != split_not_run, \
+        f'abort_test: phase missing in {counts}'
+    for phase, (done, rounds) in counts.items():
+        if not can_abort:
+            assert done == 0, f'{phase}: {done} aborts by a driver listed in NO_ABORT_BOARDS'
+        elif phase != 'active':   # there the read can complete before each abort: nrf54lm20dk in slave mode
+            assert done == rounds, f'{phase}: only {done} of {rounds} aborted'
+    return ', '.join([f'{phase} {done}/{rounds}' for phase, (done, rounds) in counts.items()]
+                     + ['split: not run'] * split_not_run)
+
+
+def test_host_abort_test(board):
+    if not any(d.get('is_msc') for d in board.get('dev_attached', [])):
+        return 'skipped'
+
+    ser = open_console_reset(board)
+    try:
+        report, data = run_abort_test(ser)
+    finally:
+        ser.close()
+
+    text = report.decode('utf-8', errors='ignore')
+    try:
+        assert text, 'abort_test did not echo the token typed on its console'
+        print(f'\r\n  {check_abort_report(text, board["name"] not in NO_ABORT_BOARDS)} ', end='')
+    except AssertionError:
+        print(data.decode('utf-8', errors='ignore'))
+        raise
+
+
 def test_host_cdc_msc_hid(board):
     dev_attached = board.get('dev_attached', [])
     cdc_devs = [d for d in dev_attached if d.get('is_cdc')]

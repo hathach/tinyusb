@@ -656,6 +656,18 @@ void test_msc_host_csw_phase_error_any_residue_reported(void) {
   TEST_ASSERT_EQUAL(7, complete_csw.data_residue);
 }
 
+// An aborted data stage ends the command: no status stage follows
+void test_msc_host_data_stage_aborted_completes(void) {
+  enumerate();
+  start_data_in();
+  const uint8_t submitted = xfer_count;
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_ABORTED, 0));
+  TEST_ASSERT_EQUAL(submitted, xfer_count);
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
+  TEST_ASSERT_EQUAL(sizeof(data), complete_csw.data_residue);
+}
+
 // A failed CBW transfer leaves nothing pending: the command must still complete
 void test_msc_host_cbw_failed_completes(void) {
   enumerate();

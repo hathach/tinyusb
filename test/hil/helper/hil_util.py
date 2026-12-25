@@ -50,6 +50,7 @@ host_test = [
     'host/msc_file_explorer',
     'host/msc_file_explorer_freertos',
     'host/device_info',
+    'host/abort_test',
 ]
 
 # flashers of the boards built under esp-idf: the CI matrix's esp-idf bucket and CI's esp leg

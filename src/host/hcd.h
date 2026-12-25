@@ -34,12 +34,21 @@
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF
 //--------------------------------------------------------------------+
+struct tuh_xfer_s; // usbh.h
+
+// The callback of a bulk or interrupt transfer
+typedef struct {
+  void (*complete_cb)(struct tuh_xfer_s* xfer); // NULL: the class driver's xfer_cb()
+  uintptr_t user_data;
+} usbh_edpt_cb_t;
+
 typedef enum {
   HCD_EVENT_DEVICE_ATTACH,
   HCD_EVENT_DEVICE_REMOVE,
   HCD_EVENT_XFER_COMPLETE,
 
   USBH_EVENT_FUNC_CALL, // Not an HCD event
+  USBH_EVENT_XFER_ABORTED, // Not an HCD event
   HCD_EVENT_INVALID
 } hcd_eventid_t;
 
@@ -47,6 +56,7 @@ typedef struct {
   uint8_t rhport;
   uint8_t event_id;
   uint8_t dev_addr;
+  uint8_t ep_addr; // XFER_ABORTED
 
   union {
     // Attach, Remove
@@ -67,6 +77,9 @@ typedef struct {
       void (*func) (void* param);
       void* param;
     }func_call;
+
+    // XFER_ABORTED: the endpoint is free again, so the transfer's callback comes with the event
+    usbh_edpt_cb_t xfer_aborted;
   };
 } hcd_event_t;
 
@@ -151,8 +164,9 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr);
 // Submit a transfer, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen);
 
-// Abort a queued transfer. Note: it can only abort transfer that has not been started
-// Return true if a queued transfer is aborted, false if there is no transfer to abort
+// Abort a transfer. Return true only if it was removed and no completion of it is or will be queued: usbh then frees
+// the endpoint. Return false otherwise (none, already completed, or the HCD cannot abort it): a completion still to
+// come frees the endpoint, or the device's removal if the HCD dropped the transfer at a root port detach.
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr);
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
