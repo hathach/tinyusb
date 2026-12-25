@@ -199,7 +199,8 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   usbdcd_driver.setup_processed = true;
   usbdcd_driver.setup_queue = osal_queue_create(&_setup_queue_def);
 
-  usbdev_register(&usbdcd_driver.usbdevclass_driver);
+  // a failed _dcd_bind() comes back as its positive errno
+  TU_ASSERT(usbdev_register(&usbdcd_driver.usbdevclass_driver) == 0);
 
   return true;
 }
