@@ -159,7 +159,7 @@
       - TUP_USBIP_DWC2
       - CFG_TUD_DWC2_SLAVE_ENABLE=1
       - CFG_TUD_DWC2_DMA_ENABLE=1
-    :test_dwc2_split:
+    :/test_dwc2_(split|xfer_size)/:
       - CFG_TUSB_MCU=OPT_MCU_NONE
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
       - CFG_TUH_MAX_SPEED=OPT_MODE_HIGH_SPEED
