@@ -633,7 +633,9 @@ static bool edpt_n_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16
   USBC_SelectActiveEp(tu_edpt_number(ep_addr));
 
   if (dir_in) {
-    handle_xfer_in(ep_addr);
+    if (handle_xfer_in(ep_addr)) {
+      __USBC_Dev_Tx_WriteDataComplete(); /* zero-length packet */
+    }
   } else {
     if (__USBC_Dev_Rx_IsReadDataReady())
       __USBC_Dev_Rx_ReadDataComplete();

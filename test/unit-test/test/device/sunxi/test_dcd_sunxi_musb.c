@@ -126,3 +126,15 @@ void test_ep0_late_status_after_next_setup_is_dropped(void) {
   TEST_ASSERT_EQUAL(1, xfer_events);
   queue_in(buf, 5, TX_LAST);
 }
+
+// A zero-length packet on another IN endpoint is sent, and reported once it went out
+void test_bulk_in_zlp_completes(void) {
+  USBC_Writew(0, USBC_REG_TXCSR(USBC0_BASE));
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x81, NULL, 0, false));
+  TEST_ASSERT_BITS_HIGH(TU_BIT(USBC_BP_TXCSR_D_TX_READY), USBC_Readw(USBC_REG_TXCSR(USBC0_BASE)));
+  TEST_ASSERT_EQUAL(0, xfer_events);
+
+  USBC_Writew(0, USBC_REG_TXCSR(USBC0_BASE));
+  process_edpt_n(RHPORT, 0x81);
+  expect_complete(1, 0x81, 0);
+}
