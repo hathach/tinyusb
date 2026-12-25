@@ -24,8 +24,11 @@ The enabled fixture exercises the best-effort MTT split allocator, including
 conflicting opens, separate hub ports, nested FS hubs, release on close, and
 maximum-packet reservations retained across short and zero-length transfers.
 
+The ci_fs fixture checks which pipe the driver serves next, and that a packet
+already on the bus is not sent again.
+
 Assertions remain enabled in release builds; each test has a 10-second limit.
 Static simulated DMA addresses are below 4 GiB. These tests do not emulate
 DMA/cache coherency or real USB timing; hardware validation is still needed.
-The EHCI fixtures are skipped on macOS, which cannot guarantee low static
+The EHCI and ci_fs fixtures are skipped on macOS, which cannot guarantee low static
 addresses.
