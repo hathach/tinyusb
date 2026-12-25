@@ -30,7 +30,7 @@ static uint32_t      link_pending; // LINK_INT_FLAG bits waiting for the link ve
 static bool          link_disabled;
 static bool          link_irq_enabled;
 static bool          in_isr;
-static bool          partner_lost; // raise a partner loss once usb30_hw_init() has enabled the link interrupts
+static bool          term_changes; // raise TERM_PRESENT once usb30_hw_init() has enabled the link interrupts
 
 static struct {
   osal_task_func_t func;
@@ -51,9 +51,15 @@ static void take_link(void) {
   }
 }
 
-static void lose_partner(void) {
-  link_pending |= USBSS_LINK_IF_TERM_PRESENT; // LINK_STATUS_PRESENT stays 0
+// LINK_STATUS_PRESENT tells the driver whether the partner came or went
+static void change_term(void) {
+  link_pending |= USBSS_LINK_IF_TERM_PRESENT;
   take_link();
+}
+
+static void lose_partner(void) {
+  usbss.LINK_STATUS = 0;
+  change_term();
 }
 
 USBSS_TypeDef* test_usbss(void) {
@@ -67,9 +73,9 @@ USBSS_TypeDef* test_usbss(void) {
   }
   link_disabled = disabled;
   take_link();
-  if (partner_lost && usbss.LINK_INT_CTRL != 0) {
-    partner_lost = false;
-    lose_partner();
+  if (term_changes && usbss.LINK_INT_CTRL != 0) {
+    term_changes = false;
+    change_term();
   }
   return &usbss;
 }
@@ -110,6 +116,7 @@ static void run_next(void) {
   TEST_ASSERT_LESS_THAN(queued, ran);
   const unsigned i = ran++;
   queue[i].func(queue[i].param);
+  (void) test_usbss(); // interrupts raised by the last register write
 }
 
 static void expect_link_up(bool up) {
@@ -133,7 +140,7 @@ void setUp(void) {
   link_disabled    = false;
   link_irq_enabled = false;
   in_isr           = false;
-  partner_lost     = false;
+  term_changes     = false;
   queue_full       = false;
   queued           = 0;
   ran              = 0;
@@ -155,11 +162,23 @@ void test_partner_loss_reinitializes_in_the_task(void) {
 // usb30_hw_init() enables the link interrupts before the re-init task is done: a loss from then on needs its own run
 void test_partner_loss_while_reinitializing(void) {
   lose_partner();
-  partner_lost = true;
+  term_changes = true;
   run_next();
   expect_link_up(false);
   run_next();
   expect_link_up(true);
+  expect_nothing_owed();
+}
+
+// polling started by the interrupt must survive the rest of the init
+void test_partner_present_while_reinitializing(void) {
+  lose_partner();
+  usbss.LINK_STATUS = USBSS_LINK_STATUS_PRESENT;
+  term_changes      = true;
+  run_next();
+  TEST_ASSERT_FALSE(term_changes);
+  expect_link_up(true);
+  TEST_ASSERT_EQUAL_HEX32(USBSS_LINK_CTRL_POLLING_EN | 2, usbss.LINK_CTRL);
   expect_nothing_owed();
 }
 

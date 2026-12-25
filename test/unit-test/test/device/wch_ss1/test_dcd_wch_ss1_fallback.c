@@ -29,6 +29,12 @@ static void irq_enable(IRQn_Type irq, bool enabled);
 #define PFIC_EnableIRQ(_irq)  irq_enable(_irq, true)
 #define PFIC_DisableIRQ(_irq) irq_enable(_irq, false)
 
+// a preemption point while the ladder starts or stops its timer
+#include "CH56xSFR.h"
+static volatile uint8_t* tmr0_ctrl_mod(void);
+#undef R8_TMR0_CTRL_MOD
+#define R8_TMR0_CTRL_MOD (*tmr0_ctrl_mod())
+
 // Compile the driver itself, against RAM registers (test/support/fake_vendor/CH56xSFR.h).
 #include "../../../../../src/portable/wch/wch_ss1/dcd_wch_ss1.c"
 
@@ -68,10 +74,11 @@ static char        last_op; // the connect or disconnect that took the mutex las
 static const char* other_ops;
 
 // what happens at the step_at-th preemption point of the call under test
-typedef enum { NOTHING, TICK, UNLOCK, OTHER_OPS } event_t;
+typedef enum { NOTHING, TICK, UNLOCK, LATE_UNMASK, OTHER_OPS } event_t;
 static event_t  event;
 static unsigned step;
 static unsigned step_at;
+static unsigned tick_count; // expiries of a TICK event
 
 static void run_ops(task_t task, const char* ops);
 
@@ -135,12 +142,23 @@ static void preemption_point(void) {
   event             = NOTHING;
   switch (now) {
     case TICK:
-      raise_tick();
+      for (unsigned i = 0; i < tick_count; i++) {
+        raise_tick();
+      }
       break;
     case UNLOCK: // usbd_spin_lock() and usbd_spin_unlock() on an OSAL that masks the vectors in them (ThreadX)
       dcd_int_disable(RHPORT);
       tick_pending = (R8_TMR0_CTRL_MOD == RB_TMR_COUNT_EN);
       dcd_int_enable(RHPORT);
+      break;
+    case LATE_UNMASK: // the rest of a dcd_int_enable() that another task preempted after its _fb_irq_hold check
+      // latched while masked: a tick and a rejected link, each brings USB2 up
+      tick_pending            = (R8_TMR0_CTRL_MOD == RB_TMR_COUNT_EN);
+      link_pending           |= USBSS_LINK_IF_DISABLE;
+      irq_enabled[USBSS_IRQn] = true;
+      irq_enabled[LINK_IRQn]  = true;
+      irq_enabled[TMR0_IRQn]  = true;
+      take_irqs();
       break;
     default:
       other_task();
@@ -154,6 +172,11 @@ USBSS_TypeDef* test_usbss(void) {
     TEST_ASSERT_EQUAL_MESSAGE(running, mutex_owner, "USBSS accessed without holding the mutex");
   }
   return &usbss;
+}
+
+static volatile uint8_t* tmr0_ctrl_mod(void) {
+  preemption_point();
+  return (volatile uint8_t*) test_tmr0_regs;
 }
 
 static void irq_enable(IRQn_Type irq, bool enabled) {
@@ -384,6 +407,7 @@ static void expect_usb2_active(void) {
   expect_usb3_torn_down();
   TEST_ASSERT_EQUAL(1, usb2_inits);
   TEST_ASSERT_TRUE(usb2_attached);
+  TEST_ASSERT_EQUAL_HEX8(0, R8_TMR0_INTER_EN); // the USB2 handler would not clear its flag
   expect_irqs(false, false, true);
 }
 
@@ -427,6 +451,7 @@ void setUp(void) {
   other_waits   = false;
   mutex_fails   = false;
   event         = NOTHING;
+  tick_count    = 1;
   in_isr        = false;
   tick_pending  = false;
   ticks_taken   = 0;
@@ -446,10 +471,8 @@ void setUp(void) {
 void tearDown(void) {
 }
 
-// Run ops from that many ticks into the training, with the event at its nth point; false past the last one
-static bool at_step(unsigned n, unsigned ticks, const char* ops, event_t what) {
-  setUp();
-  timer_ticks(ticks);
+// Run ops with the event at its nth point; false past the last one
+static bool run_at_step(unsigned n, const char* ops, event_t what) {
   ticks_taken = 0;
   step        = 0;
   step_at     = n;
@@ -459,6 +482,13 @@ static bool at_step(unsigned n, unsigned ticks, const char* ops, event_t what) {
   event              = NOTHING;
   TEST_ASSERT_TRUE(reached || n > 3); // the lock, the unlock and something between them
   return reached;
+}
+
+// the same from that many ticks into the training
+static bool at_step(unsigned n, unsigned ticks, const char* ops, event_t what) {
+  setUp();
+  timer_ticks(ticks);
+  return run_at_step(n, ops, what);
 }
 
 void test_reinit_while_training(void) {
@@ -546,6 +576,54 @@ void test_tick_or_unlock_while_connecting_or_disconnecting(void) {
         expect_last_op();
       }
     }
+  }
+}
+
+// a vector unmasked behind the hold must find nothing to serve; the next unlock masks it again
+void test_late_unmask_while_connecting_or_disconnecting(void) {
+  for (unsigned s = 0; s < TU_ARRAY_SIZE(port_ticks); s++) {
+    for (unsigned i = 0; i < TU_ARRAY_SIZE(task_ops); i++) {
+      for (unsigned n = 1; at_step(n, port_ticks[s], task_ops[i], LATE_UNMASK); n++) {
+        dcd_int_disable(RHPORT);
+        dcd_int_enable(RHPORT);
+        expect_last_op();
+      }
+    }
+  }
+}
+
+// the same with the link enabled
+void test_late_unmask_with_the_link_enabled(void) {
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(task_ops); i++) {
+    for (unsigned n = 1;; n++) {
+      setUp();
+      run_ops(TASK, "R");
+      if (!run_at_step(n, task_ops[i], LATE_UNMASK)) {
+        break;
+      }
+      dcd_int_disable(RHPORT);
+      dcd_int_enable(RHPORT);
+      expect_last_op();
+    }
+  }
+}
+
+// a connect starved until its restarted training is exhausted (no terminations seen: 4 ticks) leaves USB3 down
+void test_training_exhausted_while_connecting(void) {
+  for (unsigned n = 1;; n++) {
+    setUp();
+    run_ops(TASK, "D");
+    tick_count = 4;
+    if (!run_at_step(n, "C", TICK)) {
+      break;
+    }
+    dcd_int_disable(RHPORT);
+    dcd_int_enable(RHPORT);
+    if (_fb_state == FB_USB3_OFF) {
+      expect_usb3_off();
+      timer_ticks(1);
+    }
+    expect_connected();
   }
 }
 
