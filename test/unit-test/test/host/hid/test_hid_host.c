@@ -555,6 +555,24 @@ void test_parse_report_descriptor_usage_page_known_after_deep_push(void) {
   TEST_ASSERT_EQUAL_UINT16(HID_USAGE_PAGE_DESKTOP, info[2].usage_page);
 }
 
+// A Usage ID has up to 16 bits; a shorter item after a longer one leaves none of its high byte (#4606)
+void test_parse_report_descriptor_usage_width(void) {
+  const uint8_t desc[] = {
+    0x05, 0x0C, 0x0A, 0x38, 0x02, 0xA1, 0x01, 0xC0,             // Consumer, AC Pan 0x0238
+    0x09, 0x01, 0xA1, 0x01, 0xC0,                               // one byte
+    0x0A, 0x38, 0x02, 0x09, 0x01, 0xA1, 0x01, 0xC0,             // both: the last one counts
+    0x0B, 0x34, 0x12, 0x00, 0xFF, 0xA1, 0x01, 0xC0,             // extended: page 0xFF00, id 0x1234
+  };
+  static const uint16_t usage[] = {0x0238, 0x01, 0x01, 0x1234};
+
+  tuh_hid_report_info_t info[4];
+  TEST_ASSERT_EQUAL_UINT8(4, tuh_hid_parse_report_descriptor(info, TU_ARRAY_SIZE(info), desc, sizeof(desc)));
+  for (uint8_t i = 0; i < 4; i++) {
+    TEST_ASSERT_EQUAL_UINT16(usage[i], info[i].usage);
+    TEST_ASSERT_EQUAL_UINT16(i == 3 ? 0xFF00 : HID_USAGE_PAGE_CONSUMER, info[i].usage_page);
+  }
+}
+
 // A 4-byte Usage carries its own page in the high 16 bits (HID 1.11 6.2.2.8), for that usage only (#4606)
 void test_parse_report_descriptor_extended_usage(void) {
   const uint8_t desc[] = {

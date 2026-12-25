@@ -135,7 +135,7 @@ static uint8_t model_walk(const uint8_t *d, uint16_t len, uint8_t cap, tuh_hid_r
     if (type == 0 && tag == 0xA) { // COLLECTION
       if (depth == 0) {
         out[n].usage_page = extended_page ? extended_page : page;
-        out[n].usage      = (uint8_t) usage;
+        out[n].usage      = usage;
       }
       depth++;
     } else if (type == 0 && tag == 0xC) { // END_COLLECTION, an unbalanced one is ignored

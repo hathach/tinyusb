@@ -853,7 +853,7 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
           case RI_LOCAL_USAGE:
             // only take in account the "usage" before starting REPORT ID
             if (ri_collection_depth == 0) {
-              info->usage = data8;
+              info->usage = data16;
               // a 4-byte Usage carries its own Usage Page (HID 1.11 6.2.2.8)
               info->usage_page = (size == 4) ? tu_u16(desc_report[3], desc_report[2]) : 0;
             }
