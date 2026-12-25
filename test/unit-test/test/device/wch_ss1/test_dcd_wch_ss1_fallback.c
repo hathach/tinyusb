@@ -39,9 +39,8 @@ static volatile uint8_t* tmr0_ctrl_mod(void);
 #include "../../../../../src/portable/wch/wch_ss1/dcd_wch_ss1.c"
 
 enum {
-  RHPORT            = 0,
-  TRAIN_TICKS       = 8,   // training is exhausted at this tick once terminations were seen
-  LINK_CTRL_IN_INIT = 0x12 // LINK_CTRL while usb30_hw_init() sets the controller up
+  RHPORT      = 0,
+  TRAIN_TICKS = 8 // training is exhausted at this tick once terminations were seen
 };
 
 uint32_t test_tmr0_regs[0x10 / 4];
@@ -250,7 +249,7 @@ void dcd_event_handler(dcd_event_t const* evt, bool isr) {
   (void) isr;
   if (evt->event_id == DCD_EVENT_SETUP_RECEIVED) {
     // not by _hw_reinit_deferred: a connect that does not set it must fail here
-    TEST_ASSERT_NOT_EQUAL_MESSAGE(LINK_CTRL_IN_INIT, usbss.LINK_CTRL, "SETUP served under the init");
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(USBSS_LINK_CTRL_INIT, usbss.LINK_CTRL, "SETUP served under the init");
     setups_served++;
     usbss.USB_STATUS = 0; // the driver has re-armed EP0
   }

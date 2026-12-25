@@ -162,7 +162,7 @@ static volatile bool _hw_reinit_deferred; // a re-init is owed: any usb30_hw_ini
 
 static bool usb30_hw_init(void) {
   USBSS->LINK_CFG = USBSS_LINK_CFG_INIT;
-  USBSS->LINK_CTRL = 0x12; // power mode U2, per reference init
+  USBSS->LINK_CTRL = USBSS_LINK_CTRL_INIT; // per reference init
   // bounded, best effort: BUSY can stick after a teardown; the link interrupts or the fallback timer recover
   uint32_t timeout = 0x4c4b41;
   while ((USBSS->LINK_STATUS & USBSS_LINK_STATUS_BUSY) && --timeout) {}
