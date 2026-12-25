@@ -351,7 +351,8 @@
     # keys match by substring, so this also configures test_video_device_default_cb
     :test_video_device:
       - CFG_TUD_MSC=0
-      - CFG_TUD_VIDEO=1
+      # two, so test_video_device_entity_cb can address a second video function
+      - CFG_TUD_VIDEO=2
       # two, so one VideoControl can carry two VideoStreaming interfaces
       - CFG_TUD_VIDEO_STREAMING=2
       - CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE=64

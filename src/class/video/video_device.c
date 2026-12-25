@@ -242,6 +242,15 @@ TU_ATTR_WEAK int tud_video_power_mode_cb(uint_fast8_t ctl_idx, uint8_t power_mod
   return VIDEO_ERROR_NONE;
 }
 
+TU_ATTR_WEAK int tud_video_entity_control_xfer_cb(uint8_t rhport, uint8_t stage, uint_fast8_t ctl_idx,
+                                                  tusb_control_request_t const *request) {
+  (void) rhport;
+  (void) stage;
+  (void) ctl_idx;
+  (void) request;
+  return VIDEO_ERROR_INVALID_CONTROL;
+}
+
 TU_ATTR_WEAK int tud_video_commit_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx,
                                     video_probe_and_commit_control_t const *parameters) {
   (void) ctl_idx;
@@ -1113,7 +1122,9 @@ static int handle_video_ctl_req(uint8_t rhport, uint8_t stage,
         return handle_video_ctl_cs_req(rhport, stage, request, ctl_idx);
       } else {
         TU_VERIFY(_has_entity(_get_desc_vc(&_videod_itf[ctl_idx]), entity_id), VIDEO_ERROR_INVALID_UNIT);
-        return VIDEO_ERROR_INVALID_CONTROL; // no Unit or Terminal control is implemented
+        int const err = tud_video_entity_control_xfer_cb(rhport, stage, ctl_idx, request);
+        // at ACK the request has completed: an error can no longer refuse it and must not reach the error code control
+        return (stage == CONTROL_STAGE_ACK) ? VIDEO_ERROR_NONE : err;
       }
     }
 
