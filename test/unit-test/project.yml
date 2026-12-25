@@ -153,6 +153,10 @@
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_AUDIO_EPIN_BUFSIZE=1024
       - CFG_TUH_AUDIO_EPOUT_BUFSIZE=1024
+    :test_dwc2_edpt_disable:
+      - CFG_TUSB_MCU=OPT_MCU_NONE
+      - CFG_TUSB_DEBUG=0
+      - TUP_USBIP_DWC2
     :test_dwc2_split:
       - CFG_TUSB_MCU=OPT_MCU_NONE
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
