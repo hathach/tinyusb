@@ -2527,7 +2527,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     }
 
     case ENUM_GET_STRING_LANGUAGE_ID: {
-      const uint8_t str_len = xfer->buffer[0];
+      const uint16_t str_len = tu_min16(xfer->buffer[0], CFG_TUH_ENUMERATION_BUFSIZE);
       is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, str_len, process_enumeration,
                                                          enum_user_data(ENUM_GET_STRING_MANUFACTURER_LEN));
       break;
@@ -2549,7 +2549,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     case ENUM_GET_STRING_MANUFACTURER: {
       if (dev->desc_device.iManufacturer != 0)  {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
-        const uint8_t str_len = xfer->buffer[0];
+        const uint16_t str_len = tu_min16(xfer->buffer[0], CFG_TUH_ENUMERATION_BUFSIZE);
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iManufacturer, langid, _usbh_epbuf.ctrl,
                                                     str_len, process_enumeration,
                                                     enum_user_data(ENUM_GET_STRING_PRODUCT_LEN));
@@ -2573,7 +2573,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     case ENUM_GET_STRING_PRODUCT: {
       if (dev->desc_device.iProduct != 0) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
-        const uint8_t str_len = xfer->buffer[0];
+        const uint16_t str_len = tu_min16(xfer->buffer[0], CFG_TUH_ENUMERATION_BUFSIZE);
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iProduct, langid, _usbh_epbuf.ctrl, str_len,
                                                     process_enumeration, enum_user_data(ENUM_GET_STRING_SERIAL_LEN));
         break;
@@ -2596,7 +2596,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     case ENUM_GET_STRING_SERIAL: {
       if (dev->desc_device.iSerialNumber != 0) {
         langid = tu_le16toh(xfer->setup->wIndex); // langid from length's request
-        const uint8_t str_len = xfer->buffer[0];
+        const uint16_t str_len = tu_min16(xfer->buffer[0], CFG_TUH_ENUMERATION_BUFSIZE);
         is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iSerialNumber, langid, _usbh_epbuf.ctrl,
                                                     str_len, process_enumeration,
                                                     enum_user_data(ENUM_GET_9BYTE_CONFIG_DESC));
