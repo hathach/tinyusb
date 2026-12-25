@@ -393,9 +393,9 @@ static void log_reset(void) {
 }
 
 // bus reset at `speed`, SET_CONFIGURATION, then the driver arms its first command read
-static void open_device(tusb_speed_t speed) {
-  desc_config = (speed == TUSB_SPEED_HIGH) ? desc_config_hs : desc_config_fs;
-  ep_mps = (speed == TUSB_SPEED_HIGH) ? 512 : 64;
+static void open_device_desc(tusb_speed_t speed, const uint8_t* desc, uint16_t out_mps) {
+  desc_config = desc;
+  ep_mps = out_mps;
   dcd_event_bus_reset(RHPORT, speed, false);
   tud_task();
   log_reset();
@@ -406,6 +406,10 @@ static void open_device(tusb_speed_t speed) {
   expect_no_more_calls();
   memset(&app, 0, sizeof(app));
   app.resp_code = MTP_RESP_OK;
+}
+static void open_device(tusb_speed_t speed) {
+  const bool is_hs = (speed == TUSB_SPEED_HIGH);
+  open_device_desc(speed, is_hs ? desc_config_hs : desc_config_fs, is_hs ? 512 : 64);
 }
 
 void setUp(void) {
@@ -1184,6 +1188,27 @@ static void check_cancel_with_only_abandoned_data(uint32_t len) {
 
 void test_cancel_with_read_filled_by_abandoned_data(void) { check_cancel_with_only_abandoned_data(BUFSIZE); }
 void test_cancel_with_abandoned_data_then_zlp(void) { check_cancel_with_only_abandoned_data(2 * 64); }
+
+// Bulk OUT packets below 64 bytes: a command block can fill whole packets like the abandoned data ahead of it, so the
+// read stalls rather than dropping the command
+void test_cancel_with_small_out_packets_stalls(void) {
+  static uint8_t desc[] = DESC_CONFIG(32);
+  desc[sizeof(desc) - 3] = 64; // wMaxPacketSize of bulk IN, the last endpoint: only the OUT one counts
+  open_device_desc(TUSB_SPEED_FULL, desc, 32);
+  uint8_t pkt[BUFSIZE];
+  const uint32_t tid = start_data_out(3 * BUFSIZE, pkt);
+  host_out(pkt, BUFSIZE);
+  expect_call(DCD_XFER, EP_OUT, BUFSIZE);
+  host_cancel(tid);
+
+  const uint32_t params[5] = {1, 2, 3, 4, 5};
+  const mtp_container_command_t cmd = make_command(MTP_OP_OPEN_SESSION, params, 5);
+  for (uint32_t i = 0; i < ep_mps; i++) pkt[i] = pattern(BUFSIZE - HDR + i);
+  memcpy(pkt + ep_mps, &cmd, sizeof(cmd));
+  host_out(pkt, ep_mps + sizeof(cmd));
+  TEST_ASSERT_EQUAL(1, app.cmd_calls); // the cancelled one
+  recover_from_error(EP_OUT, EP_IN);
+}
 
 // only a read left over from a cancelled data OUT is searched: garbage ahead of a command still stalls
 void test_command_behind_garbage_stalls(void) {
