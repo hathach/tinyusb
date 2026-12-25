@@ -145,7 +145,7 @@ if (ci_fs_type_32 STREQUAL ci_fs_type)
 endif ()
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ci_fs/ci_fs_type_32.h "${ci_fs_type_32}")
 
-foreach (fixture IN ITEMS pipe_select overlap)
+foreach (fixture IN ITEMS pipe_select overlap close)
   set(name test_ci_fs_${fixture})
   add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/ci_fs/test_${fixture}.c)
   target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/ci_fs)

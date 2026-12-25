@@ -83,6 +83,9 @@ typedef struct
   uint32_t     in_progress; /* Bitmap. Each bit indicates that a transfer of the corresponding pipe is in progress */
   uint32_t     pending;     /* Bitmap. Each bit indicates that a transfer of the corresponding pipe will be resume the next frame */
   uint32_t     on_bus;      /* Bitmap. Each bit indicates that a token of the corresponding pipe's transfer is queued in the SIE */
+  uint8_t      tokens;      /* Of the pipe on the bus: tokens in the SIE, or ended with TOKDNE not processed yet */
+  bool         dropped;     /* An earlier token decided for these tokens, their results do not matter */
+  uint8_t      result;      /* What to report when the last token ends, XFER_RESULT_INVALID for nothing */
   bool         need_reset;  /* The device has not been reset after connection. */
 } hcd_data_t;
 
@@ -172,9 +175,11 @@ static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
       bd->own   = 1; /* This bit must be set last */
       while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
       CI_REG->TOKEN = CI_REG->TOKEN; /* Queue the same token as the last */
+      _hcd.tokens++;
     } else if (TUSB_DIR_IN == tu_edpt_dir(pipe->ep_addr)) { /* IN */
       while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
       CI_REG->TOKEN = CI_REG->TOKEN;
+      _hcd.tokens++;
     }
     return true;
   }
@@ -187,8 +192,7 @@ static bool resume_transfer(int pipenum)
 {
   if (_hcd.on_bus) return true; // the pipe waits for its turn, which comes with a TOKDNE
 
-  int const busy = CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK; // the second token of an OUT whose first was NAKed
-  int num_tokens = busy ? -1 : prepare_packets(pipenum);
+  int num_tokens = prepare_packets(pipenum);
   if (num_tokens < 0) {
     // Shared BDT still owned by an in-flight transfer on another pipe. Defer this
     // pipe and retry on the next SOF once the BDT is free (avoids dropping the
@@ -227,6 +231,7 @@ static bool resume_transfer(int pipenum)
   do {
     while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
     CI_REG->TOKEN = token;
+    _hcd.tokens++;
   } while (--num_tokens);
   if (ie) NVIC_EnableIRQ(CI_FS_IRQN);
   return true;
@@ -242,22 +247,6 @@ static void suspend_transfer(int pipenum, buffer_descriptor_t *bd)
       (TUSB_XFER_BULK == pipe->xfer)) {
     _hcd.pending |= TU_BIT(pipenum);
     CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
-  }
-}
-
-// Release the speculatively-armed sibling BDT of a multi-packet transfer.
-// prepare_packets arms the sibling (odd^1) BDT (own=1) so a multi-packet transfer can
-// ping-pong without NAKs. When the transfer ends - completes early on a short IN packet,
-// stalls/errors, or (for IN) is NAKed before the sibling's token is issued - that sibling
-// is left owned by the SIE. Because the host shares ONE BDT set across all pipes, a
-// leftover armed sibling blocks every other pipe forever (e.g. a 2nd device stuck
-// enumerating behind a hub). Release it - but ONLY for a multi-packet transfer: a
-// single-packet transfer never armed a sibling, so that BDT slot may legitimately belong
-// to another pipe's in-flight transfer.
-static inline void release_sibling_bd(unsigned s, const pipe_state_t *pipe)
-{
-  if (pipe->length > pipe->max_packet_size) {
-    ((buffer_descriptor_t *)&_hcd.bda[s ^ USB_STAT_ODD_MASK])->own = 0;
   }
 }
 
@@ -283,47 +272,49 @@ static void process_tokdne(uint8_t rhport)
   /* Update the odd variable to prepare for the next transfer */
   ep->odd       = odd ^ 1;
 
-  int pipenum = ep->pipenum;
-  int next_pipenum;
+  int const pipenum = ep->pipenum;
   // TU_LOG1("TOKDNE %x PID %x pipe %d\r\n", s, pid, pipenum);
 
-  xfer_result_t result;
-  switch (pid) {
-    default:
-      if (continue_transfer(pipenum, bd))
-        return;
-      result = XFER_RESULT_SUCCESS;
-      break;
-    case TOK_PID_NAK:
-      // Release the speculatively-armed sibling so the deferred retry (and any other pipe
-      // sharing the single BDT) can claim it; otherwise it stays own=1 forever and every
-      // same-direction transfer wedges. IN only: an IN issues just one token so the sibling
-      // was never put on the wire, whereas an OUT issues both tokens and its sibling may
-      // still be in flight - touching it there would race the SIE write-back.
-      if (TUSB_DIR_IN == dir_in) release_sibling_bd(s, &_hcd.pipe[pipenum]);
-      _hcd.on_bus &= ~TU_BIT(pipenum);
-      suspend_transfer(pipenum, bd);
-      next_pipenum = select_next_pipenum(pipenum);
-      if (0 <= next_pipenum)
-        resume_transfer(next_pipenum);
-      return;
-    case TOK_PID_STALL:
-      result = XFER_RESULT_STALLED;
-      break;
-    case TOK_PID_ERR: /* mismatch toggle bit */
-    case TOK_PID_BUSTO:
-      result = XFER_RESULT_FAILED;
-      break;
+  bool const dropped = _hcd.dropped || !_hcd.tokens; /* no token: a leftover from before a detach */
+  if (_hcd.tokens) _hcd.tokens--;
+
+  if (!dropped) {
+    _hcd.result = XFER_RESULT_INVALID;
+    switch (pid) {
+      default:
+        if (continue_transfer(pipenum, bd))
+          return;
+        _hcd.result = XFER_RESULT_SUCCESS;
+        break;
+      case TOK_PID_NAK:
+        suspend_transfer(pipenum, bd);
+        break;
+      case TOK_PID_STALL:
+        _hcd.result = XFER_RESULT_STALLED;
+        break;
+      case TOK_PID_ERR: /* mismatch toggle bit */
+      case TOK_PID_BUSTO:
+        _hcd.result = XFER_RESULT_FAILED;
+        break;
+    }
   }
-  _hcd.in_progress  &= ~TU_BIT(pipenum);
-  _hcd.on_bus       &= ~TU_BIT(pipenum);
-  pipe_state_t *pipe = &_hcd.pipe[ep->pipenum];
-  release_sibling_bd(s, pipe);
-  hcd_event_xfer_complete(pipe->dev_addr,
-                          tu_edpt_addr(CI_REG->TOKEN & USB_TOKEN_TOKENENDPT_MASK, dir_in),
-                          pipe->length - pipe->remaining,
-                          result, true);
-  next_pipenum = select_next_pipenum(pipenum);
+
+  // All pipes share the BDT: an IN that ends early must not leave the BD armed for its next packet to the SIE
+  if (TUSB_DIR_IN == dir_in) ((buffer_descriptor_t *)&_hcd.bda[s ^ USB_STAT_ODD_MASK])->own = 0;
+
+  // An OUT may have a second token queued, which still uses the buffer. After a NAK its packet is sent again.
+  _hcd.dropped = _hcd.tokens > 0;
+  if (_hcd.dropped) return;
+
+  _hcd.on_bus = 0;
+  if ((_hcd.in_progress & TU_BIT(pipenum)) && _hcd.result != XFER_RESULT_INVALID) {
+    _hcd.in_progress  &= ~TU_BIT(pipenum);
+    pipe_state_t *pipe = &_hcd.pipe[pipenum];
+    hcd_event_xfer_complete(pipe->dev_addr, tu_edpt_addr(CI_REG->TOKEN & USB_TOKEN_TOKENENDPT_MASK, dir_in),
+                            pipe->length - pipe->remaining, (xfer_result_t)_hcd.result, true);
+    _hcd.result = XFER_RESULT_INVALID;
+  }
+  int const next_pipenum = select_next_pipenum(pipenum);
   if (0 <= next_pipenum)
     resume_transfer(next_pipenum);
 }
@@ -352,6 +343,9 @@ static void process_bus_reset(uint8_t rhport)
   _hcd.in_progress = 0;
   _hcd.pending     = 0;
   _hcd.on_bus      = 0;
+  _hcd.tokens      = 0;
+  _hcd.dropped     = false;
+  _hcd.result      = XFER_RESULT_INVALID;
   // Clear the ENTIRE shared BDT (both directions, both even/odd). Clearing only the IN
   // pair left a stale OUT/SETUP descriptor (own=1) after a disconnect mid-OUT, which then
   // blocks the first control transfer on re-enumeration.
@@ -458,16 +452,41 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport)
   return speed;
 }
 
+/* Called in task context. A token of the device on the bus is ended first: with RETRYDIS set the next NAK does it (K64
+ * RM 46.4.23). That this also works on a token already being retried, while clearing USBENSOFEN does not stop it, is
+ * measured on K64, not documented. */
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr)
 {
-  (void)rhport;
   const unsigned ie = NVIC_GetEnableIRQ(CI_FS_IRQN);
   NVIC_DisableIRQ(CI_FS_IRQN);
-  pipe_state_t *p   = &_hcd.pipe[0];
-  pipe_state_t *end = &_hcd.pipe[CFG_TUH_ENDPOINT_MAX * 2];
-  for (;p != end; ++p) {
-    if (p->dev_addr == dev_addr)
-      tu_memclr(p, sizeof(*p));
+
+  uint32_t pipes = 0;
+  for (unsigned i = 0; i < CFG_TUH_ENDPOINT_MAX * 2; ++i) {
+    if (_hcd.pipe[i].dev_addr == dev_addr) {
+      pipes |= TU_BIT(i);
+      tu_memclr(&_hcd.pipe[i], sizeof(pipe_state_t));
+    }
+  }
+  _hcd.in_progress &= ~pipes;
+  _hcd.pending     &= ~pipes;
+
+  if (_hcd.on_bus & pipes) {
+    _hcd.dropped  = true;
+    _hcd.result   = XFER_RESULT_INVALID;
+    _hcd.pending |= _hcd.in_progress; /* start nothing here: the other pipes go on in the next frame */
+    CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
+    CI_REG->EP[0].CTL |= USB_ENDPT_RETRYDIS_MASK; /* resume_transfer() writes it anew */
+    uint32_t const start_ms = tusb_time_millis_api();
+    while (_hcd.on_bus & pipes) {
+      bool const expired = (uint32_t)(tusb_time_millis_api() - start_ms) > 3; /* it may have to wait for a frame */
+      if (CI_REG->INT_STAT & USB_ISTAT_TOKDNE_MASK) {
+        process_tokdne(rhport);
+      } else if (expired) {
+        /* The SIE does not run its token. No transfer starts until the token ends or the root device detaches. */
+        TU_LOG1("ci_fs: device %u closed with a token on the bus\r\n", dev_addr);
+        break;
+      }
+    }
   }
   if (ie) NVIC_EnableIRQ(CI_FS_IRQN);
 }

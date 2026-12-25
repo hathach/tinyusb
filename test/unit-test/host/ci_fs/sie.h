@@ -94,6 +94,7 @@ static inline void take_irq(void) {
 void irq_set(bool enable) { irq_enabled = enable; }
 bool irq_get(void) { return irq_enabled; }
 void hcd_event_handler(hcd_event_t const* e, bool in_isr) {
+  if (e->event_id == HCD_EVENT_DEVICE_REMOVE) { return; }
   assert(in_isr && e->event_id == HCD_EVENT_XFER_COMPLETE);
   events++;
   event = *e;
@@ -148,7 +149,7 @@ static inline void assert_idle(void) {
     assert(_hcd.endpoint[dir].odd == sie.odd[dir]); // the banks stay in step with the SIE
     assert(!_hcd.bdt[dir][0].own && !_hcd.bdt[dir][1].own);
   }
-  assert(_hcd.on_bus == 0);
+  assert(_hcd.on_bus == 0 && _hcd.tokens == 0 && !_hcd.dropped);
 }
 
 static inline uint8_t token_of(unsigned pid, uint8_t ep_addr) {

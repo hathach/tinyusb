@@ -25,7 +25,8 @@ conflicting opens, separate hub ports, nested FS hubs, release on close, and
 maximum-packet reservations retained across short and zero-length transfers.
 
 The ci_fs fixtures check which pipe the driver serves next, and that no transfer
-starts while another pipe has a token on the bus.
+starts while another pipe has a token on the bus. They also close devices with a
+token on the bus and check that the controller owns no buffer afterwards.
 
 Assertions remain enabled in release builds; each test has a 10-second limit.
 Static simulated DMA addresses are below 4 GiB. These tests do not emulate

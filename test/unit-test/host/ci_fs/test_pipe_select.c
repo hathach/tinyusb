@@ -45,6 +45,7 @@ void irq_set(bool enable) {
   irq_poll();
 }
 bool irq_get(void) { return irq_enabled; }
+uint32_t tusb_time_millis_api(void) { return 0; }
 void hcd_event_handler(hcd_event_t const* e, bool in_isr) { (void)e; (void)in_isr; }
 
 static void reset(void) {
