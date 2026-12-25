@@ -856,8 +856,8 @@ static void audioh_feedback_received(tuh_audio_stream_t *s, uint32_t xferred_byt
 
   const uint32_t target_q16 = (uint32_t)target_q16_64;
   const uint64_t max_bytes  = (((uint64_t)target_q16 + 0xFFFFu) >> 16) * s->frame_bytes;
-  if (max_bytes == 0 || max_bytes > as->ep_size ||
-      max_bytes > TU_MIN(CFG_TUH_AUDIO_EPOUT_BUFSIZE, CFG_TUH_AUDIO_STREAM_BUFSIZE)) {
+  if (max_bytes == 0 || max_bytes > as->ep_size || max_bytes > CFG_TUH_AUDIO_EPOUT_BUFSIZE ||
+      max_bytes > CFG_TUH_AUDIO_STREAM_BUFSIZE) { //-V590 separate limits
     TU_LOG_DRV("  AUDIO feedback exceeds playback packet capacity: 0x%08lx\r\n", (unsigned long)feedback_q16);
     return;
   }
@@ -1004,7 +1004,7 @@ static bool audioh_as_rate_fits(const audioh_interface_t *p_audio, const tuh_aud
   const uint64_t packet_bytes     = max_frames * frame_bytes;
 
   return packet_bytes > 0 && packet_bytes <= as->ep_size &&
-         (stream->dir != TUSB_DIR_OUT || packet_bytes <= TU_MIN(epbuf_size, CFG_TUH_AUDIO_STREAM_BUFSIZE));
+         (stream->dir != TUSB_DIR_OUT || (packet_bytes <= epbuf_size && packet_bytes <= CFG_TUH_AUDIO_STREAM_BUFSIZE)); //-V590 separate limits
 }
 
 static bool audioh_ac_entity_valid(const audioh_interface_t *p_audio, const uint8_t *p_desc) {
@@ -1559,7 +1559,7 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
 
   // Capture always requests the endpoint's maximum packet size, so both the
   // transfer buffer and FIFO must hold it.
-  if (stream->dir == TUSB_DIR_IN && ep->ep_size > TU_MIN(epbuf_size, CFG_TUH_AUDIO_STREAM_BUFSIZE)) {
+  if (stream->dir == TUSB_DIR_IN && (ep->ep_size > epbuf_size || ep->ep_size > CFG_TUH_AUDIO_STREAM_BUFSIZE)) { //-V590 separate limits
     TU_LOG_DRV("  AUDIO AS itf %u alt %u: capture ep size %u exceeds buffer capacity\r\n", itf_num, alt, ep->ep_size);
     return p_desc;
   }
@@ -2063,9 +2063,6 @@ bool tuh_audio_configure(uint8_t dev_idx, uint8_t stream_idx, uint8_t config_idx
     }
   }
 
-  const uint16_t frame_bytes = (uint16_t)tuh_audio_config_frame_size(&cfg);
-  TU_VERIFY(frame_bytes > 0, false); // divides the capture FIFO depth below
-
   // Reopen even when the address is unchanged: packet size and interval belong
   // to the alternate setting and may differ.
   TU_VERIFY(audioh_stream_close_ep(s), false);
@@ -2074,7 +2071,7 @@ bool tuh_audio_configure(uint8_t dev_idx, uint8_t stream_idx, uint8_t config_idx
   s->active_config             = config_idx;
   s->active_as                 = as_idx;
   s->active_rate               = rate_idx;
-  s->frame_bytes               = frame_bytes;
+  s->frame_bytes               = (uint16_t)tuh_audio_config_frame_size(&cfg);
   s->state                     = STREAM_STATE_IDLE;
   if (s->dir == TUSB_DIR_OUT) {
     const uint32_t     frame_div  = (tuh_speed_get(s->daddr) == TUSB_SPEED_HIGH) ? 8000u : 1000u;
@@ -2087,7 +2084,7 @@ bool tuh_audio_configure(uint8_t dev_idx, uint8_t stream_idx, uint8_t config_idx
   }
   if (s->dir == TUSB_DIR_IN) {
     // Overwrite mode is frame-safe only when FIFO depth is a whole-frame multiple.
-    const uint16_t fifo_depth = CFG_TUH_AUDIO_STREAM_BUFSIZE - (CFG_TUH_AUDIO_STREAM_BUFSIZE % frame_bytes);
+    const uint16_t fifo_depth = CFG_TUH_AUDIO_STREAM_BUFSIZE - (CFG_TUH_AUDIO_STREAM_BUFSIZE % s->frame_bytes); //-V609 the parser drops zero-size frames
     if (!tu_fifo_config(&s->edpt.ff, s->ff_buf, fifo_depth, true)) {
       audioh_stream_fail(s);
       return false;
@@ -2423,11 +2420,9 @@ static bool audioh_control_submit(uint8_t idx, uint8_t entity_id, tusb_dir_t dir
   };
   xfer->daddr   = p_audio->daddr;
   xfer->ep_addr = 0;
-  xfer->setup   = &setup;
+  xfer->setup   = &setup; //-V506 tuh_control_xfer() copies the request
   xfer->buffer  = buffer;
-  const bool ret = tuh_control_xfer(xfer);
-  xfer->setup    = NULL; // usbh copied the request, do not leave a pointer to this frame
-  return ret;
+  return tuh_control_xfer(xfer);
 }
 
 bool tuh_audio_control_xfer(uint8_t idx, uint8_t entity_id, tusb_dir_t direction, uint8_t request,

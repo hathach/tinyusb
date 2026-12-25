@@ -116,7 +116,7 @@ static void hw_endpoint_open(uint8_t ep_addr, uint16_t wMaxPacketSize, uint8_t t
       ep_ctrl |= EP_CTRL_ENABLE_BITS;
     }
 
-    *ep_reg = ep_ctrl;
+    *ep_reg = ep_ctrl; //-V522 epnum is not 0 here
 
     hard_assert(hw_buffer_ptr <= usb_dpram->epx_data + sizeof(usb_dpram->epx_data));
     pico_info("  Allocated %d bytes (0x%p)\r\n", size, ep->dpram_buf);
@@ -240,7 +240,7 @@ static void __tusb_irq_path_func(reset_non_control_endpoints)(void) {
   }
 
   // clear non-control hw endpoints
-  tu_memclr(&hw_endpoints[1], sizeof(hw_endpoints) - sizeof(hw_endpoints[0]));
+  tu_memclr(hw_endpoints[1], sizeof(hw_endpoints) - 2 * sizeof(hw_endpoint_t)); //-V512 clears every row from endpoint 1 up
 
   // reclaim buffer space
   hw_buffer_ptr = &usb_dpram->epx_data[0];

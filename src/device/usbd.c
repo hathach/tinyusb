@@ -435,7 +435,7 @@ static uint8_t _usbd_rhport = RHPORT_INVALID;
 static OSAL_SPINLOCK_DEF(_usbd_spin, usbd_int_set);
 
 // Event queue: usbd_int_set() is used as mutex in OS NONE config
-OSAL_QUEUE_DEF(usbd_int_set, _usbd_qdef, CFG_TUD_TASK_QUEUE_SZ, dcd_event_t);
+OSAL_QUEUE_DEF(usbd_int_set, _usbd_qdef, CFG_TUD_TASK_QUEUE_SZ, dcd_event_t); //-V1063 the copy unit is one byte on some MCUs
 static osal_queue_t _usbd_q;
 
 // held by usbd_defer_func_after_queue(), set and run by the usbd task only
@@ -873,8 +873,8 @@ static void usbd_process_event(dcd_event_t* event) {
           TU_LOG_USBD("  Control stage not continued\r\n");
         }
       } else {
-        TU_LOG_USBD("  %s xfer callback\r\n", driver->name);
-        driver->xfer_cb(event->rhport, ep_addr, (xfer_result_t) event->xfer_complete.result, event->xfer_complete.len);
+        TU_LOG_USBD("  %s xfer callback\r\n", driver->name); //-V522 checked above when epnum is not 0
+        driver->xfer_cb(event->rhport, ep_addr, (xfer_result_t) event->xfer_complete.result, event->xfer_complete.len); //-V522 checked above when epnum is not 0
       }
       break;
     }
@@ -2039,12 +2039,12 @@ bool usbd_defer_func_after_queue(osal_task_func_t func, void* param) {
 //--------------------------------------------------------------------+
 
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX); //-V547 constant in this configuration
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
-  return dcd_edpt_open(_usbd_rhport, desc_ep);
+  return dcd_edpt_open(rhport, desc_ep);
 }
 
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) {
@@ -2080,7 +2080,7 @@ void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
 }
 
 bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr) {
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
@@ -2117,7 +2117,7 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
-  bool const ok = dcd_edpt_xfer(_usbd_rhport, ep_addr, buffer, total_bytes, is_isr);
+  bool const ok = dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
   TU_SYSVIEW_RET(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
 
   if (!ok) {
@@ -2139,7 +2139,7 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
 // into the USB buffer!
 bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t total_bytes, bool is_isr) {
   #if CFG_TUD_EDPT_XFER_FIFO
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
@@ -2154,7 +2154,7 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
   _usbd_dev.ep_status[epnum][dir] =
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
-  if (dcd_edpt_xfer_fifo(_usbd_rhport, ep_addr, ff, total_bytes, is_isr)) {
+  if (dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, is_isr)) {
     TU_LOG_USBD("OK\r\n");
     return true;
   } else {
@@ -2184,26 +2184,26 @@ bool usbd_edpt_busy(uint8_t rhport, uint8_t ep_addr) {
 }
 
 void usbd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
   // only stalled if currently cleared
   TU_LOG_USBD("    Stall EP %02X\r\n", ep_addr);
-  dcd_edpt_stall(_usbd_rhport, ep_addr);
+  dcd_edpt_stall(rhport, ep_addr);
   _usbd_dev.ep_status[epnum][dir] |= (TU_EDPT_STATE_STALLED | TU_EDPT_STATE_BUSY);
 }
 
 void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
   TU_LOG_USBD("    Clear Stall EP %02X\r\n", ep_addr);
   const bool was_stalled = (_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_STALLED) != 0;
-  dcd_edpt_clear_stall(_usbd_rhport, ep_addr);
+  dcd_edpt_clear_stall(rhport, ep_addr);
   // Clear STALLED|BUSY unconditionally (long-standing behavior; some classes, e.g. audio's
   // set-interface, call this on a non-stalled endpoint solely to drop a leftover BUSY bit).
   // Only release the CLAIMED ownership bit when the endpoint was actually stalled: the stall
@@ -2220,12 +2220,12 @@ void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
 
 // Not valid for EP0, where dcd_edpt_stall() means "stall the control transfer" rather than "cancel".
 void usbd_edpt_abort(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
-  if (!usbd_edpt_stalled(_usbd_rhport, ep_addr) && dcd_edpt_abort_xfer(_usbd_rhport, ep_addr)) {
+  if (!usbd_edpt_stalled(rhport, ep_addr) && dcd_edpt_abort_xfer(rhport, ep_addr)) {
     // no completion will release the aborted transfer's claim
     _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
     return;
@@ -2233,8 +2233,8 @@ void usbd_edpt_abort(uint8_t rhport, uint8_t ep_addr) {
 
   // A stalled endpoint, or a DCD without dcd_edpt_abort_xfer(): the stall drops the transfer and the clear leaves the
   // endpoint idle. The stall is visible on the wire meanwhile, and the clear resets the data toggle.
-  usbd_edpt_stall(_usbd_rhport, ep_addr);
-  usbd_edpt_clear_stall(_usbd_rhport, ep_addr);
+  usbd_edpt_stall(rhport, ep_addr);
+  usbd_edpt_clear_stall(rhport, ep_addr);
 }
 
 bool usbd_edpt_stalled(uint8_t rhport, uint8_t ep_addr) {
@@ -2251,17 +2251,18 @@ bool usbd_edpt_stalled(uint8_t rhport, uint8_t ep_addr) {
  * In progress transfers on this EP may be delivered after this call.
  */
 void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
-  (void) ep_addr;
+  (void) rhport; (void) ep_addr;
   // ISO alloc/activate Should be used instead
 #else
+  rhport = _usbd_rhport;
+
   TU_LOG_USBD("  CLOSING Endpoint: 0x%02X\r\n", ep_addr);
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
-  dcd_edpt_close(_usbd_rhport, ep_addr);
+  dcd_edpt_close(rhport, ep_addr);
   _usbd_dev.ep_status[epnum][dir] = 0;
 #endif
 
@@ -2269,7 +2270,7 @@ void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
 }
 
 void usbd_sof_enable(uint8_t rhport, sof_consumer_t consumer, bool en) {
-  (void) rhport;
+  rhport = _usbd_rhport;
 
   uint8_t consumer_old = _usbd_dev.sof_consumer;
   // Keep track how many class instances need the SOF interrupt
@@ -2281,24 +2282,26 @@ void usbd_sof_enable(uint8_t rhport, sof_consumer_t consumer, bool en) {
 
   // Test logically unequal
   if(!_usbd_dev.sof_consumer != !consumer_old) {
-    dcd_sof_enable(_usbd_rhport, _usbd_dev.sof_consumer);
+    dcd_sof_enable(rhport, _usbd_dev.sof_consumer);
   }
 }
 
 bool usbd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size) {
-  (void) rhport;
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
+  rhport = _usbd_rhport;
+
   TU_ASSERT(tu_edpt_number(ep_addr) < CFG_TUD_ENDPPOINT_MAX); //-V547 constant in this configuration
-  return dcd_edpt_iso_alloc(_usbd_rhport, ep_addr, largest_packet_size);
+  return dcd_edpt_iso_alloc(rhport, ep_addr, largest_packet_size);
 #else
-  (void) ep_addr; (void) largest_packet_size;
+  (void) rhport; (void) ep_addr; (void) largest_packet_size;
   return false;
 #endif
 }
 
 bool usbd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
-  (void) rhport;
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
+  rhport = _usbd_rhport;
+
   uint8_t const epnum = tu_edpt_number(desc_ep->bEndpointAddress);
   uint8_t const dir = tu_edpt_dir(desc_ep->bEndpointAddress);
 
@@ -2306,9 +2309,9 @@ bool usbd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep)
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
   _usbd_dev.ep_status[epnum][dir] = 0;
-  return dcd_edpt_iso_activate(_usbd_rhport, desc_ep);
+  return dcd_edpt_iso_activate(rhport, desc_ep);
 #else
-  (void) desc_ep;
+  (void) rhport; (void) desc_ep;
   return false;
 #endif
 }
