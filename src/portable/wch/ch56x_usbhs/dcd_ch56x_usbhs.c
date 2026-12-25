@@ -517,10 +517,6 @@ static bool edpt_xfer_start(uint8_t ep_num, tusb_dir_t dir, uint8_t *buffer, uin
   }
   xfer->valid = true;
 
-  if (ep_num == 0 && dir == TUSB_DIR_OUT && total_bytes == 0) {
-    ep_data_tog[0][TUSB_DIR_OUT] = true; // the status stage is DATA1
-  }
-
   if (dir == TUSB_DIR_IN) {
     queue_in_packet(ep_num, xfer);
   } else {
@@ -596,7 +592,7 @@ void dcd_int_handler(uint8_t rhport) {
     const tusb_control_request_t *setup = (const tusb_control_request_t *)(uintptr_t)ep0_buffer;
     setup_rcv_tagid++;
     ep0_tog = true;
-    ep_data_tog[0][TUSB_DIR_OUT] = true; // the data stage starts with DATA1
+    ep_data_tog[0][TUSB_DIR_OUT] = true; // the first OUT packet after a SETUP, data or status stage, is DATA1
     // a new SETUP aborts the previous transfer (USB 2.0 8.5.3): its stale completion must not reach the new request
     xfer_status[0][TUSB_DIR_OUT].valid = false;
     xfer_status[0][TUSB_DIR_IN].valid = false;

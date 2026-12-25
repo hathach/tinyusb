@@ -177,12 +177,20 @@ void test_in_iso_has_no_toggle(void) {
 //--------------------------------------------------------------------+
 enum { EP0_MPS = CFG_TUD_ENDPOINT0_SIZE };
 
-static void setup_out(uint16_t len) {
-  const tusb_control_request_t setup = {.bmRequestType = 0x21, .bRequest = 0x09, .wLength = len};
+static void setup_received(uint8_t request_type, uint8_t request, uint16_t len) {
+  const tusb_control_request_t setup = {.bmRequestType = request_type, .bRequest = request, .wLength = len};
   memcpy(ep0_buffer, &setup, sizeof(setup));
   interrupt(RB_USB_IF_SETUOACT, 0, sizeof(setup));
   TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_rcv_tagid));
   memset(buf, 0, sizeof(buf));
+}
+
+static void setup_out(uint16_t len) {
+  setup_received(0x21, 0x09, len);
+}
+
+static void setup_in(uint16_t len) {
+  setup_received(0xA1, 0x01, len);
 }
 
 static void ep0_out(uint8_t fill, uint16_t len, uint8_t status) {
@@ -230,6 +238,37 @@ void test_ep0_out_multi_packet_transfer(void) {
 
   TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0, buf, 8, false));
   expect_ep0_out(1, UEP_R_RES_ACK | RB_UEP_R_TOG_1);
+}
+
+// usbd arms a zero-length OUT when the class buffer fills before wLength: still the data stage, so the toggle goes on
+void test_ep0_out_zero_length_in_data_stage(void) {
+  setup_out(2 * EP0_MPS);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0, buf, EP0_MPS, false));
+  ep0_out(0x11, EP0_MPS, RB_USB_ST_TOGOK);
+  expect_ep0_out(1, UEP_R_RES_NAK | RB_UEP_R_TOG_1);
+
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0, NULL, 0, false));
+  expect_ep0_out(1, UEP_R_RES_ACK | RB_UEP_R_TOG_0);
+  ep0_out(0x22, EP0_MPS, RB_USB_ST_TOGOK);
+  expect_ep0_out(2, UEP_R_RES_NAK | RB_UEP_R_TOG_0);
+  TEST_ASSERT_EQUAL(0, xfer_len);
+}
+
+// the status stage is DATA1 whatever toggle the previous request's data stage ended on
+void test_ep0_out_status_is_data1(void) {
+  setup_out(EP0_MPS);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0, buf, EP0_MPS, false));
+  ep0_out(0x11, EP0_MPS, RB_USB_ST_TOGOK);
+
+  setup_in(8);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, 8, false));
+  interrupt(RB_USB_IF_TRANSFER, UIS_TOKEN_IN, 0);
+  expect_ep0_out(2, UEP_R_RES_NAK | RB_UEP_R_TOG_0);
+
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0, NULL, 0, false));
+  expect_ep0_out(2, UEP_R_RES_ACK | RB_UEP_R_TOG_1);
+  ep0_out(0, 0, RB_USB_ST_TOGOK);
+  expect_ep0_out(3, UEP_R_RES_NAK | RB_UEP_R_TOG_1);
 }
 
 // a SETUP can overtake the SET_CONFIGURATION usbd is still serving: closing its endpoints must not touch EP0's toggle
