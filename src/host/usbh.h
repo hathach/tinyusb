@@ -218,7 +218,13 @@ extern void hcd_int_handler(uint8_t rhport, bool in_isr);
 // Check if roothub port is initialized and active as a host
 bool tuh_rhport_is_active(uint8_t rhport);
 
-// Assert/de-assert Bus Reset signal to roothub port. USB specs: it should last 10-50ms
+// Request a bus reset on a root port (active = true), then its end (active = false). Callable from any task and from
+// callbacks; tuh_task() carries both out:
+// - active = true: remove every device on the port as an unplug does, tuh_umount_cb() included, then assert the reset.
+// - active = false: de-assert the reset, once it has lasted at least 50 ms (USB 2.0 7.1.7.5), and enumerate the device
+//   on the port again: tuh_mount_cb() follows.
+// Return false, with nothing changed, if rhport is not active, tuh_deinit() is running, there is no reset to end, or
+// the controller cannot reset an attached device (RP2040/RP2350 native port).
 bool tuh_rhport_reset_bus(uint8_t rhport, bool active);
 
 //--------------------------------------------------------------------+
