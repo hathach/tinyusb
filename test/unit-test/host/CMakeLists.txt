@@ -94,6 +94,7 @@ foreach (mode IN ITEMS default capped off override)
 endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
+add_host_test(test_mm32_int_enb ${CMAKE_CURRENT_LIST_DIR}/mm32/test_int_enb.c)
 
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
