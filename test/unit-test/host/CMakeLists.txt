@@ -96,7 +96,7 @@ endforeach ()
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
 # lib/networking's servers over a fake of the lwIP calls they make
-foreach (server IN ITEMS dhserver)
+foreach (server IN ITEMS dhserver dnserver)
   add_host_test(test_${server} ${CMAKE_CURRENT_LIST_DIR}/networking/test_${server}.c)
   target_sources(test_${server} PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/networking/lwip_fake.c ${TINYUSB_ROOT}/lib/networking/${server}.c)
