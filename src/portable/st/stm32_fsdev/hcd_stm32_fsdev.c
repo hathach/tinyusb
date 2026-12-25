@@ -637,30 +637,28 @@ static uint8_t endpoint_find(uint8_t dev_addr, uint8_t ep_addr) {
   return TUSB_INDEX_INVALID_8;
 }
 
-// STAT is written as a toggle, and the controller changes it too, at the end of a transaction and the start of a frame:
-// repeat until it reads DISABLED. Return the register of the disabled channel
-static uint32_t channel_disable(uint8_t ch_id, tusb_dir_t dir) {
-  uint32_t ch_reg = ch_read(ch_id);
-  while ((ch_reg & CH_STAT_MASK(dir)) != 0U) {
-    channel_write_status(ch_id, ch_reg | U_EP_CTR_TX | U_EP_CTR_RX, dir, EP_STAT_DISABLED, false);
-    ch_reg = ch_read(ch_id);
-  }
-  return ch_reg;
-}
-
-// Disable a channel and wait until its last transaction is off the bus: it still runs to its end, which is not reported
-// (RM0444 37.6.7 STATRX), but not past the end of the frame (37.4.6). The guard, several frames at any clock, is for a
-// bus without frames; without a device there is no transaction.
+// Disable a channel, wait until its last transaction is off the bus and return its register. The transaction still runs
+// to its end, which is not reported (RM0444 37.6.7 STATRX), but not past the end of the frame (37.4.6).
+// STAT is written as a toggle and the controller changes it too, at the end of a transaction and the start of a frame:
+// whenever it does not read DISABLED, the write is repeated and the wait begins again.
 static uint32_t channel_stop(uint8_t ch_id, tusb_dir_t dir) {
-  (void) channel_disable(ch_id, dir);
-  uint32_t const frame = FSDEV_REG->FNR & U_FNR_FN;
-  for (uint32_t guard = _hcd_data.connected ? 0x20000u : 0u; guard > 0; guard--) {
-    if ((FSDEV_REG->FNR & U_FNR_FN) != frame) {
-      break;
+  // for a bus without frames: two frames, if a turn takes only 8 cycles of the fastest clock. No wait without a device
+  uint32_t guard = _hcd_data.connected ? FSDEV_STM32_CPU_HZ / 4000u : 0u;
+  uint32_t frame = FSDEV_REG->FNR & U_FNR_FN;
+
+  while (1) {
+    uint32_t const now    = FSDEV_REG->FNR & U_FNR_FN; // before STAT: a channel disabled then has not started in it
+    uint32_t const ch_reg = ch_read(ch_id);
+    if ((ch_reg & CH_STAT_MASK(dir)) != 0U) {
+      channel_write_status(ch_id, ch_reg | U_EP_CTR_TX | U_EP_CTR_RX, dir, EP_STAT_DISABLED, false);
+      frame = FSDEV_REG->FNR & U_FNR_FN;
+    } else if (now != frame || guard == 0) {
+      return ch_reg;
     }
-    (void) channel_disable(ch_id, dir); // a NAK that still arrives would start the channel again with the next frame
+    if (guard > 0) {
+      guard--;
+    }
   }
-  return channel_disable(ch_id, dir);
 }
 
 // Drop an endpoint's transfer in one direction (EP0 has both), keeping the data toggle for the next one. Return false

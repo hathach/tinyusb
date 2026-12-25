@@ -32,6 +32,7 @@ static bool frames_run;
 static unsigned frame_time, frame_number;
 static unsigned bus_end_at; // time in the frame a transaction ends at
 static unsigned accesses;
+static unsigned pause_at; // register access before which another interrupt holds the CPU for half a frame
 
 static void bus_end(void);
 static void frame_start(void);
@@ -46,7 +47,7 @@ uintptr_t test_usb_base(void) {
     }
   }
   accesses++;
-  if (frames_run) {
+  for (unsigned time = (accesses == pause_at) ? 1 + FRAME_LENGTH / 2 : 1; frames_run && time > 0; time--) {
     frame_time++;
     if (frame_time == bus_end_at || frame_time == FRAME_LENGTH) { // no transaction runs past the end of a frame
       bus_end();
@@ -204,36 +205,50 @@ static void nothing_left(tusb_dir_t dir) {
          !_hcd_data.channel[0].out.allocated);
 }
 
-// Abort or close at any time in a frame, while a transaction is on the bus that ends at any later time in it, or while
-// the channel waits for the next frame after a NAK
-static void test_race(uint8_t ep_addr, ep_stat_t answer, bool nak_pending, bool close) {
+// Abort or close while a transaction is on the bus that ends later in the frame, or while the channel waits for the
+// next frame after a NAK. Another interrupt pauses the driver before each of its register accesses in turn, or never
+static void test_race(uint8_t ep_addr, ep_stat_t answer, bool nak_pending, bool close, unsigned start, unsigned end) {
   tusb_dir_t const dir = tu_edpt_dir(ep_addr);
-  // the scheduler leaves the bus idle at the end of a frame: time for the driver to see a late NAK before the next one
-  unsigned const last_end = FRAME_LENGTH - (answer == EP_STAT_NAK ? 4 : 0);
-  for (unsigned start = 0; start < FRAME_LENGTH; start++) {
-    for (unsigned end = start + 1; end <= last_end; end++) {
-      open_ep(ep_addr, TUSB_XFER_BULK);
-      assert(hcd_edpt_xfer(0, 1, ep_addr, buffer, sizeof(buffer)));
-      bus_start(dir, answer);
-      if (nak_pending) {
-        bus_busy = false;
-        hw_set_stat(dir, EP_STAT_NAK);
-      }
-      bus_end_at = end;
-      frame_time = start;
-      frames_run = true;
-      if (close) {
-        hcd_device_close(0, 1);
-      } else {
-        assert(hcd_edpt_abort_xfer(0, 1, ep_addr));
-      }
-      frames_run = false;
-      nothing_left(dir);
+  for (unsigned pause = 0; pause <= 3 * FRAME_LENGTH; pause++) {
+    open_ep(ep_addr, TUSB_XFER_BULK);
+    assert(hcd_edpt_xfer(0, 1, ep_addr, buffer, sizeof(buffer)));
+    bus_start(dir, answer);
+    if (nak_pending) {
+      bus_busy = false;
+      hw_set_stat(dir, EP_STAT_NAK);
+    }
+    bus_end_at = end;
+    frame_time = start;
+    frames_run = true;
+    accesses   = 0;
+    pause_at   = pause;
+    if (close) {
+      hcd_device_close(0, 1);
+    } else {
+      assert(hcd_edpt_abort_xfer(0, 1, ep_addr));
+    }
+    frames_run = false;
+    pause_at   = 0;
+    nothing_left(dir);
 
-      // the next transfer goes on from the toggle of the device
-      if (!close) {
-        assert(hcd_edpt_xfer(0, 1, ep_addr, buffer, sizeof(buffer)) && hw_stat(dir) == EP_STAT_VALID);
-        assert((channel_hw[0] & CH_DTOG_MASK(dir)) == device_toggle);
+    // the next transfer goes on from the toggle of the device
+    if (!close) {
+      assert(hcd_edpt_xfer(0, 1, ep_addr, buffer, sizeof(buffer)) && hw_stat(dir) == EP_STAT_VALID);
+      assert((channel_hw[0] & CH_DTOG_MASK(dir)) == device_toggle);
+    }
+  }
+}
+
+static void test_races(uint8_t ep_addr, bool close) {
+  // the scheduler leaves the bus idle at the end of a frame: without a pause the driver sees a late NAK in time
+  unsigned const nak_end = FRAME_LENGTH - 4;
+  for (unsigned start = 0; start < FRAME_LENGTH; start++) {
+    for (unsigned end = start + 1; end <= FRAME_LENGTH; end++) {
+      test_race(ep_addr, EP_STAT_DISABLED, false, close, start, end); // ACK
+      test_race(ep_addr, EP_STAT_DISABLED, true, close, start, end);
+      if (end <= nak_end) {
+        test_race(ep_addr, EP_STAT_NAK, false, close, start, end);
+        test_race(ep_addr, EP_STAT_NAK, true, close, start, end);
       }
     }
   }
@@ -266,13 +281,10 @@ static void test_control(void) {
 int main(void) {
   test_abort(0x81, ack_in);
   test_abort(0x01, ack_out);
-  for (uint8_t i = 0; i < 4; i++) {
-    uint8_t const ep_addr = (i & 1) ? 0x81 : 0x01;
-    bool const close = i & 2;
-    test_race(ep_addr, EP_STAT_DISABLED, false, close); // ACK
-    test_race(ep_addr, EP_STAT_NAK, false, close);
-    test_race(ep_addr, EP_STAT_DISABLED, true, close);
-  }
+  test_races(0x01, false);
+  test_races(0x81, false);
+  test_races(0x01, true);
+  test_races(0x81, true);
   test_no_frames();
   test_control();
   puts("stm32_fsdev host abort: ok");
