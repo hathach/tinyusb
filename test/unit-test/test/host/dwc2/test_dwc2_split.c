@@ -620,7 +620,7 @@ void test_abort_waits_for_request_queue_space_with_the_interrupt_enabled(void) {
 
 void test_abort_does_not_halt_a_channel_reallocated_while_it_waited(void) {
   abort_setup(isr_retires_and_reallocates_channel);
-  TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, 0x81));
+  TEST_ASSERT_FALSE(hcd_edpt_abort_xfer(0, 1, 0x81)); // the transfer ended during the wait
   TEST_ASSERT_EQUAL(1, isr_runs);
   TEST_ASSERT_TRUE(int_enabled);
   TEST_ASSERT_BITS_LOW(HCCHAR_CHDIS, test_regs.channel[0].hcchar);
@@ -1376,6 +1376,46 @@ void test_abort_retires_a_native_bulk_channel_at_its_halt_without_a_retry(void) 
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
     TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, ep_addr, payload, 64));
+  }
+}
+
+void test_abort_reports_no_transfer_once_its_completion_is_queued(void) {
+  // usbh releases the endpoint when an abort returns true: before the queued completion, that completion would end the
+  // endpoint's next transfer
+  for (unsigned i = 0; i < 2; i++) {
+    variant_setup(i);
+    const uint8_t ep_addr = abort_bulk_endpoint(true, i == 0, false);
+    hcd_event_handler_Stub(xfer_event_stub);
+    xfer_event_count = 0;
+    channel0_irq(HCINT_HALTED | HCINT_XFER_COMPLETE | HCINT_ACK);
+    TEST_ASSERT_EQUAL(1, xfer_event_count);
+    TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
+    TEST_ASSERT_FALSE(hcd_edpt_abort_xfer(0, 1, ep_addr));
+  }
+}
+
+static void isr_completes_dma_channel(void) {
+  channel0_irq(HCINT_HALTED | HCINT_XFER_COMPLETE | HCINT_ACK);
+}
+
+static void isr_completes_slave_channel(void) {
+  channel0_irq(HCINT_XFER_COMPLETE | HCINT_ACK);
+  channel0_irq(HCINT_HALTED);
+}
+
+void test_abort_drops_the_completion_its_mask_held_back(void) {
+  // DMA IN, DMA OUT, slave IN, slave OUT: the transfer completed, but its interrupt is served only when the abort
+  // unmasks it. The abort returns true, so no completion may follow (hcd_event_handler is not expected)
+  for (unsigned i = 0; i < 4; i++) {
+    variant_setup(i);
+    const bool    dma     = i < 2;
+    const uint8_t ep_addr = abort_bulk_endpoint(dma, (i & 1u) == 0, false);
+    on_int_enable         = dma ? isr_completes_dma_channel : isr_completes_slave_channel;
+
+    TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, ep_addr));
+    TEST_ASSERT_EQUAL(1, isr_runs);
+    TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
+    TEST_ASSERT_FALSE(hcd_edpt_abort_xfer(0, 1, ep_addr));
   }
 }
 
