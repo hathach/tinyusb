@@ -5,7 +5,11 @@
 
 // EP0 arms and stalls of a control transfer that a newer SETUP superseded are dropped (#4065)
 
+#include <stdint.h>
 #include <string.h>
+#ifndef _WIN32
+  #include <sys/mman.h>
+#endif
 
 #include "unity.h"
 #include "test_watchdog.h"
@@ -30,6 +34,7 @@ static dwc2_dep_t* const epout0 = &test_regs.epout[0];
 
 static uint8_t  setup_tagid; // of the last SETUP event
 static unsigned setup_events;
+static unsigned status_events; // completed EP0 OUT transfers of 0 bytes
 static unsigned lock_depth;
 
 static void fifo_top(uint32_t packet_status) {
@@ -55,6 +60,9 @@ void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   if (event->event_id == DCD_EVENT_SETUP_RECEIVED) {
     setup_events++;
     setup_tagid = event->setup_tagid;
+  } else if (event->event_id == DCD_EVENT_XFER_COMPLETE && event->xfer_complete.ep_addr == 0x00 &&
+             event->xfer_complete.len == 0) {
+    status_events++;
   }
 }
 
@@ -145,6 +153,7 @@ void setUp(void) {
   xfer_status[0][TUSB_DIR_OUT].max_size = CFG_TUD_ENDPOINT0_SIZE;
   xfer_status[0][TUSB_DIR_IN].max_size  = CFG_TUD_ENDPOINT0_SIZE;
   test_regs.gintmsk                     = GINTMSK_RXFLVLM | GINTMSK_IEPINT | GINTMSK_OEPINT;
+  status_events                         = 0;
   lock_depth                            = 0;
   test_watchdog_arm(spin_watchdog, 5);
 }
@@ -257,4 +266,94 @@ void test_setup_before_bus_reset_is_not_served(void) {
   test_regs.gintsts = GINTSTS_USBRST;
   dcd_int_handler(RHPORT);
   TEST_ASSERT_FALSE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+}
+
+// The core has written a SETUP to memory and disabled EP0 OUT. The driver reads the SETUP through the 32-bit DOEPDMA0:
+// ask for memory below 4 GB. A host that has none there skips the test.
+static void dma_receive_setup(uint8_t request_type, uint16_t length) {
+  static tusb_control_request_t* setup = NULL;
+#ifndef _WIN32
+  if (setup == NULL) {
+    void* const low = (void*) (uintptr_t) 0x10000000u;
+    setup           = mmap(low, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT_TRUE(setup != MAP_FAILED);
+  }
+#endif
+  if (setup == NULL || (uintptr_t) (setup + 1) > UINT32_MAX) {
+    TEST_IGNORE_MESSAGE("no memory below 4 GB");
+  }
+  setup->bmRequestType = request_type;
+  setup->wLength       = length;
+
+  use_dma();
+  ep0_idle();
+  test_regs.epout[0].doeptsiz = 0;
+  epout0->doepdma             = (uint32_t) (uintptr_t) (setup + 1);
+  const dwc2_doepint_t intr   = {.value = DOEPINT_SETUP};
+  handle_epout_dma(RHPORT, 0, intr);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+}
+
+static void expect_ready_for_setup(uint32_t packet_count) {
+  TEST_ASSERT_EQUAL_HEX32((3u << DOEPTSIZ_STUPCNT_Pos) | (packet_count << DOEPTSIZ_PKTCNT_Pos), epout0->doeptsiz);
+  TEST_ASSERT_EQUAL_HEX32((uint32_t) (uintptr_t) setup_buffer_data, epout0->doepdma);
+}
+
+// a newer SETUP must reach memory while the data stage is late
+void test_dma_control_read_leaves_ep0_out_ready_for_setup(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  expect_ready_for_setup(1);
+  TEST_ASSERT_EQUAL_HEX32(EPCTL_USBAEP | EPCTL_EPENA, epout0->ctl); // status packet still held off by the NAK
+
+  // status stage: DOEPTSIZ0 and DOEPDMA0 are the core's while the endpoint is enabled
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, 18, false));
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x00, NULL, 0, false));
+  expect_ready_for_setup(1);
+  TEST_ASSERT_EQUAL_HEX32(EPCTL_USBAEP | EPCTL_CNAK, epout0->ctl);
+
+  ep0_idle();
+  const dwc2_doepint_t done = {.value = DOEPINT_XFRC};
+  handle_epout_dma(RHPORT, 0, done);
+  TEST_ASSERT_EQUAL(1, status_events);
+  expect_ready_for_setup(0);
+  TEST_ASSERT_BITS_HIGH(EPCTL_EPENA, epout0->ctl);
+}
+
+void test_dma_control_read_stall_keeps_ep0_out_ready_for_setup(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  stall_ep0();
+  expect_ready_for_setup(1);
+  TEST_ASSERT_BITS_HIGH(EPCTL_EPENA | EPCTL_STALL, epout0->ctl);
+}
+
+void test_dma_bus_reset_in_control_read_keeps_ep0_out_ready_for_setup(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  test_regs.gintmsk |= GINTMSK_USBRST;
+  test_regs.gintsts = GINTSTS_USBRST;
+  dcd_int_handler(RHPORT);
+  expect_ready_for_setup(1);
+  TEST_ASSERT_BITS_HIGH(EPCTL_EPENA | DOEPCTL_SNAK, epout0->ctl);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x00, NULL, 0, false)); // the late status stage
+  TEST_ASSERT_BITS_LOW(EPCTL_CNAK, epout0->ctl);
+}
+
+void test_dma_control_write_leaves_ep0_out_to_its_data_stage(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x00, 8);
+  TEST_ASSERT_EQUAL_HEX32(EPCTL_USBAEP, epout0->ctl);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x00, buf, 8, false));
+  TEST_ASSERT_BITS_HIGH(EPCTL_EPENA | EPCTL_CNAK, epout0->ctl);
+  TEST_ASSERT_EQUAL_HEX32((uint32_t) (uintptr_t) buf, epout0->doepdma);
+}
+
+void test_dma_control_read_on_older_core_enables_ep0_out_for_status(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_00a;
+  dma_receive_setup(0x80, 18);
+  TEST_ASSERT_EQUAL_HEX32(EPCTL_USBAEP, epout0->ctl);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x00, NULL, 0, false));
+  TEST_ASSERT_BITS_HIGH(EPCTL_EPENA | EPCTL_CNAK, epout0->ctl);
+  TEST_ASSERT_EQUAL_HEX32(1u << DOEPTSIZ_PKTCNT_Pos, epout0->doeptsiz);
 }
