@@ -756,17 +756,27 @@ void dcd_int_disable(uint8_t rhport) {
 // USB spec, address must only take effect after the status stage).
 void dcd_set_address(uint8_t rhport, uint8_t dev_addr)
 {
+  unsigned const ie = musb_dcd_get_int_enable(rhport);
+  musb_dcd_int_disable(rhport);
+
   musb_regs_t* musb_regs = MUSB_REGS(rhport);
   musb_ep_csr_t* ep_csr = get_ep_csr(musb_regs, 0);
-
   pipe0_state_t* pipe0 = &_dcd.pipe0;
-  pipe0->pending_addr = dev_addr;
-  pipe0->buf = NULL;
-  pipe0->xact_len = 0;
-  pipe0->state = PIPE0_STATE_STATUS_IN;
-  /* Send STATUS IN ZLP with DATAEND; host ACK fires the confirmation IRQ. */
-  ep_csr->csr0l = MUSB_CSRL0_RXRDYC | MUSB_CSRL0_DATAEND;
-  pipe0->rxrdy_consumed = false;
+
+  // Drop the address of a SET_ADDRESS that is over: superseded, or IDLE after an early end or a bus reset.
+  if (pipe0->state != PIPE0_STATE_IDLE && !pipe0_superseded(ep_csr)) {
+    pipe0->pending_addr = dev_addr;
+    pipe0->buf = NULL;
+    pipe0->xact_len = 0;
+    pipe0->state = PIPE0_STATE_STATUS_IN;
+    /* Send STATUS IN ZLP with DATAEND; host ACK fires the confirmation IRQ. */
+    ep_csr->csr0l = MUSB_CSRL0_RXRDYC | MUSB_CSRL0_DATAEND;
+    pipe0->rxrdy_consumed = false;
+  }
+
+  if (ie) {
+    musb_dcd_int_enable(rhport);
+  }
 }
 
 // Wake up host

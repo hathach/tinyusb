@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// EP0 stalls and arms of the musb device driver made for a control transfer that is no longer the one on the bus
-// (#4671). The register block is RAM: CSR0L reads back what was last written, so each test sets the bits the core
-// would report and drives process_ep0_isr() directly.
+// EP0 stalls, arms and addresses of the musb device driver made for a control transfer that is no longer the one on
+// the bus (#4671). The register block is RAM: CSR0L reads back what was last written, so each test sets the bits the
+// core would report and drives process_ep0_isr() directly.
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +19,7 @@ enum {
   REQ_OUT_8      = 0x00080040, // vendor OUT, wLength 8
   REQ_IN_8       = 0x000800C0, // vendor IN, wLength 8
   REQ_OUT_NODATA = 0x00000040, // vendor OUT, wLength 0
+  REQ_SET_ADDR   = 0x00000500, // SET_ADDRESS, wLength 0
 };
 
 static unsigned setup_events, xfer_events;
@@ -155,6 +156,75 @@ static void test_deferred_setup_replay(void) {
   assert(ep0_csrl() & MUSB_CSRL0_STALL);
 }
 
+static void test_set_address(void) {
+  start();
+  receive_setup(REQ_SET_ADDR, 0);
+  serve_setup();
+  dcd_set_address(0, 5);
+  assert(test_irq_enabled);
+  assert(ep0_csrl() == (MUSB_CSRL0_RXRDYC | MUSB_CSRL0_DATAEND));
+  assert(REGS->faddr == 0); // only takes effect after the status stage
+  ep0_irq(0);
+  assert(REGS->faddr == 5 && xfer_events == 1);
+
+  test_irq_enabled = false; // a caller's own mask is kept
+  dcd_set_address(0, 5);
+  assert(!test_irq_enabled);
+}
+
+static void test_set_address_after_newer_setup(void) {
+  start();
+  receive_setup(REQ_SET_ADDR, 0);
+  serve_setup();
+  receive_setup(REQ_OUT_NODATA, MUSB_CSRL0_SETEND);
+
+  const uint8_t csrl = ep0_csrl();
+  dcd_set_address(0, 5);
+  assert(test_irq_enabled);
+  assert(ep0_csrl() == csrl && _dcd.pipe0.pending_addr == 0 && _dcd.pipe0.rxrdy_consumed);
+
+  // the newer request completes without latching the abandoned address
+  serve_setup();
+  assert(dcd_edpt_xfer(0, TU_EP0_IN, NULL, 0, false));
+  assert(ep0_csrl() == (MUSB_CSRL0_RXRDYC | MUSB_CSRL0_DATAEND));
+  ep0_irq(0);
+  assert(xfer_events == 1 && REGS->faddr == 0);
+
+  // a newer request with a data stage keeps its state
+  start();
+  receive_setup(REQ_SET_ADDR, 0);
+  serve_setup();
+  receive_setup(REQ_IN_8, MUSB_CSRL0_SETEND);
+  dcd_set_address(0, 5);
+  assert(_dcd.pipe0.state == PIPE0_STATE_DATA_IN);
+  serve_setup();
+  assert(dcd_edpt_xfer(0, TU_EP0_IN, buf, 8, false));
+  assert(ep0_csrl() == (MUSB_CSRL0_TXRDY | MUSB_CSRL0_DATAEND));
+}
+
+static void test_set_address_with_no_transfer(void) {
+  start();
+  receive_setup(REQ_SET_ADDR, 0);
+  serve_setup();
+  REGS->indexed_csr.csr0l = MUSB_CSRL0_SETEND; // the ISR has not run yet
+  dcd_set_address(0, 5);
+  assert(ep0_csrl() == MUSB_CSRL0_SETEND && _dcd.pipe0.pending_addr == 0);
+
+  ep0_irq(MUSB_CSRL0_SETEND); // ended early, the next SETUP is still to come
+  dcd_set_address(0, 5);
+  assert(ep0_csrl() == MUSB_CSRL0_SETENDC);
+  assert(_dcd.pipe0.state == PIPE0_STATE_IDLE && _dcd.pipe0.pending_addr == 0);
+
+  start();
+  receive_setup(REQ_SET_ADDR, 0);
+  serve_setup();
+  process_bus_reset_isr(0);
+  REGS->indexed_csr.csr0l = 0;
+  dcd_set_address(0, 5);
+  assert(ep0_csrl() == 0);
+  assert(_dcd.pipe0.state == PIPE0_STATE_IDLE && _dcd.pipe0.pending_addr == 0);
+}
+
 int main(void) {
   test_stall_of_the_served_request();
   test_stall_after_newer_setup();
@@ -162,6 +232,9 @@ int main(void) {
   test_stall_with_no_transfer();
   test_arm_after_newer_setup();
   test_deferred_setup_replay();
+  test_set_address();
+  test_set_address_after_newer_setup();
+  test_set_address_with_no_transfer();
   printf("musb dcd superseded EP0: ok\n");
   return 0;
 }
