@@ -470,6 +470,18 @@ def serial_write_all(ser: serial.Serial, data: bytes):
         raise AssertionError(f'Console write failed: {e}')
 
 
+def console_read_until(ser, done, timeout: float) -> bytes:
+    """What the console delivers until `done` accepts it or `timeout` seconds pass, blocking reads included."""
+    resp = b''
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp += ser.read(max(1, ser.in_waiting))
+        if done(resp):
+            break
+        time.sleep(0.05)
+    return resp
+
+
 # J-Link Commander's telnet greeting: never target output (defined with the console
 # in agentrc's rtt.py)
 RTT_BANNER_RE = rtt.RTT_BANNER_RE
@@ -975,17 +987,7 @@ def test_host_msc_file_explorer(board):
             serial_write_all(ser, ch.encode())
             time.sleep(0.002)
 
-        resp = b''
-        t = 10.0
-        while t > 0:
-            rd = ser.read(max(1, ser.in_waiting))
-            if rd:
-                resp += rd
-            if b'>' in resp and resp.rstrip().endswith(b'>'):
-                break
-            time.sleep(0.05)
-            t -= 0.05
-
+        resp = console_read_until(ser, lambda r: r.rstrip().endswith(b'>'), 10)
         resp_text = resp.decode('utf-8', errors='ignore')
         if MSC_README_TXT.decode() in resp_text:
             print('README.TXT matched ', end='')
@@ -996,17 +998,8 @@ def test_host_msc_file_explorer(board):
             serial_write_all(ser, ch.encode())
             time.sleep(0.002)
 
-        resp = b''
-        t = 30.0
-        while t > 0:
-            rd = ser.read(max(1, ser.in_waiting))
-            if rd:
-                resp += rd
-            if b'KB/s' in resp and b'>' in resp:
-                break
-            time.sleep(0.05)
-            t -= 0.05
-
+        # the slowest host on the rig (pico-pio-usb, 61 KB/s) needs under 9 s for these 512 KB
+        resp = console_read_until(ser, lambda r: b'KB/s' in r and b'>' in r, 30)
         line, speed, dd_sectors = parse_dd_report(resp.decode('utf-8', errors='ignore'))
         if line:
             print(f'{line} ', end='')
