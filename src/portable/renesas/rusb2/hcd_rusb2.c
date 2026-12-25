@@ -151,14 +151,16 @@ static bool pipe_stop(rusb2_reg_t* rusb, unsigned num)
   return true;
 }
 
-// Reset the data toggle to DATA0 and empty the FIFO of a stopped pipe
-static void pipe_clear(rusb2_reg_t* rusb, unsigned num)
+// Empty the FIFO of a stopped pipe, and reset its data toggle to DATA0 if sqclr is RUSB2_PIPE_CTR_SQCLR_Msk, not 0.
+// Called with the interrupt disabled.
+static void pipe_clear(rusb2_reg_t* rusb, unsigned num, uint16_t sqclr)
 {
   volatile uint16_t* ctr = get_pipectr(rusb, num);
-  *ctr = RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk;
+  *ctr = RUSB2_PIPE_CTR_ACLRM_Msk | sqclr;
   (void)*ctr; // the write has landed before the ACLRM interval starts
   rusb2_aclrm_delay();
   *ctr = 0;
+  rusb->BRDYSTS = 0x3FFu ^ TU_BIT(num); // emptying an OUT pipe that held data raised it (RA6M5 UM 28.3.3.1)
 }
 
 static bool pipe0_xfer_in(rusb2_reg_t* rusb)
@@ -346,6 +348,15 @@ static bool process_pipe_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr,
 
   TU_ASSERT(num);
 
+  volatile uint16_t *ctr = get_pipectr(rusb, num);
+  if (!dir_in && (*ctr & RUSB2_PIPE_CTR_PID_Msk) == RUSB2_PIPE_CTR_PID_NAK) {
+    // The last transfer failed: the controller stopped the pipe with a packet left in the FIFO, and only software sets
+    // BUF (RA6M5 UM 28.3.4.6). It is busy only if hcd_edpt_clear_stall() gave up on stopping it.
+    TU_VERIFY(!pipe_is_busy(rusb, num));
+    pipe_clear(rusb, num, 0);
+    *ctr = RUSB2_PIPE_CTR_PID_BUF;
+  }
+
   pipe_state_t *pipe  = &_hcd.pipe[num];
   pipe->buf       = buffer;
   pipe->length    = buflen;
@@ -361,7 +372,6 @@ static bool process_pipe_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr,
       while (rusb->D0FIFOSEL_b.CURPIPE) {} /* if CURPIPE bits changes, check written value */
     }
   } else {
-    volatile uint16_t     *ctr = get_pipectr(rusb, num);
     volatile reg_pipetre_t *pt = get_pipetre(rusb, num);
     if (pt) {
       const unsigned     mps = edpt_max_packet_size(rusb, num);
@@ -690,7 +700,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
 
   rusb->PIPESEL = num;
   rusb->PIPEMAXP = (dev_addr << 12) | mps;
-  pipe_clear(rusb, num); // the FIFO may hold data of a closed device
+  pipe_clear(rusb, num, RUSB2_PIPE_CTR_SQCLR_Msk); // the FIFO may hold data of a closed device
 
   unsigned cfg = ((1 ^ dir_in) << 4) | epn;
   if (xfer == TUSB_XFER_BULK) {
@@ -746,9 +756,7 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   TU_VERIFY(num && pipe_stop(rusb, num));
 
   hcd_int_disable(rhport);
-  pipe_clear(rusb, num);
-  // ACLRM on an OUT pipe that held data raised BRDY (RA6M5 UM 28.3.3.1)
-  rusb->BRDYSTS = 0x3FFu ^ TU_BIT(num);
+  pipe_clear(rusb, num, RUSB2_PIPE_CTR_SQCLR_Msk);
   if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT) {
     *get_pipectr(rusb, num) = RUSB2_PIPE_CTR_PID_BUF; // as opened: a transfer only fills the FIFO
   }

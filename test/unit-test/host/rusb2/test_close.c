@@ -24,6 +24,8 @@ static struct { uint16_t cfg, maxp; } window[PIPE_COUNT]; // what PIPECFG and PI
 static bool irq_enabled, closing;
 static int busy_polls[PIPE_COUNT]; // PBUSY reads until the pipe's transaction ends
 static unsigned aclrm_delays;
+static uint16_t aclrm_ctr; // PIPECTR while the last pipe was cleared
+static int xfer_result; // of the last completion
 static bool fifo_full; // an OUT pipe holds a packet: emptying it raises BRDY
 
 // The window is written back when the interrupt is unmasked. The ISR of the other device's pipe then selects that pipe,
@@ -56,7 +58,7 @@ static void aclrm_delay(void) {
   }
   // the toggle and the FIFO may only be cleared of a pipe that NAKs and is idle
   assert(num && busy_polls[num] == 0 && !irq_enabled);
-  assert(*get_pipectr(&regs, num) == (RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk));
+  aclrm_ctr = *get_pipectr(&regs, num);
   aclrm_delays++;
   if (fifo_full) { regs.BRDYSTS = TU_BIT(num); }
   fifo_full = false;
@@ -74,7 +76,10 @@ void tu_hwfifo_read(const volatile void* hwfifo, uint8_t* dest, uint16_t len, co
 void tu_hwfifo_write(volatile void* hwfifo, const uint8_t* src, uint16_t len, const tu_hwfifo_access_t* access_mode) {
   (void)hwfifo; (void)src; (void)len; (void)access_mode;
 }
-void hcd_event_handler(hcd_event_t const* e, bool in_isr) { (void)e; (void)in_isr; }
+void hcd_event_handler(hcd_event_t const* e, bool in_isr) {
+  (void)in_isr;
+  xfer_result = e->xfer_complete.result;
+}
 
 static void reset(void) {
   memset(&regs, 0, sizeof(regs));
@@ -107,7 +112,7 @@ static void test_pipe(int polls, uint16_t pid) {
   aclrm_delays = 0;
   open_ep(DEV_CLOSED, 0x81, TUSB_XFER_BULK);
   open_ep(DEV_OTHER, 0x81, TUSB_XFER_BULK);
-  assert(aclrm_delays == 2);
+  assert(aclrm_delays == 2 && aclrm_ctr == (RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk));
   unsigned const closed = _hcd.ep[DEV_CLOSED - 1][1][0];
   unsigned const other = _hcd.ep[DEV_OTHER - 1][1][0];
   uint16_t const closed_cfg = window[closed].cfg;
@@ -183,6 +188,7 @@ static void test_clear_stall(uint8_t ep_addr, int polls) {
   busy_polls[num] = polls;
   regs.BRDYSTS = 0;
   aclrm_delays = 0;
+  aclrm_ctr = 0;
   fifo_full = (dir == TUSB_DIR_OUT);
 
   closing = true;
@@ -190,11 +196,44 @@ static void test_clear_stall(uint8_t ep_addr, int polls) {
   closing = false;
   assert(irq_enabled && window[num].cfg == cfg);
   assert(ok == (polls != FOREVER) && aclrm_delays == (ok ? 1 : 0));
+  assert(aclrm_ctr == (ok ? (RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk) : 0));
   uint16_t const pid_open = (dir == TUSB_DIR_OUT) ? RUSB2_PIPE_CTR_PID_BUF : RUSB2_PIPE_CTR_PID_NAK;
   assert(*get_pipectr(&regs, num) == (ok ? pid_open : RUSB2_PIPE_CTR_PID_NAK));
   assert(!(regs.BRDYSTS & TU_BIT(num)));
   assert(!hcd_edpt_clear_stall(0, DEV_CLOSED, 0x05)); // not open
   fifo_full = false;
+}
+
+// Three errors in a row stop an OUT pipe with its packet still in the FIFO, and the controller never sets it to BUF
+// again. The next transfer runs, without that packet and with the toggle kept. It is refused while the pipe is busy, as
+// after a clear stall that could not stop it.
+static void test_out_after_error(void) {
+  static uint8_t data[64];
+  reset();
+  open_ep(DEV_CLOSED, 0x01, TUSB_XFER_BULK);
+  unsigned const num = _hcd.ep[DEV_CLOSED - 1][0][0];
+  regs.D0FIFOCTR = RUSB2_D0FIFOCTR_FRDY_Msk;
+  aclrm_delays = 0;
+  assert(hcd_edpt_xfer(0, DEV_CLOSED, 0x01, data, sizeof(data)));
+  assert(aclrm_delays == 0 && *get_pipectr(&regs, num) == RUSB2_PIPE_CTR_PID_BUF);
+
+  *get_pipectr(&regs, num) = RUSB2_PIPE_CTR_PID_NAK;
+  regs.INTENB0 = regs.INTSTS0 = RUSB2_INTSTS0_NRDY_Msk;
+  regs.NRDYSTS = TU_BIT(num);
+  regs.BRDYSTS = 0;
+  fifo_full = true;
+  xfer_result = XFER_RESULT_INVALID;
+  hcd_int_handler(0, true);
+  assert(xfer_result == XFER_RESULT_FAILED);
+
+  busy_polls[num] = FOREVER;
+  assert(!hcd_edpt_xfer(0, DEV_CLOSED, 0x01, data, sizeof(data)));
+  assert(irq_enabled && aclrm_delays == 0 && *get_pipectr(&regs, num) == RUSB2_PIPE_CTR_PID_NAK);
+
+  busy_polls[num] = 0;
+  assert(hcd_edpt_xfer(0, DEV_CLOSED, 0x01, data, sizeof(data)));
+  assert(aclrm_delays == 1 && aclrm_ctr == RUSB2_PIPE_CTR_ACLRM_Msk && !fifo_full && !(regs.BRDYSTS & TU_BIT(num)));
+  assert(*get_pipectr(&regs, num) == RUSB2_PIPE_CTR_PID_BUF);
 }
 
 int main(void) {
@@ -208,6 +247,7 @@ int main(void) {
     test_control(0, polls[i]);
     test_control(DEV_CLOSED, polls[i]);
   }
+  test_out_after_error();
   puts("RUSB2 device close and clear stall checks passed");
   return 0;
 }
