@@ -926,11 +926,17 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
 
 // clear stall, data toggle is also reset to DATA0
 bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  (void) rhport;
-  (void) dev_addr;
-  (void) ep_addr;
+  max3421_driver_lock(rhport);
 
-  return false;
+  max3421_ep_t* ep = find_opened_ep(dev_addr, tu_edpt_number(ep_addr), (uint8_t) tu_edpt_dir(ep_addr));
+  // an aborted transaction is idle but may still be on the bus: its HXFRDN saves the toggle it leaves
+  const bool idle = (ep != NULL) && ep->state == EP_STATE_IDLE && !is_xact_in_flight(ep);
+  if (idle) {
+    ep->data_toggle = 0; // written to HCTL when the next transfer starts
+  }
+  max3421_driver_unlock(rhport);
+
+  return idle;
 }
 
 //--------------------------------------------------------------------+
