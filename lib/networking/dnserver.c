@@ -133,6 +133,7 @@ static int parse_next_query(void *data, int size, dns_query_t *query)
 static void udp_recv_proc(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
 {
 	int len;
+	bool has_record;
 	dns_header_t *header;
 	static dns_query_t query;
 	struct pbuf *out;
@@ -149,22 +150,30 @@ static void udp_recv_proc(void *arg, struct udp_pcb *upcb, struct pbuf *p, const
 	len = parse_next_query(header + 1, p->len - sizeof(dns_header_t), &query);
 	if (len < 0) goto error;
 	if (!query_proc(query.name, &host_addr)) goto error;
+	/* the name has an IPv4 address only: any other query gets a reply without a record */
+	has_record = query.type == htons(1) && query.Class == htons(1);
 
 	len += sizeof(dns_header_t);
-	out = pbuf_alloc(PBUF_TRANSPORT, len + 16, PBUF_POOL);
+	out = pbuf_alloc(PBUF_TRANSPORT, len + (has_record ? sizeof(dns_answer_t) : 0), PBUF_POOL);
 	if (out == NULL) goto error;
 
 	memcpy(out->payload, p->payload, len);
 	header = (dns_header_t *)out->payload;
 	header->flags.qr = 1;
-	header->n_record[1] = htons(1);
-	answer = (struct dns_answer *)((uint8_t *)out->payload + len);
-	answer->name = htons(0xC00C);
-	answer->type = htons(1);
-	answer->Class = htons(1);
-	answer->ttl = htonl(32);
-	answer->len = htons(4);
-	answer->addr = host_addr.addr;
+	header->n_record[1] = htons(has_record ? 1 : 0);
+	/* the query's authority and additional records, such as EDNS, are not copied */
+	header->n_record[2] = 0;
+	header->n_record[3] = 0;
+	if (has_record)
+	{
+		answer = (struct dns_answer *)((uint8_t *)out->payload + len);
+		answer->name = htons(0xC00C);
+		answer->type = htons(1);
+		answer->Class = htons(1);
+		answer->ttl = htonl(32);
+		answer->len = htons(4);
+		answer->addr = host_addr.addr;
+	}
 
 	udp_sendto(upcb, out, addr, port);
 	pbuf_free(out);
