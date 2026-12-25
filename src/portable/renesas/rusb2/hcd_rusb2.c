@@ -151,6 +151,16 @@ static bool pipe_stop(rusb2_reg_t* rusb, unsigned num)
   return true;
 }
 
+// Reset the data toggle to DATA0 and empty the FIFO of a stopped pipe
+static void pipe_clear(rusb2_reg_t* rusb, unsigned num)
+{
+  volatile uint16_t* ctr = get_pipectr(rusb, num);
+  *ctr = RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk;
+  (void)*ctr; // the write has landed before the ACLRM interval starts
+  rusb2_aclrm_delay();
+  *ctr = 0;
+}
+
 static bool pipe0_xfer_in(rusb2_reg_t* rusb)
 {
   pipe_state_t *pipe = &_hcd.pipe[0];
@@ -680,11 +690,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
 
   rusb->PIPESEL = num;
   rusb->PIPEMAXP = (dev_addr << 12) | mps;
-  volatile uint16_t *ctr = get_pipectr(rusb, num);
-  *ctr = RUSB2_PIPE_CTR_ACLRM_Msk | RUSB2_PIPE_CTR_SQCLR_Msk; // also drops what a closed device left in the FIFO
-  (void)*ctr; // the write has landed before the ACLRM interval starts
-  rusb2_aclrm_delay();
-  *ctr = 0;
+  pipe_clear(rusb, num); // the FIFO may hold data of a closed device
 
   unsigned cfg = ((1 ^ dir_in) << 4) | epn;
   if (xfer == TUSB_XFER_BULK) {
@@ -701,7 +707,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const 
   rusb->BRDYENB |= TU_BIT(num);
 
   if (!dir_in) {
-    *ctr = RUSB2_PIPE_CTR_PID_BUF;
+    *get_pipectr(rusb, num) = RUSB2_PIPE_CTR_PID_BUF;
   }
 
   hcd_int_enable(rhport);
@@ -733,10 +739,21 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
 }
 
 bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  (void) rhport;
-  (void) dev_addr;
-  (void) ep_addr;
-  return false; // data toggle reset not implemented
+  rusb2_reg_t*   rusb = RUSB2_REG(rhport);
+  const unsigned epn  = tu_edpt_number(ep_addr);
+  TU_VERIFY(dev_addr && epn);
+  const unsigned num = _hcd.ep[dev_addr - 1][tu_edpt_dir(ep_addr)][epn - 1];
+  TU_VERIFY(num && pipe_stop(rusb, num));
+
+  hcd_int_disable(rhport);
+  pipe_clear(rusb, num);
+  // ACLRM on an OUT pipe that held data raised BRDY (RA6M5 UM 28.3.3.1)
+  rusb->BRDYSTS = 0x3FFu ^ TU_BIT(num);
+  if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT) {
+    *get_pipectr(rusb, num) = RUSB2_PIPE_CTR_PID_BUF; // as opened: a transfer only fills the FIFO
+  }
+  hcd_int_enable(rhport);
+  return true;
 }
 
 //--------------------------------------------------------------------+
