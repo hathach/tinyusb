@@ -227,7 +227,7 @@
       - CFG_TUSB_DEBUG=0
     :test_midi_host:
       - CFG_TUH_ENABLED=1
-      - CFG_TUH_MIDI=1
+      - CFG_TUH_MIDI=2
       - CFG_TUSB_DEBUG=0
     :test_midi2_host:
       - CFG_TUH_ENABLED=1

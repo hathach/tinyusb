@@ -35,7 +35,8 @@ enum {
 static const uint8_t midi_itf_desc[] = {TEST_MIDI_ITF_DESC, TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1),
                                         TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
 
-static uint8_t *rx_ep_buf;
+static uint8_t *rx_ep_buf; // of interface 0
+static uint8_t *rx_ep_buf_1;
 static uint8_t  edpt_open_count;
 static uint8_t  umount_count;
 
@@ -65,7 +66,11 @@ bool tu_edpt_stream_init(tu_edpt_stream_t *s, bool is_host, bool is_tx, bool ove
   s->is_host = is_host;
   s->ep_buf  = ep_buf;
   if (!is_tx) {
-    rx_ep_buf = ep_buf;
+    if (rx_ep_buf == NULL) {
+      rx_ep_buf = ep_buf;
+    } else {
+      rx_ep_buf_1 = ep_buf;
+    }
   }
   return tu_fifo_config(&s->ff, ff_buf, ff_bufsize, overwritable);
 }
@@ -307,6 +312,7 @@ void test_open_rejected_after_in_leaves_no_stale_rx(void) {
     TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1)};
   TEST_ASSERT_EQUAL(sizeof(out_only),
                     midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *)out_only, sizeof(out_only)));
+  TEST_ASSERT_EQUAL(0, tuh_midi_itf_get_index(MIDI_DEV_ADDR + 1, MIDI_ITF_NUM)); // the rejected open left its slot free
 
   read_xfer_ep_addr = 0xff;
   TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR + 1, MIDI_ITF_NUM));
@@ -464,4 +470,43 @@ void test_stream_read_rejects_buffer_smaller_than_event(void) {
   uint8_t cable_num = 0;
   TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL(sizeof(packet), tuh_midi_read_available(0));
+}
+
+static const uint8_t sysex_start[]    = {0x04, 0xF0, 0x01, 0x02};
+static const uint8_t sysex_continue[] = {0x04, 0x03, 0x04, 0x05};
+
+// SysEx open on one interface must not make another's stray data bytes part of a message, nor its end close it
+void test_stream_read_sysex_is_per_interface(void) {
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc), midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *)midi_itf_desc,
+                                                      sizeof(midi_itf_desc)));
+  uint8_t buf[8];
+  uint8_t cable_num;
+  receive_packets(sysex_start, sizeof(sysex_start));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+
+  const uint8_t stray_then_note[] = {
+    0x04, 0x03, 0x04, 0x05, // data bytes with no SysEx open here: discarded
+    0x09, 0x90, 0x3C, 0x7F, // note on, which ends a SysEx
+  };
+  memcpy(rx_ep_buf_1, stray_then_note, sizeof(stray_then_note));
+  TEST_ASSERT_TRUE(midih_xfer_cb(MIDI_DEV_ADDR + 1, MIDI_EP_IN, XFER_RESULT_SUCCESS, sizeof(stray_then_note)));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(1, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x90, 0x3C, 0x7F}), buf, 3);
+
+  receive_packets(sysex_continue, sizeof(sysex_continue));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(((const uint8_t[]){0x03, 0x04, 0x05}), buf, 3);
+}
+
+void test_stream_read_sysex_ends_at_close(void) {
+  uint8_t buf[8];
+  uint8_t cable_num;
+  receive_packets(sysex_start, sizeof(sysex_start));
+  TEST_ASSERT_EQUAL(3, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
+
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
+                    midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
+  receive_packets(sysex_continue, sizeof(sysex_continue));
+  TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
 }
