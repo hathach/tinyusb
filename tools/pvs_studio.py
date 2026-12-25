@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PVS-Studio over every configuration `.PVS-Studio/matrix.json` names, gated on src/.
+"""PVS-Studio over every configuration `.PVS-Studio/matrix.json` names, gated on src/, examples/ and hw/bsp/.
 
 A profile is one compile database:
 - `board`: `tools/build.py -b <board> <args> --configure-only` into
@@ -10,13 +10,11 @@ A profile is one compile database:
   example does not compile) cloned from its src/tusb.c entry. Every entry must pass the real compiler's
   -fsyntax-only: compile-only evidence, not a firmware build.
 
-Each database is analyzed on its own; diagnostics GA:1-3 whose position is under src/
-are the findings. Coverage comes from preprocessing every src/ translation unit of every
+Each database is analyzed on its own; diagnostics GA:1-3 whose position is under src/, examples/
+or hw/bsp/ are the findings. Coverage comes from preprocessing every src/ translation unit of every
 profile with its own command: a tracked src/ file is covered when some profile keeps a
 non-directive line of it; each `defines` and `expect` macro must have that value in the profile's tusb.c.
-`gaps` records what no profile can cover here, with a status (missing-toolchain,
-missing-dependency, not-applicable) and a reason; a used gap makes the verdict
-`incomplete`, an unexplained uncovered file makes it `failed`.
+An uncovered file or a failed profile makes the verdict `failed`, a finding alone `findings`.
 
   pvs_studio.py list [--toolchain T] [--shard K/N] [--boards] | --ci-matrix SIZE
   pvs_studio.py run [--profile N]... [--toolchain T] [--shard K/N] [--out DIR] [--no-build]
@@ -45,7 +43,7 @@ import family_json  # noqa: E402
 LEVELS = 'GA:1,2,3'
 ANALYZE_ARGS = ['--security-related-issues', '--use-old-parser', '-a', 'GA']
 LINE_MARK = re.compile(r'^# \d+ "([^"]*)"')
-GAP_STATUS = ('missing-toolchain', 'missing-dependency', 'not-applicable')
+GATED = ('src/', 'examples/', 'hw/bsp/')
 
 
 class Failure(Exception):
@@ -64,9 +62,6 @@ def load_matrix(path=MATRIX):
                 raise Failure(f'profile {name}: base {p["base"]} is not a board profile')
             if 'example' not in p:
                 raise Failure(f'profile {name}: base profile needs an example')
-    for path_, g in data.get('gaps', {}).items():
-        if g.get('status') not in GAP_STATUS or not g.get('reason'):
-            raise Failure(f'gap {path_}: needs status in {GAP_STATUS} and a reason')
     return data
 
 
@@ -170,11 +165,12 @@ def variant_entries(p, entries):
 
 def own_entries(entries):
     """The entries worth analyzing: this repository's sources outside vendored code, which an
-    ESP-IDF or SDK database otherwise drowns in thousands of translation units."""
+    ESP-IDF or SDK database otherwise drowns in thousands of translation units. CI checks pico-sdk
+    out inside the repository."""
     out = []
     for e in entries:
         f = entry_path(e)
-        if f and not f.startswith(('lib/', 'hw/mcu/')):
+        if f and not f.startswith(('lib/', 'hw/mcu/', 'pico-sdk/')):
             out.append(e)
     return out
 
@@ -197,8 +193,8 @@ def syntax_check(entries, jobs):
 
 
 def kept_lines(stdout, directory):
-    """{src file: [kept lines]} from one preprocessor output; a src/ file it includes but keeps
-    nothing of maps to []."""
+    """{src file: whether a non-directive line of it is kept} from one preprocessor output, for
+    every src/ file it includes."""
     out, current = {}, None
     for line in stdout.splitlines():
         m = LINE_MARK.match(line)
@@ -207,14 +203,14 @@ def kept_lines(stdout, directory):
             if current is not None and not current.startswith('src/'):
                 current = None
             if current:
-                out.setdefault(current, [])
+                out.setdefault(current, False)
         elif current and line.strip() and not line.lstrip().startswith('#'):
-            out.setdefault(current, []).append(line)
+            out[current] = True
     return out
 
 
 def coverage(entries, jobs):
-    """Lines kept per src/ file over a profile's src/ TUs."""
+    """kept_lines() over a profile's src/ TUs."""
     src = [e for e in entries if (entry_path(e) or '').startswith('src/')]
 
     def one(e):
@@ -222,14 +218,14 @@ def coverage(entries, jobs):
         if r.returncode != 0:
             return None, f'preprocess failed: {rel(e["file"])}: {r.stderr.strip()[:1000]}'
         return kept_lines(r.stdout, e['directory']), None
-    counts = {}
+    kept = {}
     with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
-        for kept, err in ex.map(one, src):
+        for tu, err in ex.map(one, src):
             if err:
                 raise Failure(err)
-            for f, lines in kept.items():
-                counts[f] = max(counts.get(f, 0), len(lines))
-    return counts
+            for f, k in tu.items():
+                kept[f] = kept.get(f, False) or k
+    return kept
 
 
 def macro_values(entry):
@@ -281,7 +277,7 @@ def findings(log, out_json):
     for w in json.loads(out_json.read_text(encoding='utf-8')).get('warnings', []):
         pos = (w.get('positions') or [{}])[0]
         f = rel(pos['file']) if pos.get('file') else None
-        if f and f.startswith('src/'):
+        if f and f.startswith(GATED):
             out.append({'file': f, 'line': pos.get('line'), 'code': w['code'], 'level': w['level'], 'message': w['message']})
     return out
 
@@ -314,13 +310,13 @@ def run_profile(matrix, name, out_dir, build, jobs):
 def macro_only(path):
     """True when a file has nothing but comments and preprocessor directives: its code is
     the macros it defines, analyzed where a consumer expands them."""
-    text = re.sub(r'/\*.*?\*/', ' ', (ROOT / path).read_text(encoding='utf-8', errors='replace'), flags=re.S)
+    text = build_utils.C_COMMENT_RE.sub(' ', (ROOT / path).read_text(encoding='utf-8', errors='replace'))
     # the extern "C" guards are C++ only and never reach a C translation unit
     text = re.sub(r'^[ \t]*#[ \t]*ifdef[ \t]+__cplusplus[ \t]*\n[ \t]*(?:extern[ \t]+"C"[ \t]*\{|\})[ \t]*\n'
                   r'[ \t]*#[ \t]*endif\b', ' ', text, flags=re.M)
     cont = False
     for line in text.splitlines():
-        line = re.sub(r'//.*', '', line).rstrip()
+        line = line.rstrip()
         directive = cont or line.lstrip().startswith('#')
         cont = directive and line.endswith('\\')
         if line.strip() and not directive:
@@ -345,15 +341,11 @@ def verdict(matrix, results, sources=None):
     kept = {}
     for r in have.values():
         for f, n in r['kept'].items():
-            kept[f] = max(kept.get(f, 0), n)
-    gaps = matrix.get('gaps', {})
+            kept[f] = kept.get(f, False) or n
 
     def covered(f):
         return bool(kept.get(f)) or (f in kept and macro_only(f))
     uncovered = [f for f in sources if not covered(f)]
-    used_gaps = {f: gaps[f] for f in uncovered if f in gaps}
-    unexplained = [f for f in uncovered if f not in gaps]
-    stale_gaps = sorted(f for f in gaps if f not in sources or covered(f))
     uniq = {}
     for r in have.values():
         for w in r['findings']:
@@ -361,13 +353,9 @@ def verdict(matrix, results, sources=None):
             uniq.setdefault(key, dict(w, profiles=[]))['profiles'].append(r['profile'])
     found = sorted(uniq.values(), key=lambda w: (w['level'], w['file'], w['line'] or 0, w['code']))
     levels = {str(lv): sum(1 for w in found if w['level'] == lv) for lv in (1, 2, 3)}
-    hard = missing_profiles or failed or unexplained or stale_gaps
-    # a not-applicable gap has nothing to analyze; only a missing toolchain or dependency leaves analysis undone
-    missing = any(g['status'] != 'not-applicable' for g in used_gaps.values())
-    status = 'failed' if hard else ('incomplete' if found or missing else 'clean')
+    status = 'failed' if missing_profiles or failed or uncovered else ('findings' if found else 'clean')
     return {'verdict': status, 'findings': levels, 'profiles': len(have), 'missingProfiles': missing_profiles,
-            'failedProfiles': failed, 'uncovered': unexplained, 'gaps': used_gaps,
-            'staleGaps': stale_gaps, 'diagnostics': found}
+            'failedProfiles': failed, 'uncovered': uncovered, 'diagnostics': found}
 
 
 def summary_line(v):
@@ -476,7 +464,7 @@ def main(argv=None):
             v = verdict(dict(matrix, profiles={n: matrix['profiles'][n] for n in names}), results)
             v = {k: v[k] for k in ('findings', 'profiles', 'failedProfiles', 'diagnostics')}
             v['partial'] = True
-            v['verdict'] = 'failed' if v['failedProfiles'] else ('incomplete' if v['diagnostics'] else 'clean')
+            v['verdict'] = 'failed' if v['failedProfiles'] else ('findings' if v['diagnostics'] else 'clean')
         else:
             v = verdict(matrix, results)
         if sarif_error:

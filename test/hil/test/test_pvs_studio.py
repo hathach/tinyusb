@@ -56,12 +56,6 @@ class LoadMatrix(unittest.TestCase):
         with self.assertRaises(pvs.Failure):
             self.load({'profiles': {'b': {'board': 'x'}, 'v': {'base': 'b'}}})
 
-    def test_gap_needs_status_and_reason(self):
-        with self.assertRaises(pvs.Failure):
-            self.load({'profiles': {}, 'gaps': {'src/x.c': {'status': 'skip', 'reason': 'r'}}})
-        with self.assertRaises(pvs.Failure):
-            self.load({'profiles': {}, 'gaps': {'src/x.c': {'status': 'missing-toolchain'}}})
-
 
 class Variant(unittest.TestCase):
     def base(self):
@@ -160,21 +154,20 @@ class OwnEntries(unittest.TestCase):
     def test_drops_vendored_and_outside_sources(self):
         keep = entry(f'{SRC}/tusb.c')
         got = pvs.own_entries([keep, entry(f'{REPO}/lib/fatfs/ff.c'), entry(f'{REPO}/hw/mcu/st/x.c'),
+                               entry(f'{REPO}/pico-sdk/src/x.c'),
                                entry('/opt/esp-idf/components/x.c')])
         self.assertEqual(got, [keep])
 
 
 class KeptLines(unittest.TestCase):
-    def test_counts_src_lines_only(self):
+    def test_src_files_only(self):
         out = '\n'.join([
             f'# 1 "{SRC}/tusb.c"', 'int a;', '', '#pragma x',
             f'# 1 "{SRC}/common/tusb_mcu.h" 1',
             '# 1 "/usr/include/stdint.h" 1', 'typedef int x;',
             f'# 5 "{SRC}/tusb.c" 2', 'int b;'])
         kept = pvs.kept_lines(out, '/b')
-        self.assertEqual(kept['src/tusb.c'], ['int a;', 'int b;'])
-        self.assertEqual(kept['src/common/tusb_mcu.h'], [])  # included, nothing kept
-        self.assertEqual(len(kept), 2)
+        self.assertEqual(kept, {'src/tusb.c': True, 'src/common/tusb_mcu.h': False})
 
     def test_relative_marker_resolves_against_its_directory(self):
         self.assertEqual(list(pvs.kept_lines('# 1 "tusb.c"\nint a;', SRC)), ['src/tusb.c'])
@@ -204,35 +197,22 @@ class KeptLines(unittest.TestCase):
 
 
 class Verdict(unittest.TestCase):
-    MATRIX = {'profiles': {'a': {'board': 'a'}, 'b': {'board': 'b'}},
-              'gaps': {'src/portable/x/dcd_x.c': {'status': 'missing-toolchain', 'reason': 'r'}}}
+    MATRIX = {'profiles': {'a': {'board': 'a'}, 'b': {'board': 'b'}}}
     SOURCES = ['src/tusb.c', 'src/osal/osal_none.h', 'src/portable/x/dcd_x.c']
 
     def v(self, results, matrix=None, sources=None):
         return pvs.verdict(matrix or self.MATRIX, results, self.SOURCES if sources is None else sources)
 
-    def test_not_applicable_gap_alone_is_clean(self):
-        m = dict(self.MATRIX, gaps={'src/portable/x/dcd_x.c': {'status': 'not-applicable', 'reason': 'r'}})
-        v = self.v([result('a', kept={'src/tusb.c': 1, 'src/osal/osal_none.h': 1}), result('b')], m)
-        self.assertEqual(v['verdict'], 'clean')
-
-    def test_incomplete_when_a_gap_is_used(self):
-        v = self.v([result('a', kept={'src/tusb.c': 3}), result('b', kept={'src/osal/osal_none.h': 2})])
-        self.assertEqual(v['verdict'], 'incomplete')
-        self.assertEqual(list(v['gaps']), ['src/portable/x/dcd_x.c'])
-
     def test_clean(self):
-        m = dict(self.MATRIX, gaps={})
-        v = self.v([result('a', kept={'src/tusb.c': 3, 'src/portable/x/dcd_x.c': 1}),
-                    result('b', kept={'src/osal/osal_none.h': 2})], matrix=m)
+        v = self.v([result('a', kept={'src/tusb.c': True, 'src/portable/x/dcd_x.c': True}),
+                    result('b', kept={'src/osal/osal_none.h': True})])
         self.assertEqual(v['verdict'], 'clean')
 
     def test_findings_dedup_across_profiles(self):
-        m = dict(self.MATRIX, gaps={})
-        kept = {'src/tusb.c': 3, 'src/portable/x/dcd_x.c': 1, 'src/osal/osal_none.h': 1}
+        kept = {'src/tusb.c': True, 'src/portable/x/dcd_x.c': True, 'src/osal/osal_none.h': True}
         v = self.v([result('a', [finding(), finding(level=3, code='V1008')], kept),
-                    result('b', [finding()], kept)], matrix=m)
-        self.assertEqual(v['verdict'], 'incomplete')
+                    result('b', [finding()], kept)])
+        self.assertEqual(v['verdict'], 'findings')
         self.assertEqual(v['findings'], {'1': 1, '2': 0, '3': 1})
         self.assertEqual(v['diagnostics'][0]['profiles'], ['a', 'b'])
 
@@ -243,41 +223,22 @@ class Verdict(unittest.TestCase):
         self.assertEqual(v['failedProfiles'], {'b': 'boom'})
 
     def test_duplicate_profile_results_fail_in_any_order(self):
-        m = dict(self.MATRIX, gaps={})
-        kept = {'src/tusb.c': 1, 'src/portable/x/dcd_x.c': 1, 'src/osal/osal_none.h': 1}
+        kept = {'src/tusb.c': True, 'src/portable/x/dcd_x.c': True, 'src/osal/osal_none.h': True}
         bad = result('a', status='failed', error='boom')
         for a in ([bad, result('a', kept=kept)], [result('a', kept=kept), bad]):
-            v = self.v([*a, result('b', kept=kept)], matrix=m)
+            v = self.v([*a, result('b', kept=kept)])
             self.assertEqual(v['verdict'], 'failed')
             self.assertEqual(v['failedProfiles'], {'a': 'duplicate profile results'})
 
-    def test_failed_on_unexplained_uncovered(self):
+    def test_failed_on_uncovered(self):
         v = self.v([result('a'), result('b')])
         self.assertEqual(v['verdict'], 'failed')
-        self.assertEqual(v['uncovered'], ['src/tusb.c', 'src/osal/osal_none.h'])
+        self.assertEqual(v['uncovered'], self.SOURCES)
 
     def test_included_macro_only_header_is_covered(self):
-        v = self.v([result('a', kept={'src/common/tusb_mcu.h': 0}), result('b')],
-                   matrix=dict(self.MATRIX, gaps={}), sources=['src/common/tusb_mcu.h'])
-        self.assertEqual(v['verdict'], 'clean')
-
-    def test_gap_on_an_included_macro_only_header_is_stale(self):
-        m = dict(self.MATRIX, gaps={'src/common/tusb_mcu.h': {'status': 'not-applicable', 'reason': 'r'}})
-        v = self.v([result('a', kept={'src/common/tusb_mcu.h': 0}), result('b')], matrix=m,
+        v = self.v([result('a', kept={'src/common/tusb_mcu.h': False}), result('b')],
                    sources=['src/common/tusb_mcu.h'])
-        self.assertEqual(v['staleGaps'], ['src/common/tusb_mcu.h'])
-        self.assertEqual(v['verdict'], 'failed')
-
-    def test_gap_on_an_untracked_file_is_stale(self):
-        m = dict(self.MATRIX, gaps={'src/gone.c': {'status': 'missing-toolchain', 'reason': 'r'}})
-        v = self.v([result('a', kept={'src/tusb.c': 1}), result('b')], matrix=m, sources=['src/tusb.c'])
-        self.assertEqual(v['staleGaps'], ['src/gone.c'])
-
-    def test_stale_gap_fails(self):
-        v = self.v([result('a', kept={'src/tusb.c': 1, 'src/portable/x/dcd_x.c': 4}),
-                    result('b', kept={'src/osal/osal_none.h': 1})])
-        self.assertEqual(v['staleGaps'], ['src/portable/x/dcd_x.c'])
-        self.assertEqual(v['verdict'], 'failed')
+        self.assertEqual(v['verdict'], 'clean')
 
 
 class Select(unittest.TestCase):
@@ -322,10 +283,12 @@ class Platform(unittest.TestCase):
 
 
 class Findings(unittest.TestCase):
-    def test_keeps_src_positions_only(self):
+    def test_keeps_own_code_positions_only(self):
         warnings = {'warnings': [
             {'code': 'V547', 'level': 1, 'message': 'a', 'positions': [{'file': f'{SRC}/tusb.c', 'line': 3}]},
             {'code': 'V547', 'level': 2, 'message': 'b', 'positions': [{'file': f'{REPO}/examples/x.c', 'line': 1}]},
+            {'code': 'V547', 'level': 3, 'message': 'd', 'positions': [{'file': f'{REPO}/hw/bsp/b.h', 'line': 2}]},
+            {'code': 'V547', 'level': 1, 'message': 'e', 'positions': [{'file': f'{REPO}/hw/mcu/m.c', 'line': 2}]},
             {'code': 'V001', 'level': 1, 'message': 'c', 'positions': []}]}
         with tempfile.TemporaryDirectory() as d:
             out = Path(d, 'r.json')
@@ -335,7 +298,8 @@ class Findings(unittest.TestCase):
                 return mock.Mock(returncode=0, stdout='', stderr='')
             with mock.patch.object(pvs, 'run_tool', fake):
                 got = pvs.findings(Path(d, 'r.log'), out)
-        self.assertEqual(got, [{'file': 'src/tusb.c', 'line': 3, 'code': 'V547', 'level': 1, 'message': 'a'}])
+        self.assertEqual([(w['file'], w['line'], w['level'], w['message']) for w in got],
+                         [('src/tusb.c', 3, 1, 'a'), ('examples/x.c', 1, 2, 'b'), ('hw/bsp/b.h', 2, 3, 'd')])
 
     def test_failed_conversion_never_reads_a_stale_report(self):
         with tempfile.TemporaryDirectory() as d:

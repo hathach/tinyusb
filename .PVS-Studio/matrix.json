@@ -254,8 +254,78 @@
         "test/pvs/stubs/ifx"
       ]
     },
+    "cfg-synergy-s124": {
+      "base": "stm32f407disco",
+      "example": "device/cdc_msc",
+      "defines": {
+        "CFG_TUSB_MCU": "OPT_MCU_SYNERGY",
+        "BSP_MCU_GROUP_S124": "1"
+      },
+      "includes": [
+        "test/pvs/stubs/ssp"
+      ],
+      "sources": [
+        "src/portable/renesas/rusb2/dcd_rusb2.c",
+        "src/portable/renesas/rusb2/rusb2_common.c"
+      ]
+    },
+    "cfg-synergy-s7g2": {
+      "base": "stm32f407disco",
+      "example": "dual/host_info_to_device_cdc",
+      "defines": {
+        "CFG_TUSB_MCU": "OPT_MCU_SYNERGY",
+        "BSP_MCU_GROUP_S7G2": "1",
+        "BSP_CFG_XTAL_HZ": "24000000"
+      },
+      "includes": [
+        "test/pvs/stubs/ssp"
+      ],
+      "sources": [
+        "src/portable/renesas/rusb2/dcd_rusb2.c",
+        "src/portable/renesas/rusb2/hcd_rusb2.c",
+        "src/portable/renesas/rusb2/rusb2_common.c"
+      ]
+    },
+    "cfg-sysview": {
+      "base": "stm32f407disco",
+      "example": "dual/host_info_to_device_cdc",
+      "defines": {
+        "CFG_TUSB_SYSVIEW": "4"
+      },
+      "includes": [
+        "test/unit-test/test/support/fake_vendor"
+      ],
+      "flags": [
+        "-Wno-error=missing-prototypes"
+      ]
+    },
+    "cfg-device-ss": {
+      "base": "hydrausb3_v1",
+      "example": "device/cdc_msc",
+      "config": "test/pvs/device_all/tusb_config.h",
+      "defines": {
+        "CFG_TUD_SPEED_SUPER": "1"
+      },
+      "expect": {
+        "CFG_TUD_BTH": "1"
+      }
+    },
+    "cfg-wch-usb3-fallback": {
+      "base": "ch32h417_r0",
+      "example": "device/cdc_msc",
+      "defines": {
+        "CFG_TUD_WCH_USB30_FALLBACK": "1"
+      },
+      "expect": {
+        "TUP_USBIP_WCH_USBHS_V2_FALLBACK": ""
+      }
+    },
     "ch32f205r-r0": {
       "board": "ch32f205r-r0"
+    },
+    "ch32h417_r0": {
+      "board": "ch32h417_r0",
+      "toolchain": "riscv-gcc"
     },
     "ch32v103c_bluepill": {
       "board": "ch32v103c_bluepill",
@@ -263,6 +333,10 @@
     },
     "ch32v307v_r1_1v0": {
       "board": "ch32v307v_r1_1v0",
+      "toolchain": "riscv-gcc"
+    },
+    "ch32v407_r0": {
+      "board": "ch32v407_r0",
       "toolchain": "riscv-gcc"
     },
     "ch582m_evt": {
@@ -286,6 +360,10 @@
     },
     "espressif_p4_function_ev": {
       "board": "espressif_p4_function_ev",
+      "toolchain": "esp-idf"
+    },
+    "espressif_s31_korvo_1": {
+      "board": "espressif_s31_korvo_1",
       "toolchain": "esp-idf"
     },
     "espressif_s3_devkitm": {
@@ -329,6 +407,10 @@
     },
     "hpm6750evk2": {
       "board": "hpm6750evk2",
+      "toolchain": "riscv-gcc"
+    },
+    "hydrausb3_v1": {
+      "board": "hydrausb3_v1",
       "toolchain": "riscv-gcc"
     },
     "lpcxpresso11u68": {
@@ -402,9 +484,6 @@
     },
     "nutiny_sdk_nuc121": {
       "board": "nutiny_sdk_nuc121"
-    },
-    "nutiny_sdk_nuc125": {
-      "board": "nutiny_sdk_nuc125"
     },
     "nutiny_sdk_nuc505": {
       "board": "nutiny_sdk_nuc505"
@@ -510,12 +589,6 @@
     },
     "xmc4500_relax": {
       "board": "xmc4500_relax"
-    }
-  },
-  "gaps": {
-    "src/class/cdc/cdc_rndis.h": {
-      "status": "not-applicable",
-      "reason": "orphan header: no source or example includes it"
     }
   }
 }
