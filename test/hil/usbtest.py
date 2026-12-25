@@ -162,8 +162,11 @@ def _uo():
 def reset_tt_settled(dev, budget_end=None):
     """Reset_TT on the device's hub port, retried for up to TT_SETTLE s and none started past
     `budget_end` (monotonic): True once confirmed."""
-    deadline = time.monotonic() + TT_SETTLE
+    now = time.monotonic()
+    deadline = now + TT_SETTLE
     if budget_end is not None:
+        if now > budget_end:
+            return False
         deadline = min(deadline, budget_end)
     while True:
         if _tt().reset_tt(dev['sysname'], dev['speed'], run=lambda cmd, **kw: _hu().run_cmd(cmd, **kw)):

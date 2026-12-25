@@ -88,6 +88,10 @@ class Battery(unittest.TestCase):
         self.assertEqual(self.settle([False, True], budget_end=2), (True, [0.0, 2.0]))
         self.assertEqual(self.settle([False, True], budget_end=2, late=0.25), (False, [0.0]))
 
+    def test_first_reset_does_not_start_past_the_battery_budget(self):
+        self.assertEqual(self.settle([True], budget_end=-1), (False, []))
+        self.assertEqual(self.settle([True], budget_end=0), (True, [0.0]))
+
     def test_unconfirmed_reset_ends_the_battery(self):
         resets, data, rc = self.main('1,11,12', ok=False)
         self.assertEqual(resets, [11])
