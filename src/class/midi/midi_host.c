@@ -346,7 +346,12 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
 
 bool midih_set_config(uint8_t dev_addr, uint8_t itf_num) {
   uint8_t idx = tuh_midi_itf_get_index(dev_addr, itf_num);
-  TU_ASSERT(idx < CFG_TUH_MIDI);
+  if (idx >= CFG_TUH_MIDI) {
+    // an Audio Control or Streaming interface not numbered right before its MIDI Streaming one, configured on its own
+    TU_LOG_DRV("MIDI set config: interface %u is not MIDI Streaming\r\n", itf_num);
+    usbh_driver_set_config_complete(dev_addr, itf_num);
+    return true;
+  }
   midih_interface_t *p_midi = &_midi_host[idx];
   p_midi->mounted = true;
 

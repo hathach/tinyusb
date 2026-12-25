@@ -49,9 +49,13 @@ bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   return true;
 }
 
+static uint8_t configured_count;
+static uint8_t configured_itf;
+
 void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   (void)dev_addr;
-  (void)itf_num;
+  configured_count++;
+  configured_itf = itf_num;
 }
 
 // tu_edpt_stream_read_xfer_complete() references it for device streams, a host stream never calls it
@@ -151,6 +155,31 @@ void setUp(void) {
 
 void tearDown(void) {
   midih_close(MIDI_DEV_ADDR);
+}
+
+// usbh configures every interface of the function it bound, by number: an Audio Control interface not numbered right
+// before its MIDI Streaming one completes on its own, else the enumeration never ends (#4270)
+void test_set_config_separate_audio_control_completes(void) {
+  midih_close(MIDI_DEV_ADDR);
+
+  enum { AC_ITF_NUM = 0, MS_ITF_NUM = 2 }; // interface 1 is another function's
+  static const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, AC_ITF_NUM, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+    9, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(9), 1, MS_ITF_NUM,
+    9, TUSB_DESC_INTERFACE, MS_ITF_NUM, 0, 2, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_MIDI_STREAMING, 0, 0,
+    TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)};
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+
+  configured_count = 0;
+  TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR, AC_ITF_NUM));
+  TEST_ASSERT_EQUAL(1, configured_count);
+  TEST_ASSERT_EQUAL(AC_ITF_NUM, configured_itf);
+  TEST_ASSERT_FALSE(tuh_midi_mounted(0));
+
+  TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR, MS_ITF_NUM));
+  TEST_ASSERT_EQUAL(2, configured_count);
+  TEST_ASSERT_EQUAL(MS_ITF_NUM, configured_itf);
+  TEST_ASSERT_TRUE(tuh_midi_mounted(0));
 }
 
 // tuh_edpt_open() bounds only bulk to _midi_epbuf: a larger interrupt endpoint is rejected before it is opened
