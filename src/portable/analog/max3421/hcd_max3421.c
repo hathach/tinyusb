@@ -166,6 +166,10 @@ enum {
   EP_STATE_ATTEMPT_MAX = 15
 };
 
+enum {
+  XACT_ERROR_MAX = 3 // consecutive bus errors of a transaction that fail its transfer (USB 2.0 10.2.6)
+};
+
 //--------------------------------------------------------------------+
 //
 //--------------------------------------------------------------------+
@@ -227,6 +231,7 @@ typedef struct {
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
+  uint8_t xact_error_count; // consecutive bus errors of the transaction in flight
 
   max3421_ep_t ep[CFG_TUH_MAX3421_ENDPOINT_TOTAL]; // [0] is reserved for addr0
 } max3421_data_t;
@@ -761,7 +766,7 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
                                                | SNDFIFO-B |<---
                                                +-----------+
   Note: xact_out() is called when starting a new transfer, continue a transfer (isr) or retry a transfer (NAK)
-        For NAK retry, we do not need to write to FIFO or SNDBC register again, except on v1 and v2.
+        For a NAK or bus error retry, we do not need to write to FIFO or SNDBC register again, except on v1 and v2.
 */
 static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_isr) {
   // Page 12: Programming BULK-OUT Transfers
@@ -772,7 +777,7 @@ static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_i
     reg_write(rhport, HCTL_ADDR, hctl, in_isr);
   }
 
-  // Only write to sndfifo and sdnbc register if it is not a NAKed retry
+  // Only write to sndfifo and sdnbc register if it is not a retry
   if (!sndfifo_is_owner(ep)) {
     if (_hcd_data.sndfifo_loaded) {
       // Another packet was left behind: NAKed, failed, aborted or closed. Only an ACK moves the SIE on from it, so a
@@ -994,6 +999,17 @@ static void xact_next_pending(uint8_t rhport, max3421_ep_t *cur_ep, bool in_isr)
   }
 }
 
+// Whether hresult is a transmission error to retry (USB 2.0 10.2.6). Isochronous is never retried; a failed SETUP is
+// left to usbh, which resends the whole control transfer.
+static bool is_xact_retryable(uint8_t hresult, uint8_t hxfr) {
+  const uint16_t errors = TU_BIT(HRSL_WRONG_PID) | TU_BIT(HRSL_PID_ERR) | TU_BIT(HRSL_PKT_ERR) | TU_BIT(HRSL_CRC_ERR) |
+                          TU_BIT(HRSL_K_ERR) | TU_BIT(HRSL_J_ERR) | TU_BIT(HRSL_TIMEOUT);
+  if (hxfr & (HXFR_SETUP | HXFR_ISO)) {
+    return false;
+  }
+  return (errors & TU_BIT(hresult)) != 0;
+}
+
 static void save_data_toggle(max3421_ep_t *ep, uint8_t hrsl) {
   if (ep->hxfr_bm.is_out) {
     ep->data_toggle = (hrsl & HRSL_SNDTOGRD) ? 1u : 0u;
@@ -1038,7 +1054,12 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   }
 
   max3421_ep_t *ep = _hcd_data.xact_ep;
-  if (ep == NULL || _hcd_data.xact_aborted) {
+  const bool dropped = (ep == NULL) || _hcd_data.xact_aborted;
+  const bool retry = !dropped && is_xact_retryable(hresult, _hcd_data.hxfr) &&
+                     _hcd_data.xact_error_count + 1 < XACT_ERROR_MAX;
+  _hcd_data.xact_error_count = retry ? (uint8_t) (_hcd_data.xact_error_count + 1) : 0;
+
+  if (dropped) {
     // closed or aborted while in flight: its buffer may be released and an aborted ep may hold a new transfer, so drop
     // the result and keep scheduling. Its SNDFIFO owner is released when a transfer on its (daddr, hxfr) starts.
     _hcd_data.xact_aborted = false;
@@ -1049,8 +1070,18 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
     return;
   }
 
+  if (retry) {
+    // The SIE does not retry by itself. It kept the data toggle and SNDFIFO, and raised no RCVDAV: launch it again
+    xact_generic(rhport, ep, false, in_isr);
+    return;
+  }
+
+  // An IN toggle error is a duplicate: the device missed the last ACK and sent its packet again, which the SIE ACKed
+  // and dropped (Programming Guide p13). The next packet is due, paced like after a NAK in case duplicates never end.
+  const bool is_duplicate = hresult == HRSL_TOG_ERR && (hxfr_type & (HXFR_SETUP | HXFR_OUT_NIN | HXFR_ISO)) == 0;
+
   xfer_result_t xfer_result;
-  switch(hresult) {
+  switch(is_duplicate ? HRSL_NAK : hresult) {
     case HRSL_NAK:
       // a frame restart or endpoint switch restores the toggle from ep: save it now, mid-transfer
       save_data_toggle(ep, hrsl);
