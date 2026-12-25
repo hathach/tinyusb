@@ -441,7 +441,7 @@ static void print_one_device(uint8_t daddr) {
     xfer_result = tuh_descriptor_get_serial_string_sync(daddr, LANGUAGE_ID, desc.buf.str, sizeof(desc_serial));
   }
   if (XFER_RESULT_SUCCESS == xfer_result) {
-    memcpy(desc_serial, desc.buf.str, sizeof(desc_serial));
+    memcpy(desc_serial, desc.buf.str, sizeof(desc_serial)); //-V1086 the shared buffer is larger than the serial string
   } else {
     desc_serial[0] = (uint16_t) ((TUSB_DESC_STRING << 8) | (2 * 3 + 2));
     desc_serial[1] = 'n';
@@ -526,7 +526,7 @@ void led_blinking_task(void *param) {
   static uint32_t start_ms = 0;
   static bool led_state = false;
 #if CFG_TUSB_OS == OPT_OS_FREERTOS
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     vTaskDelay(pdMS_TO_TICKS(blink_interval_ms));
     start_ms += blink_interval_ms;
     board_led_write(led_state);

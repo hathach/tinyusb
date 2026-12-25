@@ -763,10 +763,10 @@ static void process_bus_reset(uint8_t rhport)
   rusb->BRDYENB = 1;
   rusb->CFIFOCTR = RUSB2_CFIFOCTR_BCLR_Msk;
 
-  rusb->D0FIFOSEL = 0;
+  rusb->D0FIFOSEL = 0; //-V760 both are CFIFOSEL on parts with one FIFO
   while (rusb->D0FIFOSEL_b.CURPIPE) {} /* if CURPIPE bits changes, check written value */
 
-  rusb->D1FIFOSEL = 0;
+  rusb->D1FIFOSEL = 0; //-V1048 write to a volatile register
   while (rusb->D1FIFOSEL_b.CURPIPE) {} /* if CURPIPE bits changes, check written value */
 
   volatile uint16_t *ctr = (volatile uint16_t*)((uintptr_t) (&rusb->PIPE_CTR[0]));

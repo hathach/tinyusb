@@ -896,8 +896,8 @@ static uint32_t iso_earliest(uint32_t now) {
 }
 
 static void iso_ep_free(iso_ep_t* ep) {
-  size_t const qhd_index = (ehci_ep_t*) ep->td - ehci_data.qhd_pool;
-  size_t const qtd_index = (ehci_td_t*) ep - ehci_data.qtd_pool;
+  size_t const qhd_index = (ehci_ep_t*) ep->td - ehci_data.qhd_pool; //-V1027 an iso TD occupies a QH pool slot
+  size_t const qtd_index = (ehci_td_t*) ep - ehci_data.qtd_pool; //-V1027 an iso endpoint occupies a qTD pool slot
   tu_memclr(ep->td, sizeof(iso_td_t));
   tu_memclr(ep, sizeof(*ep));
   ehci_data.qhd_is_iso[qhd_index / 32] &= ~TU_BIT(qhd_index % 32);

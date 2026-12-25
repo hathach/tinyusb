@@ -295,7 +295,7 @@ bool tud_usbtmc_initiate_abort_bulk_out_cb(uint8_t *tmcResult)
   return true;
 
 }
-bool tud_usbtmc_check_abort_bulk_out_cb(usbtmc_check_abort_bulk_rsp_t *rsp)
+bool tud_usbtmc_check_abort_bulk_out_cb(usbtmc_check_abort_bulk_rsp_t *rsp) //-V524 same action, a separate event
 {
   (void)rsp;
   tud_usbtmc_start_bus_read();

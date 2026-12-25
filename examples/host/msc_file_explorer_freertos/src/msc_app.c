@@ -471,7 +471,7 @@ void cli_cmd_dd(EmbeddedCli *cli, char *args, void *context) {
   bool submit_failed = false;
 
   for (uint32_t i = 0; i < count; i += sectors_per_xfer) {
-    const uint16_t n = (uint16_t)((count - i < sectors_per_xfer) ? (count - i) : sectors_per_xfer);
+    const uint16_t n = (uint16_t)((count - i < sectors_per_xfer) ? (count - i) : sectors_per_xfer); //-V658 i < count
     _disk_busy[pdrv] = true;
 
     if (!tuh_msc_read10(dev_addr, lun, rw_buf, i, n, disk_io_complete, 0)) {

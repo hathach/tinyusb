@@ -80,7 +80,7 @@ static wch_usbhs_v2_dev_t *usbhs;
 
 // UEP0_MAX_LEN and UEP0_RX_LEN are 7-bit (RM 22.2.1.25, 22.2.1.27)
 #define EP0_MAX_SIZE CFG_TUD_ENDPOINT0_SIZE
-TU_VERIFY_STATIC(EP0_MAX_SIZE == 8 || EP0_MAX_SIZE == 16 || EP0_MAX_SIZE == 32 || EP0_MAX_SIZE == 64,
+TU_VERIFY_STATIC(EP0_MAX_SIZE == 8 || EP0_MAX_SIZE == 16 || EP0_MAX_SIZE == 32 || EP0_MAX_SIZE == 64, //-V501 constants in this configuration
                  "USB2 EP0 max packet size must be 8, 16, 32 or 64");
 
 typedef struct {
@@ -647,7 +647,7 @@ void dcd_int_handler(uint8_t rhport) {
           xfer_status[0][TUSB_DIR_OUT].valid = false;
           xfer_status[0][TUSB_DIR_IN].valid = false;
           // Full-byte writes (DATA1) clear DONE and set the post-SETUP toggle; SETUP_IS survives them.
-          EP_TX_CTRL(0) = WCH_USBHS_V2_UEP_T_RES_NAK | WCH_USBHS_V2_UEP_T_TOG_DATA1;
+          EP_TX_CTRL(0) = WCH_USBHS_V2_UEP_T_RES_NAK | WCH_USBHS_V2_UEP_T_TOG_DATA1; //-V519 clears DONE again after update_in()
           EP_RX_CTRL(0) = (uint8_t)(((setup->wLength == 0) ? WCH_USBHS_V2_UEP_R_RES_ACK : WCH_USBHS_V2_UEP_R_RES_NAK) |
                                     WCH_USBHS_V2_UEP_R_TOG_DATA1);
           dcd_event_setup_received_tagid(rhport, ep0_buffer, setup_rcv_tagid, true);
@@ -658,7 +658,7 @@ void dcd_int_handler(uint8_t rhport) {
           // out. Iso endpoints run without handshake or toggle.
           const uint8_t rx_ctrl = EP_RX_CTRL(ep_num);
           EP_RX_CTRL(ep_num) = (uint8_t)(rx_ctrl & ~WCH_USBHS_V2_UEP_R_DONE);
-          if (xfer_status[ep_num][TUSB_DIR_OUT].is_iso || (rx_ctrl & WCH_USBHS_V2_UEP_R_TOG_MATCH)) {
+          if (xfer_status[ep_num][TUSB_DIR_OUT].is_iso || (rx_ctrl & WCH_USBHS_V2_UEP_R_TOG_MATCH)) { //-V1051 tests the value read before DONE was cleared
             update_out(rhport, ep_num, EP_RX_LEN(ep_num));
           } else if (xfer_status[ep_num][TUSB_DIR_OUT].valid) {
             if (ep_num == 0) {
@@ -729,7 +729,7 @@ void dcd_int_handler(uint8_t rhport) {
       report_bus_reset_end(rhport);
     }
   } else {
-    usbhs->INT_FG = intflag;
+    usbhs->INT_FG = intflag; //-V1048 write-1-to-clear
   }
 }
 

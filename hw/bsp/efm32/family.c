@@ -318,7 +318,7 @@ static void cmu_ushfrco_calib(uint8_t enable, uint32_t calibration)
 
     while(CMU->SYNCBUSY & CMU_SYNCBUSY_USHFRCOBSY);
 
-    if(enable && !(CMU->STATUS & CMU_STATUS_USHFRCOENS))
+    if(enable && !(CMU->STATUS & CMU_STATUS_USHFRCOENS)) //-V560 constant at the call site
     {
         CMU->OSCENCMD = CMU_OSCENCMD_USHFRCOEN;
 
@@ -342,7 +342,7 @@ static void cmu_auxhfrco_calib(uint8_t enable, uint32_t calibration)
 
     while(CMU->SYNCBUSY & CMU_SYNCBUSY_AUXHFRCOBSY);
 
-    if(enable && !(CMU->STATUS & CMU_STATUS_AUXHFRCOENS))
+    if(enable && !(CMU->STATUS & CMU_STATUS_AUXHFRCOENS)) //-V560 constant at the call site
     {
         CMU->OSCENCMD = CMU_OSCENCMD_AUXHFRCOEN;
 

@@ -655,7 +655,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
     }
     bytes_buffered += bytes_to_add_to_stream;
     nread = 0;
-    if (bufsize - bytes_buffered >= 3 && tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) {
+    if (bufsize - bytes_buffered >= 3 && tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) { //-V658 the loop never buffers more than bufsize
       uint8_t new_cable = (one_byte >> 4) & 0xf;
       // nothing buffered yet (only discarded packets): the next packet picks the cable
       if (new_cable == *p_cable_num || bytes_buffered == 0) {

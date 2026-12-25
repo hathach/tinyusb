@@ -81,7 +81,7 @@ static vendord_interface_t _vendord_itf[CFG_TUD_VENDOR];
 // the others. The buffered rx stream arms only the whole packets that fit (tu_edpt_stream_read_xfer()). A failed check
 // fails the open, so SET_CONFIGURATION stalls
 TU_ATTR_ALWAYS_INLINE static inline bool vendord_rx_buf_fits(const tusb_desc_endpoint_t *desc_ep) {
-  return TUD_VALIDATE_BASIC(!VENDORD_HAS_EPBUF || tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN ||
+  return TUD_VALIDATE_BASIC(!VENDORD_HAS_EPBUF || tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN || //-V560 constant in this configuration
                             tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_VENDOR_RX_EPSIZE,
                                                 CFG_TUD_VENDOR_RX_NEED_ZLP && !CFG_TUD_VENDOR_TXRX_BUFFERED));
 }

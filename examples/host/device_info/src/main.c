@@ -260,7 +260,7 @@ static void print_utf16(uint16_t* temp_buf, size_t buf_len) {
   enum { CHUNK_CHARS = 8 };
   uint8_t utf8[3 * CHUNK_CHARS + 1];
   for (size_t i = 0; i < utf16_len; i += CHUNK_CHARS) {
-    size_t const nchars = TU_MIN(utf16_len - i, (size_t) CHUNK_CHARS);
+    size_t const nchars = TU_MIN(utf16_len - i, (size_t) CHUNK_CHARS); //-V658 i < utf16_len
     size_t const utf8_len = _convert_utf16le_to_utf8(temp_buf + 1 + i, nchars, utf8, sizeof(utf8));
     utf8[utf8_len] = '\0';
     printf("%s", (char*) utf8);
@@ -275,7 +275,7 @@ void led_blinking_task(void* param) {
   static uint32_t start_ms = 0;
   static bool led_state = false;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
 #if CFG_TUSB_OS == OPT_OS_FREERTOS
     vTaskDelay(blink_interval_ms / portTICK_PERIOD_MS);
 #else

@@ -139,7 +139,7 @@ void led_blinking_task(RTOS_PARAM param) {
   static uint32_t start_ms = 0;
   static bool led_state = false;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
 #if CFG_TUSB_OS == OPT_OS_FREERTOS
     vTaskDelay(blink_interval_ms / portTICK_PERIOD_MS);
 #elif CFG_TUSB_OS == OPT_OS_THREADX

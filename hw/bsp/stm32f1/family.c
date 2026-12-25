@@ -59,7 +59,7 @@ void USB_HP_IRQHandler(void) {
   tud_int_handler(0);
 }
 
-void USB_LP_IRQHandler(void) {
+void USB_LP_IRQHandler(void) { //-V524 USB vectors share one handler
   tud_int_handler(0);
 }
 

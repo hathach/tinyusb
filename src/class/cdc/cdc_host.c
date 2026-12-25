@@ -1048,7 +1048,7 @@ static bool acm_set_line_coding(cdch_interface_t *p_cdc, tuh_xfer_cb_t complete_
   // use local ctrl buf to hold line coding since user line_coding variable does not live long enough
   uint8_t const idx = get_idx_by_ptr(p_cdc);
   uint8_t *ctrl_buf = cdch_epbuf[idx].ctrl;
-  memcpy(ctrl_buf, &p_cdc->requested_line.coding, sizeof(cdc_line_coding_t));
+  memcpy(ctrl_buf, &p_cdc->requested_line.coding, sizeof(cdc_line_coding_t)); //-V1086 the shared control buffer is larger than a line coding
 
   tuh_xfer_t xfer = {
     .daddr       = p_cdc->daddr,

@@ -750,7 +750,7 @@ static void port_check(uint8_t rhport, bool in_isr) {
 }
 
 static uint8_t host_speed_bits(tusb_speed_t speed) {
-  return TUH_OPT_HIGH_SPEED && speed != TUSB_SPEED_FULL ? USBHS_HIGH_SPEED : USBHS_FULL_SPEED;
+  return TUH_OPT_HIGH_SPEED && speed != TUSB_SPEED_FULL ? USBHS_HIGH_SPEED : USBHS_FULL_SPEED; //-V560 constant in this configuration
 }
 
 bool hcd_init(uint8_t rhport, tusb_rhport_init_t const *rh_init) {

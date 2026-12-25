@@ -56,7 +56,7 @@ void board_init(void) {
 
   // Button
   XMC_GPIO_CONFIG_t button_cfg = {0};
-  button_cfg.mode = XMC_GPIO_MODE_INPUT_TRISTATE;
+  button_cfg.mode = XMC_GPIO_MODE_INPUT_TRISTATE; //-V1048 every field is set for each pin
   XMC_GPIO_Init(BUTTON_PIN, &button_cfg);
 
 #ifdef UART_DEV

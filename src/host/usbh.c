@@ -174,7 +174,7 @@ static osal_mutex_t _usbh_mutex;
 static OSAL_SPINLOCK_DEF(_usbh_spin, usbh_int_set);
 
 // Event queue: usbh_int_set() is used as mutex in OS NONE config
-OSAL_QUEUE_DEF(usbh_int_set, _usbh_qdef, CFG_TUH_TASK_QUEUE_SZ, hcd_event_t);
+OSAL_QUEUE_DEF(usbh_int_set, _usbh_qdef, CFG_TUH_TASK_QUEUE_SZ, hcd_event_t); //-V1063 the copy unit is one byte on some MCUs
 static osal_queue_t _usbh_q;
 
 #if CFG_TUH_HUB
@@ -452,7 +452,7 @@ static void usbh_wake_task(void) {
   if (usbh_in_task() || !osal_queue_empty(_usbh_q)) {
     return;
   }
-  const hcd_event_t event = {.rhport = _usbh_controller_id, .event_id = USBH_EVENT_FUNC_CALL};
+  const hcd_event_t event = {.rhport = _usbh_controller_id, .event_id = USBH_EVENT_FUNC_CALL}; //-V779 reachable with an RTOS
   if (usbh_queue_send(_usbh_q, &event, false)) {
     tuh_event_hook_cb(event.rhport, event.event_id, false);
   }
@@ -600,7 +600,7 @@ bool tuh_configure(uint8_t rhport, uint32_t cfg_id, const void *cfg_param) {
 }
 
 static void clear_device(usbh_device_t* dev) {
-  tu_memclr(dev, sizeof(usbh_device_t));
+  tu_memclr(dev, sizeof(usbh_device_t)); //-V522 callers pass a device in range
   (void) memset(dev->itf2drv, TUSB_INDEX_INVALID_8, sizeof(dev->itf2drv)); // invalid mapping
   (void) memset(dev->ep2drv , TUSB_INDEX_INVALID_8, sizeof(dev->ep2drv )); // invalid mapping
 }
@@ -1546,8 +1546,8 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
       _usbh_data.task_depth--;
       return aborted;
     }
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-    const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr;
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER); //-V779 reachable with an RTOS
+    const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr; //-V779 reachable with an RTOS
     const bool    recorded       = ((recorded_daddr == TUSB_INDEX_INVALID_8 || recorded_daddr == daddr) &&
                                     (control_xfer_in_slot(daddr) || control_xfer_is_queued(daddr)));
     if (recorded) {
@@ -1735,7 +1735,7 @@ bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
   TU_VERIFY(dev == NULL || !dev->removing);
   // EP0 is usbh's, usbh keeps no state for an endpoint number from CFG_TUH_ENDPOINT_MAX up
   const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
-  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
+  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX); //-V560 constant in this configuration
   // enumeration already fixed the configuration descriptor, this covers descriptors the application opens itself
   edpt_fix_fullspeed_bulk_size((tusb_desc_endpoint_t *)(uintptr_t)desc_ep, tuh_speed_get(dev_addr));
   TU_ASSERT(tu_edpt_validate(desc_ep, tuh_speed_get(dev_addr)));
@@ -1776,7 +1776,7 @@ bool usbh_edpt_clear_stall(uint8_t dev_addr, uint8_t ep_addr) {
 
   const uint8_t epnum = tu_edpt_number(ep_addr);
   const uint8_t dir   = tu_edpt_dir(ep_addr);
-  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
+  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX); //-V560 constant in this configuration
   TU_VERIFY((dev->ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) == 0);
 
   return hcd_edpt_clear_stall(dev->bus_info.rhport, dev_addr, ep_addr);

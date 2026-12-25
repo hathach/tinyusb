@@ -167,7 +167,7 @@ uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_
   // Size of single alternative of ISO interface
   const uint16_t iso_alt_itf_size = sizeof(tusb_desc_interface_t) + 2 * sizeof(tusb_desc_endpoint_t);
   // desc_ep_acl stepped past the bulk pair and its SuperSpeed companions
-  itf_desc = (tusb_desc_interface_t const *) desc_ep_acl;
+  itf_desc = (tusb_desc_interface_t const *) desc_ep_acl; //-V1027 descriptor walk casts by position
 
   // Ensure this is still BT Primary Controller
   TU_ASSERT(TUSB_CLASS_WIRELESS_CONTROLLER == itf_desc->bInterfaceClass &&
