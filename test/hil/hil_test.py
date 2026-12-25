@@ -23,12 +23,15 @@
 # THE SOFTWARE.
 
 # Host setup (required: a missing tool fails its test rather than skipping it):
-#   - System packages: sudo apt install mtools libmtp9 libmtp-runtime alsa-utils iperf
-#       mtools      read_disk_file (device/cdc_msc, device/msc_dual_lun)
+#   - System packages: sudo apt install libmtp9 libmtp-runtime alsa-utils iproute2 iperf udev util-linux
 #       libmtp9     pymtp ctypes load (device/mtp); Debian 13 uses libmtp9t64
 #       libmtp-runtime  mtp-probe and the completed-device /dev/libmtp-* marker
 #       alsa-utils  arecord (device/audio_test_freertos)
-#       iperf       throughput tests (device/net_lwip_*)
+#       iproute2    isolated USB network test, run inside its own namespace
+#       iperf       its host-to-device TCP rate, on builds with the lwiperf server
+#       util-linux  unshare/nsenter for per-process user and network namespaces; the one root
+#                   step, moving the interface in, is agentrc's hil_root netns (sudo)
+#       udev        udevadm wait (systemd >= 251) for USB network initialization
 #       openocd     unified openocd from https://github.com/hathach/openocd (branch tinyusb) for wch, rp2040/rp2350, analog max32
 #   - device/usbtest: usbtest kernel module + testusb binary (kernel tools/usb/testusb.c) on PATH,
 #     plus sudo for modprobe / sysfs writes
@@ -39,17 +42,21 @@
 # ACTION=="add", SUBSYSTEM=="block", SUBSYSTEMS=="usb", ENV{ID_FS_USAGE}=="filesystem", MODE="0666", PROGRAM="/bin/sh -c 'echo $$ID_SERIAL_SHORT | rev | cut -c -8 | rev'", RUN{program}+="/usr/bin/systemd-mount --no-block --automount=yes --collect $devnode /media/blkUSB_%c.%s{bInterfaceNumber}"
 
 import collections
+import ctypes
 import io
 import itertools
+import math
 import os
+import pickle
 import random
 import re
 import signal
 import shlex
+import struct
 import sys
 import tempfile
 import time
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import TypedDict, NotRequired, cast
 
@@ -58,32 +65,32 @@ import subprocess
 import json
 import glob
 import multiprocessing
-from multiprocessing import TimeoutError as MpTimeoutError
+import multiprocessing.connection
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # PYTHONSAFEPATH drops it
 import hil_flash
+import session_child
+import sysview_ci
 import usbtest    # the recovery bounds and the device id; batteries run it as a subprocess
 from helper import agentrc, hil_args, hil_lock, hil_report, hil_tt, hil_util, usb_observe
 from helper.hil_util import device_tests, dual_tests, host_test
-# Loaded before the fork Pool starts, under one name, so a worker's RttError pickles back.
+# Loaded before the board processes fork, under one name, so a board's RttError pickles back.
 rtt = agentrc.load_file('skills/rtt/scripts/rtt.py')
-# The flash provider and its runner, likewise once before the Pool so every worker shares them;
-# refused here, before any board, when lib/agentrc lacks a file the provider loads or launches.
+# The flash provider and its runner, likewise once before the fork so every board shares them;
+# refused here, before any board, when agentrc lacks a file the provider loads or launches.
 hil_util.provider()
 hil_util.openocd_esp()
 
-# Raw Lock objects in Pool initargs are inheritable only under fork
-# (spawn/forkserver pickle them and fail at Pool creation), so pin it against an
-# interpreter default change.
+# A board process inherits this module's state (the provider, the loaded scripts) only under
+# fork, so pin it against an interpreter default change.
 
 _mp = multiprocessing.get_context('fork')
-Pool, Lock = _mp.Pool, _mp.Lock
 import string
 
 # Enumeration wait budget: first attempt ENUM_TIMEOUT, retries the shorter
 # ENUM_TIMEOUT_RETRY -- a device that will enumerate shows up within seconds, so a failing
 # test costs ~3-5x a passing one instead of 10-30x. Set per attempt by test_example(); a
-# module global is safe because each pool worker is its own process.
+# module global is safe because each board runs in its own process.
 ENUM_TIMEOUT = 8
 ENUM_TIMEOUT_RETRY = 4
 # Board-as-host tests must outlast one usbh watchdog recovery: CFG_TUH_CONTROL_TIMEOUT_MS (5 s)
@@ -130,10 +137,11 @@ class TestFail(AssertionError):
 verbose = False
 # Set when a HUNG usbtest case could not be recovered: the DUT's usbfs node still has a
 # D-state holder, so every later flash on that board enumerates into it, blocks, survives
-# SIGKILL and becomes another stray. maxtasksperchild=1 gives each board its own worker,
+# SIGKILL and becomes another stray. run_boards gives each board its own process,
 # so this global is board-scoped; test_board resets it anyway.
 board_wedged = ''
 board_pci = None  # this board's host controller, learned at its first battery; board-scoped too
+board_pending = ''  # the last unproven cleanup cleanup_pending found under the board's task; board-scoped too
 max_retry = 1   # mirrors argparse's -r default (see main); defined HERE too so
                 # test_example is callable (and testable) without going through main()
 PROFILE = os.environ.get('HIL_PROFILE') == '1'  # timestamped logs + flash timing + controller dump
@@ -141,25 +149,109 @@ test_only = []
 board_test = {}
 skip_flash = False
 print_lock = None
+PRINT_LOCK_WAIT_S = 5   # a board process SIGKILLed mid-line holds print_lock for good
 shuffle_seed = None  # per-run seed for the per-board test-order shuffle (HIL_SHUFFLE_SEED to replay)
+sysview_out = None  # --sysview-out; sysview_head/_commit: the checkout's full and short HEAD it records
+sysview_head = sysview_commit = None
+sysview_identity = None  # sysview_ci.checkout_identity, recorded for the PR comment's baseline
+pool_deadline = None  # time.monotonic() the pool guard fires at: run_boards' and, inherited by fork, each board's
 _current_fw = None  # firmware test_example resolved for the RUNNING test (set before each test fn)
 _current_variant = None  # and its build variant
 
 
-def init_worker(lock, seed):
-    global print_lock, shuffle_seed
-    print_lock = lock
-    shuffle_seed = seed
+_INTERRUPTS = {signal.SIGINT, signal.SIGTERM}
+_interrupted = False   # a board process's: its first interrupt was raised
+PR_SET_PDEATHSIG = 1   # <linux/prctl.h>
+
+
+class RunInterrupted(KeyboardInterrupt):
+    """The run's SIGTERM, unwinding as a Ctrl-C does; `signum` is the signal."""
+
+    def __init__(self, signum: int):
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+def _interrupt_once(sig, frame):
+    """A board process's SIGINT and SIGTERM: the first raises KeyboardInterrupt into its board
+    task, so the task's interrupt path runs (the provider's listing, the verdict, the lock's
+    release); a later one is the same interrupt arriving again (a terminal's group SIGINT, then
+    the run's SIGTERM as it stops its boards, or the parent's death) and is not raised into that
+    cleanup."""
+    global _interrupted
+    if _interrupted:
+        return
+    _interrupted = True
+    raise KeyboardInterrupt(signal.Signals(sig).name)
+
+
+def _die_with_parent() -> None:
+    """Linux: SIGTERM this board process when the run that forked it dies (SIGKILLed), so it never
+    goes on flashing and testing a board under its lock with no one to report it; a no-op where
+    prctl is unavailable. A parent already gone by then is the same death."""
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError):
+        return
+    if prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0) != 0:
+        return
+    parent = multiprocessing.parent_process()
+    if parent is not None and os.getppid() != parent.pid:
+        os._exit(1)   # before its board: nothing touched yet
+
+
+@contextmanager
+def _sigterm_as_interrupt():
+    """The run's own SIGTERM unwinds like a Ctrl-C: run_boards then stops its board processes,
+    whose SIGTERM runs each board task's interrupt path, and main reports what finished. The
+    default action would end this process alone and leave its boards running; a second SIGTERM
+    is ignored so it cannot cut that unwinding short."""
+    def terminated(sig, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise RunInterrupted(sig)
+    previous = signal.signal(signal.SIGTERM, terminated)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextmanager
+def _interrupts_blocked():
+    """A board process forking: the run's signal waits until the process is in run_boards' `live`,
+    so its stop reaches it, and the child gets it once its handlers are in (_board_process)."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextmanager
+def _interrupts_ignored():
+    """Stopping the boards and writing what they left: a repeated Ctrl-C or SIGTERM must not cut it short."""
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in _INTERRUPTS}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def log_line(msg: str) -> None:
+    global print_lock
     if PROFILE:
         msg = f'{time.time():.3f} {msg}'
     out = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
-    if print_lock is not None:
-        with print_lock:
+    if print_lock is None:
+        print(msg, file=out, flush=True)
+    elif print_lock.acquire(timeout=PRINT_LOCK_WAIT_S):
+        try:
             print(msg, file=out, flush=True)
-    else:
+        finally:
+            print_lock.release()
+    else:   # held past any line's write: its holder died with it, so this process logs unlocked from now on
+        print_lock = None
         print(msg, file=out, flush=True)
 
 
@@ -184,8 +276,8 @@ class FlasherCfg(TypedDict):
 
 
 class AttachedDevCfg(TypedDict, total=False):
-    vid_pid: str
-    serial: str
+    vid_pid: str   # "vvvv:pppp"
+    serial: str    # absent: no serial recorded, which the host examples print as "0"
     is_cdc: bool
     is_msc: bool
     block_count: int
@@ -198,7 +290,6 @@ class TestsCfg(TypedDict, total=False):
     host: bool
     only: list[str]
     skip: list[str]
-    dev_attached: list[AttachedDevCfg]
 
 
 class VariantCfg(TypedDict, total=False):
@@ -211,14 +302,17 @@ class Board(TypedDict):
     name: str
     uid: str
     tests: TestsCfg
-    flasher: FlasherCfg
+    probe: NotRequired[str]  # the board's debug probe serial, its key in agentrc's board registry
+    flasher: NotRequired[FlasherCfg]  # an unregistered board's own; a probe's is agentrc's (hil_util.hil_boards)
+    dev_attached: NotRequired[list[AttachedDevCfg]]  # wired to its USB host port: agentrc's, by probe, like flasher
     # every build knob lives here, including a board's always-on defines: a board that
     # needs one carries a single variant named after itself (metro_m4_express /
     # MAX3421_HOST=1), which is exactly what hil_report.board_variants() synthesises
     variant: NotRequired[list[VariantCfg]]
     logger: NotRequired[str]  # "rtt": console = the debug probe's RTT channel 0, not a VCOM (rtt skill)
-    toolchain: NotRequired[str]  # CI build bucket override, e.g. "riscv-gcc" (consumed by hil_ci_set_matrix.py)
+    toolchain: NotRequired[str]  # CI build bucket override, e.g. "riscv-gcc" (consumed by .github/scripts/hil_ci_set_matrix.py)
     uart_uid: NotRequired[str]   # console bridge serial when the flasher probe has no CDC (e.g. J-Trace)
+    uart_if: NotRequired[int]    # console interface of a multi-port bridge (ESP-Prog's UART is 1)
 
 
 class HilConfig(TypedDict):
@@ -254,6 +348,8 @@ USBTEST_OVERSHOOT = 120
 # Named, not a literal, so the unit tests can zero it: every test that drives
 # test_device_usbtest against a fake rig otherwise pays a real 3s (ten of them, 30s a run).
 USBTEST_SETTLE = 3
+# a battery that never ran: no count, which would claim a battery size it never learned (tier 1 runs 22 cases)
+USBTEST_NOT_RUN = f'{hil_report.REPORT_CELL["fail"]} not run'
 SERIAL_READ_TIMEOUT = hil_util.pos_float_env('HIL_SERIAL_READ_TIMEOUT', 5)
 SERIAL_WRITE_TIMEOUT = hil_util.pos_float_env('HIL_SERIAL_WRITE_TIMEOUT', 10)
 
@@ -284,10 +380,22 @@ def get_alsa_capture_dev(id):
     return None
 
 
+def get_midi_dev(id):
+    """The card's midiC<N>D0 from its by-id link to controlC<N>; a link a re-enumeration dropped is skipped."""
+    for dev in glob.glob(f'/dev/snd/by-id/usb-*_{id}-*'):
+        try:
+            m = re.fullmatch(r'controlC(\d+)', os.path.basename(os.readlink(dev)))
+        except OSError:
+            continue
+        if m and os.path.exists(path := f'/dev/snd/midiC{m.group(1)}D0'):
+            return path
+    return None
+
+
 def open_serial_dev(port: str):
-    timeout = enum_timeout()
+    deadline = time.monotonic() + enum_timeout()
     ser = None
-    while timeout > 0:
+    while time.monotonic() < deadline:
         if os.path.exists(port):
             try:
                 # write_timeout: see serial_write_all
@@ -295,13 +403,10 @@ def open_serial_dev(port: str):
                                     write_timeout=SERIAL_WRITE_TIMEOUT)
                 break
             except serial.SerialException:
-                print(f'serial {port} not reaady {timeout} sec')
-                pass
+                print(f'serial {port} not ready {deadline - time.monotonic():.1f} sec')
         time.sleep(0.1)
-        timeout -= 0.1
 
-    assert timeout > 0, f'Cannot open port f{port}' if os.path.exists(port) else f'Port {port} not existed'
-    assert ser is not None
+    assert ser is not None, f'Cannot open port {port}' if os.path.exists(port) else f'Port {port} not existed'
     return ser
 
 
@@ -319,7 +424,8 @@ def open_board_console(board: Board):
         assert board['flasher']['name'].lower() == 'jlink', \
             f'{board["name"]}: "logger": "rtt" needs a jlink flasher, not {board["flasher"]["name"]}'
         return rtt.JlinkRtt(board)
-    ser = open_serial_dev(hil_util.get_serial_dev(board.get('uart_uid') or board['flasher']["uid"], None, None, 0))
+    ser = open_serial_dev(hil_util.get_serial_dev(board.get('uart_uid') or board['flasher']["uid"], None, None,
+                                                  board.get('uart_if')))
     ser.timeout = 0.1
     return ser
 
@@ -467,16 +573,44 @@ LP_WRITER = (
     '        w += os.write(fd, buf[w:])\n'
     '    off += n\n'
 )
-MTYPE_TIMEOUT = 30  # a README-sized read is <1 s; bounds a D-state hang on a wedged device
+DISK_READ_TIMEOUT = 30  # an 8 KB read is <1 s; bounds a D-state hang on a wedged device
+DISK_SECTOR, DISK_SECTORS = 512, 16   # the disks of device/cdc_msc and device/msc_dual_lun
+
+
+def fat12_file(image: bytes, fname: str) -> bytes:
+    """A root-directory file of at most one cluster, the examples' README. ValueError on any other image: the firmware
+    serves every byte, so nothing here follows a chain or reads past the image."""
+    if len(image) != DISK_SECTOR * DISK_SECTORS or image[510:512] != b'\x55\xaa':
+        raise ValueError(f'{len(image)} bytes that are no disk of the MSC examples')
+    sector, per_cluster, reserved, fats, root_entries = struct.unpack_from('<HBHBH', image, 11)
+    fat_sectors, = struct.unpack_from('<H', image, 22)
+    root = (reserved + fats * fat_sectors) * DISK_SECTOR
+    data = root + root_entries * 32
+    if (sector, per_cluster) != (DISK_SECTOR, 1) or data > len(image):
+        raise ValueError('its layout is not that of the MSC examples')
+    stem, ext = fname.split('.')
+    name = f'{stem:8}{ext:3}'.encode()
+    for at in range(root, data, 32):
+        if image[at] == 0:   # ends the directory, where a deleted entry (0xE5) does not
+            break
+        entry_name, attr, cluster, size = struct.unpack_from('<11sB14xHI', image, at)
+        if entry_name == name and not attr & 0x18:   # not a volume label, long-name entry or directory
+            start = data + (cluster - 2) * DISK_SECTOR
+            if size > DISK_SECTOR or not data <= start <= len(image) - DISK_SECTOR:
+                raise ValueError(f'{fname} is outside the disk or over one cluster')
+            return image[start:start + size]
+    raise ValueError(f'no {fname}')
 
 
 def read_disk_file(uid: str, lun: int, fname: str) -> bytes:
-    # Reads a file from an unmounted FAT volume; needs mtools. run_cmd everywhere in this
+    # Reads a file from an unmounted FAT volume. Parsed here, not by mtools: a fork's firmware
+    # serves the disk, and mtools 4.0.48 writes outside its buffer on a crafted one
+    # (CVE-2026-118384). run_cmd everywhere in this
     # file rather than subprocess.run/check_output: its post-timeout reap is an unbounded
     # communicate() with no killpg (CPython 3.13.5 subprocess.py:558-565 -- kill(), then
     # communicate() with NO timeout), which never returns on a device wedged in D state,
     # where the kill is queued and never delivered. binary
-    # keeps the bytes exact, split_stderr keeps mtype warnings out of them.
+    # keeps the bytes exact, split_stderr keeps dd's errors out of them.
     dev = get_disk_dev(uid, 'TinyUSB', lun)
     last_err = None
 
@@ -484,16 +618,23 @@ def read_disk_file(uid: str, lun: int, fname: str) -> bytes:
         nonlocal last_err
         if not os.path.exists(dev):
             return None
-        r = hil_util.run_cmd(f"mtype -i {shlex.quote(dev)} ::/{shlex.quote(fname)}",
-                             timeout=MTYPE_TIMEOUT, binary=True, split_stderr=True, quiet=True)
-        if r.returncode == 0:
-            if r.stdout:
-                return r.stdout
-            # rc 0 with no data is an answer (empty file, zeroed sectors), not "not
-            # ready" — fail now instead of spinning the budget
-            raise AssertionError(f'Cannot read file {fname} from {dev}: mtype returned no data')
-        last_err = (r.stderr or b'').decode(errors='replace').strip() or f'mtype rc {r.returncode}'
-        return None
+        r = hil_util.run_cmd(['dd', f'if={dev}', f'bs={DISK_SECTOR}', f'count={DISK_SECTORS}', 'iflag=fullblock',
+                              'status=none'], timeout=DISK_READ_TIMEOUT, binary=True, split_stderr=True,
+                             quiet=True)
+        if r.returncode == 124:
+            raise AssertionError(f'Cannot read file {fname} from {dev}: no answer in {DISK_READ_TIMEOUT}s')
+        if r.returncode:
+            last_err = (r.stderr or b'').decode(errors='replace').strip() or f'dd rc {r.returncode}'
+            return None
+        try:
+            data = fat12_file(r.stdout, fname)
+        except ValueError as e:
+            # retried: right after a flash the node can still be the previous example's disk
+            last_err = str(e)
+            return None
+        if not data:
+            raise AssertionError(f'Cannot read file {fname} from {dev}: it is empty')
+        return data
 
     data = wait_until(try_read)
     if data is None:
@@ -505,6 +646,9 @@ def read_disk_file(uid: str, lun: int, fname: str) -> bytes:
 # ~5 KB of transfers plus libmtp setup takes seconds, not minutes; a larger value makes a
 # wedged MTP board cost that much on every retry, all charged to the pool guard.
 MTP_SESSION_MARGIN = 30  # transfer budget after enumeration; past it the session is killed
+# the usbtmc cases take ~7 s at full speed (stm32l412nucleo); past this after enumeration the session is killed
+USBTMC_SESSION_MARGIN = 30
+SESSION_SCRIPTS = ('mtp_test.py', 'usbtmc_test.py')   # _run_session's children, run with the board's --uid
 # room past the child's OWN enumeration budget for the echo exchange (3 x write + a 2000ms
 # hidapi read) and interpreter start-up, so the outer kill only fires on a real stall
 HID_ECHO_MARGIN = 30
@@ -544,44 +688,62 @@ def open_printer_dev(id: str, vendor_str, product_str, ifnum: int) -> str:
 # -------------------------------------------------------------
 # Tests: dual
 # -------------------------------------------------------------
+MOUNT_NOTICE_RE = re.compile(r'(?:un)?mounted device \d+\r?\n')
+# the serial is the rest of the line: \w+ would cut 'AB-1' to 'AB' and pass a board declaring 'AB'
+DEV_INFO_RE = re.compile(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (.+)$')
+
+
+def parse_dev_info_records(text: str) -> list[tuple[str, str]]:
+    """(line, 'vid_pid_serial') for each terminated 'ID vid:pid SN serial' line of host_info_to_device_cdc.
+    tuh_mount_cb can print between 'SN ' and the serial (#4374), so complete mount notices are dropped
+    first; an unterminated tail may hold a notice or serial still in flight and is left for the next read."""
+    text = MOUNT_NOTICE_RE.sub('', text)
+    records = []
+    for line in text[:text.rfind('\n') + 1].splitlines():
+        m = DEV_INFO_RE.search(line)
+        if m:
+            records.append((line, f'{m.group(1)}_{m.group(2)}_{m.group(3)}'))
+    return records
+
+
+def declared_devs(board) -> list:
+    """The board's attached devices as the host examples print them: VID_PID_SERIAL, "0" for no serial."""
+    assert board.get('dev_attached'), "no dev_attached for this board (agentrc's board registry, by its probe)"
+    return [f'{d["vid_pid"].replace(":", "_")}_{d.get("serial", "0")}' for d in board['dev_attached']]
+
+
 def test_dual_host_info_to_device_cdc(board):
     uid = board['uid']
-    declared_devs = [f'{d["vid_pid"]}_{d["serial"]}' for d in board['tests']['dev_attached']]
+    declared = declared_devs(board)
     port = hil_util.get_serial_dev(uid, 'TinyUSB', "TinyUSB_Device", 0)
     ser = open_serial_dev(port)
-    ser.timeout = 0.1
-
-    data = b''
-    timeout = enum_timeout()
-    while timeout > 0:
-        new_data = ser.read(ser.in_waiting or 1)
-        if new_data:
-            data += new_data
-        enum_dev_sn = []
-        for l in data.decode('utf-8', errors='ignore').splitlines():
-            vid_pid_sn = re.search(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (\w+)', l)
-            if vid_pid_sn:
-                enum_dev_sn.append(f'{vid_pid_sn.group(1)}_{vid_pid_sn.group(2)}_{vid_pid_sn.group(3)}')
-        if set(declared_devs).issubset(set(enum_dev_sn)):
-            break
-        time.sleep(0.1)
-        timeout -= 0.1
-    ser.close()
+    try:
+        ser.timeout = 0.1
+        data = b''
+        records = []
+        deadline = time.monotonic() + enum_timeout()
+        while time.monotonic() < deadline:
+            new_data = ser.read(ser.in_waiting or 1)
+            if new_data:
+                data += new_data
+            records = parse_dev_info_records(data.decode('utf-8', errors='ignore'))
+            if set(declared).issubset({dev for _, dev in records}):
+                break
+            time.sleep(0.1)
+    finally:
+        ser.close()
 
     if len(data) == 0:
         assert False, 'No data from device'
-    lines = data.decode('utf-8', errors='ignore').splitlines()
 
     enum_dev_sn = []
-    for l in lines:
-        vid_pid_sn = re.search(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (\w+)', l)
-        if vid_pid_sn:
-            print(f'\r\n  {l} ', end='')
-            enum_dev_sn.append(f'{vid_pid_sn.group(1)}_{vid_pid_sn.group(2)}_{vid_pid_sn.group(3)}')
+    for l, dev in records:
+        print(f'\r\n  {l} ', end='')
+        enum_dev_sn.append(dev)
 
-    if set(declared_devs) != set(enum_dev_sn):
-        failed_msg = f'Expected {declared_devs}, Enumerated {enum_dev_sn}'
-        print('\n'.join(lines))
+    if set(declared) != set(enum_dev_sn):
+        failed_msg = f'Expected {declared}, Enumerated {enum_dev_sn}'
+        print('\n'.join(data.decode('utf-8', errors='ignore').splitlines()))
         assert False, failed_msg
     return 0
 
@@ -590,13 +752,14 @@ def test_dual_host_info_to_device_cdc(board):
 # Tests: host
 # -------------------------------------------------------------
 def test_host_device_info(board):
-    declared_devs = [f'{d["vid_pid"]}_{d["serial"]}' for d in board['tests']['dev_attached']]
+    declared = declared_devs(board)
 
     ser = open_console_reset(board)
     try:
         data = b''
-        timeout = enum_timeout()
-        while timeout > 0:
+        records = []
+        deadline = time.monotonic() + enum_timeout()
+        while time.monotonic() < deadline:
             # infra death is not a board failure: without this a dead JLinkExe/probe
             # would burn the whole timeout and report as 'No data from device'
             assert not getattr(ser, 'eof', False), \
@@ -604,15 +767,10 @@ def test_host_device_info(board):
             new_data = ser.read(ser.in_waiting or 1)
             if new_data:
                 data += new_data
-            enum_dev_sn = []
-            for l in data.decode('utf-8', errors='ignore').splitlines():
-                vid_pid_sn = re.search(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (\w+)', l)
-                if vid_pid_sn:
-                    enum_dev_sn.append(f'{vid_pid_sn.group(1)}_{vid_pid_sn.group(2)}_{vid_pid_sn.group(3)}')
-            if set(declared_devs).issubset(set(enum_dev_sn)):
+            records = parse_dev_info_records(data.decode('utf-8', errors='ignore'))
+            if set(declared).issubset({dev for _, dev in records}):
                 break
             time.sleep(0.1)
-            timeout -= 0.1
     finally:
         ser.close()
 
@@ -628,47 +786,41 @@ def test_host_device_info(board):
         assert False, 'No data from device'
 
     enum_dev_sn = []
-    for l in lines:
-        vid_pid_sn = re.search(r'ID ([0-9a-fA-F]+):([0-9a-fA-F]+) SN (\w+)', l)
-        if vid_pid_sn:
-            print(f'\r\n  {l} ', end='')
-            enum_dev_sn.append(f'{vid_pid_sn.group(1)}_{vid_pid_sn.group(2)}_{vid_pid_sn.group(3)}')
+    for l, dev in records:
+        print(f'\r\n  {l} ', end='')
+        enum_dev_sn.append(dev)
 
-    if set(declared_devs) != set(enum_dev_sn):
-        failed_msg = f'Expected {declared_devs}, Enumerated {enum_dev_sn}'
+    if set(declared) != set(enum_dev_sn):
+        failed_msg = f'Expected {declared}, Enumerated {enum_dev_sn}'
         print('\n'.join(lines))
         assert False, failed_msg
     return 0
 
 
-def check_msc_info(lines, msc_devs):
-    """Print MSC info and verify block_count/block_size against config"""
+# msc_app.c's capacity line, terminated: a line still arriving may hold a truncated count. ESP-IDF's
+# console turns the example's "\r\n" into "\r\r\n".
+DISK_SIZE_RE = re.compile(r'Disk Size:\s+(\d+)\s+(\d+)-byte blocks: \d+ MB\r*\n')
+DISK_SIZE_RE_B = re.compile(DISK_SIZE_RE.pattern.encode())  # the wait loops' raw buffer, undecoded
+
+
+def check_msc_info(text, msc_devs):
+    """Print MSC info and verify every reported block_count/block_size pair against a declared device;
+    a field a device does not declare matches any value."""
+    disks = [(int(c), int(s)) for c, s in DISK_SIZE_RE.findall(text)]
+    assert disks, 'MSC Disk Size not reported as a complete "Disk Size: N S-byte blocks" line'
     inquiry = ''
-    disk_size = ''
-    for l in lines:
+    for l in text.splitlines():
         if re.match(r'^[A-Za-z].*\s+(rev\s+|[0-9])', l) and 'Disk Size' not in l:
             inquiry = l.strip()
-        if 'Disk Size' in l:
-            disk_size = l.strip()
-    if inquiry or disk_size:
-        print(f'\r\n  {inquiry} {disk_size} ', end='')
-    # Verify block_count and block_size from "Disk Size: COUNT SIZE-byte blocks: N MB"
-    if disk_size and msc_devs:
-        m = re.match(r'Disk Size:\s+(\d+)\s+(\d+)-byte blocks', disk_size)
-        if m:
-            actual_count = int(m.group(1))
-            actual_size = int(m.group(2))
-            for dev in msc_devs:
-                exp_count = dev.get('block_count')
-                exp_size = dev.get('block_size')
-                if exp_count and actual_count == exp_count:
-                    assert actual_size == exp_size, (
-                        f'MSC block_size mismatch: expected {exp_size}, got {actual_size}')
-                    break
+    print(f'\r\n  {inquiry} Disk Size: {disks[0][0]} {disks[0][1]}-byte blocks ', end='')
+    declared = [(d.get('block_count'), d.get('block_size')) for d in msc_devs]
+    for count, size in disks:
+        assert any(c in (None, count) and s in (None, size) for c, s in declared), (
+            f'MSC capacity mismatch: reported {count} {size}-byte blocks, declared (count, size) {declared}')
 
 
 def test_host_cdc_msc_hid(board):
-    dev_attached = board['tests'].get('dev_attached', [])
+    dev_attached = board.get('dev_attached', [])
     cdc_devs = [d for d in dev_attached if d.get('is_cdc')]
     msc_devs = [d for d in dev_attached if d.get('is_msc')]
     if not cdc_devs and not msc_devs:
@@ -679,10 +831,10 @@ def test_host_cdc_msc_hid(board):
     try:
 
         data = b''
-        timeout = enum_timeout()
+        deadline = time.monotonic() + enum_timeout()
         wait_cdc = len(cdc_devs) > 0
         wait_msc = len(msc_devs) > 0
-        while timeout > 0:
+        while time.monotonic() < deadline:
             # infra death is not a board failure: without this a dead JLinkExe/probe
             # would burn the whole timeout and report as a mount failure
             assert not getattr(ser, 'eof', False), \
@@ -691,21 +843,21 @@ def test_host_cdc_msc_hid(board):
             if new_data:
                 data += new_data
                 cdc_ok = (not wait_cdc) or (b'CDC Interface is mounted' in data)
-                msc_ok = (not wait_msc) or (b'Disk Size' in data)
+                msc_ok = (not wait_msc) or DISK_SIZE_RE_B.search(data)
                 if cdc_ok and msc_ok:
                     break
             time.sleep(0.1)
-            timeout -= 0.1
 
         vid_pid_name = {
-            '0403_6001': 'FTDI', '0403_6010': 'FTDI', '0403_6011': 'FTDI', '0403_6014': 'FTDI',
-            '10c4_ea60': 'CP210x', '10c4_ea70': 'CP210x',
-            '067b_2303': 'PL2303', '067b_23a3': 'PL2303',
-            '1a86_7523': 'CH340', '1a86_7522': 'CH340',
-            '1a86_55d3': 'CH9102', '1a86_55d4': 'CH9102',
+            '0403:6001': 'FTDI', '0403:6010': 'FTDI', '0403:6011': 'FTDI', '0403:6014': 'FTDI',
+            '10c4:ea60': 'CP210x', '10c4:ea70': 'CP210x',
+            '067b:2303': 'PL2303', '067b:23a3': 'PL2303',
+            '1a86:7523': 'CH340', '1a86:7522': 'CH340',
+            '1a86:55d3': 'CH9102', '1a86:55d4': 'CH9102',
         }
 
-        lines = data.decode('utf-8', errors='ignore').splitlines()
+        text = data.decode('utf-8', errors='ignore')
+        lines = text.splitlines()
 
         if cdc_devs:
             assert b'CDC Interface is mounted' in data, 'CDC device not mounted on host'
@@ -717,8 +869,7 @@ def test_host_cdc_msc_hid(board):
 
         if msc_devs:
             assert b'MassStorage device is mounted' in data, 'MSC device not mounted on host'
-            assert b'Disk Size' in data, 'MSC Disk Size not reported'
-            check_msc_info(lines, msc_devs)
+            check_msc_info(text, msc_devs)
 
         # CDC echo test via flasher serial
         if not cdc_devs:
@@ -755,8 +906,43 @@ def test_host_cdc_msc_hid(board):
         ser.close()
 
 
+def test_host_cdc_msc_hid_freertos(board):
+    return test_host_cdc_msc_hid(board)
+
+
+def parse_dd_report(text):
+    """(line, speed, sectors) of the msc_file_explorer `dd` report: its first KB/s line, the read speed for the
+    report cell and the sector count the firmware parsed from the typed command, each None when absent."""
+    n = re.search(r'dd: reading (\d+) sectors', text)
+    sectors = int(n.group(1)) if n else None
+    for line in text.splitlines():
+        if 'KB/s' in line:
+            m = re.search(r'([\d.]+)\s*([KMG]B/s)', line)
+            return line.strip(), f'{m.group(1)} {m.group(2)}' if m else None, sectors
+    return None, None, sectors
+
+
+def check_dd_report(speed, sectors):
+    assert speed is not None, 'MSC read produced no speed report (dd stalled or failed)'
+    # fewer sectors means the console lost a typed digit of "dd 1024"
+    assert sectors == 1024, f'MSC dd read {sectors} sectors, expected 1024'
+
+
+def msc_explorer_boot(data: bytes, rebooted: bool) -> bytes:
+    """Console output of the current boot: since the last msc_file_explorer banner (b'' before one) when the test
+    reset the board, else all of it, the flash's boot being the only one and its banner maybe missed.
+
+    A boot before the console opened (the flash's) can still deliver its mount lines: typing on them lands in the
+    current boot's blocking f_mount(), and a console without an RX buffer (mimxrt1064_evk's polled LPUART) drops it.
+    """
+    if not rebooted:
+        return data
+    i = data.rfind(b'MassStorage Explorer')
+    return data[i:] if i >= 0 else b''
+
+
 def test_host_msc_file_explorer(board):
-    msc_devs = [d for d in board['tests'].get('dev_attached', []) if d.get('is_msc')]
+    msc_devs = [d for d in board.get('dev_attached', []) if d.get('is_msc')]
     if not msc_devs:
         return 'skipped'
 
@@ -764,9 +950,11 @@ def test_host_msc_file_explorer(board):
     ser = open_console_reset(board)
     try:
 
+        rebooted = hil_flash.reset_primitive(board['flasher']['name']) is not None
         data = b''
-        timeout = enum_timeout()
-        while timeout > 0:
+        boot = b''
+        deadline = time.monotonic() + enum_timeout()
+        while time.monotonic() < deadline:
             # infra death is not a board failure: without this a dead JLinkExe/probe
             # would burn the whole timeout and report as a mount failure
             assert not getattr(ser, 'eof', False), \
@@ -774,13 +962,11 @@ def test_host_msc_file_explorer(board):
             new_data = ser.read(ser.in_waiting or 1)
             if new_data:
                 data += new_data
-                if b'Disk Size' in data:
+                boot = msc_explorer_boot(data, rebooted)
+                if DISK_SIZE_RE_B.search(boot):
                     break
             time.sleep(0.1)
-            timeout -= 0.1
-        assert b'Disk Size' in data, 'MSC device not mounted'
-        lines = data.decode('utf-8', errors='ignore').splitlines()
-        check_msc_info(lines, msc_devs)
+        check_msc_info(boot.decode('utf-8', errors='ignore'), msc_devs)
 
         # Send "cat README.TXT" and check response (optional — file may not exist on all drives)
         time.sleep(1)
@@ -821,20 +1007,14 @@ def test_host_msc_file_explorer(board):
             time.sleep(0.05)
             t -= 0.05
 
-        resp_text = resp.decode('utf-8', errors='ignore')
-        speed = None
-        for line in resp_text.splitlines():
-            if 'KB/s' in line:
-                print(f'{line.strip()} ', end='')
-                m = re.search(r'([\d.]+)\s*([KMG]B/s)', line)  # MSC read speed for the report cell
-                if m:
-                    speed = f'{m.group(1)} {m.group(2)}'
-                break
+        line, speed, dd_sectors = parse_dd_report(resp.decode('utf-8', errors='ignore'))
+        if line:
+            print(f'{line} ', end='')
 
     finally:
         ser.close()
 
-    assert speed is not None, 'MSC read produced no speed report (dd stalled or failed)'
+    check_dd_report(speed, dd_sectors)
     return speed
 
 
@@ -914,7 +1094,7 @@ def test_device_cdc_msc(board):
 
     # MSC Block test
     data = read_disk_file(uid, 0, 'README.TXT')
-    assert data == MSC_README_TXT, f'MSC wrong data in README.TXT\n expected: {MSC_README_TXT.decode()}\n received: {data.decode()}'
+    assert data == MSC_README_TXT, f'MSC wrong data in README.TXT\n expected: {MSC_README_TXT}\n received: {data}'
 
 
 def test_device_cdc_msc_freertos(board):
@@ -993,7 +1173,6 @@ def test_device_cdc_msc_throughput(board):
     msc_count = 2 if is_fs else 16    # bs=1M
     cdc_count = 16 if is_fs else 128  # bs=64K
 
-    tmp_file = f'/tmp/cdc_msc_tp_{uid}.bin'
     t_cdc, t_msc = dd_timeout(cdc_count / 16), dd_timeout(msc_count)
 
     rw = hil_util.run_cmd(f'timeout {t_cdc} dd if=/dev/zero of={tty} bs=64K count={cdc_count} 2>&1')
@@ -1004,21 +1183,22 @@ def test_device_cdc_msc_throughput(board):
     assert rr.returncode == 0, f'CDC dd read failed: {hil_util.cmd_stdout_text(rr.stdout)}'
     cdc_r = parse_speed(hil_util.cmd_stdout_text(rr.stdout))
 
-    # inner bound, like the CDC pair above: run_cmd's SIGKILL is merely QUEUED against a
-    # dd blocked in the block layer on a half-dead device, so without one the call rides
-    # CMD_TIMEOUT and is abandoned holding the disk and usbfs nodes.
-    rmr = hil_util.run_cmd(f'timeout {t_msc} dd if={dev} of={tmp_file} bs=1M count={msc_count} iflag=direct 2>&1')
-    assert rmr.returncode == 0, f'MSC dd read failed: {hil_util.cmd_stdout_text(rmr.stdout)}'
-    msc_r = parse_speed(hil_util.cmd_stdout_text(rmr.stdout))
-
-    rmw = hil_util.run_cmd(f'timeout {t_msc} dd if={tmp_file} of={dev} bs=1M count={msc_count} oflag=direct 2>&1')
-    assert rmw.returncode == 0, f'MSC dd write failed: {hil_util.cmd_stdout_text(rmw.stdout)}'
-    msc_w = parse_speed(hil_util.cmd_stdout_text(rmw.stdout))
-
+    # per attempt: an abandoned dd of an earlier attempt may still be writing its own file
+    fd, tmp_file = tempfile.mkstemp(prefix=f'cdc_msc_tp_{uid}-', suffix='.bin')
+    os.close(fd)
     try:
-        os.remove(tmp_file)
-    except OSError:
-        pass
+        # inner bound, like the CDC pair above: run_cmd's SIGKILL is merely QUEUED against a
+        # dd blocked in the block layer on a half-dead device, so without one the call rides
+        # CMD_TIMEOUT and is abandoned holding the disk and usbfs nodes.
+        rmr = hil_util.run_cmd(f'timeout {t_msc} dd if={dev} of={shlex.quote(tmp_file)} bs=1M count={msc_count} iflag=direct 2>&1')
+        assert rmr.returncode == 0, f'MSC dd read failed: {hil_util.cmd_stdout_text(rmr.stdout)}'
+        msc_r = parse_speed(hil_util.cmd_stdout_text(rmr.stdout))
+
+        rmw = hil_util.run_cmd(f'timeout {t_msc} dd if={shlex.quote(tmp_file)} of={dev} bs=1M count={msc_count} oflag=direct 2>&1')
+        assert rmw.returncode == 0, f'MSC dd write failed: {hil_util.cmd_stdout_text(rmw.stdout)}'
+        msc_w = parse_speed(hil_util.cmd_stdout_text(rmw.stdout))
+    finally:
+        os.unlink(tmp_file)
 
     print(f'  CDC read {cdc_r} write {cdc_w}, MSC read {msc_r} write {msc_w}  ', end='')
 
@@ -1127,7 +1307,7 @@ def test_device_hid_boot_interface(board):
 
 def test_device_hid_composite_freertos(id):
     # TODO implement later
-    pass
+    return 'skipped'
 
 
 def test_device_printer_to_cdc(board):
@@ -1284,84 +1464,123 @@ def test_device_printer_to_cdc(board):
     ser.close()
 
 
+def _run_session(board, script: str, label: str, t, margin) -> tuple:
+    """Run session child `script` (mtp_test.py, usbtmc_test.py) for `board` with enumeration budget `t` s and
+    `margin` s more before its kill: (rc, stdout text). A killed session raises; one that outlived SIGKILL
+    first latches board_wedged, so this board gets no retry, no further flash and no park through the held
+    node. run_cmd keeps what the killed child flushed, the cases that failed before the wedge."""
+    global board_wedged
+    path = Path(__file__).resolve().parent / script
+    fd, pidfile = tempfile.mkstemp(prefix=f'{label.lower()}-session-')
+    os.close(fd)
+    try:
+        r = hil_util.run_cmd(
+            f'{shlex.quote(sys.executable)} {shlex.quote(str(path))} --uid {shlex.quote(board["uid"])} '
+            f'--timeout {t} --pidfile {shlex.quote(pidfile)}',
+            timeout=t + margin)
+        alive = _session_alive(pidfile) if r.returncode == 124 else ''
+    finally:
+        os.unlink(pidfile)
+    out = hil_util.cmd_stdout_text(r.stdout)
+    if r.returncode == 124:
+        if alive:
+            board_wedged = f'{board["name"]}: {label} session {alive} outlived SIGKILL and holds the device'
+        raise AssertionError(f'{label} session wedged (abandoned after {t + margin}s; '
+                             f'{board_wedged or "the session was reaped"}):\n{out[-600:]}')
+    return r.returncode, out
+
+
 def test_device_mtp(board):
     # The whole session lives in mtp_test.py under run_cmd: libmtp calls are synchronous
     # ctypes that block unkillably (D state) on a wedged device, so a disposable process is
     # the only thing the harness can walk away from.
-    uid = board['uid']
-    script = Path(__file__).resolve().parent / 'mtp_test.py'
     # 2x, as master's in-process open_mtp_dev used: libmtp-runtime publishes
     # /dev/libmtp-* only after its SYNCHRONOUS mtp-probe finishes, seconds on a freshly
     # flashed FS board, and the gio unmount eats part of what is left before the first
     # probe. Extracting the session into a subprocess halved this by accident (8s/4s),
     # which fails healthy hardware on the retry.
-    t = 2 * enum_timeout()
-    r = hil_util.run_cmd(
-        f'{shlex.quote(sys.executable)} {shlex.quote(str(script))} --uid {shlex.quote(uid)} --timeout {t}',
-        timeout=t + MTP_SESSION_MARGIN)
-    if r.returncode == 124:
-        # "abandoned", not "killed": a session blocked in a usbfs ioctl (D state) never
-        # receives the SIGKILL -- it lingers until its device path clears, by design
-        raise AssertionError(f'MTP session wedged (abandoned after {t + MTP_SESSION_MARGIN}s; '
-                             f'the session process may linger unkillable in D state)')
-    assert r.returncode == 0, f'MTP session failed (rc {r.returncode}):\n{r.stdout}'
+    rc, out = _run_session(board, 'mtp_test.py', 'MTP', 2 * enum_timeout(), MTP_SESSION_MARGIN)
+    assert rc == 0, f'MTP session failed (rc {rc}):\n{out}'
+
+
+def _session_alive(pidfile: str) -> str:
+    """After run_cmd gave up on a session child (usbtmc_test.py, mtp_test.py): which session is still alive
+    ('pid N'), a session blocked in a usbfs ioctl outlives SIGKILL and keeps the device; '' when it was reaped.
+    Only /proc stat files are read, which a D-state process does not block. A session that never recorded itself
+    counts as alive: nothing proves it ended."""
+    try:
+        with open(pidfile) as f:
+            pid, start = f.read().split()
+    except (OSError, ValueError):
+        return 'with an unrecorded pid'
+    root = f'{usbtest._uo().PROC_ROOT}/{int(pid)}'
+    leader = session_child.proc_state_start(f'{root}/stat')
+    if leader is None or leader[1] != start:
+        return ''   # gone, or a recycled pid
+    return f'pid {pid}' if _live_task(root) else ''
+
+
+def _live_task(root: str) -> str:
+    """/proc/<pid> dir `root` while its leader is live, else the task dir of a live thread, '' when none is.
+    Defensive: an exited leader reads Z, yet a live non-leader thread still counts as the process alive, and
+    only that thread's dir still serves its cmdline."""
+    leader = session_child.proc_state_start(f'{root}/stat')
+    if leader is None:
+        return ''
+    if leader[0] not in ('Z', 'X'):
+        return root
+    for task in glob.glob(f'{root}/task/*'):
+        state = session_child.proc_state_start(f'{task}/stat')
+        if state and state[0] not in ('Z', 'X'):
+            return task
+    return ''
+
+
+def _surviving_sessions(uid: str) -> list:
+    """Session children (SESSION_SCRIPTS) alive for the board with serial `uid`: ['mtp_test.py pid N'].
+    Before a battery's first flash they are an earlier run's, one that outlived SIGKILL or whose run was
+    killed first, and can hold the board's usbfs node, which board_wedged does not carry across runs.
+    Matched from the --uid on the command line, never by the device's serial: that is the read a held
+    device blocks. cmdline is read bounded, as dstate_holders reads it."""
+    proc = usb_observe.PROC_ROOT
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return []
+    found = []
+    for pid in pids:
+        task = _live_task(f'{proc}/{pid}')
+        argv = (usb_observe.read_sysfs(f'{task}/cmdline') or '').split('\0') if task else []
+        script = next((Path(a).name for a in argv if Path(a).name in SESSION_SCRIPTS), None)
+        if script and any(a == '--uid' and b == uid for a, b in zip(argv, argv[1:])):
+            found.append(f'{script} pid {pid}')
+    return found
+
+
+def test_device_usbtmc(board):
+    # Raw USBTMC/USB488 requests from usbtmc_test.py, in a child for the same reason as mtp_test.py:
+    # a pyusb call blocked in a usbfs ioctl cannot be bounded in-process.
+    rc, out = _run_session(board, 'usbtmc_test.py', 'USBTMC', enum_timeout(), USBTMC_SESSION_MARGIN)
+    lines = out.splitlines()
+    fails = [line for line in lines if line.startswith(('FAIL', 'device lost'))]
+    assert rc == 0, f'USBTMC session failed (rc {rc}):\n' + '\n'.join(fails or [out[-600:]])
+    # The multi-packet abort and clear cases skip on a high-speed endpoint: show that coverage in the cell
+    passed = sum(line.startswith('PASS') for line in lines)
+    skipped = sum(line.startswith('SKIP') for line in lines)
+    assert passed + skipped, f'USBTMC session reported no case results (rc 0):\n{out[-600:]}'
+    cell = f'{hil_report.REPORT_CELL["pass"]} {passed}/{passed + skipped}'
+    return f'{cell} ({skipped} skipped)' if skipped else cell
 
 
 def test_device_net_lwip_webserver(board):
-    # MAC hard-coded in examples/device/net_lwip_webserver/src/main.c; Linux names the
-    # iface enx<MAC_lowercase_no_colons>. Device IP 192.168.7.1, iperf2 TCP server on 5001
-    # (INCLUDE_IPERF).
-    import socket
-    mac_no_colons = '0202846a9600'
-    iface = 'enx' + mac_no_colons
-    device_ip = '192.168.7.1'
-    iperf_port = 5001
-
-    # Wait for an IPv4 address in the device's subnet (it serves DHCP); 30s because USB
-    # enum + DHCP serve is slower on the CI HIL hardware than locally.
-    iface_timeout = 30
-    deadline = time.monotonic() + iface_timeout
-    host_ip = None
-    while time.monotonic() < deadline:
-        ret = subprocess.run(['ip', '-o', '-4', 'addr', 'show', iface],
-                             capture_output=True, text=True, timeout=2)
-        m = re.search(r'inet (192\.168\.7\.\d+)/', ret.stdout) if ret.returncode == 0 else None
-        if m:
-            host_ip = m.group(1)
-            break
-        time.sleep(0.5)
-    assert host_ip, f'USB net iface {iface} did not come up with 192.168.7.x within {iface_timeout}s'
-
-    # Poll until the device accepts: the net stack and the iperf bind come up after DHCP.
-    deadline = time.monotonic() + enum_timeout()
-    last_err = None
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((device_ip, iperf_port), timeout=1):
-                last_err = None
-                break
-        except OSError as e:
-            last_err = e
-            time.sleep(0.3)
-    assert last_err is None, f'iperf TCP {device_ip}:{iperf_port} not accepting within {enum_timeout()}s: {last_err}'
-
-    # 5-second iperf2 TCP test; -y C for stable parsing (final summary line is
-    # timestamp,src_ip,src_port,dst_ip,dst_port,id,interval,bytes,bps).
-    ret = hil_util.run_cmd(f'iperf -c {device_ip} -t 5 -y C',
-                           timeout=30, split_stderr=True, quiet=True)
-    stderr = (ret.stderr or '').strip()
-    stdout = (ret.stdout or '').strip()
-    assert ret.returncode == 0, f'iperf rc={ret.returncode}: stderr={stderr!r} stdout={stdout!r}'
-    lines = [l for l in stdout.splitlines() if l]
-    assert lines, f'iperf produced no output (rc={ret.returncode}, stderr={stderr!r})'
-    try:
-        bps = int(lines[-1].split(',')[-1])
-    except (ValueError, IndexError) as e:
-        raise AssertionError(f'could not parse iperf output: {lines[-1]!r} ({e})')
-    mbps = bps / 1e6
-    print(f'  iperf {mbps:5.1f} Mbps', end='')
-
-    assert mbps >= 1.0, f'iperf throughput too low: {mbps:.2f} Mbps'
+    script = Path(__file__).resolve().parent / 'net_test.py'
+    cmd = [sys.executable, str(script), '--uid', board['uid']]
+    ret = hil_util.run_cmd(cmd, timeout=110, split_stderr=True, quiet=True)
+    assert ret.returncode == 0, (f'USB network test failed (rc={ret.returncode}): '
+                                 f'{ret.stdout} {ret.stderr}')
+    print(ret.stdout.strip(), end='')
+    rate = re.search(r'iperf: ([\d.]+) Mbit/s', ret.stdout)
+    return f'{hil_report.REPORT_CELL["pass"]} {rate.group(1)} Mbit/s' if rate else None
 
 
 def test_device_msc_dual_lun(board):
@@ -1379,21 +1598,7 @@ def test_device_msc_dual_lun(board):
 def test_device_midi_test(board):
     uid = board['uid']
 
-    timeout = enum_timeout()
-    midi_port = None
-    while timeout > 0:
-        pattern = f'/dev/snd/by-id/usb-*_{uid}-*'
-        devs = glob.glob(pattern)
-        if devs:
-            # by-id entry points to controlCX, derive card number for midiCXD0
-            link = os.path.basename(os.readlink(devs[0]))  # e.g. "controlC2"
-            card_num = link.replace('controlC', '')
-            midi_path = f'/dev/snd/midiC{card_num}D0'
-            if os.path.exists(midi_path):
-                midi_port = midi_path
-                break
-        time.sleep(1)
-        timeout -= 1
+    midi_port = wait_until(lambda: get_midi_dev(uid))
     assert midi_port is not None, f'MIDI device not found for {uid}'
 
     import select
@@ -1553,9 +1758,9 @@ def test_device_usbtest(board):
         time.sleep(0.2)
         seen = usbtest_enumerated()
     if not seen:
-        # 0/30 rather than a bare cell: the battery never ran (30 = standard case count)
+        # no count: the battery never ran, and the device's tier, which sizes it, is unknown
         raise TestFail(f'no {usbtest.VID}:{usbtest.PID} device with serial {uid}',
-                       metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
+                       metric=USBTEST_NOT_RUN)
     # the DUT is enumerated now, so learn its controller for the next run's dispatch order.
     # Dual-port parts (CH32V307 usbhs/usbfs variants) share one uid: the first port seen wins.
     if board_pci is None:
@@ -1581,8 +1786,8 @@ def test_device_usbtest(board):
     # (own session) on the probe. Never under --skip-flash, and only when this flasher can
     # DELIVER past a poisoned node (hil_flash.convoy_safe): otherwise the delivery adds a
     # SECOND stray and the board reserves budget for a path that cannot fire. The RECOVERY
-    # flasher may be the roster's optional `flasher_recover`: a board can name an openocd
-    # entry that reaches the same probe convoy-safely.
+    # flasher may be the board's optional `flasher_recover` (agentrc's registry entry for a
+    # probe board, else the roster's): an openocd entry that reaches the same probe convoy-safely.
     _rec_flasher = hil_flash.recover_flasher(board)
     recovery = bool(_current_fw and not skip_flash and hil_flash.convoy_safe(_rec_flasher))
     # ONE bound: run_cmd's kill below. It carries the recovery reserve only when a
@@ -1631,11 +1836,29 @@ def test_device_usbtest(board):
         # in-band recovery is off (--skip-flash, a flasher failing convoy_safe, a terminal
         # wedge) that reflash is the only thing left to unpoison the DUT for the boards
         # that share its controller.
-        raise TestFail(f'usbtest did not run: {detail}',
-                       metric=f'{hil_report.REPORT_CELL["fail"]} 0/30')
+        raise TestFail(f'usbtest did not run: {detail}', metric=USBTEST_NOT_RUN)
 
+    latch_usbtest_left(board, data.get('left_pending', {}))
     return _usbtest_verdict(board, data, out, passed, failed, recovery,
                             _rec_flasher)
+
+
+def latch_usbtest_left(board: Board, left) -> None:
+    """Keep in this run's hil_flash.left_pending what the battery's hang recovery left not proven
+    ended (usbtest.py's `left_pending`, by USJ serial), so cleanup_pending stops the board and
+    pending_evidence names it after the provider's record clears it. A field of another shape is
+    kept as one unreceipted entry under the board's USJ, as hil_flash keeps an operation's."""
+    kinds = ('receipts', 'retained', 'unrecheckable')
+    if not (isinstance(left, dict) and all(
+            isinstance(e, dict) and set(e) <= set(kinds) and all(isinstance(v, list) for v in e.values())
+            for e in left.values())):
+        serial = board['flasher'].get('uid', '')
+        left = {serial: {'unrecheckable': [
+            {'unreceipted': f'usbtest.py left_pending of another shape: {left!r:.200}', 'serial': serial}]}}
+    for serial, evidence in left.items():
+        kept = hil_flash.left_pending.setdefault(serial, {k: [] for k in kinds})
+        for kind, entries in evidence.items():
+            kept[kind] += [r for r in entries if r not in kept[kind]]
 
 
 def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: int,
@@ -1649,7 +1872,7 @@ def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: in
     global board_wedged
     # The battery's OWN verdict, not 'HUNG' in its output: `recovery` only says the flags
     # were passed, and a HUNG case whose kill landed late is a timeout, not a wedge (#3944).
-    # rec_flasher, not board['flasher']: the two diverge on a roster with `flasher_recover`,
+    # rec_flasher, not board['flasher']: the two diverge on a board with `flasher_recover`,
     # and naming the wrong one sends the operator to the wrong probe.
     # No HUNG case: usbtest aborted on an ambiguous or unreadable serial, before any recovery.
     if data.get('wedged'):
@@ -1664,9 +1887,11 @@ def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: in
         board_wedged = f'{board["name"]}: usbtest reports the device wedged {cause}'
 
     # notrun counts toward the denominator but is NOT a failure: listing cases that never
-    # ran as failures sends a maintainer bisecting one of them.
+    # ran as failures sends a maintainer bisecting one of them. Quirk-skipped cases likewise:
+    # 25/30, never 25/25, so a partial battery cannot read as a full pass.
     notrun = int(data.get('notrun', 0))
-    total = passed + failed + notrun
+    skipped = int(data.get('skipped', 0))
+    total = passed + failed + notrun + skipped
     if board_wedged and failed == 0 and notrun == 0:
         # Every case passed and the device STILL wedged -- usbtest's ambiguous
         # abort fires after the last case, so nothing back-fills a BUDGET entry. Reporting
@@ -1676,7 +1901,8 @@ def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: in
         raise TestFail(f'usbtest {passed}/{total} but the device wedged ({board_wedged})',
                        metric=f'{hil_report.REPORT_CELL["fail"]} {passed}/{total}', parsed=True)
     if failed == 0 and notrun == 0 and total > 0:
-        return f'{hil_report.REPORT_CELL["pass"]} {passed}/{total}'
+        return (f'{hil_report.REPORT_CELL["pass"]} {passed}/{total}'
+                + (f' ({skipped} skipped)' if skipped else ''))
     # per status, so a gated-off NOTRUN (a wrong binding profile) is not read as a FAIL
     groups = [(st, [c.get('num') for c in data.get('cases', []) if c.get('status') == st])
               for st in ('FAIL', 'HUNG', 'NOTRUN', 'BUDGET')]
@@ -1736,7 +1962,8 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
     :param example: example name
     :return: (err_count, status, metric) where err_count is 0 on success/skip or
              1 on failure, status is one of 'pass'/'fail'/'skip' (a missing binary
-             counts as 'skip'), and metric is an optional string a test returns to
+             counts as 'skip'), or 'final' for a fail that is a parsed per-case verdict
+             (TestFail.parsed), and metric is an optional string a test returns to
              show in its report cell instead of the pass symbol (e.g. speed)
     """
     err_count = 0
@@ -1840,6 +2067,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                         # the whole battery to re-observe a number the JSON already
                         # reported. Only that case.
                         err_count += 1
+                        result_status = 'final'
                         metric = getattr(e, 'metric', None)
                         msg = f'{test_name}  {STATUS_FAILED}: {e}'
                         if last_detail:
@@ -1855,7 +2083,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                             msg += f'  {last_detail}'
                         msg += f'  in {time.time() - start_s:.1f}s'
                         log_line(msg)
-                    elif pending := cleanup_pending(board['name']):
+                    elif pending := cleanup_pending(board):
                         log_line(f'{test_name}  not retrying: {pending}')
                         wedge_break = True
                         break
@@ -1868,7 +2096,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
             else:
                 last_err = 'Flash failed'
                 last_detail = compact_output(attempt_out.getvalue())
-                if pending := cleanup_pending(board['name']):
+                if pending := cleanup_pending(board):
                     log_line(f'{test_name}  not retrying: {pending}')
                     wedge_break = True
                     break
@@ -1944,7 +2172,7 @@ def _tests_for(board: Board) -> tuple:
     Three sources, most specific first: an explicit -bt list for this board, a global -t
     list filtered against what the board can actually do, or the roster's own capability
     flags. The -t filter is not cosmetic -- without it a device-only board runs host/dual
-    tests whose `dev_attached` roster entry does not exist.
+    tests when the board has no attached-device inventory in agentrc's board registry.
     """
     name = board['name']
     if name in board_test:
@@ -1973,214 +2201,322 @@ def _tests_for(board: Board) -> tuple:
     return [t for t in test_list if t not in skipped], skipped
 
 
-def cleanup_pending(name: str) -> str:
-    """Why nothing more may run on the board, or '': an openocd_esp session the provider left
-    running, or an esptool child not proven ended (hil_flash.cleanup_pending), whose board lock
-    passes to a cleanup holder."""
-    receipts = hil_flash.cleanup_pending.get(name)
-    return '' if receipts is None else \
-        f'openocd_esp cleanup pending, receipt {", ".join(map(hil_flash.receipt_text, receipts))}'
-
-
-def retain_board_lock(name: str, fh, pending: str) -> str:
-    """Hand the board's lock to a cleanup holder instead of releasing it, and say where it went.
-
-    hil_lock.hand_to_cleanup_holder passes the flock, taken protected with this board as its
-    group, to a fresh holder and returns the token `hil_lock.py release --token` ends it with
-    after the contract's recovery. A hand-over it refuses, changing nothing, is protected here;
-    one that fails leaves its protected record. Either way the handle is closed uncleared: the
-    record on the free flock is the recovery blocker, and the board is never released."""
-    # the holder's release waits for a tracked esptool child's recheck to answer `done`, and for a
-    # retained openocd_esp session's receipt to read ended; a native record never does
-    receipts = hil_flash.cleanup_pending.get(name, ())
-    tracked = [r for r in receipts if hil_flash.tracked_receipt(r)]
-    retained = [r for r in receipts if not hil_flash.tracked_receipt(r)]
+def cleanup_pending(board: Board) -> str:
+    """Why nothing more may run on the board, or '': what an openocd_esp operation left not proven
+    ended on its USJ, listed in the provider's pending record (pending_refusal) or left earlier in
+    this run (hil_flash.left_pending, kept after the record clears an entry that has since ended),
+    logged when the board's task ends and releases its lock. Kept in board_pending, test_board's
+    blocker: an entry of an earlier run can end once the lock is released."""
+    global board_pending
+    if not (serial := hil_flash.openocd_esp_serial(board)):
+        return ''
     try:
-        token = hil_lock.hand_to_cleanup_holder({name: fh}, hil_lock.CI_REASON, detail=pending, receipts=tracked,
-                                                retained=retained)
-    except ValueError as e:
-        why = str(e)
-        try:
-            hil_lock.write_record(fh, hil_lock.CI_REASON, protected=True, detail=pending, receipts=tracked,
-                                  retained=retained, locks=[name])
-        except OSError as e2:
-            why += f' (record not rewritten: {e2})'
-    except hil_lock.LockUnavailable as e:
-        why = str(e)
+        p = hil_util.openocd_esp()
+    except ImportError as e:     # fail closed: the record may still list a running session
+        why = f'openocd_esp pending record of USJ {serial} not checked: {e}'
     else:
-        rec = hil_lock.read_record(name)
-        pid = rec.get('pid') if isinstance(rec, dict) and rec.get('token') == token else None
-        return (f'{pending}; lock held by cleanup holder{f" pid {pid}" if pid else ""} until '
-                f'`hil_lock.py release --token {token}` after recovery')
-    finally:
-        fh.close()
-    return f'{pending}; {why}; the protected record is the recovery blocker'
+        why = p.pending_refusal(serial) or hil_flash.left_refusal(p, serial)
+    board_pending = why or board_pending
+    return why
+
+
+def pending_evidence(board: Board, pending: str) -> dict:
+    """The failed verdict's evidence for an unproven cleanup: the provider's pending_entries of the
+    board's USJ with what this run left there (hil_flash.left_pending): run_tracked child receipts,
+    which a recheck can end, the sessions retained apart, and what nothing can recheck as
+    unrecheckable evidence, as `pending` itself when neither names anything, so no later park
+    closes the failure."""
+    serial = hil_flash.openocd_esp_serial(board)
+    try:
+        p = hil_util.openocd_esp()
+        evidence = hil_flash.left_evidence(p, serial)
+    except (ImportError, ValueError):
+        return {'receipts': [{'unrecheckable': pending}], 'retained': []}
+    receipts = evidence['receipts'] + [{'unrecheckable': p.describe(r)} for r in evidence['unrecheckable']]
+    if not (receipts or evidence['retained']):
+        receipts = [{'unrecheckable': pending}]
+    return {'receipts': receipts, 'retained': evidence['retained']}
+
+
+def previous_cleanup_text(name: str, failures: list) -> str:
+    """The open failures the take found, logged before any hardware access, as the
+    previous-cleanup-failure cell names them ('' for none)."""
+    found = hil_lock.failure_report(failures)
+    if not found:
+        return ''
+    log_line(f'{name:25} {len(failures)} open cleanup failure(s): ' +
+             '; '.join(hil_lock.failure_text(f) for f in failures))
+    text = hil_lock.failure_text(found['previousCleanupFailure'])
+    if found.get('openCleanupFailures', 1) > 1:
+        text += f' (+{found["openCleanupFailures"] - 1} more open)'
+    return text
+
+
+def admission_refused(name: str, task, e: Exception) -> tuple:
+    """test_board's result for a board refused before any hardware access: one refusal cell, beside
+    the cleanup blocker when its lock did not end as asked, failed-tests empty so a re-run repeats the
+    whole board (no bogus -bt filter)."""
+    log_line(f'{name:25} {STATUS_FAILED}: {e}')
+    fail = hil_report.REPORT_CELL['fail']   # icon-prefixed, so the table tallies it as a failure
+    if busy := hil_flash.busy_refusal(e):
+        cells = {hil_report.PROBE_BUSY_CELL: f'{fail} {busy}'}
+    elif isinstance(e, hil_lock.RecoveryBlocked):   # a live cleanup holder from an older helper
+        cells = {hil_report.RECOVERY_BLOCKER_CELL: f'{fail} {e}'}
+    elif isinstance(e, hil_lock.LockUnavailable):
+        cells = {hil_report.LOCK_UNAVAILABLE_CELL: f'{fail} {e}'}
+    elif isinstance(e, hil_lock.BoardLocked):
+        cells = {hil_report.LOCKED_CELL: 'fail'}
+    else:   # no refusal: an error of the take or the check, which aborts the run
+        raise e
+    if not task.ended_cleanly:   # the admitted path's blocker: the refusal's lock did not end as asked
+        blocker = f'board task ended with errors; {task.describe()}'
+        log_line(f'{name:25} BLOCKER: {blocker}')
+        cells[hil_report.CLEANUP_PENDING_CELL] = f'{fail} {blocker}'
+    if previous := previous_cleanup_text(name, task.cleanup_failures):
+        cells[hil_report.PREVIOUS_CLEANUP_CELL] = previous
+    return name, 1, [], [(name, cells, None)], None
 
 
 def test_board(board: Board) -> tuple:
     # (name, err_count, failed_tests, rows, pci)
     name = board['name']
-    flasher = board['flasher']
+    lock = hil_util.lock_name(board)
 
-    global board_wedged, board_pci
-    board_wedged = ''
+    global board_wedged, board_pci, board_pending
+    board_wedged = board_pending = ''
     board_pci = None
+    # protected for every flasher: a worker killed mid-task leaves its record for the next take to log
+    parked, unrestored = [], ''   # the verdict's ledger: the final park's success, why the board is not restored
+    task = hil_lock.board_task(lock, hil_lock.CI_REASON, busy=lambda: hil_flash.probe_busy(board), allow_bypass=True,
+                               verdict=lambda task, exc: _give_verdict(task, board, parked, unrestored, exc))
+    entered = False
     try:
-        # protected, its group (this board alone) declared at acquisition: a run killed with an
-        # openocd_esp session outstanding leaves a recovery blocker, and one that ends with it
-        # pending hands the lock to a cleanup holder (retain_board_lock)
-        protected = flasher['name'].lower() == 'openocd_esp'
-        _lock_fh = hil_lock.acquire_board_lock(name, protected=protected)
-    except hil_lock.LockUnavailable as e:
-        log_line(f'{name:25} {STATUS_FAILED}: {e}')
-        # icon-prefixed like every failing metric cell, so the table tallies it as a failure
-        cell = f'{hil_report.REPORT_CELL["fail"]} {e}'
-        return name, 1, [], [(name, {hil_report.LOCK_UNAVAILABLE_CELL: cell}, None)], None
-    except RuntimeError as e:
-        log_line(f'{name:25} {STATUS_FAILED}: {e}')
-        if isinstance(e, hil_lock.RecoveryBlocked):   # the helper's: a cleanup holder or a takeover journal
-            cell = f'{hil_report.REPORT_CELL["fail"]} {e}'
-            return name, 1, [], [(name, {hil_report.RECOVERY_BLOCKER_CELL: cell}, None)], None
-        # visible report row so the ❌ matches the exit code; failed-tests stays empty so a
-        # re-run repeats the whole board (no bogus -bt filter)
-        return name, 1, [], [(name, {hil_report.LOCKED_CELL: 'fail'}, None)], None
-    try:
-        test_list, skipped = _tests_for(board)
-        for skip in skipped:
-            log_line(f'{name:25} {skip:30} ... Skip')
+        with task:
+            entered = True
+            previous_cleanup = previous_cleanup_text(name, task.cleanup_failures)
+            err_count, failed_tests, board_wide_fail, rows, unrestored = _board_battery(board, parked)
+    except BaseException as e:
+        if not entered and isinstance(e, Exception):
+            return admission_refused(name, task, e)
+        if entered:
+            log_line(f'{name:25} ended by {type(e).__name__}: {task.describe()}')
+        raise
 
-        err_count = 0
-        failed_tests = []
-        board_wide_fail = False  # re-run the whole board, not a subset of its tests
-        rows = []  # list of (row_label, {example: status}, duration) — one per build variant
-        # a -t/-bt filtered run times only a subset; report no duration so an accumulate
-        # re-run keeps the previous full-run value
-        partial = bool(test_only) or name in board_test
-        variants = hil_report.board_variants(board)
+    if task.restore_notes:
+        log_line(f'{name:25} ' + '; '.join(task.restore_notes))
+        previous_cleanup += ('; ' + '; '.join(task.restore_notes) if task.bypassed else
+                             f'; {len(task.restore_notes)} still open')
+    ending = task.describe()
+    if task.errors and task.ended_cleanly:   # advisory, e.g. a restoration not logged
+        log_line(f'{name:25} board task notes: {ending}')
+        if previous_cleanup:
+            previous_cleanup += '; board task notes: ' + '; '.join(task.errors)
+    # a lock that did not end as its verdict asked is never a passing board either
+    if blocker := board_pending or ('' if task.ended_cleanly else 'board task ended with errors'):
+        log_line(f'{name:25} BLOCKER: {blocker}; {ending}')
+        rows.append((name, {hil_report.CLEANUP_PENDING_CELL: f'{hil_report.REPORT_CELL["fail"]} {blocker}; {ending}'},
+                     None))
+        err_count += 1
+        board_wide_fail = True
+    elif unrestored:
+        log_line(f'{name:25} board not restored ({unrestored}): failed cleanup logged; {ending}')
+    if previous_cleanup and rows:
+        rows[0][1][hil_report.PREVIOUS_CLEANUP_CELL] = previous_cleanup
+    return (name, err_count, [] if board_wide_fail else sorted(set(failed_tests)),
+            rows, board_pci)
 
-        if not skip_flash:
-            # board_wedged does not outlive a cancelled or SIGKILLed run, but its D-state
-            # testusb does, and the first flash would block on it (#4126)
-            strays = usbtest.strays_on(board['uid'])
-            if strays:
-                sweep_out = io.StringIO()
-                with redirect_stdout(sweep_out):
-                    board_wedged = usbtest.recover_strays(board, strays)
-                log_line(f'{name:25} stray testusb: {compact_output(sweep_out.getvalue())}')
-                if board_wedged:
-                    # no test runs to charge it, unlike a wedge test_device_usbtest latches
-                    err_count += 1
 
-        prev_last = None  # last test of the previous variant: the variant boundary is an adjacency too
-        for v in variants:
-            vname = v['name']
-            # Shuffle each (board, variant)'s run order: spreads batteries and flash churn
-            # across the timeline instead of convoying, and surfaces order-dependent bugs.
-            # Seeded for replay (HIL_SHUFFLE_SEED). Unique per-example PIDs re-enumerate
-            # between examples; only the variant boundary can repeat one.
-            run_list = list(test_list)
-            if shuffle_seed is not None and len(run_list) > 1:
-                random.Random(f'{shuffle_seed}:{name}:{vname}').shuffle(run_list)
-                if run_list[0] == prev_last:
-                    run_list[0], run_list[-1] = run_list[-1], run_list[0]
-            cells = {}
-            # beside a pending cleanup no park may flash; the loop below skips every test instead
-            if run_list and run_list[0] == prev_last and not skip_flash and not cleanup_pending(name):
-                # Same example (same PID) still repeats across the boundary (a one-test
-                # -bt run has nothing to swap with). Park on board_test first: it disables
-                # the board's USB, so the next flash must re-enumerate to be seen.
-                park_ec, park_status, _ = (
-                    test_example(board, vname, 'device/board_test') if _should_park(skip_flash)
-                    else (0, 'skip', None))
-                if park_ec or park_status == 'skip':
-                    # Boundary not cleared: the previous variant may still be enumerated
-                    # under the same PID, so this variant's tests could pass against ITS
-                    # firmware. Skip them and record the boundary as the failure, so the
-                    # report matches the exit code instead of rendering all-green.
-                    # A 'skip' here has two very different causes: no board_test build, or
-                    # _should_park refusing to flash a WEDGED board. Reporting the latter as
-                    # a missing binary sends the operator hunting a build that exists.
-                    wedge_skip = park_status == 'skip' and bool(board_wedged)
-                    why = ('the board is wedged' if wedge_skip else
-                           'no board_test binary' if park_status == 'skip' else
-                           'park flash failed')
-                    log_line(f'{vname:40} {"same-PID boundary":30} {STATUS_FAILED}: not cleared ({why}); '
-                             f'skipping {len(run_list)} test(s) on this variant')
-                    # the wedge already charged its own error through test_device_usbtest;
-                    # charging again would double-count one incident in the exit code
-                    if not wedge_skip:
-                        err_count += 1
-                    cells[hil_report.BOUNDARY_CELL] = 'fail'
-                    # blaming run_list[0] would re-run an innocent test that then passes,
-                    # leaving the boundary unretested; re-run the whole board instead
-                    board_wide_fail = True
-                    # leave prev_last alone: the board still holds the previous variant's
-                    # firmware, so the next variant must attempt the park again
-                    run_list = []
-            if run_list:
-                prev_last = run_list[-1]
-            t_variant = time.monotonic()
-            for test in run_list:
-                if cleanup_pending(name):
-                    cells[test] = f'{hil_report.REPORT_CELL["skip"]} cleanup pending'
-                    board_wide_fail = True
-                    continue
-                if board_wedged:
-                    # Do NOT flash through a poisoned node: each attempt enumerates into
-                    # it, blocks uninterruptibly and leaves another stray behind. Report
-                    # the skip so the cell is not mistaken for a pass.
-                    cells[test] = f'{hil_report.REPORT_CELL["skip"]} board wedged'
-                    # ...and re-run the WHOLE board, like the boundary-failure path above:
-                    # these tests never executed, so naming them individually in the .failed
-                    # spec is not enough -- an --accumulate re-run that fixes only the wedged
-                    # test would merge a green cell over it and leave these skips standing
-                    # from the earlier attempt, forever, under a green job.
-                    board_wide_fail = True
-                    continue
-                ec, status, metric = test_example(board, vname, test)
-                err_count += ec
-                cells[test] = metric if metric else status
-                if ec > 0:
-                    failed_tests.append(test)
+def _give_verdict(task, board: Board, parked: list, unrestored: str, exc: BaseException | None) -> None:
+    """The battery's cleanup verdict, the board task's collector (the HIL contract's Reservation).
+    A battery that raised `exc` is restored when its final park still succeeded (the run itself
+    stays aborted by `exc`), and otherwise failed, the task naming `exc` after its detail. An
+    openocd_esp operation interrupted without its Operation is cleanup_pending's: the provider lists
+    each session and esptool child in its pending record before starting it."""
+    if pending := cleanup_pending(board):
+        task.failed(detail=pending, **pending_evidence(board, pending))
+    elif exc is not None:
+        if parked:
+            task.restored(evidence='device/board_test park succeeded')
+        else:
+            task.failed(detail='board battery aborted')    # board_task names `exc` after it
+    elif unrestored:
+        task.failed(detail=f'board not restored: {unrestored}')
+    elif skip_flash:
+        task.clean()    # flashed nothing, so every operation ended leaves the board as found
+    else:
+        task.restored(evidence='device/board_test park succeeded')
+
+
+def _board_battery(board: Board, parked: list) -> tuple:
+    """The board's tests and its final park, under its task: (err_count, failed_tests,
+    board_wide_fail, rows, why the board is not restored or ''). A successful park appends to
+    `parked`, the one record of it, which outlives an exception raised past it."""
+    name = board['name']
+    global board_wedged
+    test_list, skipped = _tests_for(board)
+    for skip in skipped:
+        log_line(f'{name:25} {skip:30} ... Skip')
+
+    err_count = 0
+    failed_tests = []
+    board_wide_fail = False  # re-run the whole board, not a subset of its tests
+    rows = []  # list of (row_label, {example: status}, duration) — one per build variant
+    # a -t/-bt filtered run times only a subset; report no duration so an accumulate
+    # re-run keeps the previous full-run value
+    partial = bool(test_only) or name in board_test
+    variants = hil_report.board_variants(board)
+
+    if not skip_flash:
+        # board_wedged does not outlive a cancelled or SIGKILLed run, but its D-state
+        # testusb does, and the first flash would block on it (#4126)
+        strays = usbtest.strays_on(board['uid'])
+        if sessions := _surviving_sessions(board['uid']):
+            # as _run_session latches it: no reset is known to free the session's held node
+            held = f'{", ".join(sessions)} of an earlier run holds the device'
+            board_wedged = f'{name}: {held}'
+            log_line(f'{name:25} {held}')
+            if not cleanup_pending(board):   # else board_pending's blocker charges it
+                err_count += 1
+        elif strays and (pending := cleanup_pending(board)):
+            # a recovery entry other than openocd_esp resets without consulting the USJ's pending record.
+            # Latched: the entry can end mid-battery, and every later flash would block on the unswept
+            # stray; board_pending's blocker already charges the error
+            board_wedged = f'{name}: stray testusb not swept: {pending}'
+            log_line(f'{name:25} stray testusb not swept: {pending}')
+        elif strays:
+            sweep_out = io.StringIO()
+            with redirect_stdout(sweep_out):
+                board_wedged = usbtest.recover_strays(board, strays)
+            log_line(f'{name:25} stray testusb: {compact_output(sweep_out.getvalue())}')
             if board_wedged:
-                log_line(f'{vname:40} SKIPPING the rest of this board: {board_wedged}; '
-                         f'flashing through the poisoned node would add a stray per test')
-                cells[hil_report.WEDGED_CELL] = 'fail'
-            dur = f'{time.monotonic() - t_variant:.0f}s' if run_list and not partial else None
-            rows.append((vname, cells, dur))
+                # no test runs to charge it, unlike a wedge test_device_usbtest latches
+                err_count += 1
 
-        # park: flash board_test last to disable the board's usb; teardown, not a test,
-        # so it is not recorded in the report.
-        if _should_park(skip_flash):
-            test_example(board, variants[0]['name'], 'device/board_test')
+    prev_last = None  # last test of the previous variant: the variant boundary is an adjacency too
+    for v in variants:
+        vname = v['name']
+        # Shuffle each (board, variant)'s run order: spreads batteries and flash churn
+        # across the timeline instead of convoying, and surfaces order-dependent bugs.
+        # Seeded for replay (HIL_SHUFFLE_SEED). Unique per-example PIDs re-enumerate
+        # between examples; only the variant boundary can repeat one.
+        run_list = list(test_list)
+        if shuffle_seed is not None and len(run_list) > 1:
+            random.Random(f'{shuffle_seed}:{name}:{vname}').shuffle(run_list)
+            if run_list[0] == prev_last:
+                run_list[0], run_list[-1] = run_list[-1], run_list[0]
+        cells = {}
+        final_tests = []
+        # beside a pending cleanup no park may flash; the loop below skips every test instead
+        if run_list and run_list[0] == prev_last and not skip_flash and not cleanup_pending(board):
+            # Same example (same PID) still repeats across the boundary (a one-test
+            # -bt run has nothing to swap with). Park on board_test first: it disables
+            # the board's USB, so the next flash must re-enumerate to be seen.
+            park_ec, park_status, _ = (
+                test_example(board, vname, 'device/board_test') if _should_park(board, skip_flash)
+                else (0, 'skip', None))
+            if park_ec or park_status == 'skip':
+                # Boundary not cleared: the previous variant may still be enumerated
+                # under the same PID, so this variant's tests could pass against ITS
+                # firmware. Skip them and record the boundary as the failure, so the
+                # report matches the exit code instead of rendering all-green.
+                # A 'skip' here has two very different causes: no board_test build, or
+                # _should_park refusing to flash a WEDGED board. Reporting the latter as
+                # a missing binary sends the operator hunting a build that exists.
+                wedge_skip = park_status == 'skip' and bool(board_wedged)
+                why = ('the board is wedged' if wedge_skip else
+                       'no board_test binary' if park_status == 'skip' else
+                       'park flash failed')
+                log_line(f'{vname:40} {"same-PID boundary":30} {STATUS_FAILED}: not cleared ({why}); '
+                         f'skipping {len(run_list)} test(s) on this variant')
+                # the wedge already charged its own error through test_device_usbtest;
+                # charging again would double-count one incident in the exit code
+                if not wedge_skip:
+                    err_count += 1
+                cells[hil_report.BOUNDARY_CELL] = 'fail'
+                # blaming run_list[0] would re-run an innocent test that then passes,
+                # leaving the boundary unretested; re-run the whole board instead
+                board_wide_fail = True
+                # leave prev_last alone: the board still holds the previous variant's
+                # firmware, so the next variant must attempt the park again
+                run_list = []
+        if run_list:
+            prev_last = run_list[-1]
+        t_variant = time.monotonic()
+        for test in run_list:
+            if cleanup_pending(board):
+                cells[test] = f'{hil_report.REPORT_CELL["skip"]} cleanup pending'
+                board_wide_fail = True
+                continue
+            if board_wedged:
+                # Do NOT flash through a poisoned node: each attempt enumerates into
+                # it, blocks uninterruptibly and leaves another stray behind. Report
+                # the skip so the cell is not mistaken for a pass.
+                cells[test] = f'{hil_report.REPORT_CELL["skip"]} board wedged'
+                # ...and re-run the WHOLE board, like the boundary-failure path above:
+                # these tests never executed, so naming them individually in the .failed
+                # spec is not enough -- an --accumulate re-run that fixes only the wedged
+                # test would merge a green cell over it and leave these skips standing
+                # from the earlier attempt, forever, under a green job.
+                board_wide_fail = True
+                continue
+            ec, status, metric = test_example(board, vname, test)
+            err_count += ec
+            cells[test] = metric if metric else ('fail' if status == 'final' else status)
+            if status == 'final':
+                final_tests.append(test)
+            if ec > 0:
+                failed_tests.append(test)
+        if final_tests:
+            cells[hil_report.FINAL_CELL] = ','.join(final_tests)
+        if board_wedged:
+            log_line(f'{vname:40} SKIPPING the rest of this board: {board_wedged}; '
+                     f'flashing through the poisoned node would add a stray per test')
+            cells[hil_report.WEDGED_CELL] = 'fail'
+        dur = f'{time.monotonic() - t_variant:.0f}s' if run_list and not partial else None
+        rows.append((vname, cells, dur))
 
-        pending = cleanup_pending(name)
-        if pending:
-            log_line(f'{name:25} BLOCKER: {pending}')
-            fh, _lock_fh = _lock_fh, None     # handed over even if the hand-over raises
-            detail = retain_board_lock(name, fh, pending) if fh else f'{pending}; no board lock held'
-            log_line(f'{name:25} {detail}')
-            rows.append((name, {hil_report.CLEANUP_PENDING_CELL: f'{hil_report.REPORT_CELL["fail"]} {detail}'}, None))
-            err_count += 1
-            board_wide_fail = True
-
-        return (name, err_count, [] if board_wide_fail else sorted(set(failed_tests)),
-                rows, board_pci)
+    sv_capture = None   # (capture, error, flashed)
+    try:
+        if sysview_out and 'sysview' in board and \
+                any(t.startswith(('device/', 'dual/')) for t in test_list):
+            try:
+                sv_capture = _sysview_capture(board, variants[0]['name'])
+            except Exception as e:
+                # optional: the board's tests, its park and its blocker check go on
+                log_line(f'{name:25} SystemView capture raised {type(e).__name__}: {e}')
+                sv_capture = None, f'{type(e).__name__}: {e}', True
     finally:
-        unwinding = sys.exc_info()[1]
-        if _lock_fh and (pending := cleanup_pending(name)):
-            # raised past the hand-over above: the lock still never frees on its own
-            log_line(f'{name:25} {retain_board_lock(name, _lock_fh, pending)}')
-        elif _lock_fh and protected and unwinding is not None and not isinstance(unwinding, Exception):
-            # an interrupt may land after the provider returned a pending session but before
-            # hil_flash stored its receipt: keep the protected record as the recovery blocker
-            _lock_fh.close()
-        elif _lock_fh:
-            # clear our pid record before dropping the flock: this worker process
-            # lives on (pool reuse), so a stale record would make hil_lock's
-            # pid-liveness checks report a freed board as locked for the rest of the run
-            hil_lock.clear_record(_lock_fh)
-            _lock_fh.close()
+        # park: flash board_test last to disable the board's usb, after the capture too and when
+        # it is interrupted; teardown, not a test, so it is not recorded in the report.
+        park_error = None
+        if _should_park(board, skip_flash):
+            park_ec, park_status, _ = test_example(board, variants[0]['name'], 'device/board_test')
+            if park_ec == 0 and park_status == 'pass':
+                parked.append(True)
+            park_error = ('park flash failed' if park_ec else
+                          'no park (device/board_test) firmware' if park_status == 'skip' else None)
+        elif sv_capture and sv_capture[2]:
+            # the capture left the board wedged or a provider cleanup pending
+            park_error = f'not parked: {_park_refusal(board)}'
+    if sv_capture:
+        capture, error, flashed = sv_capture
+        try:
+            # a capture that never flashed left the board as the tests did: its park is the run's own business
+            sysview_ci.write_result(sysview_out, sysview_ci.capture_result(
+                board, sysview_commit, capture, error, park_error=park_error if flashed else None,
+                identity=sysview_identity))
+        except Exception as e:
+            log_line(f'{name:25} SystemView capture record not written: {type(e).__name__}: {e}')
+
+    if parked:
+        unrestored = ''
+    elif board_wedged:   # failed whether or not this run flashed
+        unrestored = park_error or f'not parked: the board is wedged: {board_wedged}'
+    elif skip_flash and not park_error:
+        unrestored = ''     # nothing flashed: no park owed
+    else:
+        unrestored = park_error or f'not parked: {_park_refusal(board)}'
+    return err_count, failed_tests, board_wide_fail, rows, unrestored
 
 
 # controller hints from previous runs: uid -> {'name', 'pci'}; 'pci' sets the dispatch order.
@@ -2232,54 +2568,270 @@ def _write_failed_spec(failed_fname: Path, report_dir: Path, mret: list) -> None
         failed_fname.unlink(missing_ok=True)
 
 
-class PoolDrainTimeout(MpTimeoutError):
-    """Guard expiry, carrying the rows that DID finish.
-
-    They ride on the exception because the raise is the abort path: losing them here is
-    what map_async did, and what the drain exists to stop.
-    """
-
-    def __init__(self, finished: list):
-        super().__init__()
-        self.finished = finished
+class PoolGuardExpired(Exception):
+    """The run's deadline passed with boards unfinished; what finished is in run_boards' `out`."""
 
 
-def drain_pool(it, boards: list, deadline: float, out: list | None = None) -> list:
-    """Collect imap_unordered results against ONE deadline. Returns the finished rows.
+# seconds a stopped board process gets for its interrupt path before the run reports without it; CI sets
+# it inside the runner's SIGINT window so the report is written before the step is killed
+STOP_GRACE_S = hil_util.pos_int_env('HIL_STOP_GRACE_S', 60)
+_left_running: list = []   # board processes still running past their stop grace (_exit_past_left_boards)
 
-    Raises PoolDrainTimeout (carrying those same rows) when the deadline passes with boards
-    still in flight -- the caller keeps them, names only what is missing, and writes a
-    re-run spec covering just those.
 
-    A function, not an inline loop, so the tests can call THIS instead of a copy of it: the
-    loop's previous test built its own ThreadPool and its own drain and asserted on those,
-    so deleting the real one outright kept the suite green.
-    """
-    # `out` is the CALLER's list: a worker that raises something other than a timeout
-    # propagates bare, and a local accumulator would take every finished board with it --
-    # the exact loss the drain replaced map_async to prevent.
-    mret: list = out if out is not None else []
-    for _ in boards:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise PoolDrainTimeout(mret)
+def _board_process(board: Board, rfd: int, wfd: int, lock, seed) -> None:
+    """One board, in a process of its own: writes (True, row) or (False, the exception test_board
+    raised) to `wfd` as one frame (_RESULT_HEADER, then its pickle). An interrupt writes nothing;
+    the process just ends after the task's interrupt path."""
+    global print_lock, shuffle_seed
+    os.close(rfd)
+    print_lock, shuffle_seed = lock, seed
+    for sig in _INTERRUPTS:
+        if signal.getsignal(sig) is not signal.SIG_IGN:   # a run started with SIGINT ignored keeps it so
+            signal.signal(sig, _interrupt_once)
+    _die_with_parent()
+    # forked with them blocked (_interrupts_blocked): one sent meanwhile lands here, before any board access
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _INTERRUPTS)
+    try:
+        result = (True, test_board(board))
+    except Exception as e:  # noqa: BLE001 - main's abort path names it
+        result = (False, e)
+    try:
+        payload = pickle.dumps(result)
+    except Exception as e:  # noqa: BLE001 - an exception that does not pickle
+        unpicklable = f'{type(result[1]).__name__}: {result[1]} ({type(e).__name__}: {e})'
+        payload = pickle.dumps((False, RuntimeError(unpicklable)))
+    frame = memoryview(_RESULT_HEADER.pack(len(payload)) + payload)
+    while frame:
+        frame = frame[os.write(wfd, frame):]
+    os.close(wfd)
+
+
+_RESULT_HEADER = struct.Struct('!Q')   # a board's result frame: its pickle's length
+
+
+def _frame_result(frame: bytes):
+    """The result a board's whole frame holds; None for a frame cut short (the board died) or torn."""
+    if len(frame) < _RESULT_HEADER.size:
+        return None
+    (size,) = _RESULT_HEADER.unpack_from(frame)
+    if len(frame) != _RESULT_HEADER.size + size:
+        return None
+    try:
+        return pickle.loads(frame[_RESULT_HEADER.size:])
+    except Exception as e:  # noqa: BLE001 - a torn result loses the board's row, not the run's bookkeeping
+        print(f'warning: board result unreadable: {type(e).__name__}: {e}', flush=True)
+        return None
+
+
+def _aborted_row(board: Board, cell: str) -> tuple:
+    """A failed row for a board its battery gave none for: `cell` on every variant."""
+    return (board['name'], 1, [], [(v['name'], {hil_report.RUN_ABORTED_CELL: cell}, None)
+                                   for v in hil_report.board_variants(board)], None)
+
+
+def _died_row(board: Board, exitcode) -> tuple:
+    """The failed row of a board whose process ended without sending one."""
+    how = f'killed by {signal.Signals(-exitcode).name}' if exitcode and exitcode < 0 else f'exit code {exitcode}'
+    cell = f'{hil_report.REPORT_CELL["fail"]} board process died ({how})'
+    log_line(f'{board["name"]:25} {cell}')
+    return _aborted_row(board, cell)
+
+
+class _BoardProcess:
+    """A started board process and its result pipe, read without ever blocking: `frame` collects
+    what it wrote, `result` is the result that frame holds once the process ended (None for a
+    process that ended without a whole one)."""
+
+    def __init__(self, board: Board, lock, seed):
+        self.board, self.frame, self.result = board, bytearray(), None
+        self.fd, wfd = os.pipe()
         try:
-            mret.append(it.next(timeout=left))
-        except MpTimeoutError:
-            raise PoolDrainTimeout(mret) from None
-    return mret
+            self.proc = _mp.Process(target=_board_process, args=(board, self.fd, wfd, lock, seed),
+                                    name=f'board-{board["name"]}', daemon=True)
+            self.proc.start()
+        finally:
+            os.close(wfd)   # the process holds the only write end: its EOF is the process's end
+        os.set_blocking(self.fd, False)
+
+    def waitables(self) -> list:
+        return [self.proc.sentinel] + ([self.fd] if self.fd is not None else [])
+
+    def ended(self, ready) -> bool:
+        """Reads what the pipe holds now; True once the process ended, its result taken. Safe to
+        call again after an interrupt anywhere in it."""
+        if self.fd is not None and (self.fd in ready or self.proc.sentinel in ready):
+            eof = False
+            try:
+                while chunk := os.read(self.fd, 1 << 16):
+                    self.frame += chunk
+                eof = True
+            except BlockingIOError:
+                pass
+            finally:
+                if eof or self.proc.sentinel in ready:   # ended: what it left in the pipe is all there is
+                    fd, self.fd = self.fd, None
+                    os.close(fd)
+                    self.result = _frame_result(self.frame)
+        if self.fd is not None or self.proc.sentinel not in ready:
+            return False
+        self.proc.join()
+        return True
 
 
-def _should_park(skip_flash: bool) -> bool:
+def run_boards(boards: list, deadline: float, out: list, seed: str) -> None:
+    """Each board in a fresh process forked from this (main) thread, at most os.cpu_count() at
+    once, started in `boards` order; their rows are appended to `out` as their processes end. A
+    board process that ends without a row is a failed row naming its exit at once.
+
+    Raises PoolGuardExpired when `deadline` passes with boards unfinished, and re-raises a board's
+    exception; on any way out, the boards still running are stopped first (_stop_boards), so
+    `out` also holds a row sent while they stopped.
+
+    A fresh process per board makes cross-board contamination structural rather than dependent
+    on every module global being reset by hand (board_wedged, _current_fw, hil_flash's warn-once
+    sets); the extra fork is noise against a flash+test cycle."""
+    lock, queued, live = _mp.Lock(), list(boards), []
+    try:
+        while queued or live:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise PoolGuardExpired()
+            while queued and len(live) < (os.cpu_count() or 1):
+                with _interrupts_blocked():
+                    live.append(_BoardProcess(queued.pop(0), lock, seed))
+            ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()], timeout=left)
+            with _interrupts_blocked():   # a signal lands once `live` and `out` agree on what ended
+                for b in [b for b in live if b.ended(ready)]:
+                    live.remove(b)
+                    if b.result is None:
+                        out.append(_died_row(b.board, b.proc.exitcode))
+                    elif not b.result[0]:
+                        raise b.result[1]
+                    else:
+                        out.append(b.result[1])
+    finally:
+        _stop_boards(live, out)
+
+
+def _stop_boards(live: list, out: list) -> None:
+    """SIGTERM each board process still running and wait up to STOP_GRACE_S for them; a row one
+    sends meanwhile is kept. A process outliving the grace is named and left in _left_running to
+    end on its own: never killed in its cleanup."""
+    with _interrupts_ignored():
+        try:
+            for b in live:
+                if b.proc.exitcode is None:
+                    b.proc.terminate()
+            deadline = time.monotonic() + STOP_GRACE_S
+            while live and (left := deadline - time.monotonic()) > 0:
+                ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()], timeout=left)
+                for b in [b for b in live if b.ended(ready)]:
+                    live.remove(b)
+                    if b.result and b.result[0]:
+                        out.append(b.result[1])
+        finally:
+            for b in live:
+                print(f'warning: {b.board["name"]} board process {b.proc.pid} still running '
+                      f'{STOP_GRACE_S}s after SIGTERM; left to end on its own', flush=True)
+            _left_running.extend(live)
+
+
+def _exit_past_left_boards(code: int, why: str = '') -> None:
+    """With a board process past its stop grace, exit now, the report written: multiprocessing
+    joins its children at interpreter exit without bound, which would hang this run on the board's
+    cleanup. The board ends on its own (its SIGTERM is latched: _interrupt_once)."""
+    if not _left_running:
+        return
+    if why:
+        print(why, file=sys.stderr)
+    print(f'exiting {code} past board process(es) still running: '
+          + ', '.join(f'{b.board["name"]} (pid {b.proc.pid})' for b in _left_running), flush=True)
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def _park_refusal(board: Board) -> str:
+    """Why _should_park() refuses, for a caller that reports it."""
+    return ('--skip-flash' if skip_flash else f'the board is wedged: {board_wedged}' if board_wedged else
+            cleanup_pending(board))
+
+
+# what a SystemView capture leaves of the pool guard besides its own bound and the park's: the board's
+# report rows and the drain's report write
+SYSVIEW_MARGIN_S = 60
+
+
+def park_bound_s() -> float:
+    """Worst-case seconds of the final park, test_example(device/board_test): per attempt the Reset_TT helper,
+    the flash and its DAP rescue, each at its timeout plus the REAP_GRACE spent when killed, and the retry sleep."""
+    return max_retry * (hil_tt.HELPER_TIMEOUT + hil_util.REAP_GRACE
+                        + 2 * (hil_util.CMD_TIMEOUT + hil_util.REAP_GRACE) + 1)
+
+
+def _named_flasher(entry) -> str | None:
+    """The flasher name of a roster entry agentrc's registry refused: its registered probe's,
+    else its own; None when neither is known (an unregistered probe)."""
+    if not isinstance(entry, dict):
+        return None
+    probe = entry.get('probe')
+    reg = hil_util.hil_boards().registry().get(probe) if isinstance(probe, str) else None
+    flasher = (reg or entry).get('flasher')
+    return flasher.get('name') if isinstance(flasher, dict) else None
+
+
+def _sysview_entry_problem(sv) -> str | None:
+    """Why a roster "sysview" entry cannot be captured, None when it can."""
+    if not isinstance(sv, dict):
+        return 'not an object'
+    if not isinstance(sv.get('example'), str) or not sv['example']:
+        return 'no "example"'
+    w = sv.get('workload')
+    if not isinstance(w, str) or w not in sysview_ci.WORKLOADS:
+        return f'"workload" {w!r} is not one of {", ".join(sysview_ci.WORKLOADS)}'
+    d = sv.get('duration_s')
+    # json.load reads NaN and Infinity
+    if isinstance(d, bool) or not isinstance(d, (int, float)) or not 0 < d < math.inf:
+        return f'"duration_s" {d!r} is not a finite positive number of seconds'
+    return None
+
+
+def _sysview_capture(board: Board, park_variant: str) -> tuple:
+    """(capture, error, flashed): capture_result's capture and error for this board's roster SystemView capture, run under the board lock;
+    test_board parks after it. Refused, without flashing, where the park would be (_should_park), with no park image
+    to restore the board with, or when the capture and park may not finish before the pool guard, whose abort would
+    void the whole run's report."""
+    name = board['name']
+    why = None
+    if not _should_park(board, skip_flash):
+        why = _park_refusal(board)
+    elif not hil_flash.find_firmware(park_variant, 'device/board_test', board['flasher']['name']):
+        why = 'no park (device/board_test) firmware to restore the board with'
+    else:
+        need = sysview_ci.capture_bound_s(board) + park_bound_s() + SYSVIEW_MARGIN_S
+        if pool_deadline is not None and pool_deadline - time.monotonic() < need:
+            why = f'less than the {need:.0f} s the capture and park may take is left before the pool guard'
+    if why:
+        log_line(f'{name:25} SystemView capture skipped: {why}')
+        return None, f'skipped: {why}', False
+    fw, manifest, err = sysview_ci.find_capture_firmware(board, sysview_head)
+    if err:
+        log_line(f'{name:25} SystemView capture: {err}')
+        return None, err, False
+    capture, err = sysview_ci.capture_one(board, fw, manifest, sysview_out)
+    log_line(f'{name:25} SystemView capture: {err or "captured"}')
+    return capture, err, True
+
+
+def _should_park(board: Board, skip_flash: bool) -> bool:
     """Flash the teardown park (device/board_test, to switch the DUT's USB off)?
 
     Not on a wedged board. The latch has just skipped every remaining test precisely
     because flashing through a D-state-held node blocks, survives SIGKILL and leaves a
     stray -- and the park is a flash like any other. test_example's own guard does not stop
     it either: that one only suppresses RETRIES, and the park is always attempt 0. Nor beside
-    an openocd_esp session the provider left running (cleanup_pending).
+    what an openocd_esp operation left not proven ended (cleanup_pending).
     """
-    return not skip_flash and not board_wedged and not hil_flash.cleanup_pending
+    return not skip_flash and not board_wedged and not cleanup_pending(board)
 
 
 def _read_controller_cache() -> dict:
@@ -2324,7 +2876,7 @@ def _abort_report(reason: str, mret: list, config_boards: list, failed_fname: Pa
                   cell: str = hil_report.RUN_ABORTED_CELL) -> None:
     """Keep what finished, name what did not, and get a report on disk. Never raises.
 
-    Both abort paths -- the pool guard expiring and a worker raising -- need exactly this,
+    Every abort path -- the pool guard expiring, a board raising, the run interrupted -- needs this,
     and in this order. The re-run spec goes FIRST: a fresh run already unlinked it, and
     leaving it unwritten is what made a GitHub re-run repeat the whole fleet. Only the
     boards that never reported go in it.
@@ -2336,7 +2888,7 @@ def _abort_report(reason: str, mret: list, config_boards: list, failed_fname: Pa
     under a red job.
     """
     stuck = [b['name'] for b in config_boards if b['name'] not in {r[0] for r in mret}]
-    # main() seeds mret with the boards check_build.py refused; they never entered the pool
+    # main() seeds mret with the boards check_build.py refused; they never ran
     refused = [r[0] for r in mret if any(c.get(hil_report.RUN_ABORTED_CELL) == hil_report.BUILD_REFUSED
                                          for _, c, _ in r[3])]
     try:
@@ -2370,16 +2922,6 @@ def _abort_report(reason: str, mret: list, config_boards: list, failed_fname: Pa
               flush=True)
 
 
-def _start_pool(seed: str):
-    """maxtasksperchild=1: a fresh worker per board makes cross-board contamination
-    structural rather than dependent on every module global being reset by hand
-    (board_wedged, _current_fw, hil_flash's warn-once sets). The extra fork is noise
-    against a flash+test cycle.
-    """
-    return Pool(processes=os.cpu_count() or 1, initializer=init_worker,
-                initargs=(Lock(), seed), maxtasksperchild=1)
-
-
 def main() -> None:
     """
     Hardware test on specified boards
@@ -2389,6 +2931,7 @@ def main() -> None:
     global board_test
     global max_retry
     global skip_flash
+    global sysview_out, sysview_head, sysview_commit, sysview_identity, pool_deadline
 
     duration = time.time()
 
@@ -2411,6 +2954,12 @@ def main() -> None:
     hil_flash.build_dir = args.build_dir
     max_retry = args.retry
     skip_flash = args.skip_flash
+    if args.sysview_out:
+        os.makedirs(args.sysview_out, exist_ok=True)
+        sysview_out = os.path.abspath(args.sysview_out)
+        sysview_head = sysview_ci._git_commit(hil_util.TINYUSB_ROOT)
+        sysview_commit = sysview_head[:9] if sysview_head != 'unknown' else sysview_head
+        sysview_identity = sysview_ci.checkout_identity(hil_util.TINYUSB_ROOT)
 
     # if config file is not found, try to find it in the same directory as this script
     if not config_file.exists():
@@ -2427,8 +2976,37 @@ def main() -> None:
             print(f'ERROR: board(s) not in {config_file.name}: {", ".join(unknown)}')
             sys.exit(1)
         config_boards = [e for e in config['boards'] if e['name'] in boards]
-    config_boards = [e for e in config_boards if e['flasher']['name'] not in args.exclude_flasher
-                     and (not args.flasher or e['flasher']['name'] in args.flasher)]
+    # each board's flasher and flasher_recover are agentrc's, by its probe (`hil` skill, Board
+    # registry): resolved for the boards this run touches only, as the roster checks below,
+    # and refused through _config_abort, which invalidates the previous report. A refused entry
+    # is this run's only when the flasher filter selects the flasher it names; one naming none
+    # (an unregistered probe) falls to the runs without --flasher.
+    def _selected(flasher_name) -> bool:
+        return flasher_name not in args.exclude_flasher and (not args.flasher or flasher_name in args.flasher)
+    resolve_errors = []
+    try:
+        # an unreadable registry names no probe board's flasher: abort every leg on it, not filter them out
+        hil_util.hil_boards().registry()
+        selected = []
+        for e in config_boards:
+            try:
+                resolved = hil_util.hil_boards().resolve(e)
+            except ValueError as err:
+                if _selected(_named_flasher(e)):
+                    resolve_errors.append(str(err))
+                    # the report's selection is by name: a nameless entry is in the refusal only
+                    if isinstance(e, dict) and isinstance(e.get('name'), str):
+                        selected.append(e)
+            else:
+                if _selected(resolved['flasher']['name']):
+                    if 'dev_attached' in resolved.get('tests', {}):
+                        resolve_errors.append(f'{resolved["name"]}: tests.dev_attached is now the entry\'s top-level '
+                                              f'dev_attached, agentrc\'s board registry\'s for a registered board')
+                    selected.append(resolved)
+        config_boards = selected
+    except (ImportError, ValueError) as e:
+        resolve_errors = [str(e)]
+        config_boards = [b for b in config_boards if isinstance(b, dict) and isinstance(b.get('name'), str)]
 
     # The report sidecar and the .failed re-run spec live in report_dir (CI keys it by run
     # id: persistent across attempts, private to one run)
@@ -2450,12 +3028,19 @@ def main() -> None:
         hil_report.mark_report_aborted(report_dir, f'config error: {msg}', fresh=not args.accumulate)
         sys.exit(1)
 
+    if resolve_errors:
+        _config_abort(f'{config_file.name}: {"; ".join(dict.fromkeys(resolve_errors))}')
     for e in config_boards:
         try:
             hil_report.board_variants(e)
         except ValueError as err:
-            # here, not in a pool worker after other boards have started flashing
+            # here, not in a board process after other boards have started flashing
             _config_abort(str(err))
+    # the capture and its record read these unchecked: a gap would cost the board its sysview record
+    bad_sysview = dict.fromkeys(f'{e["name"]}: {why}' for e in config_boards if 'sysview' in e
+                                and (why := _sysview_entry_problem(e['sysview'])))
+    if bad_sysview:
+        _config_abort(f'"sysview" entry refused: {"; ".join(bad_sysview)}')
     bad_logger = [e['name'] for e in config_boards if e.get('logger') not in (None, 'rtt')]
     if bad_logger:
         # only the exact string activates RTT handling; anything else would silently
@@ -2470,21 +3055,11 @@ def main() -> None:
     if bad_pyocd:
         _config_abort(f'a pyocd flasher needs a uid and one "vid_pid" pair (e.g. "0x1fc9 0x0090"): '
                       f'{", ".join(bad_pyocd)}')
-    # the provider refuses each openocd command over a malformed pin; say so once, before a flash
-    bad_pin = dict.fromkeys(e['name'] for e in config_boards for f in hil_flash.flashers(e, 'openocd')
-                            if 'vid_pid' in f and not hil_flash.valid_vid_pid(f['vid_pid']))
-    if bad_pin:
-        _config_abort(f'an openocd "vid_pid" must be complete "0xVVVV 0xPPPP" pairs: {", ".join(bad_pin)}')
     # the provider's admission (uid, args, no vid_pid), so a bad entry fails here, not mid-run
     bad_esp = dict.fromkeys(f'{e["name"]}: {why}' for e in config_boards for f in hil_flash.flashers(e, 'openocd_esp')
                             if (why := hil_flash.openocd_esp_entry_problem(f)))
     if bad_esp:
         _config_abort(f'openocd_esp flasher refused: {"; ".join(bad_esp)}')
-    # the refusal is the process's (a CI job), the same for every board it names
-    esp_refused = {e['name']: why for e in config_boards
-                   if (why := hil_flash.openocd_esp_refused(e, retains_lock=True))}
-    if esp_refused:
-        _config_abort(f'openocd_esp flasher refused: {", ".join(esp_refused)}: {next(iter(esp_refused.values()))}')
     # once, here: the forked workers inherit the answer, and a broken esptool fails no board's flash
     if not skip_flash and any(e['flasher']['name'].lower() == 'esptool' for e in config_boards):
         try:
@@ -2503,7 +3078,7 @@ def main() -> None:
         # expressed as a single self-named variant (see the Board comment).
         msg = (f'"logger": "rtt" board has a variant without LOGGER=rtt in its defines '
                f'({", ".join(rtt_no_logger_def)})')
-        if args.build or os.environ.get('GITHUB_ACTIONS'):
+        if args.build or agentrc.ci():
             _config_abort(f'{msg} -- the firmware built for this run cannot serve the '
                               f'configured RTT console')
         print(f'warning: {msg} -- fine for prebuilt example sets, wrong for --build/CI '
@@ -2540,9 +3115,7 @@ def main() -> None:
                 build_err += nfail
             else:
                 refused.append(board['name'])
-                refused_rows.append((board['name'], 1, [], [
-                    (v['name'], {hil_report.RUN_ABORTED_CELL: hil_report.BUILD_REFUSED}, None)
-                    for v in hil_report.board_variants(board)], None))
+                refused_rows.append(_aborted_row(board, hil_report.BUILD_REFUSED))
         print('-' * 30)
         print(f'Build phase done: {build_err + len(refused)} failed')
         print('-' * 30)
@@ -2592,62 +3165,68 @@ def main() -> None:
         for f in (hil_report.REPORT_JSON, hil_report.REPORT_MD):
             (report_dir / f).unlink(missing_ok=True)
         failed_fname.unlink(missing_ok=True)
-    pool = _start_pool(seed)
-    # `with` terminates and joins the pool. A worker stuck in uninterruptible sleep hangs
-    # that join until the CI job ceiling; the abort paths below have written the report
-    # and the re-run spec by then.
-    with pool:
-        # imap_unordered, NOT map_async: map_async is all-or-nothing, so a guard expiry
-        # threw away every board that had already finished and left the re-run spec
-        # unwritten. Draining as results arrive keeps what finished and names only what
-        # was still in flight.
-        mret = list(refused_rows)
-        it = pool.imap_unordered(test_board, config_boards)
-        deadline = time.monotonic() + POOL_TIMEOUT
+    pool_deadline = time.monotonic() + POOL_TIMEOUT
+    mret = list(refused_rows)
+    with _sigterm_as_interrupt():
         try:
-            mret = drain_pool(it, config_boards, deadline, out=mret)
-        except MpTimeoutError as te:
-            mret = te.finished
-            _abort_report(f'aborted: worker pool timed out after {POOL_TIMEOUT}s',
-                          mret, config_boards, failed_fname, report_dir, fresh,
-                          cell=hil_report.POOL_TIMEOUT_CELL)
+            run_boards(config_boards, pool_deadline, mret, seed)
+            # a fresh run unlinked the previous spec and report: a signal from here waits for their replacements
+            unblocked = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+        except PoolGuardExpired:
+            # a signal raised here would escape this clause past the report and the bounded exit
+            with _interrupts_ignored():
+                _abort_report(f'aborted: worker pool timed out after {POOL_TIMEOUT}s',
+                              mret, config_boards, failed_fname, report_dir, fresh,
+                              cell=hil_report.POOL_TIMEOUT_CELL)
+                _exit_past_left_boards(1, f'HIL worker pool timed out after {POOL_TIMEOUT}s')
             raise RuntimeError(f'HIL worker pool timed out after {POOL_TIMEOUT}s')
         except Exception as e:
-            # A worker RAISED something no per-test handler guards. The drain means `mret`
-            # already holds every board that finished, so keep those rows and name only the
-            # ones still in flight.
-            _abort_report(f'aborted: a worker raised {type(e).__name__}: {e}',
-                          mret, config_boards, failed_fname, report_dir, fresh)
+            # A board RAISED something no per-test handler guards: `mret` already holds every
+            # board that finished, so keep those rows and name only the ones still in flight.
+            with _interrupts_ignored():
+                _abort_report(f'aborted: a worker raised {type(e).__name__}: {e}',
+                              mret, config_boards, failed_fname, report_dir, fresh)
+                _exit_past_left_boards(1, f'{type(e).__name__}: {e}')
             raise
+        except KeyboardInterrupt as e:
+            sig = signal.Signals(getattr(e, 'signum', signal.SIGINT))
+            with _interrupts_ignored():
+                _abort_report(f'interrupted by {sig.name}', mret, config_boards, failed_fname,
+                              report_dir, fresh)
+            _exit_past_left_boards(128 + sig)
+            sys.exit(128 + sig)
 
-    err_count = build_err + sum(e[1] for e in mret)
-    _write_failed_spec(failed_fname, report_dir, mret)
-
-    # refresh controller hints with the pci each board resolved this run
     try:
-        ran = mret[len(refused_rows):]   # the refused rows lead mret and never ran
-        uid_of = {b['name']: b['uid'] for b in config['boards']}
-        if PROFILE:
-            # debug snapshot of this run's resolutions only; the cache also keeps old ones
-            report_dir.mkdir(parents=True, exist_ok=True)
-            with (report_dir / 'hil_profile_ctrl.json').open('w') as f:
-                json.dump({uid_of[r[0]]: r[4] for r in ran if r[4]}, f, indent=1, sort_keys=True)
-        _save_controller_hints(ran, uid_of)
-    except Exception as e:
-        # best effort: the cache only orders the next run, nothing here is worth the report
-        print(f'warning: cannot persist controller hints to {CONTROLLER_CACHE}: '
-              f'{type(e).__name__}: {e}')
+        err_count = build_err + sum(e[1] for e in mret)
+        _write_failed_spec(failed_fname, report_dir, mret)
 
-    # board x test result matrix -> hil_report.md (accumulates across re-runs) + stdout.
-    # -b/-bt means a filtered run (PR selection or a re-run spec): say so, or the report
-    # looks exactly like a full run that happened to be small
-    scoped = sorted(set(args.board) | set(board_test))
-    scope = f'{len(scoped)} board(s) — {", ".join(scoped)}' if scoped else ''
-    try:
-        report = hil_report.accumulate_report(mret, report_dir, fresh, scope)
-    except Exception as e:
-        hil_report.withdraw(report_dir, e)
-        raise
+        # refresh controller hints with the pci each board resolved this run
+        try:
+            ran = mret[len(refused_rows):]   # the refused rows lead mret and never ran
+            uid_of = {b['name']: b['uid'] for b in config['boards']}
+            if PROFILE:
+                # debug snapshot of this run's resolutions only; the cache also keeps old ones
+                report_dir.mkdir(parents=True, exist_ok=True)
+                with (report_dir / 'hil_profile_ctrl.json').open('w') as f:
+                    json.dump({uid_of[r[0]]: r[4] for r in ran if r[4]}, f, indent=1, sort_keys=True)
+            _save_controller_hints(ran, uid_of)
+        except Exception as e:
+            # best effort: the cache only orders the next run, nothing here is worth the report
+            print(f'warning: cannot persist controller hints to {CONTROLLER_CACHE}: '
+                  f'{type(e).__name__}: {e}')
+
+        # board x test result matrix -> hil_report.md (accumulates across re-runs) + stdout.
+        # -b/-bt means a filtered run (PR selection or a re-run spec): say so, or the report
+        # looks exactly like a full run that happened to be small
+        scoped = sorted(set(args.board) | set(board_test))
+        scope = f'{len(scoped)} board(s) — {", ".join(scoped)}' if scoped else ''
+        try:
+            report = hil_report.accumulate_report(mret, report_dir, fresh, scope)
+        except Exception as e:
+            hil_report.withdraw(report_dir, e)
+            raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, unblocked)   # a signal sent meanwhile lands here
     print()
     print(report)
     print(f'\nReport written to {(report_dir / hil_report.REPORT_MD).resolve()}')

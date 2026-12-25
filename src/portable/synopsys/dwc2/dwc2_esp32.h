@@ -91,9 +91,10 @@ static void dwc2_int_handler_wrap(void* arg) {
 }
 
 // MCU specific to enable dwc2 clock/power before any access to register
-TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
+TU_ATTR_ALWAYS_INLINE static inline bool dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
   (void) rhport;
   (void) role;
+  return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void dwc2_int_set(uint8_t rhport, tusb_role_t role, bool enabled) {
@@ -129,6 +130,12 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_phy_update(dwc2_regs_t* dwc2, uint
   (void)dwc2;
   (void)hs_phy_type;
   // maybe usb_utmi_hal_disable()
+#if TU_CHECK_MCU(OPT_MCU_ESP32H4)
+  // H4 AHB clock is <= 32 MHz: default TRDT = 5 corrupts IN data, needs >= 7. Use 9 for margin.
+  if (hs_phy_type == GHWCFG2_HSPHY_NOT_SUPPORTED) {
+    dwc2->gusbcfg = (dwc2->gusbcfg & ~GUSBCFG_TRDT_Msk) | (9u << GUSBCFG_TRDT_Pos);
+  }
+#endif
 }
 
 //--------------------------------------------------------------------+
@@ -163,7 +170,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_invalidate(const void* addr
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool dwc2_dcache_clean_invalidate(const void* addr, uint32_t data_size) {
-  const int flag = ESP_CACHE_MSYNC_FLAG_TYPE_DATA | ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_DIR_M2C;
+  // esp_cache_msync() rejects C2M with M2C; write back then invalidate is C2M + INVALIDATE
+  const int flag = ESP_CACHE_MSYNC_FLAG_TYPE_DATA | ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE;
   data_size = round_up_to_cache_line_size(data_size);
   return ESP_OK == esp_cache_msync((void*)addr, data_size, flag);
 }

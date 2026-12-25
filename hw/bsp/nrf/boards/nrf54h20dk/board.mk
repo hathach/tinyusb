@@ -1,4 +1,5 @@
 MCU_VARIANT = nrf54h20
+CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF54
 CFLAGS += -DNRF54H20_XXAA
 
 # 32 KB primary RAM is too tight for memory-heavy examples (e.g. video YUY2

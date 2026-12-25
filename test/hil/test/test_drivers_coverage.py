@@ -312,6 +312,24 @@ class HilRoleFiltering(unittest.TestCase):
         self.assertNotIn('hil: hcd_rusb2 has no board on the rig', gaps)
 
 
+class HilOptionOnlyPorts(unittest.TestCase):
+    """espressif and rp2040 compile hcd_max3421 only for boards with MAX3421_HOST: the family alone is no coverage."""
+
+    def _max3421_gap(self, *boards):
+        with mock.patch.object(dcc, '_hil_roster_boards', lambda repo_root: boards):
+            return 'hil: hcd_max3421 has no board on the rig' in {msg for _, msg in dcc.hil_gaps()}
+
+    def test_only_an_option_board_covers_max3421(self):
+        host = {'device': True, 'host': True, 'dual': True}
+        native = [{'name': name, 'tests': host} for name in ('raspberry_pi_pico', 'espressif_p4_function_ev')]
+        self.assertTrue(self._max3421_gap(*native))
+        roster = {'name': 'metro_m4_express', 'tests': {'device': True, 'dual': True},
+                  'variant': [{'name': 'metro_m4_express', 'defines': ['MAX3421_HOST=1']}]}
+        for board in (roster, {'name': 'feather_rp2040_max3421', 'tests': host}):   # its own board.cmake's option
+            with self.subTest(board['name']):
+                self.assertFalse(self._max3421_gap(*native, board))
+
+
 class BoardsAreSorted(unittest.TestCase):
     def test_boards_sorted_by_board(self):
         with open(BOARDS_JSON) as f:

@@ -15,9 +15,11 @@ from __future__ import annotations
 import copy
 import functools
 import json
+import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import os
@@ -34,6 +36,11 @@ JLINK_CRASH_RETRIES = 2
 # pyocd's project dir: relative roster args (--pack...) resolve from here, and it holds no
 # pyocd config, which discovery would load (the provider's pyocd launcher refuses one)
 PYOCD_PROJECT_DIR = hil_util.TINYUSB_ROOT / 'test/hil/pyocd'
+
+# ch32h417 BSP park window (hw/bsp/ch32h417/family.c board_init): ~10 s of no USB at all, entered
+# on a park request. Wait it out (plus slack) before telling a caller the board was reset,
+# otherwise the park itself reads as a failure to re-enumerate.
+WCH_PARK_WINDOW = 12  # s
 
 
 def _bound(timeout):
@@ -89,16 +96,92 @@ def _openocd_cmd_base(flasher):
     return hil_util.provider().openocd_cmd_base(flasher)
 
 
+# args_program: openocd commands run after the program or reset, in the SAME session. The CH569
+# quiesces its SDI debug module this way: an active DM corrupts core registers during USB
+# operation, and a second attach re-activates it on the running firmware (hw-measured
+# 2026-08-11: 10/12 suite failures).
+def _openocd_quiesced(flasher, command, timeout, run):
+    return _runner(run)([*_openocd_cmd_base(flasher), '-c', command,
+                         *shlex.split(flasher['args_program']), '-c', 'shutdown'],
+                        timeout=_bound(timeout))
+
+
 # `verify` is on by default, opted out per board with "verify": false (the provider's
 # flash_openocd holds which boards and why)
 def flash_openocd(board, firmware, timeout=None, *, run=None):
-    return hil_util.provider().flash_openocd(board['flasher'], firmware, timeout=_bound(timeout),
+    flasher = board['flasher']
+    if flasher.get('args_program'):
+        verify = ' verify' if flasher.get('verify', True) else ''
+        # braced: one Tcl word even when the path holds a space
+        return _openocd_quiesced(flasher, f'program {{{firmware}}}{verify} reset', timeout, run)
+    return hil_util.provider().flash_openocd(flasher, firmware, timeout=_bound(timeout),
                                              run=_runner(run))
 
 
 def reset_openocd(board, timeout=None, *, run=None):
     # timeout: usbtest's post-hang recovery bounds this (RECOVER_RESET_TIMEOUT)
-    return hil_util.provider().reset_openocd(board['flasher'], timeout=_bound(timeout), run=_runner(run))
+    flasher = board['flasher']
+    if flasher.get('args_program'):
+        return _openocd_quiesced(flasher, 'init; reset run', timeout, run)
+    return hil_util.provider().reset_openocd(flasher, timeout=_bound(timeout), run=_runner(run))
+
+
+# The park magic goes out in a child the runner bounds, never in-process: a VCP that stops
+# accepting blocks open/write, and close waits on the tty drain (closing_wait, 30 s by default).
+# O_NOCTTY: the runner makes the child a session leader, which would adopt the VCP as its tty.
+_WCH_PARK_WRITE = ("import os, sys\n"
+                   "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NOCTTY)\n"
+                   "n = os.write(fd, b'\\x55\\xaaFP')\n"
+                   "os.close(fd)\n"
+                   "sys.exit(n != 4)\n")
+WCH_PARK_ENTRY = 1.5  # s, reboot + park entry after the magic
+
+
+def _wch_uart_park(flasher, deadline, run=None):
+    # Reboot the running firmware by writing the park magic to the WCH-LinkE VCP; the ch32h417
+    # BSP catches {0x55,0xAA,'F','P'} on USART1 and reboots (~10 s park window). Harmless on
+    # firmware without the hook. Not a wlink operation -- a raw VCP write. Returns True iff the
+    # magic was written before `deadline` (time.monotonic()), so callers can report a genuine
+    # failure instead of a silent no-op.
+    uid = flasher.get('uid', '')
+    if not uid:
+        return False
+    # if01 is the WCH-LinkE VCP; if00 is the debug interface -- write only to the VCP
+    try:
+        tty = hil_util.get_serial_dev(uid, None, None, 1)
+    except RuntimeError:
+        return False
+
+    def bounded(cmd, cap=None):
+        left = deadline - time.monotonic()
+        return left > 0 and _runner(run)(cmd, timeout=min(cap or left, left)).returncode == 0
+    try:
+        # a failing stty (VCP gone/busy) means the write below cannot be trusted either
+        return (bounded(['stty', '-F', tty, '115200', 'raw', '-echo'], cap=5)
+                and bounded([sys.executable, '-I', '-c', _WCH_PARK_WRITE, tty]))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def flash_wch_uart_loader(board, firmware, timeout=None, *, run=None):
+    # BSP UART loader over the WCH-LinkE VCP (hw/bsp/ch32h417/family.c): flashes via USART1 when
+    # the chip's SWD/SDI pins (= USB2 D+/D-) are unusable because a host is plugged into the
+    # untaped USB3 cable and its PHY termination corrupts SDI. See test/hil/wch_uart_flash.py.
+    flasher = board['flasher']
+    script = Path(__file__).resolve().parent / 'wch_uart_flash.py'
+    return _runner(run)([sys.executable, str(script), '--uid', flasher['uid'], str(firmware)],
+                        timeout=_bound(timeout))
+
+
+def reset_wch_uart_loader(board, timeout=None, *, run=None):
+    # A successful write is not proof of a reset: a board already in the UART loader eats the park
+    # bytes (loader states: hw/bsp/ch32h417/family.c). The park window is waited out inside the
+    # caller's bound, so a re-enumeration wait does not read the park as a dead board.
+    deadline = time.monotonic() + _bound(timeout)
+    ok = _wch_uart_park(board['flasher'], deadline, run)
+    if ok:
+        time.sleep(max(0, min(WCH_PARK_ENTRY + WCH_PARK_WINDOW, deadline - time.monotonic())))
+    return subprocess.CompletedProcess(args='park', returncode=0 if ok else 1)
 
 
 def rescue_openocd(board, flash_out: str = '', timeout=None) -> bool:
@@ -120,7 +203,8 @@ def flashers(board: dict, name: str) -> list:
 def recover_flasher(board: dict) -> dict:
     """The flasher that delivers RECOVERY for this board.
 
-    Optional roster key `flasher_recover`, else the primary. It exists because delivery and
+    Optional key `flasher_recover` (from agentrc's board registry for a board with a probe, else
+    the roster's), else the primary. It exists because delivery and
     normal flashing have different requirements: a board flashed by jlink/lm4flash
     cannot reach its probe past a poisoned usbfs node, but the same probe driven by openocd
     often can (see convoy_safe). Keeping it a separate key rather than a list means the
@@ -134,6 +218,44 @@ def recover_flasher(board: dict) -> dict:
 def convoy_safe(flasher: dict) -> bool:
     """The provider's convoy_safe: can it deliver a recovery past a poisoned usbfs node?"""
     return hil_util.provider().convoy_safe(flasher)
+
+
+def probe_entry(flasher: dict) -> dict:
+    """The entry the provider's probe_users looks the flasher up by: wch_uart_loader flashes over
+    the WCH-LinkE's VCP, a USB-UART bridge, so it is looked up as esptool's tty is (the LinkE's
+    debug interface is not watched)."""
+    return {**flasher, 'name': 'esptool'} if flasher.get('name') == 'wch_uart_loader' else flasher
+
+
+class ProbeCheckFailed(RuntimeError):
+    """probe_busy could not rule out a user of the board's probe."""
+
+
+def probe_busy(board: dict) -> list:
+    """The board_task busy check of every HIL entry point and the farm check: the provider's
+    probe_users for the board's flasher and, when it differs, its recovery flasher (same probe,
+    another tool); [{'pid', 'cmd'}]. ProbeCheckFailed, naming the cause, when the provider is
+    inconclusive (ProbeCheckInconclusive) or has no lookup for the flasher (ValueError); any
+    other exception propagates. Probe users only: a DUT-side process (a stray testusb) is the
+    run's recovery, never a refusal."""
+    provider, users = hil_util.provider(), {}
+    try:
+        for f in {(f['name'], f.get('uid')): f for f in (board['flasher'], recover_flasher(board))}.values():
+            users.update((u['pid'], u) for u in provider.probe_users(probe_entry(f)))
+    except (provider.ProbeCheckInconclusive, ValueError) as e:
+        raise ProbeCheckFailed(f'{type(e).__name__}: {e}') from e
+    return sorted(users.values(), key=lambda u: u['pid'])
+
+
+def busy_refusal(e) -> str | None:
+    """Why a board task's busy check refused admission (hil_lock.BoardBusy or ProbeCheckFailed),
+    or None for any other refusal."""
+    from helper import hil_lock   # agentrc's, loaded on first use like the provider
+    if isinstance(e, hil_lock.BoardBusy):
+        return f'probe in use by {hil_lock.users_text(e.users):.500}'
+    if isinstance(e, ProbeCheckFailed):
+        return f'probe check: {e}'
+    return None
 
 
 def _idf_target(fw_dir: Path) -> str:
@@ -159,7 +281,6 @@ def flash_esptool(board: Board, firmware: str, timeout=None, *, run=None) -> sub
     port = p.esptool_port(flasher['uid'])
     fw_dir = Path(firmware).parent
     chip, flash_args = _esptool_inputs(fw_dir)
-    print(f'esptool {rt["version"]} ({rt["exe"]}) on {port}', flush=True)
     op = p.flash_esptool(flasher, chip=chip, port=port, flash_args=flash_args, cwd=str(fw_dir),
                          timeout=_bound(timeout), run=_runner(run), esptool=rt['exe'])
     return judged(op, p.esptool_problem(op))
@@ -174,44 +295,28 @@ def rom_reset_esptool(board: Board, timeout=None, *, run=None) -> subprocess.Com
 
 
 # -------------------------------------------------------------
-# openocd_esp: the chip's built-in USB-Serial/JTAG through openocd-esp32 (the provider's
-# hil_openocd_esp, the `hil` skill's Flashers). Not convoy-safe, so usbtest never recovers
-# through it.
+# openocd_esp: openocd-esp32 over the chip's built-in USB-Serial/JTAG or an FTDI JTAG adapter (the
+# provider's hil_openocd_esp, the `hil` skill's Flashers).
 # -------------------------------------------------------------
-# board name -> receipts of what an openocd_esp operation left not proven ended: a session the
-# provider left running (cleanup 'pending'), or a tracked esptool child 'pending' or 'unknown'
-# with its receipt. No later session starts on that board, and hil_test hands its lock to a
-# cleanup holder instead of releasing it.
-cleanup_pending = {}
+# What an operation leaves not proven ended is listed in the provider's per-USJ pending record
+# (pending(serial)), which refuses every later flash, reset and security read on that USJ. The
+# record clears an entry once it ends, so this run keeps its own latch too: USJ serial ->
+# pending_entries()-shaped evidence of what an operation here left, which stops the board for
+# the rest of the run whatever the record later says.
+left_pending = {}
 OPENOCD_ESP_DIR = None   # the sessions' dir; None: one per user under the temp dir, named when used
 
 
-# hil_process.run_tracked's receipt keys that a native openocd_esp session record (its
-# _RECEIPT_KEYS, kept when the session's receipt file could not be written) never has
-_TRACKED_KEYS = {'supervisor', 'lock', 'record'}
-
-
-def tracked_receipt(receipt) -> bool:
-    """Whether a cleanup_pending receipt is hil_process.run_tracked's (an esptool child, ended once
-    its recheck answers `done`) rather than an openocd_esp session's (its receipt path, or the
-    native record when that file could not be written), which only the reviewed `end` ends."""
-    return isinstance(receipt, dict) and _TRACKED_KEYS <= receipt.keys()
-
-
-def receipt_text(receipt) -> str:
-    """A cleanup_pending receipt as a cell names it."""
-    if tracked_receipt(receipt):
-        return f'esptool child, record {receipt["record"]}'
-    if isinstance(receipt, dict):
-        return (f'openocd_esp session pid {receipt.get("pid")} start {receipt.get("startTime")}, receipt file '
-                f'unwritten, log {receipt.get("log")}')
-    return str(receipt)
+def openocd_esp_serial(board: dict) -> str:
+    """The USJ serial keying the provider's pending record of this board ('' without an
+    openocd_esp flasher; a recovery entry's uid is the primary's)."""
+    return board['flasher']['uid'] if flashers(board, 'openocd_esp') else ''
 
 
 def openocd_esp_refused(board: dict, *, retains_lock: bool) -> str:
     """Why an entry point refuses this board's openocd_esp flasher, or '' (none, or admitted):
-    the provider's refusal, under a CI job or to a caller that does not keep the board lock
-    through a session left running (`retains_lock`). Checked before any board access."""
+    the provider's refusal to a caller that does not keep the board lock until its task logs a
+    session left running (`retains_lock`). Checked before any board access."""
     if not flashers(board, 'openocd_esp'):
         return ''
     return hil_util.openocd_esp().refusal(retains_lock=retains_lock)
@@ -227,30 +332,58 @@ def openocd_esp_entry_problem(flasher: dict) -> str:
 
 
 def _openocd_esp_session(board, operation):
-    """Run operation(provider) unless the board has an outstanding session, latching a new one
-    (cleanup 'pending', returned or on an exception's `.operation`) into cleanup_pending."""
-    name, provider = board['name'], hil_util.openocd_esp()
-    if why := provider.refusal(retains_lock=True):    # refuse before preparatory esptool commands
+    """operation(provider), which refuses and lists what it leaves pending itself, unless the USJ's
+    pending record or this run's latch refuses first, before any host-side esptool.
+    What it leaves not proven ended, returned or on a raised `.operation` (a failed listing's
+    included), goes in left_pending."""
+    p, serial = hil_util.openocd_esp(), board['flasher']['uid']
+    if why := p.pending_refusal(serial) or left_refusal(p, serial):
         raise RuntimeError(why)
-    if name in cleanup_pending:
-        held = ', '.join(map(receipt_text, cleanup_pending[name]))
-        raise RuntimeError(f'{name}: openocd_esp cleanup pending ({held}); no session starts until its cleanup '
-                           f'holder is recovered')
     op = None
     try:
-        op = operation(provider)
+        op = operation(p)
     except BaseException as e:
         op = getattr(e, 'operation', None)
         raise
     finally:
-        # 'unknown' with a receipt (a tracked child whose supervisor did not report) is no proof either
-        if op is not None and (op.cleanup == 'pending' or op.cleanup == 'unknown' and op.receipts):
-            cleanup_pending[name] = op.receipts
+        if op is not None and op.cleanup != 'done':
+            _note_left(p, serial, op)
     if op.returncode != 0:
         print(f'openocd_esp: {op.session["failure"]} (cleanup {op.cleanup}, log {op.session["log"]})', flush=True)
     elif op.cleanup == 'done':
         shutil.rmtree(op.session['dir'], ignore_errors=True)   # read-back copies, a few hundred KB per flash
     return op
+
+
+def _note_left(p, serial, op):
+    """Add what `op` left to left_pending[serial], by the provider's receipt kinds; for an operation
+    that left no receipt, the unreceipted entries the provider holds for the USJ (latch's), else one
+    naming it."""
+    evidence = left_pending.setdefault(serial, {'receipts': [], 'retained': [], 'unrecheckable': []})
+    left = op.receipts or p.pending_entries(serial)['unrecheckable'] or \
+        [{'unreceipted': f'openocd_esp operation: cleanup {op.cleanup}', 'serial': serial}]
+    for r in left:
+        kept = evidence[{'tracked': 'receipts', 'session': 'retained'}.get(p.receipt_kind(r), 'unrecheckable')]
+        if r not in kept:
+            kept.append(r)
+
+
+def left_evidence(p, serial) -> dict:
+    """The provider's pending_entries of the USJ with what this run left there (left_pending), each
+    entry once: {'receipts', 'retained', 'unrecheckable'}."""
+    evidence = p.pending_entries(serial)
+    for kind, left in left_pending.get(serial, {}).items():
+        evidence[kind] += [r for r in left if r not in evidence[kind]]
+    return evidence
+
+
+def left_refusal(p, serial) -> str:
+    """Why this run starts nothing more on the USJ ('' when nothing was left here)."""
+    if not (evidence := left_pending.get(serial)):
+        return ''
+    left = [r for kind in evidence.values() for r in kind]
+    return (f'USJ {serial}: {len(left)} openocd_esp operation(s) earlier in this run were not proven ended: '
+            + '; '.join(map(p.describe, left[:3])) + '; nothing more runs on it in this run')
 
 
 def _openocd_esp_dir() -> str:
@@ -259,46 +392,24 @@ def _openocd_esp_dir() -> str:
     return str(path)
 
 
-def _tracked(cmd, cwd=None, *, timeout, env=None):
-    """The security read's runner: the provider's hil_process.run_tracked, whose receipt says
-    whether the esptool child is proven ended, with this harness's REAP_GRACE and verbosity and
-    its state in the sessions' private dir."""
-    state_dir = Path(_openocd_esp_dir()) / 'tracked'
-    state_dir.mkdir(mode=0o700, exist_ok=True)
-    # settle: s waited for the child's descendants once it ended, as agentrc's farm check engine does
-    return hil_util.provider().hil_process.run_tracked(cmd, cwd, timeout=timeout, settle=2.0,
-                                                       state_dir=str(state_dir), reap_grace=hil_util.REAP_GRACE,
-                                                       verbose=hil_util.verbose, env=env)
-
-
-def _read_security(p, flasher: dict, chip: str, timeout, run) -> dict:
-    """read_security's evidence, once its esptool child is proven ended (cleanup `done`): an
-    openocd session started beside a survivor would share the USJ with it. Otherwise raises
-    carrying the read's Operation, whose receipt _openocd_esp_session latches."""
-    op = p.read_security(flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout),
-                         retains_lock=True, run=run)
-    if op.cleanup != 'done':
-        e = RuntimeError(f'esptool security read cleanup {op.cleanup}: its child is not proven ended, so no '
-                         f'openocd session starts beside it')
-        e.operation = op
-        raise e
-    return op.security
-
-
 def flash_openocd_esp(board, firmware, timeout=None, *, run=None):
     """The build's flash_args as the provider's ordered segments, the chip's security state read
     over its USJ tty (the esptool package of the `esptool` on PATH, the contract's runtime), then
-    the flash; the provider spaces its session BOOT_SETTLE from the security read's hard reset.
-    `run` runs the two esptool children; the security read's runner must report its cleanup
-    (run_tracked's), by default _tracked."""
+    the flash, which takes that read's Operation; the provider spaces its session BOOT_SETTLE from
+    the security read's hard reset. `run` runs the merge-bin; the security read always takes the
+    provider's own run_tracked, which lists its state dir before the child starts (write-ahead, lost
+    to a caller's runner), with this harness's REAP_GRACE and verbosity. An FTDI JTAG route has no
+    ROM loader in reach: its flash session reads the eFuses itself."""
     flasher = board['flasher']
 
     def operation(p):
         chip, _ = p.admit(flasher)
         segments = p.segments_from_flash_args(Path(firmware).parent, chip, timeout=_bound(timeout),
                                               run=_runner(run))
-        security = _read_security(p, flasher, chip, timeout, _tracked if run is None else run)
-        return p.flash_openocd_esp(flasher, segments, security=security, workdir=_openocd_esp_dir(),
+        read = None if p.is_ftdi(flasher) else p.read_security(
+            flasher['uid'], chip=chip, workdir=_openocd_esp_dir(), timeout=_bound(timeout), retains_lock=True,
+            reap_grace=hil_util.REAP_GRACE, verbose=hil_util.verbose)
+        return p.flash_openocd_esp(flasher, segments, security=read, workdir=_openocd_esp_dir(),
                                    timeout=_bound(timeout), retains_lock=True)
     return _openocd_esp_session(board, operation)
 
@@ -362,6 +473,7 @@ def reset_primitive(flasher_name: str):
 # TestRosterFlashersDispatch fails if a roster names one.
 FLASHER_SUFFIX = {
     'esptool': '.bin',
+    'wch_uart_loader': '.bin',  # the BSP UART loader consumes raw binary images
     'jlink': '.elf',
     'lm4flash': '.bin',
     'openocd': '.elf',

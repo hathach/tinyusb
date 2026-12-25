@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,30 +34,30 @@ def artifact(art_id, name, expired=False):
 
 class FakeGh:
     """The API paths code_size_ci.py reads: first-parent history, runs per commit,
-    artifacts per run, the ancestry compare, a PR and a run. A paginated call gets
-    everything as one page."""
+    artifacts per run, the ancestry compare and a PR's base, as gh_pr_comment.gh answers: a paginated
+    call gets the items under its key."""
 
     def __init__(self, parents, runs=None, artifacts=None, status='ahead'):
         self.parents, self.runs, self.artifacts, self.status = parents, runs or {}, artifacts or {}, status
-        self.pr_head, self.pr_repo, self.attempts = None, NAME, {}
+        self.pr_base = 'master'
+        self.compared = []
 
-    def __call__(self, path, paginate=False):
+    def __call__(self, path, paginate_key=None):
         reply = self.reply(path)
-        return [reply] if paginate else reply
+        return reply[paginate_key] if paginate_key else reply
 
     def reply(self, path):
         if m := re.match(rf'repos/{NAME}/actions/workflows/build\.yml/runs\?head_sha=(\w+)&', path):
             return {'workflow_runs': self.runs.get(m.group(1), [])}
-        if m := re.fullmatch(rf'repos/{NAME}/actions/runs/(\d+)/artifacts', path):
+        if m := re.fullmatch(rf'repos/{NAME}/actions/runs/(\d+)/artifacts\?per_page=100', path):
             return {'artifacts': self.artifacts.get(int(m.group(1)), [])}
-        if m := re.fullmatch(rf'repos/{NAME}/actions/runs/(\d+)', path):
-            return {'run_attempt': self.attempts[int(m.group(1))]}
         if m := re.fullmatch(rf'repos/{NAME}/commits/(\w+)', path):
             parent = self.parents.get(m.group(1))
             return {'parents': [{'sha': parent}] if parent else []}
         if re.fullmatch(rf'repos/{NAME}/pulls/\d+', path):
-            return {'head': {'sha': self.pr_head, 'ref': 'feature', 'repo': {'full_name': self.pr_repo}}}
-        if re.fullmatch(rf'repos/{NAME}/compare/\w+\.\.\.master', path):
+            return {'base': {'ref': self.pr_base}}
+        if m := re.fullmatch(rf'repos/{NAME}/compare/\w+\.\.\.([\w./-]+)', path):
+            self.compared.append(m.group(1))
             return {'status': self.status}
         raise AssertionError(f'unexpected API call {path}')
 
@@ -84,6 +85,14 @@ class Baseline(unittest.TestCase):
             with open(info) as f:
                 return json.load(f)
 
+    def test_an_engine_that_cannot_load_is_no_baseline_with_its_reason(self):
+        def refused():
+            raise ImportError('agentrc engine PROFILE_API 2, expected 1')
+        with mock.patch.object(ci.code_size, 'load_engine', refused):
+            info = self.lookup(FakeGh({}, {}))
+        self.assertEqual(info, {'sha': None, 'url': None, 'exact': False, 'run_id': None,
+                                'note': 'the baseline lookup failed: agentrc engine PROFILE_API 2, expected 1'})
+
     def test_the_base_commits_own_run_is_exact(self):
         fake = FakeGh({}, {sha('b'): [run(7, sha('b'))]}, {7: SNAPSHOTS})
         self.assertEqual(self.lookup(fake), {'sha': sha('b'), 'url': f'https://github.com/{NAME}/actions/runs/7',
@@ -102,9 +111,14 @@ class Baseline(unittest.TestCase):
         with mock.patch.object(ci, 'gh', fake):
             self.assertTrue(ci.lookup_sha(NAME, sha('b'), 'yours')['note'].endswith('their changes count as yours'))
 
-    def test_a_stalled_gh_call_is_an_api_failure(self):
-        with mock.patch.object(ci.subprocess, 'run', side_effect=ci.subprocess.TimeoutExpired('gh', 60)), \
+    def test_a_stalled_gh_call_or_no_agentrc_is_an_api_failure(self):
+        # agentrc's gh_pr_comment.gh answers; its own timeout is agentrc's test (test_gh_pr_comment Gh)
+        ci.agentrc.load_file(ci.GH_PR_COMMENT)   # its first load runs git, which the mock below would stall
+        with mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('gh', 60)), \
              self.assertRaisesRegex(RuntimeError, 'no reply in 60 s'):
+            ci.gh('repos/x')
+        with mock.patch.object(ci.agentrc, 'load_file', side_effect=ImportError('no agentrc at /x')), \
+             self.assertRaisesRegex(RuntimeError, 'no agentrc at /x'):
             ci.gh('repos/x')
 
     def test_expired_artifacts_do_not_count(self):
@@ -143,53 +157,35 @@ class Baseline(unittest.TestCase):
             self.assertIn('no single base commit', info['note'])
 
     def test_a_failed_lookup_is_reported_not_raised(self):
-        def broken(path, paginate=False):
+        def broken(path, paginate_key=None):
             raise RuntimeError('gh api: HTTP 502')
         info = self.lookup(broken)
         self.assertEqual((info['sha'], info['run_id']), (None, None))
         self.assertIn('the baseline lookup failed: gh api: HTTP 502', info['note'])
 
 
-def pr_run(run_id, prs=(5,), branch='feature', repo=NAME):
-    return {**run(run_id, sha('c'), event='pull_request', branch=branch, repo=repo),
-            'pull_requests': [{'number': n} for n in prs]}
+class BaselineOfAnotherKind(unittest.TestCase):
+    """lookup_sha's keywords, which sysview_ci.py's baseline passes: the base branch, and which artifacts make a run
+    a baseline."""
 
+    def test_the_branch_names_the_runs_and_the_ancestry(self):
+        fake = FakeGh({}, {sha('b'): [run(6, sha('b')), run(7, sha('b'), branch='sysview')]},
+                      {6: SNAPSHOTS, 7: SNAPSHOTS})
+        with mock.patch.object(ci, 'gh', fake):
+            info = ci.lookup_sha(NAME, sha('b'), branch='sysview')
+        self.assertEqual((info['run_id'], fake.compared), (7, ['sysview']))
+        fake.status = 'diverged'
+        with mock.patch.object(ci, 'gh', fake):
+            self.assertIn('not on sysview', ci.lookup_sha(NAME, sha('b'), branch='sysview')['note'])
 
-class IsCurrent(unittest.TestCase):
-    def check(self, pr_head=sha('c'), runs=(pr_run(7),), attempts=None, pr_repo=NAME):
-        fake = FakeGh({}, {sha('c'): list(runs)})
-        fake.pr_head, fake.pr_repo, fake.attempts = pr_head, pr_repo, attempts or {7: 1}
-        args = ['code_size_ci.py', 'is-current', '--repo', NAME, '--pr', '5', '--run-id', '7',
-                '--attempt', '1', '--head-sha', sha('c')]
-        out = io.StringIO()
-        with mock.patch.object(ci, 'gh', fake), mock.patch.object(sys, 'argv', args), \
-             contextlib.redirect_stdout(out):
-            return ci.main(), out.getvalue().strip()
-
-    def test_the_latest_attempt_of_the_latest_run_of_the_head_is_current(self):
-        self.assertEqual(self.check(), (0, 'current'))
-
-    def test_a_moved_head_a_newer_run_or_attempt_is_stale(self):
-        self.assertEqual(self.check(pr_head=sha('d')), (1, 'stale: the PR head moved on'))
-        self.assertEqual(self.check(runs=(pr_run(7), pr_run(8))), (1, 'stale: a newer Build run exists: run 8 of #5'))
-        self.assertEqual(self.check(attempts={7: 2}), (1, 'stale: a newer attempt exists'))
-        self.assertEqual(self.check(runs=()), (1, 'stale: no Build run of the PR head found'))
-
-    def test_a_newer_run_of_another_pr_sharing_the_head_does_not_supersede(self):
-        self.assertEqual(self.check(runs=(pr_run(7), pr_run(8, prs=(6,)))), (0, 'current'))
-        self.assertEqual(self.check(runs=(pr_run(7), pr_run(8, prs=(5, 6)))),
-                         (1, 'stale: a newer Build run exists: run 8 of #5, #6'))
-
-    def test_a_fork_prs_unlisted_runs_count_by_their_head_branch_and_repo(self):
-        fork = 'someone/tinyusb'
-        own = pr_run(7, prs=(), repo=fork)
-        self.assertEqual(self.check(runs=(own,), pr_repo=fork), (0, 'current'))
-        self.assertEqual(self.check(runs=(own, pr_run(8, prs=(), repo=fork)), pr_repo=fork),
-                         (1, 'stale: a newer Build run exists: run 8 of someone/tinyusb:feature'))
-        self.assertEqual(self.check(runs=(own, pr_run(8, prs=(), branch='other', repo=fork)), pr_repo=fork),
-                         (0, 'current'))
-        self.assertEqual(self.check(runs=(own, pr_run(8, prs=(), repo='other/tinyusb')), pr_repo=fork),
-                         (0, 'current'))
+    def test_the_predicate_sees_every_unexpired_name(self):
+        seen = []
+        arts = [artifact(1, 'sysview-tinyusb'), artifact(2, 'binaries-x'), artifact(3, 'sysview-old', expired=True)]
+        fake = FakeGh({}, {sha('b'): [run(7, sha('b'))]}, {7: arts})
+        with mock.patch.object(ci, 'gh', fake):
+            info = ci.lookup_sha(NAME, sha('b'), usable=lambda names: seen.append(names) or 'sysview-tinyusb' in names)
+        self.assertEqual((info['run_id'], seen), (7, [{'sysview-tinyusb', 'binaries-x'}]))
+        self.assertFalse(ci.has_snapshots({'sysview-tinyusb', 'code-size-scope'}))
 
 
 if __name__ == '__main__':

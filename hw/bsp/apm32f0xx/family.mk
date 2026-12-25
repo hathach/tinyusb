@@ -1,4 +1,3 @@
-APM32_FAMILY = apm32f0xx
 APM32_SDK = hw/mcu/geehy/APM32F0xx_SDK/Libraries
 
 include $(TOP)/$(BOARD_PATH)/board.mk
@@ -12,7 +11,7 @@ CFLAGS += \
 	-DCFG_TUSB_MCU=OPT_MCU_APM32F0XX
 
 LDFLAGS += \
-	-flto --specs=nosys.specs -nostdlib -nostartfiles
+	-flto --specs=nosys.specs --specs=nano.specs -nostdlib -nostartfiles
 
 SRC_C += \
 	src/portable/st/stm32_fsdev/dcd_stm32_fsdev.c \

@@ -39,8 +39,12 @@ family_list = {
     "ch32v10x": ["riscv-gcc"],
     "ch32v20x": ["riscv-gcc"],
     "ch32v30x": ["riscv-gcc"],
+    "ch32v4x7": ["riscv-gcc"],
     "ch32x035": ["riscv-gcc"],
+    "ch32h417": ["riscv-gcc"],
+    "ch569": ["riscv-gcc"],
     "ch583": ["riscv-gcc"],
+    "cxd56": ["arm-gcc"],
     "da1469x": ["arm-gcc"],
     "efm32": ["arm-gcc"],
     "f1c100s": ["arm-gcc"],
@@ -73,7 +77,7 @@ family_list = {
     "nuc121_125": ["arm-gcc"],
     "nuc126": ["arm-gcc"],
     "nuc505": ["arm-gcc"],
-    "ra": ["arm-gcc"],
+    "ra": ["arm-gcc", "arm-iar"],
     "rp2040": ["arm-gcc"],
     "rw61x": ["arm-gcc"],
     "rx": ["rx-gcc"],
@@ -106,6 +110,17 @@ family_list = {
     "xmc4000": ["arm-gcc"],
 }
 
+# family: extra build.py legs on the family's toolchains, emitted after it in every unpinned
+# matrix (full or scoped) the family is in.
+# The WCH SuperSpeed families default to SPEED=super, where the USB2 dcd builds only for the
+# fallback (CH569 default on, CH32H417 off) and its standalone dcd_* entry points not at all.
+# One SPEED=high build per family type-checks them; --build-name keeps its metrics.json
+# out of the default build's artifact path.
+family_variants = {
+    "ch32h417": ["-bnanoch32h417 -DSPEED=high --build-name nanoch32h417-hs"],
+    "ch569": ["-bhydrausb3_v1 -DSPEED=high --build-name hydrausb3_v1-hs"],
+}
+
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # the toolchains cmake-required builds a changed board with: every one a GitHub runner
@@ -116,7 +131,7 @@ CMAKE_JOB_TOOLCHAINS = ['aarch64-gcc', 'arm-gcc', 'ft9xx-gcc', 'msp430-gcc', 'ri
 
 
 def pinned_boards(repo_root=REPO):
-    with open(os.path.join(repo_root, '.github', 'ci-pinned-boards.json')) as f:
+    with open(os.path.join(repo_root, '.github', 'ci-pinned-boards.json'), encoding='utf-8') as f:
         return {e['board'] for e in json.load(f)['boards']}
 
 
@@ -178,10 +193,16 @@ def required_json(select):
 
 def example_map_json(select):
     """{family: [examples]} for build_util.yml/config2.yml's -e filter: a family that
-    builds every example has no entry, and an unusable selection filters nothing."""
+    builds every example has no entry, and an unusable selection filters nothing.
+    The consumers look a leg up by its whole matrix arg, so a family_variants leg is
+    keyed too, with its family's list."""
     select = usable(select)
     fams = select['build']['families'] if select else {}
-    print(json.dumps({f: v['examples'] for f, v in fams.items() if v['examples'] != 'all'}))
+    out = {}
+    for f, v in fams.items():
+        if v['examples'] != 'all':
+            out.update((leg, v['examples']) for leg in (f, *family_variants.get(f, ())))
+    print(json.dumps(out))
 
 
 def leg_key(arg):
@@ -249,6 +270,11 @@ def set_matrix_json(select=None, pinned=False):
         # family selected", not a selection to widen back to the full matrix.
         keep = pinned_families()
         matrix = {tc: [f for f in fams if f in keep] for tc, fams in matrix.items()}
+    else:
+        # compile checks only: the pinned (size) leg leaves them out, as membrowse_json's
+        # universe has no identical upload for a variant board
+        matrix = {tc: [leg for f in fams for leg in (f, *family_variants.get(f, ()))]
+                  for tc, fams in matrix.items()}
     print(json.dumps(matrix))
 
 
@@ -286,7 +312,7 @@ def main():
         if args.select:
             select = json.loads(args.select)
         elif args.select_file:
-            with open(args.select_file) as f:
+            with open(args.select_file, encoding='utf-8') as f:
                 select = json.load(f)
         elif args.base:
             r = subprocess.run([sys.executable, os.path.join(REPO, '.claude', 'skills', 'build', 'scripts',

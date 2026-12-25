@@ -1,0 +1,93 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 TinyUSB contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+// Host-side stand-in for the CH32H417 SDK's USB header, see ch32h417.h: the USBSS bits the driver references
+#ifndef CH32H417_USB_H
+#define CH32H417_USB_H
+
+#define U3_LINK_RESET          0x80000000
+#define LINK_TOUT_MODE         0x00200000
+#define LINK_U1_PING_EN        0x00100000
+#define LINK_U2_ALLOW          0x00020000
+#define LINK_U1_ALLOW          0x00010000
+#define LINK_LTSSM_MODE        0x00008000
+#define LINK_TX_DEEMPH_MASK    0x00000300
+#define LINK_RX_EQ_EN          0x00000040
+#define LINK_PHY_RESET         0x00000008
+#define LINK_RX_TERM_EN        0x00000002
+#define LINK_HOT_RESET         0x00010000
+#define LINK_TX_UX_EXIT        0x00000200
+#define LINK_GO_RX_DET         0x00000080
+#define LINK_GO_DISABLED       0x00000010
+#define LINK_P2_MODE           0x00000002
+#define LINK_IE_STATE_CHG      0x80000000
+#define LINK_IE_RX_LMP_TOUT    0x00800000
+#define LINK_IE_TX_LMP         0x00400000
+#define LINK_IE_RX_LMP         0x00200000
+#define LINK_IE_WARM_RST       0x00002000
+#define LINK_IE_TERM_PRES      0x00000400
+#define LINK_IF_STATE_CHG      0x80000000
+#define LINK_IF_RX_LMP_TOUT    0x00800000
+#define LINK_IF_TX_LMP         0x00400000
+#define LINK_IF_RX_LMP         0x00200000
+#define LINK_IF_WARM_RST       0x00002000
+#define LINK_IF_TERM_PRES      0x00000400
+#define LINK_STATE_MASK        0x00000F00
+#define LINK_STATE_U0          0x00000000
+#define LINK_STATE_U1          0x00000100
+#define LINK_STATE_U2          0x00000200
+#define LINK_STATE_U3          0x00000300
+#define LINK_STATE_DISABLE     0x00000400
+#define LINK_STATE_RXDET       0x00000500
+#define LINK_STATE_INACTIVE    0x00000600
+#define LINK_STATE_POLLING     0x00000700
+#define LINK_STATE_RECOVERY    0x00000800
+#define LINK_STATE_HOTRST      0x00000900
+#define LINK_RX_WARM_RST       0x00000002
+#define LINK_LPM_EN            0x00000200
+#define LINK_LMP_TX_CAP_VLD    0x40000000
+#define USBSS_UDIE_STATUS      0x00040000
+#define USBSS_UDIE_SETUP       0x00020000
+#define USBSS_UIE_TRANSFER     0x00010000
+#define USBSS_SETUP_FLOW       0x00000020
+#define USBSS_FORCE_RST        0x00000004
+#define USBSS_USB_CLR_ALL      0x00000002
+#define USBSS_DMA_EN           0x00000001
+#define USBSS_EP_DIR_MASK      0x00001000
+#define USBSS_EP_ID_MASK       0x00000700
+#define USBSS_UDIF_STATUS      0x00000004
+#define USBSS_UDIF_SETUP       0x00000002
+#define USBSS_UIF_TRANSFER     0x00000001
+#define USBSS_EP0_TX_ERDY      0x00800000
+#define USBSS_EP0_TX_DPH       0x00200000
+#define USBSS_EP0_TX_STALL     0x00400000
+#define USBSS_EP0_RX_ERDY      0x00800000
+#define USBSS_EP0_RX_ACK       0x00200000
+#define USBSS_EP0_RX_STALL     0x00400000
+#define USBSS_EP0_RX_LEN_MASK  0x000007FF
+#define USBSS_EP_TX_CHAIN_AUTO 0x80
+#define USBSS_EP_TX_EOB_MODE   0x08
+#define USBSS_EP_TX_ERDY_AUTO  0x04
+#define USBSS_EP_TX_SEQ_AUTO   0x02
+#define USBSS_EP_TX_ISO_MODE   0x01
+#define USBSS_EP_TX_HALT       0x80
+#define USBSS_EP_TX_CLR        0x40
+#define USBSS_EP_TX_CHAIN_CLR  0x20
+#define USBSS_EP_TX_FC_ST      0x40
+#define USBSS_EP_TX_CUR_USE    0xC0
+#define USBSS_EP_TX_FORCE_RET  0x04
+#define USBSS_EP_TX_CHAIN_IF   0x40
+#define USBSS_EP_RX_CHAIN_AUTO 0x80
+#define USBSS_EP_RX_ERDY_AUTO  0x04
+#define USBSS_EP_RX_SEQ_AUTO   0x02
+#define USBSS_EP_RX_ISO_MODE   0x01
+#define USBSS_EP_RX_HALT       0x80
+#define USBSS_EP_RX_CLR        0x40
+#define USBSS_EP_RX_CHAIN_CLR  0x20
+#define USBSS_EP_RX_FC_ST      0x40
+#define USBSS_EP_RX_ERDY_REQ   0x20
+#define USBSS_EP_RX_CHAIN_IF   0x40
+
+#endif

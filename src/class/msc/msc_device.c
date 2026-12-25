@@ -9,7 +9,6 @@
 
 #if (CFG_TUD_ENABLED && CFG_TUD_MSC)
 
-#include "device/dcd.h"         // for faking dcd_event_xfer_complete
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
 
@@ -64,8 +63,20 @@ typedef struct {
   uint8_t add_sense_code;
   uint8_t add_sense_qualifier;
 
-  bool pending_io; // pending async IO
+#if CFG_TUD_MSC_PAD_SHORT_REPLY
+  bool data_padded; // Data-In reply padded with fill data up to the host's length: no case-5 STALL
+#endif
+  uint16_t ep_in_mps; // Bulk-In max packet size: a shorter READ10 chunk ends the Data Stage on the wire
+  uint16_t ep_out_mps; // Bulk-Out max packet size: a CBW is armed as whole packets
+  uint16_t write_len; // host data bytes in the buffer for tud_msc_write10_cb(), kept for an async completion or a retry
+  uint16_t block_size; // LUN block size of the current READ10/WRITE10, set by rdwr10_validate_cmd()
+
+  // Below is not cleared by a bus reset (ITF_MEM_RESET_SIZE): an async I/O the reset abandoned stays pending, and
+  // tud_msc_async_io_done() reads it from any context, so the reset never makes it read false meanwhile
+  bool pending_io; // an async READ10/WRITE10 is pending
 }mscd_interface_t;
+
+#define ITF_MEM_RESET_SIZE offsetof(mscd_interface_t, pending_io)
 
 static mscd_interface_t _mscd_itf;
 
@@ -74,6 +85,13 @@ CFG_TUD_MEM_SECTION static struct {
 } _mscd_epbuf;
 
 TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE >= 64, "CFG_TUD_MSC_EP_BUFSIZE must be at least 64");
+// The buffer holds whole bulk packets: READ10 chunks end on a packet boundary, the CBW is armed as one packet, and a
+// host sending a longer last OUT packet than its length stays inside the buffer on a controller that stores whole
+// packets (TUP_DCD_EDPT_OUT_WHOLE_PACKET). A compliant bulk size divides TUD_EPSIZE_BULK_MAX, mscd_open() still checks
+// the endpoints the configuration opens
+TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE % TUD_EPSIZE_BULK_MAX == 0,
+                 "CFG_TUD_MSC_EP_BUFSIZE must be a multiple of the bulk packet size "
+                 "(1024 SuperSpeed, 512 high speed, 64 full speed)");
 
 //--------------------------------------------------------------------+
 // INTERNAL OBJECT & FUNCTION DECLARATION
@@ -102,10 +120,21 @@ TU_ATTR_ALWAYS_INLINE static inline bool send_csw(mscd_interface_t* p_msc) {
 TU_ATTR_ALWAYS_INLINE static inline bool prepare_cbw(mscd_interface_t* p_msc) {
   uint8_t rhport = p_msc->rhport;
   p_msc->stage = MSC_STAGE_CMD;
-  return usbd_edpt_xfer(rhport, p_msc->ep_out,  _mscd_epbuf.buf, sizeof(msc_cbw_t), false);
+  // Whole packets holding a CBW (one packet, or 32 bytes of 8- or 16-byte ones): a controller that cuts a packet to the
+  // transfer would report a longer CBW as 31 bytes, which then passes the CBW check in mscd_xfer_cb()
+  return usbd_edpt_xfer(rhport, p_msc->ep_out, _mscd_epbuf.buf, tu_max16(p_msc->ep_out_mps, 32), false);
 }
 
-static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
+// default sense NOT READY, MEDIUM NOT PRESENT, unless the callback already set one
+TU_ATTR_ALWAYS_INLINE static inline void set_sense_medium_not_present(uint8_t lun) {
+  if (_mscd_itf.sense_key == 0) {
+    (void) tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, SCSI_ASC_MEDIUM_NOT_PRESENT, SCSI_ASCQ_MEDIUM_NOT_PRESENT);
+  }
+}
+
+// Fails the command. `bus_bytes` is how much of the Data Stage has crossed the bus, which can be more than the
+// xferred_len that the residue reports: data received from the host but not processed
+static void fail_scsi_op_after(mscd_interface_t* p_msc, uint8_t status, uint32_t bus_bytes) {
   msc_cbw_t const * p_cbw = &p_msc->cbw;
   msc_csw_t       * p_csw = &p_msc->csw;
   uint8_t rhport = p_msc->rhport;
@@ -119,14 +148,20 @@ static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
     (void) tud_msc_set_sense(p_cbw->lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
   }
 
-  // If there is data stage and not yet complete, stall it
-  if (p_cbw->total_bytes && p_csw->data_residue) {
+  // If there is data stage and not yet complete on the bus, stall it. Once the host has sent or received all of it,
+  // the failed CSW alone reports the error (BOT 6.7.2 and 6.7.3, case Hi = Di / Ho = Do): a stall now would hit the
+  // host's next CBW, which BOT 6.6.1 reserves for an invalid CBW
+  if (p_cbw->total_bytes && bus_bytes < p_cbw->total_bytes) {
     if (is_data_in(p_cbw->dir)) {
       usbd_edpt_stall(rhport, p_msc->ep_in);
     } else {
       usbd_edpt_stall(rhport, p_msc->ep_out);
     }
   }
+}
+
+static void fail_scsi_op(mscd_interface_t* p_msc, uint8_t status) {
+  fail_scsi_op_after(p_msc, status, p_msc->xferred_len);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline uint32_t rdwr10_get_lba(uint8_t const command[]) {
@@ -140,45 +175,62 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t rdwr10_get_blockcount(msc_cbw_t con
   return tu_ntohs(block_count);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline uint16_t rdwr10_get_blocksize(msc_cbw_t const* cbw) {
-  // first extract block count in the command
-  uint16_t const block_count = rdwr10_get_blockcount(cbw);
-  if (block_count == 0) {
-    return 0; // invalid block count
-  }
-  return (uint16_t) (cbw->total_bytes / block_count);
-}
-
-static uint8_t rdwr10_validate_cmd(msc_cbw_t const* cbw) {
-  uint8_t status = MSC_CSW_STATUS_PASSED;
+// Single gate for READ10/WRITE10: on success the data stage only reaches the read10/write10 callbacks with an
+// in-range lba and offset < LUN block size, both derived from the LUN rather than from host fields
+static uint8_t rdwr10_validate_cmd(mscd_interface_t* p_msc) {
+  msc_cbw_t const* cbw = &p_msc->cbw;
   uint16_t const block_count = rdwr10_get_blockcount(cbw);
 
   if (cbw->total_bytes == 0) {
     if (block_count > 0) {
       TU_LOG_DRV("  SCSI case 2 (Hn < Di) or case 3 (Hn < Do) \r\n");
-      status = MSC_CSW_STATUS_PHASE_ERROR;
-    } else {
-      // no data transfer, only exist in complaint test suite
+      return MSC_CSW_STATUS_PHASE_ERROR;
     }
-  } else {
-    if (SCSI_CMD_READ_10 == cbw->command[0] && !is_data_in(cbw->dir)) {
-      TU_LOG_DRV("  SCSI case 10 (Ho <> Di)\r\n");
-      status = MSC_CSW_STATUS_PHASE_ERROR;
-    } else if (SCSI_CMD_WRITE_10 == cbw->command[0] && is_data_in(cbw->dir)) {
-      TU_LOG_DRV("  SCSI case 8 (Hi <> Do)\r\n");
-      status = MSC_CSW_STATUS_PHASE_ERROR;
-    } else if (0 == block_count || (cbw->total_bytes >> 16) >= block_count) { // or block size > 16-bit, without a divide
-      TU_LOG_DRV("  SCSI case 4 Hi > Dn (READ10) or case 9 Ho > Dn (WRITE10) \r\n");
-      status = MSC_CSW_STATUS_FAILED;
-    } else if (cbw->total_bytes / block_count == 0) {
-      TU_LOG_DRV(" Computed block size = 0. SCSI case 7 Hi < Di (READ10) or case 13 Ho < Do (WRIT10)\r\n");
-      status = MSC_CSW_STATUS_PHASE_ERROR;
-    } else {
-      // nothing to do
-    }
+    return MSC_CSW_STATUS_PASSED; // no data transfer, only exist in complaint test suite
   }
 
-  return status;
+  if (SCSI_CMD_READ_10 == cbw->command[0] && !is_data_in(cbw->dir)) {
+    TU_LOG_DRV("  SCSI case 10 (Ho <> Di)\r\n");
+    return MSC_CSW_STATUS_PHASE_ERROR;
+  }
+  if (SCSI_CMD_WRITE_10 == cbw->command[0] && is_data_in(cbw->dir)) {
+    TU_LOG_DRV("  SCSI case 8 (Hi <> Do)\r\n");
+    return MSC_CSW_STATUS_PHASE_ERROR;
+  }
+  if (block_count == 0) {
+    TU_LOG_DRV("  SCSI case 4 Hi > Dn (READ10) or case 9 Ho > Dn (WRITE10) \r\n");
+    return MSC_CSW_STATUS_FAILED;
+  }
+
+  uint32_t lun_block_count = 0;
+  uint16_t lun_block_size  = 0;
+  tud_msc_capacity_cb(cbw->lun, &lun_block_count, &lun_block_size);
+
+  if (lun_block_count == 0 || lun_block_size == 0) {
+    TU_LOG_DRV("  LUN not ready\r\n");
+    set_sense_medium_not_present(cbw->lun);
+    return MSC_CSW_STATUS_FAILED;
+  }
+
+  uint32_t const lba = rdwr10_get_lba(cbw->command);
+  if (lba >= lun_block_count || block_count > lun_block_count - lba) {
+    TU_LOG_DRV("  LBA out of range\r\n");
+    (void) tud_msc_set_sense(cbw->lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0x00);
+    return MSC_CSW_STATUS_FAILED;
+  }
+
+  uint32_t const lun_bytes = (uint32_t) block_count * lun_block_size;
+  if (cbw->total_bytes > lun_bytes) {
+    TU_LOG_DRV("  SCSI case 5 Hi > Di (READ10) or case 11 Ho > Do (WRITE10)\r\n");
+    return MSC_CSW_STATUS_FAILED;
+  }
+  if (cbw->total_bytes < lun_bytes) {
+    TU_LOG_DRV("  SCSI case 7 Hi < Di (READ10) or case 13 Ho < Do (WRITE10)\r\n");
+    return MSC_CSW_STATUS_PHASE_ERROR;
+  }
+
+  p_msc->block_size = lun_block_size;
+  return MSC_CSW_STATUS_PASSED;
 }
 
 static bool proc_stage_status(mscd_interface_t *p_msc) {
@@ -187,7 +239,11 @@ static bool proc_stage_status(mscd_interface_t *p_msc) {
 
   // skip status if epin is currently stalled, will do it when received Clear Stall request
   if (!usbd_edpt_stalled(rhport, p_msc->ep_in)) {
-    if ((p_cbw->total_bytes > p_msc->xferred_len) && is_data_in(p_cbw->dir)) {
+    bool short_in = (p_cbw->total_bytes > p_msc->xferred_len) && is_data_in(p_cbw->dir);
+  #if CFG_TUD_MSC_PAD_SHORT_REPLY
+    short_in = short_in && !p_msc->data_padded;
+  #endif
+    if (short_in) {
       // 6.7 The 13 Cases: case 5 (Hi > Di): STALL before status
       // TU_LOG_DRV("  SCSI case 5 (Hi > Di): %lu > %lu\r\n", p_cbw->total_bytes, p_msc->xferred_len);
       usbd_edpt_stall(rhport, p_msc->ep_in);
@@ -292,11 +348,6 @@ bool tud_msc_set_sense(uint8_t lun, uint8_t sense_key, uint8_t add_sense_code, u
   return true;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline void set_sense_medium_not_present(uint8_t lun) {
-  // default sense is NOT READY, MEDIUM NOT PRESENT
-  (void) tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3A, 0x00);
-}
-
 static void proc_async_io_done(void *bytes_io) {
   mscd_interface_t *p_msc = &_mscd_itf;
   TU_VERIFY(p_msc->pending_io, );
@@ -304,13 +355,23 @@ static void proc_async_io_done(void *bytes_io) {
   const uint8_t cmd = p_msc->cbw.command[0];
 
   p_msc->pending_io = false;
+  if (p_msc->stage == MSC_STAGE_CMD) {
+    // I/O abandoned by a reset: discard it. The buffer is free now, receive the next CBW unless Bulk-Out is still
+    // stalled (its clear-halt arms it) or not open yet after a bus reset (mscd_open() arms it)
+    if ((p_msc->ep_out != 0) && usbd_edpt_ready(p_msc->rhport, p_msc->ep_out)) {
+      TU_ASSERT(prepare_cbw(p_msc), );
+    }
+    return;
+  }
+
   switch (cmd) {
     case SCSI_CMD_READ_10:
       proc_read_io_data(p_msc, nbytes);
       break;
 
     case SCSI_CMD_WRITE_10:
-      proc_write_io_data(p_msc, (uint32_t) nbytes, nbytes);
+      // bytes_io is the number consumed: fewer than handed to write10_cb() leaves the rest pending for a retry
+      proc_write_io_data(p_msc, p_msc->write_len, nbytes);
       break;
 
     default: break; // nothing to do
@@ -346,7 +407,9 @@ bool mscd_deinit(void) {
 
 void mscd_reset(uint8_t rhport) {
   (void) rhport;
-  tu_memclr(&_mscd_itf, sizeof(mscd_interface_t));
+  // A bus reset abandons a pending async I/O like a Bulk-Only Mass Storage Reset does (proc_bot_reset): the clear
+  // leaves pending_io set, so its completion is still accepted and discarded
+  tu_memclr(&_mscd_itf, ITF_MEM_RESET_SIZE);
 }
 
 uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint16_t max_len) {
@@ -354,29 +417,83 @@ uint16_t mscd_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uint1
   TU_VERIFY(TUSB_CLASS_MSC    == itf_desc->bInterfaceClass &&
             MSC_SUBCLASS_SCSI == itf_desc->bInterfaceSubClass &&
             MSC_PROTOCOL_BOT  == itf_desc->bInterfaceProtocol, 0);
-  uint16_t const drv_len = sizeof(tusb_desc_interface_t) + 2*sizeof(tusb_desc_endpoint_t);
+  const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
+  uint16_t drv_len = sizeof(tusb_desc_interface_t) + 2*sizeof(tusb_desc_endpoint_t);
+  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
+  drv_len += usbd_ss_ep_companion_len(tu_desc_next(itf_desc), desc_end, 2);
   TU_ASSERT(max_len >= drv_len, 0); // Max length must be at least 1 interface + 2 endpoints
+
+  // A full READ10 chunk must end on a packet boundary of the Bulk-In endpoint this configuration opens: one ending in a
+  // short packet ends the Data Stage (mscd_xfer()). The buffer must also be whole Bulk-Out packets: the CBW is armed as
+  // one, and a whole-packet controller (e.g. dwc2 DMA) stores a longer last packet in full. A failure fails the open, so
+  // SET_CONFIGURATION stalls; checked before the endpoints are opened, so it leaves nothing opened, like the checks above
+  tusb_desc_endpoint_t const* desc_in  = (tusb_desc_endpoint_t const*) tu_desc_next(itf_desc);
+  tusb_desc_endpoint_t const* desc_out =
+    (tusb_desc_endpoint_t const*) usbd_skip_ss_ep_companion(tu_desc_next(desc_in), desc_end);
+  if (tu_edpt_dir(desc_in->bEndpointAddress) != TUSB_DIR_IN) {
+    tusb_desc_endpoint_t const* tmp = desc_in;
+    desc_in  = desc_out;
+    desc_out = tmp;
+  }
+  uint16_t const ep_in_mps  = tu_edpt_packet_size(desc_in);
+  uint16_t const ep_out_mps = tu_edpt_packet_size(desc_out);
+  TU_ASSERT(ep_in_mps > 0 && (CFG_TUD_MSC_EP_BUFSIZE % ep_in_mps) == 0, 0);
+  TU_ASSERT(TUD_VALIDATE_BASIC(ep_out_mps > 0 && (CFG_TUD_MSC_EP_BUFSIZE % ep_out_mps) == 0), 0);
 
   mscd_interface_t * p_msc = &_mscd_itf;
   p_msc->itf_num = itf_desc->bInterfaceNumber;
   p_msc->rhport = rhport;
 
   // Open endpoint pair
-  TU_ASSERT(usbd_open_edpt_pair(rhport, tu_desc_next(itf_desc), 2, TUSB_XFER_BULK, &p_msc->ep_out, &p_msc->ep_in), 0);
+  TU_ASSERT(usbd_open_edpt_pair(rhport, tu_desc_next(itf_desc), desc_end, 2, TUSB_XFER_BULK, &p_msc->ep_out, &p_msc->ep_in), 0);
+  p_msc->ep_in_mps = ep_in_mps;
+  p_msc->ep_out_mps = ep_out_mps;
 
-  // Prepare for Command Block Wrapper
-  TU_ASSERT(prepare_cbw(p_msc), drv_len);
+  // Prepare for Command Block Wrapper, unless an async I/O abandoned by a bus reset still owns the buffer: its
+  // completion arms it
+  if (!p_msc->pending_io) {
+    TU_ASSERT(prepare_cbw(p_msc), drv_len);
+  }
 
   return drv_len;
 }
 
 static void proc_bot_reset(mscd_interface_t* p_msc) {
+  uint8_t const rhport = p_msc->rhport;
+
+  // Drop only a transfer the abandoned command left armed: a Data Stage chunk or a CSW on Bulk-In, or a Data-Out
+  // receive on Bulk-Out. Reset Recovery's clear-halts (BOT 5.3.4) keep the transfer of an endpoint that isn't stalled,
+  // so stale data would reach the host's next IN. Where the DCD has no dcd_edpt_abort_xfer(), the abort is a stall and
+  // clear-stall, which also resets the data toggle. An idle endpoint, and the CBW receive armed on Bulk-Out between
+  // commands (the only transfer armed in the CMD stage), are left alone: BOT 3.1 preserves the data toggles and the
+  // reset readies the device for that next CBW. A stalled endpoint dropped its transfer when it stalled, and keeps the
+  // stall (BOT 3.1).
+  if (usbd_edpt_busy(rhport, p_msc->ep_in) && !usbd_edpt_stalled(rhport, p_msc->ep_in)) {
+    usbd_edpt_abort(rhport, p_msc->ep_in);
+  }
+  bool const out_stalled = usbd_edpt_stalled(rhport, p_msc->ep_out);
+  bool const out_armed   = !out_stalled && usbd_edpt_busy(rhport, p_msc->ep_out);
+  bool const cbw_armed   = out_armed && (p_msc->stage == MSC_STAGE_CMD);
+  if (out_armed && !cbw_armed) {
+    usbd_edpt_abort(rhport, p_msc->ep_out);
+  }
+
+  // An async READ10/WRITE10 still pending is abandoned: pending_io stays set in the CMD stage, where no command
+  // has I/O of its own, so proc_async_io_done() discards its completion whenever it comes. The I/O still owns the
+  // buffer, so the next CBW is received only after that completion. A completion deferred ahead of the reset ran
+  // before it, and its transfer is dropped by the abort above.
   p_msc->stage       = MSC_STAGE_CMD;
   p_msc->total_len   = 0;
   p_msc->xferred_len = 0;
   p_msc->sense_key           = 0;
   p_msc->add_sense_code      = 0;
   p_msc->add_sense_qualifier = 0;
+
+  // Receive the next CBW, unless it is still armed, Bulk-Out is stalled (its clear-halt arms it) or an abandoned async
+  // I/O owns the buffer
+  if (!out_stalled && !cbw_armed && !p_msc->pending_io) {
+    TU_ASSERT(prepare_cbw(p_msc), );
+  }
 }
 
 // Invoked when a control transfer occurred on an interface of this class
@@ -409,8 +526,8 @@ bool mscd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
       } else if (ep_addr == p_msc->ep_out) {
         if (p_msc->stage == MSC_STAGE_CMD) {
           // part of reset recovery (probably due to invalid CBW) -> prepare for new command
-          // Note: skip if already queued previously
-          if (usbd_edpt_ready(rhport, p_msc->ep_out)) {
+          // Note: skip if already queued previously, or if an async I/O abandoned by the reset still owns the buffer
+          if (!p_msc->pending_io && usbd_edpt_ready(rhport, p_msc->ep_out)) {
             TU_ASSERT(prepare_cbw(p_msc));
           }
         }
@@ -436,6 +553,8 @@ bool mscd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
     case MSC_REQ_GET_MAX_LUN: {
       TU_LOG_DRV("  MSC Get Max Lun\r\n");
       TU_VERIFY(request->wValue == 0 && request->wLength == 1);
+      // device-to-host (BOT 3.2): an OUT data stage would write host data into maxlun after this returns
+      TU_VERIFY(request->bmRequestType_bit.direction == TUSB_DIR_IN);
 
       uint8_t maxlun = tud_msc_get_maxlun_cb();
       TU_VERIFY(maxlun != 0);
@@ -450,9 +569,7 @@ bool mscd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
   return true;
 }
 
-bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t xferred_bytes) {
-  (void) event;
-
+static bool mscd_xfer(uint8_t rhport, uint8_t ep_addr, uint32_t xferred_bytes) {
   mscd_interface_t* p_msc = &_mscd_itf;
   msc_cbw_t * p_cbw = &p_msc->cbw;
   msc_csw_t * p_csw = &p_msc->csw;
@@ -490,10 +607,13 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
       p_msc->stage = MSC_STAGE_DATA;
       p_msc->total_len = p_cbw->total_bytes;
       p_msc->xferred_len = 0;
+#if CFG_TUD_MSC_PAD_SHORT_REPLY
+      p_msc->data_padded = false;
+#endif
 
       // Read10 or Write10
       if ((SCSI_CMD_READ_10 == p_cbw->command[0]) || (SCSI_CMD_WRITE_10 == p_cbw->command[0])) {
-        uint8_t const status = rdwr10_validate_cmd(p_cbw);
+        uint8_t const status = rdwr10_validate_cmd(p_msc);
 
         if (status != MSC_CSW_STATUS_PASSED) {
           fail_scsi_op(p_msc, status);
@@ -551,7 +671,18 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
             } else {
               // cannot return more than host expect
               p_msc->total_len = tu_min32((uint32_t)resplen, p_cbw->total_bytes);
-              TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, _mscd_epbuf.buf, (uint16_t) p_msc->total_len, false));
+              uint16_t xfer_len = (uint16_t) p_msc->total_len;
+
+            #if CFG_TUD_MSC_PAD_SHORT_REPLY
+              if ((p_cbw->total_bytes > p_msc->total_len) && (p_cbw->total_bytes <= CFG_TUD_MSC_EP_BUFSIZE)) {
+                // 6.7.2 case 5 (Hi > Di): fill data up to the host's length instead of a STALL after the reply
+                // (CFG_TUD_MSC_PAD_SHORT_REPLY). The residue still counts only the reply.
+                tu_memclr(_mscd_epbuf.buf + p_msc->total_len, p_cbw->total_bytes - p_msc->total_len);
+                xfer_len = (uint16_t) p_cbw->total_bytes;
+                p_msc->data_padded = true;
+              }
+            #endif
+              TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, _mscd_epbuf.buf, xfer_len, false));
             }
           }
         }
@@ -561,21 +692,44 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
 
     case MSC_STAGE_DATA:
       TU_LOG_DRV("  SCSI Data [Lun%u]\r\n", p_cbw->lun);
-      TU_ASSERT(xferred_bytes <= CFG_TUD_MSC_EP_BUFSIZE); // sanity check to avoid buffer overflow
+      // sanity check to avoid buffer overflow
+      TU_ASSERT(xferred_bytes <= CFG_TUD_MSC_EP_BUFSIZE);
       // TU_LOG_MEM(CFG_TUD_MSC_LOG_LEVEL, _mscd_epbuf.buf, xferred_bytes, 2);
 
       if (SCSI_CMD_READ_10 == p_cbw->command[0]) {
         p_msc->xferred_len += xferred_bytes;
 
+      #if CFG_TUD_MSC_PAD_SHORT_REPLY
+        if (p_msc->data_padded) {
+          // Fill data after a partial chunk: xferred_len counts the bytes on the wire until the host's length is sent
+          if (p_msc->xferred_len < p_cbw->total_bytes) {
+            uint16_t const chunk = (uint16_t) tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_cbw->total_bytes - p_msc->xferred_len);
+            tu_memclr(_mscd_epbuf.buf, chunk);
+            TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, _mscd_epbuf.buf, chunk, false));
+          } else {
+            p_msc->xferred_len = p_msc->total_len; // the residue counts only the data read
+            p_msc->stage       = MSC_STAGE_STATUS;
+          }
+        } else
+      #endif
         if ( p_msc->xferred_len >= p_msc->total_len ) {
           // Data Stage is complete
           p_msc->stage = MSC_STAGE_STATUS;
-        }else {
+        } else if (0 != (xferred_bytes % p_msc->ep_in_mps)) {
+          // read10_cb returned a partial chunk ending in a short packet, which ends the Data Stage for the host: more
+          // data would answer its CSW read. Finish as case 5 (Hi > Di): STALL Bulk-In, then CSW with the residue.
+          TU_LOG_DRV("  READ10 short packet ends Data Stage\r\n");
+          p_msc->stage = MSC_STAGE_STATUS;
+        } else {
           proc_read10_cmd(p_msc);
         }
       } else if (SCSI_CMD_WRITE_10 == p_cbw->command[0]) {
         proc_write10_host_data(p_msc, xferred_bytes);
       } else {
+        if (!is_data_in(p_cbw->dir)) {
+          // a whole-packet controller may take a longer last packet: bytes past the host's length are not data
+          xferred_bytes = tu_min32(xferred_bytes, p_msc->total_len - p_msc->xferred_len);
+        }
         p_msc->xferred_len += xferred_bytes;
 
         // OUT transfer, invoke callback if needed
@@ -593,6 +747,9 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
 
         if ( p_msc->xferred_len >= p_msc->total_len ) {
           // Data Stage is complete
+        #if CFG_TUD_MSC_PAD_SHORT_REPLY
+          p_msc->xferred_len = p_msc->total_len; // fill data after a padded reply is not relevant data for the residue
+        #endif
           p_msc->stage = MSC_STAGE_STATUS;
         } else {
           // This scenario with command that take more than one transfer is already rejected at Command stage
@@ -649,6 +806,14 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
   return true;
 }
 
+bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t xferred_bytes) {
+  (void) event;
+  TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_CLASS, TU_SV_ID_MSC_XFER);
+  bool const ret = mscd_xfer(rhport, ep_addr, xferred_bytes);
+  TU_SYSVIEW_RET(CFG_TUSB_SYSVIEW_LEVEL_CLASS, TU_SV_ID_MSC_XFER);
+  return ret;
+}
+
 /*------------------------------------------------------------------*/
 /* SCSI Command Process
  *------------------------------------------------------------------*/
@@ -669,9 +834,7 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
         resplen = -1;
 
         // set default sense if not set by callback
-        if (p_msc->sense_key == 0) {
-          set_sense_medium_not_present(lun);
-        }
+        set_sense_medium_not_present(lun);
       }
       break;
 
@@ -683,9 +846,7 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
         resplen = -1;
 
         // set default sense if not set by callback
-        if (p_msc->sense_key == 0) {
-          set_sense_medium_not_present(lun);
-        }
+        set_sense_medium_not_present(lun);
       }
       break;
     }
@@ -698,9 +859,7 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
         resplen = -1;
 
         // set default sense if not set by callback
-        if (p_msc->sense_key == 0) {
-          set_sense_medium_not_present(lun);
-        }
+        set_sense_medium_not_present(lun);
       }
       break;
     }
@@ -719,9 +878,7 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
         resplen = -1;
 
         // set default sense if not set by callback
-        if (p_msc->sense_key == 0) {
-          set_sense_medium_not_present(lun);
-        }
+        set_sense_medium_not_present(lun);
       } else {
         scsi_read_capacity10_resp_t read_capa10;
 
@@ -753,9 +910,7 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
         resplen = -1;
 
         // set default sense if not set by callback
-        if (p_msc->sense_key == 0) {
-          set_sense_medium_not_present(lun);
-        }
+        set_sense_medium_not_present(lun);
       } else {
         read_fmt_capa.block_num = tu_htonl(block_count);
         read_fmt_capa.block_size_u16 = tu_htons(block_size);
@@ -830,9 +985,28 @@ static int32_t proc_builtin_scsi(uint8_t lun, uint8_t const scsi_cmd[16], uint8_
   return resplen;
 }
 
+// Retry a READ10/WRITE10 chunk the application answered with TUD_MSC_RET_BUSY or, for WRITE10, consumed only in part.
+// A reset processed meanwhile ended the Data Stage: the retry is then dropped, where a faked transfer completion would
+// have been taken for the next CBW.
+static void proc_io_retry(void* param) {
+  (void) param;
+  mscd_interface_t* p_msc = &_mscd_itf;
+  TU_VERIFY(p_msc->stage == MSC_STAGE_DATA, );
+
+  if (SCSI_CMD_READ_10 == p_msc->cbw.command[0]) {
+    proc_read10_cmd(p_msc);
+  } else {
+    proc_write10_host_data(p_msc, p_msc->write_len);
+  }
+
+  if (p_msc->stage == MSC_STAGE_STATUS) {
+    proc_stage_status(p_msc);
+  }
+}
+
 static void proc_read10_cmd(mscd_interface_t* p_msc) {
   msc_cbw_t const* p_cbw = &p_msc->cbw;
-  uint16_t const block_sz = rdwr10_get_blocksize(p_cbw); // already verified non-zero
+  uint16_t const block_sz = p_msc->block_size; // validated non-zero by rdwr10_validate_cmd()
   TU_VERIFY(block_sz != 0, );
   // Adjust lba & offset with transferred bytes
   uint32_t const lba = rdwr10_get_lba(p_cbw->command) + (p_msc->xferred_len / block_sz);
@@ -851,8 +1025,25 @@ static void proc_read10_cmd(mscd_interface_t* p_msc) {
 
 static void proc_read_io_data(mscd_interface_t* p_msc, int32_t nbytes) {
   const uint8_t rhport = p_msc->rhport;
+  uint16_t const chunk = (uint16_t) tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_msc->cbw.total_bytes - p_msc->xferred_len);
+  if (nbytes > (int32_t) chunk) {
+    TU_LOG_DRV("  IO read() returned more than requested\r\n");
+    nbytes = TUD_MSC_RET_ERROR;
+  }
+
   if (nbytes > 0) {
-    TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, _mscd_epbuf.buf, (uint16_t) nbytes, false),);
+    uint16_t xfer_len = (uint16_t) nbytes;
+  #if CFG_TUD_MSC_PAD_SHORT_REPLY
+    if ((0 != (xfer_len % p_msc->ep_in_mps)) && (xfer_len < chunk)) {
+      // A partial chunk ending in a short packet would end the Data Stage: fill the rest of the host's length with
+      // zeros instead of the case-5 STALL (CFG_TUD_MSC_PAD_SHORT_REPLY). The residue counts only the data read.
+      p_msc->total_len   = p_msc->xferred_len + xfer_len;
+      p_msc->data_padded = true;
+      tu_memclr(_mscd_epbuf.buf + xfer_len, chunk - xfer_len);
+      xfer_len = chunk;
+    }
+  #endif
+    TU_ASSERT(usbd_edpt_xfer(rhport, p_msc->ep_in, _mscd_epbuf.buf, xfer_len, false),);
   } else {
     // nbytes is status
     switch (nbytes) {
@@ -864,8 +1055,8 @@ static void proc_read_io_data(mscd_interface_t* p_msc, int32_t nbytes) {
         break;
 
       case TUD_MSC_RET_BUSY:
-        // not ready yet -> fake a transfer complete so that this driver callback will fire again
-        dcd_event_xfer_complete(rhport, p_msc->ep_in, 0, XFER_RESULT_SUCCESS, false);
+        // not ready yet -> invoke the callback again later
+        usbd_defer_func(proc_io_retry, NULL, false);
         break;
 
       default: break; // nothing to do
@@ -894,13 +1085,17 @@ static void proc_write10_cmd(mscd_interface_t* p_msc) {
 // process new data arrived from WRITE10
 static void proc_write10_host_data(mscd_interface_t* p_msc, uint32_t xferred_bytes) {
   msc_cbw_t const* p_cbw = &p_msc->cbw;
-  uint16_t const block_sz = rdwr10_get_blocksize(p_cbw); // already verified non-zero
+  uint16_t const block_sz = p_msc->block_size; // validated non-zero by rdwr10_validate_cmd()
   TU_VERIFY(block_sz != 0, );
+
+  // a whole-packet controller may take a longer last packet: bytes past the host's length are not data
+  xferred_bytes = tu_min32(xferred_bytes, p_cbw->total_bytes - p_msc->xferred_len);
 
   // Adjust lba & offset with transferred bytes
   uint32_t const lba = rdwr10_get_lba(p_cbw->command) + (p_msc->xferred_len / block_sz);
   uint32_t const offset = p_msc->xferred_len % block_sz;
 
+  p_msc->write_len = (uint16_t) xferred_bytes; // at most CFG_TUD_MSC_EP_BUFSIZE
   p_msc->pending_io = true;
   int32_t nbytes =  tud_msc_write10_cb(p_cbw->lun, lba, offset, _mscd_epbuf.buf, xferred_bytes);
   if (nbytes != TUD_MSC_RET_ASYNC) {
@@ -914,10 +1109,10 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
     // nbytes is status
     switch (nbytes) {
       case TUD_MSC_RET_ERROR:
-        // IO error -> failed this scsi op
+        // IO error -> failed this scsi op. The bytes in the buffer have been received from the host already.
         TU_LOG_DRV("  IO write() failed\r\n");
         set_sense_medium_not_present(p_msc->cbw.lun);
-        fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+        fail_scsi_op_after(p_msc, MSC_CSW_STATUS_FAILED, p_msc->xferred_len + xferred_bytes);
         break;
 
       default: break; // nothing to do
@@ -927,11 +1122,15 @@ static void proc_write_io_data(mscd_interface_t* p_msc, uint32_t xferred_bytes, 
       // Application consume less than what we got including TUD_MSC_RET_BUSY (0)
       const uint32_t left_over = xferred_bytes - (uint32_t)nbytes;
       if (nbytes > 0) {
+        TU_ASSERT((uint32_t)nbytes < CFG_TUD_MSC_EP_BUFSIZE, ); // always true, bounds the memmove for GCC (LTO)
         memmove(_mscd_epbuf.buf, _mscd_epbuf.buf + nbytes, left_over);
+        // the consumed prefix is written: the retry's lba/offset and the Data Stage length continue after it
+        p_msc->xferred_len += (uint32_t) nbytes;
       }
 
-      // fake a transfer complete with adjusted parameters --> callback will be invoked with adjusted parameters
-      dcd_event_xfer_complete(p_msc->rhport, p_msc->ep_out, left_over, XFER_RESULT_SUCCESS, false);
+      // invoke the callback again later with the bytes left over
+      p_msc->write_len = (uint16_t) left_over;
+      usbd_defer_func(proc_io_retry, NULL, false);
     } else {
       // Application consume all bytes in our buffer
       p_msc->xferred_len += xferred_bytes;

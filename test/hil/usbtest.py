@@ -7,10 +7,10 @@ accordingly (see examples/device/usbtest/README.md).
 
 Requires: usbtest kernel module (CONFIG_USB_TEST), testusb binary (built from
 kernel tools/usb/testusb.c), write access to the device's usbfs node
-(tools/88-tinyusb.rules) or sudo.
+(tools/88-tinyusb.rules).
 
 Driver loading and binding, the bounded testusb case run and its verdict, and the
-upstream host controller check are agentrc's hil_usbtest (lib/agentrc, helper/agentrc.py);
+upstream host controller check are agentrc's hil_usbtest (helper/agentrc.py);
 this script picks the battery and its options, and owns the recovery and the report. A case
 gated off by the driver's capability profile (or an in-kernel parameter check) is NOTRUN,
 reported as a failure since every case in the selected battery is expected to run.
@@ -40,6 +40,13 @@ hil_usbtest = agentrc.load_file('skills/hil/scripts/hil_usbtest.py')
 VID = '0525'
 PID = 'a4a0'
 CONNECT_TIMEOUT = hil_usbtest.CONNECT_TIMEOUT
+
+# Quirk flags advertised in bcdDevice bits 4-7 (tier is bits 0-3), see usb_descriptors.h.
+# Each flag maps to the cases the silicon cannot pass at the link speed it names.
+QUIRK_SKIPS = {
+    0x10: ('5000', (14, 21), 'EP0 OUT data stages with wLength % 4 == 1 intermittently dropped at 5 Gbps (silicon erratum)'),
+    0x20: ('5000', (13,), 'halted EP answers a single STALL at 5 Gbps (silicon limitation)'),
+}
 RECOVER_FLASH_TIMEOUT = 90  # bound on the post-hang reflash; typical flash is 10-20s
 RECOVER_RESET_TIMEOUT = 30  # bound on the post-hang probe reset; jlink ResetTarget ~130ms, stlink --rst --go ~100ms
 RECOVER_SETTLE = 5          # after the recovery step, to let a freed ioctl unwind
@@ -65,11 +72,13 @@ def recovery_reserve(flasher: dict) -> int:
     import hil_flash
     name = (flasher.get('name') or '').lower()
     step = RECOVER_RESET_TIMEOUT if hil_flash.reset_primitive(name) else RECOVER_FLASH_TIMEOUT
+    if name == 'openocd_esp':
+        step += _hu().openocd_esp().CLEANUP_TIMEOUT    # its timeout bounds init; reset run and shutdown get this on top
     return (WEDGE_CONFIRM_S + step + _hu().REAP_GRACE + RECOVER_SETTLE + RECOVER_REAP
             + RECOVER_OVERHEAD)
 
 
-HELPER_TIMEOUT = hil_usbtest.HELPER_TIMEOUT   # sudo helpers' bound (dmesg/modprobe/setpci/tee)
+HELPER_TIMEOUT = hil_usbtest.HELPER_TIMEOUT   # the root helpers' bound (hil_root.py verbs)
 
 # Battery per tier, in run order: control sanity, simple bulk, queued, unaligned, unlink,
 # halt/toggle, throughput last.
@@ -81,11 +90,17 @@ TIER_CASES = {
 }
 
 UNLINK_CASES = (11, 12, 24)   # URB unlink mid-transfer: can strand a hub TT buffer (hil_tt)
+# A sibling port's failing enumeration holds the hub's device lock for its whole retry run
+# (~30 s, ~65 s when the hub driver power-cycles the port); hil_tt refuses while the
+# timed-out helper still waits on it, then resets again.
+TT_SETTLE = 90
+TT_POLL = 2
 
 # Per-case testusb parameters (full speed / high speed). All -s/-v values are multiples
 # of 512 so transfers stay packet-aligned at both speeds: the device streams whole max-size
 # packets and a non-aligned IN length would babble. 14/21 must never run with defaults
-# (vary >= length is -EINVAL in the kernel).
+# (vary >= length is -EINVAL in the kernel). SuperSpeed (5000): bulk mps is 1024, so IN sizes
+# and vary steps must be 1024-multiples or the device's whole-packet source overruns the request.
 PARAMS = {
     0: ('-c 1', '-c 1'),
     9: ('-c 256', '-c 500'),  # HS 1000 took 56 of 60 s with 5 batteries on a hub; 500 leaves ~2x
@@ -102,6 +117,19 @@ PARAMS = {
     25: ('-c 32 -s 512', '-c 256 -s 1024'),
     26: ('-c 32 -s 512', '-c 256 -s 1024'),
     **{n: ('-c 16 -s 512 -g 8', '-c 64 -s 1024 -g 8') for n in (15, 16, 22, 23)},
+}
+
+# SuperSpeed overrides (bulk mps 1024); cases not listed keep the high-speed params
+PARAMS_SS = {
+    **{n: '-c 512 -s 2048 -v 1024' for n in (1, 2, 3, 4, 17, 18, 19, 20)},
+    13: '-c 64 -s 1024',
+    29: '-c 64 -s 1024',
+    # ctrl_out: -s must exceed EP0's 512-byte max packet, otherwise every control data stage is a
+    # single packet and the EP0 packet-sequence handling is never exercised. Both WCH SuperSpeed
+    # drivers shipped with a >1-packet control-OUT that always failed, and the 512-byte default
+    # could not see it.
+    14: '-c 256 -s 1024 -v 61',
+    21: '-c 256 -s 1024 -v 61',
 }
 
 CASE_NAMES = {
@@ -131,6 +159,22 @@ def _uo():
     return usb_observe
 
 
+def reset_tt_settled(dev, budget_end=None):
+    """Reset_TT on the device's hub port, retried for up to TT_SETTLE s and none started past
+    `budget_end` (monotonic): True once confirmed."""
+    deadline = time.monotonic() + TT_SETTLE
+    if budget_end is not None:
+        deadline = min(deadline, budget_end)
+    while True:
+        if _tt().reset_tt(dev['sysname'], dev['speed'], run=lambda cmd, **kw: _hu().run_cmd(cmd, **kw)):
+            return True
+        if time.monotonic() + TT_POLL > deadline:
+            return False
+        time.sleep(TT_POLL)
+        if time.monotonic() > deadline:   # overslept
+            return False
+
+
 def find_device(serial):
     """The usbtest device answering `serial` (any, when None): hil_usbtest.find_device's
     {sysname, serial, node, speed, tier}, {'ambiguous': [sysnames]} while a dual-port part
@@ -150,19 +194,18 @@ def bind_usbtest(dev):
 
 
 set_pattern = hil_usbtest.set_pattern
-needs_sudo = hil_usbtest.needs_sudo
-
-sudo_forbidden = False   # set by main when a post-hang recovery was requested
 
 
 def run_case(num, dev, testusb, quick, timeout):
     fs_hs = PARAMS[num][0 if dev['speed'] == '12' else 1]
+    if dev['speed'] == '5000' and num in PARAMS_SS:
+        fs_hs = PARAMS_SS[num]
     if quick:
         fs_hs = re.sub(r'-c (\d+)', lambda m: f'-c {max(1, int(m.group(1)) // 8)}', fs_hs)
     result = {'num': num, 'name': CASE_NAMES[num], 'params': fs_hs}
     # HUNG carries `_proc`, the killed child main() watches after the recovery step
     result.update(hil_usbtest.run_case(testusb, dev['node'], num, fs_hs.split(), timeout,
-                                       wedge_confirm=WEDGE_CONFIRM_S, sudo_forbidden=sudo_forbidden))
+                                       wedge_confirm=WEDGE_CONFIRM_S))
     if result['status'] == 'PASS' and num in (27, 28) and result['secs'] > 0:
         opts = dict(zip(fs_hs.split()[::2], fs_hs.split()[1::2]))
         total = int(opts['-c']) * int(opts['-s']) * int(opts['-g'])
@@ -196,8 +239,9 @@ def recover_hang(board_json, fw, proc, dev):
               f'opening usbfs nodes, and this DUT has a D-state holder on '
               f'its own node): skipping the recovery rather than adding a '
               f'second stray. Give the board a flasher_recover entry (openocd '
-              f'pinned with vid_pid or over a VID-filtered interface cfg) to '
-              f'enable recovery for it.',
+              f'pinned with vid_pid or over a VID-filtered interface cfg), in '
+              f'agentrc\'s board registry for a board with a probe, to enable '
+              f'recovery for it.',
               file=sys.stderr)
         return False
     reset_fn = hil_flash.reset_primitive(fname)
@@ -217,10 +261,6 @@ def recover_hang(board_json, fw, proc, dev):
     except Exception as e:
         print(f'recovery step raised: {e}', file=sys.stderr)
     time.sleep(RECOVER_SETTLE)     # let the freed ioctl unwind
-    if proc is None:
-        print('cannot confirm the recovery: testusb ran under sudo, so the '
-              'killed child is the wrapper', file=sys.stderr)
-        return False
     try:
         proc.wait(timeout=RECOVER_REAP)
     except subprocess.TimeoutExpired:
@@ -229,6 +269,13 @@ def recover_hang(board_json, fw, proc, dev):
         return False
     print('recovery freed the device: testusb reaped', file=sys.stderr)
     return True
+
+
+def recovery_left() -> dict:
+    """What recover_hang's openocd_esp operation left not proven ended, by USJ serial
+    (hil_flash.left_pending): this process's latch ends with it, and the provider's record can
+    clear an entry before the parent checks the board, so the --json result hands it on."""
+    return getattr(sys.modules.get('hil_flash'), 'left_pending', {})
 
 
 def strays_on(serial):
@@ -330,9 +377,11 @@ def main():
 
     # a stale/foreign device advertising an out-of-range tier must not silently run an
     # empty battery ('0/0 passed' would read as green in CI)
-    tier = args.tier or dev['tier']
+    bcd = dev['tier']   # bcdDevice low byte: tier in bits 0-3, quirk flags in bits 4-7
+    quirks = bcd & 0xf0
+    tier = args.tier or bcd & 0x0f
     if not 1 <= tier <= max(TIER_CASES):
-        sys.exit(f"device advertises tier {tier} (bcdDevice ...{tier:02x}); reflash a usbtest build "
+        sys.exit(f"device advertises tier {tier} (bcdDevice ...{bcd:02x}); reflash a usbtest build "
                  f"or pass --tier 1..{max(TIER_CASES)} — refusing to run an unknown/empty battery")
     if args.tests:
         cases = []
@@ -353,15 +402,22 @@ def main():
 
     # before touching the device: an incompatible host exits here, before any bind
     check_host_compat(dev)
-    # run_case would wrap testusb in sudo, where a HUNG case's reap only proves the wrapper
-    # exited, so the recovery the caller asked for could never be confirmed
-    global sudo_forbidden
-    sudo_forbidden = bool(args.recover_board)
-    if sudo_forbidden and needs_sudo(dev['node']):
-        sys.exit(f"{dev['node']} is not writable: testusb would run under sudo, where a "
-                 'post-hang recovery cannot be confirmed; install tools/88-tinyusb.rules')
 
     results = []
+    # quirk-gated skips apply to the tier battery only; explicit --tests still runs the cases.
+    # Each erratum names the link speed it applies to, since a quirk bit advertised by a part that
+    # supports both speeds is not necessarily a limitation at both.
+    if not args.tests:
+        for flag, (speed, skip_cases, why) in QUIRK_SKIPS.items():
+            if not quirks & flag or dev['speed'] != speed:
+                continue
+            for num in [n for n in cases if n in skip_cases]:
+                results.append({'num': num, 'name': CASE_NAMES[num], 'status': 'SKIP',
+                                'detail': f'{why} (bcdDevice quirk 0x{flag:02x})'})
+                if not args.json:
+                    r = results[-1]
+                    print(f"test {num:2d} {r['name']:22s} {r['status']:6s} {r['detail']}")
+            cases = [n for n in cases if n not in skip_cases]
     unrecovered_hang = False
     try:
         bind_usbtest(dev)
@@ -398,10 +454,9 @@ def main():
                                                     r.pop('_proc'), dev)
                 break
             if (num in UNLINK_CASES or r['status'] != 'PASS') and \
-                    not _tt().reset_tt(dev['sysname'], dev['speed'],
-                                       run=lambda cmd, **kw: _hu().run_cmd(cmd, **kw)):
-                # unconfirmed (hil_tt.reset_tt): the rest may stall on the same port. Not a
-                # wedge of this device -- a sibling port's enumeration can hold the hub.
+                    not reset_tt_settled(dev, t_start + args.budget if args.budget else None):
+                # unconfirmed (hil_tt.reset_tt) even after waiting out a hub-lock stall: the rest
+                # may stall on the same port. Not a wedge of this device.
                 abort_reason = f'Reset_TT after case {num} unconfirmed'
                 if r['status'] == 'PASS':   # the battery must not read as a clean pass
                     r.update(status='FAIL', detail=abort_reason)
@@ -452,18 +507,24 @@ def main():
     # BUDGET, not NOTRUN: NOTRUN is a case the kernel gated off, a real result that stays in
     # `failed`; counting never-run cases as failures sends a maintainer bisecting them
     notrun = [r for r in results if r['status'] == 'BUDGET']
-    failed = [r for r in results if r['status'] not in ('PASS', 'BUDGET')]
+    # SKIP is the same idea from the other side: cases the DEVICE documents as unsupported via
+    # its bcdDevice quirk bits. Never executed either, so they stay out of `failed` and are
+    # reported separately rather than silently shrinking the denominator.
+    skipped = sum(1 for r in results if r['status'] == 'SKIP')
+    failed = [r for r in results if r['status'] not in ('PASS', 'BUDGET', 'SKIP')]
     ran = len(results)
     if args.json:
         # `wedged` also covers the aborts with no HUNG case, which the caller cannot infer
         print(json.dumps({'serial': dev['serial'], 'speed': dev['speed'], 'tier': tier,
-                          'passed': ran - len(failed) - len(notrun),
-                          'failed': len(failed), 'notrun': len(notrun),
+                          'passed': ran - len(failed) - len(notrun) - skipped,
+                          'failed': len(failed), 'notrun': len(notrun), 'skipped': skipped,
                           'wedged': bool(unrecovered_hang),
+                          'left_pending': recovery_left(),
                           'cases': results}, indent=2))
     else:
-        print(f"{ran - len(failed) - len(notrun)}/{ran} passed"
-              + (f", {len(notrun)} not run" if notrun else ""))
+        print(f"{ran - len(failed) - len(notrun) - skipped}/{ran} passed"
+              + (f", {len(notrun)} not run" if notrun else "")
+              + (f", {skipped} skipped" if skipped else ""))
         for r in failed:
             print(f"  FAILED test {r['num']}: {r.get('detail', '')}")
             if r.get('dmesg'):

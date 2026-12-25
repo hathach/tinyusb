@@ -80,6 +80,9 @@ typedef enum {
   HUB_PROTOCOL_HIGH_SPEED_MTT = 2, // Hi-speed hub with multiple TTs
 } hub_protocol_t;
 
+// Hub descriptor type (USB 2.0 Table 11-13), for the high byte of wValue in GetHubDescriptor
+#define HUB_DESC_TYPE_HUB 0x29
+
 typedef struct TU_ATTR_PACKED{
   uint8_t  bLength           ; ///< Size of descriptor
   uint8_t  bDescriptorType   ; ///< Other_speed_Configuration Type
@@ -201,6 +204,14 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
 bool     hub_set_config(uint8_t daddr, uint8_t itf_num);
 bool     hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t xferred_bytes);
 void     hub_close(uint8_t dev_addr);
+
+//--------------------------------------------------------------------+
+// Transaction Translator
+//--------------------------------------------------------------------+
+#if CFG_TUH_HUB
+bool hub_tt_multi(uint8_t hub_addr);
+bool hub_iso_split_slot(uint8_t used, uint16_t packet_size, uint8_t dir, uint8_t* slot);
+#endif
 
 #ifdef __cplusplus
  }

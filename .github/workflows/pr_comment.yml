@@ -9,17 +9,31 @@ on:
 jobs:
   # Resolve the PR number from trusted workflow_run metadata, NOT from build artifacts: a forked PR
   # controls its own Build run and could plant any number, which the privileged jobs below would
-  # then post to. Same-repo PRs populate workflow_run.pull_requests; for forks it is empty, so look
-  # the PR up by the trusted head SHA.
+  # then post to. agentrc's gh_pr_comment.py (at the default branch's pin) takes a same-repo PR from
+  # workflow_run.pull_requests whose base is this repo, else a fork's open PR by its trusted head
+  # repo, branch and SHA. None, or several, leave the number empty and the comment jobs skip; an
+  # API error fails this job, never read as "no PR".
   pr_number:
     if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
       number: ${{ steps.resolve.outputs.number }}
+      fork_firmware: ${{ steps.firmware.outputs.built }}
+      # the ids of the artifacts that were sized, the only ones the rig downloads
+      fork_artifacts: ${{ steps.firmware.outputs.artifacts }}
+      # why the rig does not take the firmware, empty when it does
+      fork_refused: ${{ steps.firmware.outputs.refused }}
+      fork: ${{ github.event.workflow_run.head_repository.full_name != github.repository }}
     steps:
+      - name: Checkout default branch scripts
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
       - name: Resolve PR number
         id: resolve
         env:
@@ -30,18 +44,309 @@ jobs:
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
-          # Every lookup is best-effort: on any miss the number stays empty and the comment jobs
-          # below simply skip (never a failed check).
-          # Same-repo PRs: workflow_run.pull_requests is populated.
-          num=$(printf '%s' "$PRS_JSON" | jq -r '.[0].number // empty')
-          # Fork PRs: pull_requests is empty. Find the open PR by its trusted head ref and confirm
-          # its head SHA matches the built commit.
-          if [ -z "$num" ] && [ -n "$HEAD_BRANCH" ] && [ -n "$HEAD_REPO" ]; then
-            num=$(gh api --method GET "repos/$REPO/pulls" \
-              -f state=open -f head="${HEAD_REPO%%/*}:$HEAD_BRANCH" \
-              --jq '[.[] | select(.head.sha == env.HEAD_SHA)][0].number // empty' 2>/dev/null || true)
-          fi
+          # assignments, so a failed fetch or lookup (exit 2: the API cannot tell) fails the step
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          num=$(python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" pr --repo "$REPO" --head-sha "$HEAD_SHA" \
+            --head-branch "$HEAD_BRANCH" --head-repo "$HEAD_REPO" --prs "$PRS_JSON")
           echo "number=$num" >> "$GITHUB_OUTPUT"
+
+      # a PR that built no firmware must not wait for a rig's one job slot. The size is checked here, before the
+      # rig downloads anything, and an unknown one is refused; hil_fork.py bounds what the archives unpack to
+      - name: Look for a fork's firmware
+        id: firmware
+        if: github.event.workflow_run.head_repository.full_name != github.repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          limit=$((512 << 20))   # bytes; a full run's are about 270 MB
+          # of each name the latest, the one download-artifact takes
+          if ! { list=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100") &&
+                 sized=$(jq -rs '[.[].artifacts[] | select(.name | startswith("binaries-"))] | group_by(.name)
+                   | map(max_by(.id)) | if length == 0 then empty
+                     else "\(map(.size_in_bytes) | add) \(map(.id) | join(","))" end' <<< "$list"); }; then
+            echo "refused=the sizes of its artifacts could not be read" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          read -r size ids <<< "$sized"
+          if [ -z "$size" ]; then
+            echo "No binaries-* artifact"
+          elif [ "$size" -le "$limit" ]; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            echo "artifacts=$ids" >> "$GITHUB_OUTPUT"
+          else
+            echo "refused=its artifacts are $size bytes, over the $limit limit" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------
+  # The `hil-fork` commit status on a fork's PR head: a workflow_run job's own check lands on the default
+  # branch. Set by these hosted jobs, never by hil-fork, whose token only reads.
+  # ---------------------------------------
+  hil-fork-pending:
+    needs: pr_number
+    if: >
+      needs.pr_number.outputs.fork == 'true' &&
+      (needs.pr_number.outputs.fork_firmware == 'true' || needs.pr_number.outputs.fork_refused != '') &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      needs.pr_number.outputs.number != ''
+    runs-on: ubuntu-latest
+    # shared with hil-fork-status: one check and post at a time per commit, every pending job queued in order
+    concurrency:
+      group: hil-fork-status-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      statuses: write
+    steps:
+      - name: Set the pending status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # another Build run or attempt on this commit has its own run of this workflow: the newest, by its id, keeps
+          # the status. An assignment, so a failed lookup fails the step
+          last=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+            --jq '.statuses[] | select(.context == "hil-fork") | .target_url // empty')
+          last=${last##*/}
+          if [[ "$last" =~ ^[0-9]+$ ]] && [ "$last" -gt "${RIG_URL##*/}" ]; then
+            echo "The status is the newer run $last's"
+            exit 0
+          fi
+          gh api --silent "repos/$REPO/statuses/$HEAD_SHA" -f context=hil-fork -f state=pending \
+            -f target_url="$RIG_URL" -f description='Waiting for the rigs'
+
+  # needs hil-fork-pending too, so the pending status never lands last
+  hil-fork-status:
+    needs: [ pr_number, hil-fork-pending, hil-fork ]
+    if: always() && needs.hil-fork-pending.result != 'skipped'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: hil-fork-status-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      statuses: write
+    steps:
+      - name: Set the final status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RIG_RESULT: ${{ needs.hil-fork.result }}
+          REFUSED: ${{ needs.pr_number.outputs.fork_refused }}
+          TESTED: ${{ needs.hil-fork.outputs.tinyusb || needs.hil-fork.outputs.hfp }}
+          TINYUSB_REFUSED: ${{ needs.hil-fork.outputs.tinyusb_refused }}
+          HFP_REFUSED: ${{ needs.hil-fork.outputs.hfp_refused }}
+          STALE: ${{ needs.hil-fork.outputs.stale }}
+        run: |
+          case "$RIG_RESULT" in
+            success)
+              # a leg that tested nothing passes: no pass when that is all of them
+              if [ -n "$TESTED" ]; then
+                state=success; text='The rig jobs passed'
+                # what the pass does not cover, within the 140 characters of a description
+                refused="${TINYUSB_REFUSED:+ tinyusb $TINYUSB_REFUSED}${HFP_REFUSED:+ hfp $HFP_REFUSED}"
+                if [ -n "$refused" ]; then
+                  text+="; boards not run, firmware refused:$refused (see the PR comment)"
+                fi
+                if [ -n "$STALE" ]; then text+='; a rig ran none, superseded'; fi
+              elif [ -n "$STALE" ]; then
+                state=error; text='Not tested: a newer push or Build attempt superseded this one'
+              else
+                state=error
+                text='Nothing was tested: no rig had a board to test, or every test was skipped (see the PR comment)'
+              fi ;;
+            failure) state=failure; text='A rig job failed' ;;
+            cancelled) state=error; text='A rig job was cancelled' ;;
+            *) state=error; text="The rig jobs did not run${REFUSED:+: $REFUSED}" ;;
+          esac
+          # as hil-fork-pending's
+          last=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+            --jq '.statuses[] | select(.context == "hil-fork") | .target_url // empty')
+          last=${last##*/}
+          if [[ "$last" =~ ^[0-9]+$ ]] && [ "$last" -gt "${RIG_URL##*/}" ]; then
+            echo "The status is the newer run $last's"
+            exit 0
+          fi
+          gh api --silent "repos/$REPO/statuses/$HEAD_SHA" -f context=hil-fork -f state="$state" \
+            -f target_url="$RIG_URL" -f description="$text"
+
+  # ---------------------------------------
+  # build.yml's hil-tinyusb and hil-tinyusb-esp for a fork's PR: the harness, roster and agentrc pin of
+  # the default branch, the firmware of the fork's Build run (hil_fork.py), in one run over each rig.
+  # hil-hfp-iar has no counterpart: it builds the PR's source on the rig.
+  # ---------------------------------------
+  hil-fork:
+    needs: pr_number
+    if: >
+      needs.pr_number.outputs.fork == 'true' && needs.pr_number.outputs.fork_firmware == 'true' &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      needs.pr_number.outputs.number != ''
+    name: hil-fork (${{ matrix.display }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - display: tinyusb.json
+            runner: [ self-hosted, X64, hathach, hardware-in-the-loop ]
+          - display: hfp.json
+            runner: [ self-hosted, Linux, X64, hifiphile ]
+    runs-on: ${{ matrix.runner }}
+    # as hil-tinyusb: above hil_test.py's 60 min pool guard
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
+    # `true` from a rig where a test passed; a name per rig, as the legs would overwrite a shared one
+    outputs:
+      tinyusb: ${{ steps.tested.outputs.tinyusb }}
+      hfp: ${{ steps.tested.outputs.hfp }}
+      # how many boards' firmware was refused, unset for none
+      tinyusb_refused: ${{ steps.test.outputs.tinyusb_refused }}
+      hfp_refused: ${{ steps.test.outputs.hfp_refused }}
+      # `true` from any leg that tested nothing for a superseded run; an empty output overwrites none
+      stale: ${{ steps.fresh.outputs.stale }}
+    env:
+      HIL_JSON: test/hil/${{ matrix.display }}
+      # as build.yml's: a cancelled run's report is written before the runner's kill
+      HIL_STOP_GRACE_S: '5'
+    steps:
+      # RUNNER_TEMP is emptied for every job: a re-run repeats the whole selection
+      - name: Set HIL report dir
+        run: echo "HIL_REPORT_DIR=$RUNNER_TEMP/hil-report" >> "$GITHUB_ENV"
+
+      - name: Clean workspace
+        run: |
+          rm -rf "${{ github.workspace }}"
+          mkdir -p "${{ github.workspace }}"
+
+      # the default branch, never the fork's ref
+      - name: Checkout default branch
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Get agentrc
+        run: python3 test/hil/helper/agentrc.py fetch
+
+      # the wait for the rig can outlast the push: a superseded run's result would only be discarded. Before the
+      # download, which falls short once a Build re-run replaced the artifacts; a step of its own, so the harness never
+      # holds the token
+      - name: Check the firmware is still the PR's latest
+        id: fresh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.pr_number.outputs.number }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          rc=0
+          python3 test/hil/helper/hil_fork.py fresh --repo "$REPO" --pr "$PR" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" --workflow build.yml || rc=$?
+          case $rc in
+            0) ;;
+            4) echo "::warning::Not tested: a newer push or Build attempt superseded run $RUN_ID"
+               echo "stale=true" >> "$GITHUB_OUTPUT"
+               python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" \
+                 '_Not tested: a newer push or Build attempt superseded this one._' --report-dir "$HIL_REPORT_DIR" ;;
+            # hil-comment checks again before it posts, so testing a stale run costs rig time alone
+            *) echo "::warning::cannot tell whether run $RUN_ID is still the PR's latest (exit $rc): testing it" ;;
+          esac
+
+      # outside the checkout and left zipped: hil_fork.py unpacks within its limits, then copies in only the files the
+      # harness flashes. By id: a re-run of the Build run since may have uploaded others, never sized. Not merged: each
+      # archive in its own directory, so none overwrites another
+      - name: Download the fork's firmware
+        if: steps.fresh.outputs.stale != 'true'
+        timeout-minutes: 5
+        uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          artifact-ids: ${{ needs.pr_number.outputs.fork_artifacts }}
+          path: ${{ runner.temp }}/fork-firmware
+          skip-decompress: true
+
+      # download-artifact only warns about an id that a re-run of the Build run superseded: never test the rest alone
+      - name: Check every sized artifact downloaded
+        if: steps.fresh.outputs.stale != 'true'
+        env:
+          ARTIFACTS: ${{ needs.pr_number.outputs.fork_artifacts }}
+        run: |
+          IFS=, read -ra ids <<< "$ARTIFACTS"
+          # one file per artifact, counted as an x each: its name may hold a line break
+          got=$(find "$RUNNER_TEMP/fork-firmware" -type f -exec echo x \; | wc -l)
+          if [ "$got" -lt "${#ids[@]}" ]; then
+            echo "::error::Only $got of the ${#ids[@]} sized artifacts downloaded, a Build re-run superseded the others"
+            exit 1
+          fi
+
+      - name: Test on actual hardware
+        id: test
+        if: steps.fresh.outputs.stale != 'true'
+        run: |
+          rc=0
+          BOARDS=$(python3 test/hil/helper/hil_fork.py admit "$RUNNER_TEMP/fork-firmware" "$HIL_JSON") || rc=$?
+          case $rc in
+            0) none='_No firmware of this pull request for a board on this rig._' ;;
+            3) none='_The firmware of this pull request was refused, or is for no test of a board on this rig._' ;;
+            *) exit $rc ;;
+          esac
+          # no -b would test the whole roster
+          if [ -z "$BOARDS" ]; then
+            python3 test/hil/helper/hil_report.py no-selection "$HIL_JSON" "$none" --report-dir "$HIL_REPORT_DIR"
+            exit $rc
+          fi
+          exec python3 test/hil/hil_test.py --retry 1 $BOARDS "$HIL_JSON"
+
+      # build.yml's hil_wait_boards: the boards a cancel or a stop left end their cleanup before the job does
+      - name: Wait for stopped HIL boards
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 test/hil/helper/wait_job_processes.py --timeout 120
+
+      # hil_test.py exits 0 when every test was skipped. After a success alone: a failed leg's status is its failure
+      - name: Check a test passed
+        id: tested
+        run: python3 test/hil/helper/hil_fork.py tested "$HIL_JSON" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare HIL report
+        if: always()
+        run: |
+          rc=0
+          if ! python3 test/hil/helper/hil_report.py prepare --report-dir "$HIL_REPORT_DIR"; then
+            rc=1
+            rm -rf "$HIL_REPORT_DIR"
+            mkdir -p "$HIL_REPORT_DIR"
+            touch "$HIL_REPORT_DIR/hil_report.unprepared"
+          fi
+          # the artifact outlives this attempt: hil-comment tells by it a report that a later one did not replace
+          echo "$GITHUB_RUN_ATTEMPT" > "$HIL_REPORT_DIR/hil_report.run_attempt"
+          exit $rc
+
+      - name: Upload HIL report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hil-report-${{ matrix.display }}
+          # the allowlist of report files, as build.yml's
+          path: |
+            ${{ runner.temp }}/hil-report/hil_report.md
+            ${{ runner.temp }}/hil-report/hil_report.json
+            ${{ runner.temp }}/hil-report/hil_report.fork.md
+            ${{ runner.temp }}/hil-report/hil_report.attempts/
+            ${{ runner.temp }}/hil-report/hil_report.unprepared
+            ${{ runner.temp }}/hil-report/hil_report.run_attempt
+            ${{ runner.temp }}/hil-report/audio/
+          if-no-files-found: ignore
+          overwrite: true
 
   # ---------------------------------------
   # Combine the rigs' HIL reports into one sticky PR comment (one table per rig).
@@ -50,49 +355,229 @@ jobs:
   # on build/HIL failure (when the report matters most); skips only on cancellation.
   # ---------------------------------------
   hil-comment:
-    needs: pr_number
+    needs: [ pr_number, hil-fork ]
+    # whatever hil-fork's outcome, or skipped
     if: >
-      github.event.workflow_run.conclusion != 'cancelled' &&
+      !cancelled() && github.event.workflow_run.conclusion != 'cancelled' &&
       needs.pr_number.outputs.number != ''
     runs-on: ubuntu-latest
+    # one sticky post at a time per PR, every pending job queued in order (as code-size-comment)
+    concurrency:
+      group: hil-comment-${{ needs.pr_number.outputs.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
+      contents: read
       actions: read
       pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      FORK: ${{ needs.pr_number.outputs.fork }}
+      # the run whose HIL reports count: a fork's Build run could upload forged ones, so for a fork only this run's
+      HIL_RUN_ID: ${{ needs.pr_number.outputs.fork == 'true' && github.run_id || github.event.workflow_run.id }}
     steps:
+      # the SystemView section's scripts: the default branch's, never the PR's; its records are data
+      - name: Checkout default branch scripts
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # agentrc at the default branch's pin: gh_pr_comment.py and the SystemView decoder; without it the post cannot
+      # tell (exit 2) and fails, so a failed fetch fails here first
+      - name: Get agentrc
+        run: python3 test/hil/helper/agentrc.py fetch
+
       - name: Download HIL reports
         uses: actions/download-artifact@v5
         with:
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ env.HIL_RUN_ID }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: hil-report-*
           path: hil-reports
         continue-on-error: true
+        timeout-minutes: 5
+
+      # download-artifact extracts a lone artifact into the path itself, losing the name the combine step and
+      # sysview_ci.py read the rig from: put it back under hil-reports/<artifact name>/
+      - name: Normalize HIL report layout
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          RUN_ID: ${{ env.HIL_RUN_ID }}
+        run: |
+          [ -d hil-reports ] || exit 0
+          if [ -z "$(find hil-reports -mindepth 1 -maxdepth 1 ! -name 'hil-report-*' -print -quit)" ]; then exit 0; fi
+          names=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name | select(startswith("hil-report-"))' | sort -u)
+          if ! [[ "$names" =~ ^hil-report-[A-Za-z0-9._-]+$ ]]; then
+            echo "::warning::cannot name the HIL report files in hil-reports/; the run's artifacts: ${names:-none}"
+            exit 0
+          fi
+          mkdir "hil-reports/$names"
+          find hil-reports -mindepth 1 -maxdepth 1 ! -name "$names" -exec mv {} "hil-reports/$names/" \;
+
+      # hil-fork captures none, and a fork's own are not the rig's
+      - name: Download SystemView captures
+        id: sv-download
+        if: env.FORK != 'true'
+        uses: actions/download-artifact@v5
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: sysview-*
+          path: ${{ runner.temp }}/sysview/pr
+        continue-on-error: true
+        timeout-minutes: 5
+
+      # a run a newer push or attempt supersedes would only discard the SystemView work below; the post checks again
+      # right before its write
+      - name: Check the run is still the PR's latest
+        id: early-current
+        if: env.FORK != 'true'
+        env:
+          PR: ${{ needs.pr_number.outputs.number }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          # outcome, not conclusion: continue-on-error turns a failed download's conclusion into success
+          PR_DOWNLOAD: ${{ steps.sv-download.outcome }}
+        run: |
+          SV="$RUNNER_TEMP/sysview"
+          mkdir -p "$SV"
+          # find, not a glob: a download of one artifact extracts into the path itself, of several each into its own
+          # subdirectory
+          if [ -n "$(find "$SV/pr" -name 'sysview-*.json' -print -quit 2>/dev/null)" ]; then
+            # until a later step renders the report, or names its own failure
+            echo '_SystemView report unavailable: a step did not finish (see the job log)._' > "$SV/notice.md"
+          elif [ "$PR_DOWNLOAD" != success ]; then
+            echo '_SystemView report unavailable: the captures did not download (see the job log)._' > "$SV/notice.md"
+          # no record at all: silent unless a HIL report shows a board tested whose capture should have recorded
+          elif ! python3 test/hil/sysview_ci.py unrecorded hil-reports "$SV/pr" > "$SV/notice.md"; then
+            echo '_SystemView report unavailable: checking the HIL reports for captures failed (see the job log)._' \
+              > "$SV/notice.md"
+          fi
+          # 1: superseded, nothing to render; 2: unknown, left to the post to fail on
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          rc=0
+          python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" fresh --repo "$REPO" --pr "$PR" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" --workflow build.yml || rc=$?
+          case $rc in
+            0) echo "current=true" >> "$GITHUB_OUTPUT" ;;
+            1) ;;
+            *) echo "::warning::cannot tell whether run $RUN_ID is still the PR's latest (exit $rc): no SystemView" ;;
+          esac
+
+      # Every SystemView step is best effort and bounded: a failure or a step its timeout cut leaves a notice in the
+      # section, never the HIL comment unposted.
+      - name: Find the SystemView baseline
+        id: sv-baseline
+        if: steps.early-current.outputs.current == 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          PR: ${{ needs.pr_number.outputs.number }}
+        run: |
+          SV="$RUNNER_TEMP/sysview"
+          mkdir -p "$SV/pr"
+          if [ -z "$(find "$SV/pr" -name 'sysview-*.json' -print -quit)" ]; then exit 0; fi
+          python3 test/hil/sysview_ci.py baseline --repo "$REPO" --pr "$PR" --current "$SV/pr" \
+            --info "$SV/baseline.json"
+          echo "run_id=$(jq -r '.run_id // empty' "$SV/baseline.json")" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download SystemView baseline captures
+        id: sv-base-download
+        if: steps.sv-baseline.outputs.run_id != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@v5
+        with:
+          run-id: ${{ steps.sv-baseline.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pattern: sysview-*
+          path: ${{ runner.temp }}/sysview/base
+
+      - name: Render the SystemView report
+        if: steps.sv-baseline.outputs.ready == 'true'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          BASELINE_RUN_ID: ${{ steps.sv-baseline.outputs.run_id }}
+          # outcome, not conclusion: continue-on-error turns a failed download's conclusion into success
+          PR_DOWNLOAD: ${{ steps.sv-download.outcome }}
+          BASE_DOWNLOAD: ${{ steps.sv-base-download.outcome }}
+        run: |
+          SV="$RUNNER_TEMP/sysview"
+          mkdir -p "$SV/base"
+          # a failed or partial baseline download would read its missing boards as "new": report the PR alone
+          if [ -n "$BASELINE_RUN_ID" ] && { [ "$BASE_DOWNLOAD" != success ] ||
+               [ -z "$(find "$SV/base" -name 'sysview-*.json' -print -quit)" ]; }; then
+            jq -n --arg run "$BASELINE_RUN_ID" '{sha: null, url: null, exact: false, run_id: null,
+              note: "the captures of baseline run \($run) did not download (see the job log)"}' > "$SV/baseline.json"
+            rm -rf "$SV/base" && mkdir "$SV/base"
+          fi
+          # the default branch's decoder: agentrc at its pin, which "Get agentrc" fetched
+          python3 test/hil/sysview_ci.py decode "$SV/pr" --budget-s 300 || true
+          python3 test/hil/sysview_ci.py decode "$SV/base" --budget-s 300 || true
+          if python3 test/hil/sysview_ci.py report "$SV/base" "$SV/pr" --baseline-info "$SV/baseline.json" \
+               --hil-reports hil-reports -o "$SV/report.md"; then
+            rm -f "$SV/notice.md"
+            # a failed download can leave some of the run's sysview-* artifacts extracted and not others
+            if [ "$PR_DOWNLOAD" != success ] && [ -s "$SV/report.md" ]; then
+              printf '\n%s\n' '_Some SystemView captures did not download (see the job log): boards may be missing._' \
+                >> "$SV/report.md"
+            fi
+          else
+            echo '_SystemView report unavailable: rendering it failed (see the job log)._' > "$SV/notice.md"
+          fi
 
       - name: Combine rig reports (one table per rig)
         id: combine
+        env:
+          PR: ${{ needs.pr_number.outputs.number }}
+          RIG_RESULT: ${{ needs.hil-fork.result }}
+          REFUSED: ${{ needs.pr_number.outputs.fork_refused }}
+          RIG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           shopt -s nullglob
+          SV="$RUNNER_TEMP/sysview"
           dirs=(hil-reports/hil-report-*)
-          if [ ${#dirs[@]} -eq 0 ]; then
-            # No rig produced a report: PR selection matched no board anywhere, or the
-            # HIL jobs did not run at all. Post it rather than exiting, so a table from
-            # an earlier push is replaced instead of being left to look current.
-            echo "No HIL reports found"
-            {
-              echo "## Hardware-in-the-loop (HIL) Test Report"
-              echo
-              echo "_No HIL run for this push (no affected boards, or hardware testing did not run)._"
-            } > hil_combined.md
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          [ ${#dirs[@]} -eq 0 ] && echo "No HIL reports found"
           {
             echo "## Hardware-in-the-loop (HIL) Test Report"
             echo
+            if [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
+              echo "_[Rig run]($RIG_URL)_"
+              echo
+              # a failed lookup never costs the hardware result
+              if gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename' > "$RUNNER_TEMP/changed"; then
+                python3 test/hil/helper/hil_fork.py changed "$RUNNER_TEMP/changed"
+              else
+                echo "⚠️ _Whether this pull request changes the rig's harness could not be read._"
+              fi
+              echo
+            fi
+            if [ ${#dirs[@]} -eq 0 ] && [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
+              echo "_No HIL result for this push: the rig jobs left no report._"
+            elif [ ${#dirs[@]} -eq 0 ] && [ -n "$REFUSED" ]; then
+              echo "_No HIL run for this push, the firmware of the fork was refused: $REFUSED._"
+            elif [ ${#dirs[@]} -eq 0 ]; then
+              # No rig produced a report: PR selection matched no board anywhere, or the
+              # HIL jobs did not run at all. Post it rather than exiting, so a table from
+              # an earlier push is replaced instead of being left to look current.
+              echo "_No HIL run for this push (no affected boards, or hardware testing did not run)._"
+            fi
             for d in "${dirs[@]}"; do
               [ -d "$d" ] || continue
               echo "### ${d#hil-reports/hil-report-}"
               echo
+              if [ "$FORK" = true ] &&
+                 [ "$(cat "$d/hil_report.run_attempt" 2>/dev/null)" != "$GITHUB_RUN_ATTEMPT" ]; then
+                echo "⚠️ _From an earlier attempt: the latest did not re-run this rig, or got no report from it._"
+                echo
+              fi
+              if [ -s "$d/hil_report.fork.md" ]; then cat "$d/hil_report.fork.md"; echo; fi
               if [ -e "$d/hil_report.unprepared" ]; then
                 # the leg could not prepare its report: never show Markdown it did not vouch for
                 echo "_HIL report unavailable: the latest attempt could not prepare it (see the job log)._"
@@ -101,21 +586,46 @@ jobs:
               fi
               echo
             done
+            if [ ${#dirs[@]} -gt 0 ] && [ "$FORK" = true ] && [ "$RIG_RESULT" != skipped ]; then
+              # hil-fork's legs: one that no attempt got a report from
+              for rig in tinyusb.json hfp.json; do
+                [ -d "hil-reports/hil-report-$rig" ] && continue
+                echo "### $rig"
+                echo
+                echo "_HIL report unavailable: this rig left no report (see the job log)._"
+                echo
+              done
+            fi
+            # the SystemView section, or why it is missing
+            for f in "$SV/report.md" "$SV/notice.md"; do
+              if [ -s "$f" ]; then echo; cat "$f"; break; fi
+            done
           } > hil_combined.md
           # Fork PRs can influence report content and this job posts in base-repo context, so
           # neutralize @-mentions (insert a zero-width space) to prevent notification abuse.
           zwsp=$(printf '\342\200\213')
           sed -i -E "s/@([A-Za-z0-9_-])/@${zwsp}\1/g" hil_combined.md
           cat hil_combined.md
-          echo "found=true" >> "$GITHUB_OUTPUT"
 
+      # agentrc's sticky post keeps marocchino's marker for the header, so it updates that action's earlier comment.
+      # It rechecks freshness right before the write: 1: superseded, a newer run posts; 2: unknown, never a silent skip
       - name: Post HIL report as sticky PR comment
-        if: steps.combine.outputs.found == 'true'
-        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
-        with:
-          header: hil-report
-          path: hil_combined.md
-          number: ${{ needs.pr_number.outputs.number }}
+        env:
+          PR: ${{ needs.pr_number.outputs.number }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          rc=0
+          python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" post --repo "$REPO" --pr "$PR" --header hil-report \
+            --body-file hil_combined.md --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA" \
+            --workflow build.yml || rc=$?
+          case $rc in
+            0|1) ;;
+            *) echo "::error::HIL report comment not posted (exit $rc): see the reason above"
+               exit 1 ;;
+          esac
 
   # ---------------------------------------
   # Code size of the PR's CI-pinned boards against the master push run of the commit it was
@@ -130,6 +640,12 @@ jobs:
       needs.pr_number.outputs.number != ''
     runs-on: ubuntu-latest
     continue-on-error: true
+    # the sticky post is a lookup then a write: one at a time per PR, every pending job queued in order (as
+    # membrowse-comment.yml), so a superseded one stops at its freshness check and the newest posts last
+    concurrency:
+      group: code-size-comment-${{ needs.pr_number.outputs.number }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       actions: read
@@ -147,12 +663,13 @@ jobs:
       # comparison below fails and the comment says so
       - name: Get agentrc
         continue-on-error: true
-        run: python3 tools/get_deps.py lib/agentrc
+        run: python3 test/hil/helper/agentrc.py fetch
 
       # every step up to the freshness check must succeed, even with nothing to compare:
       # a failed one would skip the post and leave an earlier push's table looking current
       - name: Download code size snapshots
         continue-on-error: true
+        timeout-minutes: 5
         uses: actions/download-artifact@v5
         with:
           run-id: ${{ github.event.workflow_run.id }}
@@ -173,6 +690,7 @@ jobs:
       - name: Download baseline snapshots
         if: steps.baseline.outputs.run_id != ''
         continue-on-error: true
+        timeout-minutes: 5
         uses: actions/download-artifact@v5
         with:
           run-id: ${{ steps.baseline.outputs.run_id }}
@@ -200,23 +718,22 @@ jobs:
           name: code-size-report
           path: ${{ runner.temp }}/code-size/out/code-size.*
 
-      - name: Skip a superseded run
-        id: current
+      # agentrc's sticky post keeps marocchino's marker for the header, so it updates that action's earlier comment.
+      # It rechecks freshness right before the write: 1: superseded, a newer run posts; 2: unknown, never a silent skip
+      - name: Post code size as sticky PR comment
         env:
           PR: ${{ needs.pr_number.outputs.number }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if python3 .github/scripts/code_size_ci.py is-current --repo "$REPO" --pr "$PR" \
-               --run-id "$RUN_ID" --attempt "$ATTEMPT" --head-sha "$HEAD_SHA"; then
-            echo "post=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Post code size as sticky PR comment
-        if: steps.current.outputs.post == 'true'
-        uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
-        with:
-          header: code-size
-          path: ${{ runner.temp }}/code-size/out/comment.md
-          number: ${{ needs.pr_number.outputs.number }}
+          agentrc=$(python3 test/hil/helper/agentrc.py fetch)
+          rc=0
+          python3 "$agentrc/skills/hil/scripts/gh_pr_comment.py" post --repo "$REPO" --pr "$PR" --header code-size \
+            --body-file "$RUNNER_TEMP/code-size/out/comment.md" --run-id "$RUN_ID" --attempt "$ATTEMPT" \
+            --head-sha "$HEAD_SHA" --workflow build.yml || rc=$?
+          case $rc in
+            0|1) ;;
+            *) echo "::error::code size comment not posted (exit $rc): see the reason above"
+               exit 1 ;;
+          esac

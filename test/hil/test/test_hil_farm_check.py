@@ -4,24 +4,33 @@
 # wiring to agentrc's engine, with the bus, the flasher and the tracked runner faked and the
 # engine's lock dir in a temp dir: no board, no ssh. Run directly:
 #   python3 test/hil/test/test_hil_farm_check.py
+import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+if sys.platform == 'win32':
+    raise unittest.SkipTest("the farm check takes agentrc's fcntl board locks: POSIX only")
+
 from usbtest_harness import patch                  # noqa: E402 - stubs pyserial
 import hil_flash                                   # noqa: E402
-from helper import farm_profile, hil_farm_check, hil_lock, hil_util   # noqa: E402
+from helper import agentrc, farm_profile, hil_farm_check, hil_lock, hil_util   # noqa: E402
+from test_hil_flash import fake_openocd_esp   # noqa: E402
 
 BOARD = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd', 'uid': 'P'}}
-STLINK = dict(BOARD, flasher={'name': 'stlink', 'uid': 'P', 'args': ''})
+STLINK = dict(BOARD, flasher={'name': 'stlink', 'uid': 'P'})
 CONTACT = 'Device ID   : 0x413\n'
 eng = hil_farm_check.load_engine()
 
@@ -83,6 +92,21 @@ def capture(fn):
         return code, out.read().decode(), err.read().decode()
 
 
+def runpy_helper():
+    """helper/hil_lock.py's own namespace: imported, the module is agentrc's primitive. Run inside
+    the helper package, whose agentrc it then imports: no helper/ on sys.path, no second agentrc."""
+    return types.SimpleNamespace(**runpy.run_path(str(hil_util.TINYUSB_ROOT / 'test/hil/helper/hil_lock.py'),
+                                                  run_name='helper._hil_lock_cli'))
+
+
+class Busy(unittest.TestCase):
+    def test_the_hook_is_the_batterys_own_busy_check(self):
+        users = [{'pid': 7, 'cmd': 'openocd -c "adapter serial P"'}]
+        seen = []
+        patch(self, hil_flash, 'probe_busy', lambda board: seen.append(board) or users)
+        self.assertIs(farm_profile.busy(BOARD), users)
+        self.assertEqual(seen, [BOARD])
+
 class Roster(unittest.TestCase):
     def test_a_rig_host_gets_its_roster(self):
         got = farm_profile.roster('ci', None, args())
@@ -107,13 +131,34 @@ class Roster(unittest.TestCase):
     def test_the_probe_is_named_by_its_flasher(self):
         self.assertEqual(farm_profile.probe_name(BOARD), 'openocd')
 
+    def test_a_registered_board_locks_as_agentrcs_name_for_it_and_hold_all_takes_that(self):
+        probe, reg = next(iter(hil_util.hil_boards().registry().items()))
+        entry = {'name': 'this-repos-name', 'uid': 'U', 'probe': probe}
+        self.assertEqual((farm_profile.lock_name(entry), farm_profile.lock_name(BOARD)), (reg['name'], BOARD['name']))
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td, 'r.json')
+            cfg.write_text(json.dumps({'boards': [BOARD], 'boards-skip': [entry]}))
+            path, modules = list(sys.path), set(sys.modules)
+            helper = runpy_helper()
+            self.assertEqual((sys.path, set(sys.modules) - modules), (path, set()), 'the helper run leaked')
+            self.assertEqual(helper.boards_from_config(str(cfg)), [BOARD['name'], reg['name']])
+
+    def test_hold_all_reports_a_registry_refusal_as_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td, 'r.json')
+            cfg.write_text(json.dumps({'boards': [{'name': 'x', 'uid': 'U', 'probe': 'farm-check-unregistered'}]}))
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                runpy_helper().boards_from_config(str(cfg))
+        self.assertIn(f"cannot name the board locks of {cfg}: x: probe 'farm-check-unregistered' is not in agentrc",
+                      err.getvalue())
+
 
 class Probe(unittest.TestCase):
     def bus(self, devices):
         patch(self, farm_profile, 'scan_usb', lambda: {bp: {'serial': s, 'vidpid': vp} for bp, s, vp in devices})
 
-    def candidates(self, uid):
-        return farm_profile.probe_candidates(dict(BOARD, flasher={'name': 'jlink', 'uid': uid}))
+    def candidates(self, uid, flasher='jlink'):
+        return farm_profile.probe_candidates(dict(BOARD, flasher={'name': flasher, 'uid': uid}))
 
     def test_a_cafe_device_sharing_the_probe_serial_is_never_the_probe(self):
         # an Espressif USB-Serial-JTAG and its DUT share the MAC serial
@@ -140,14 +185,6 @@ class Probe(unittest.TestCase):
     def test_an_all_zero_uid_never_matches_by_padding(self):
         self.bus([('1-1', '000000', '1366:0101'), ('1-2', '123456', '1366:0101')])
         self.assertEqual(self.candidates('0'), [])
-
-    def test_a_placeholder_serial_is_matched_exactly_before_by_padding(self):
-        # metro_m4_express's probe legitimately reports the placeholder '123456'
-        self.bus([('1-1', '123456', '1366:0101'), ('1-2', '000123456', '1366:0101'), ('1-3', '000000', '1366:0101')])
-        self.assertEqual(self.candidates('123456'), ['1-1'])
-        self.assertEqual(self.candidates('000123456'), ['1-2'])
-        self.assertEqual(self.candidates('0123456'), ['1-1', '1-2'])
-        self.assertEqual(self.candidates('000'), [])
 
 
 class Reset(unittest.TestCase):
@@ -229,8 +266,8 @@ class RunPlumbing(unittest.TestCase):
 
 
 class Launcher(unittest.TestCase):
-    def test_the_engine_comes_from_lib_agentrc_at_the_pin(self):
-        self.assertEqual(Path(eng.__file__), hil_util.TINYUSB_ROOT / 'lib/agentrc/skills/hil/scripts/hil_farm_check.py')
+    def test_the_engine_is_the_loaded_agentrcs(self):
+        self.assertEqual(Path(eng.__file__), Path(agentrc.identity()['root']) / 'skills/hil/scripts/hil_farm_check.py')
         self.assertEqual(eng.REASON, 'farm_check')
         self.assertIsNone(eng._lock_api_problem(hil_lock))
 
@@ -245,11 +282,11 @@ class Launcher(unittest.TestCase):
 
     def test_an_engine_that_cannot_load_refuses(self):
         def missing():
-            raise ImportError('lib/agentrc must be at X')
+            raise ImportError('no usable agentrc at X')
         patch(self, hil_farm_check, 'load_engine', missing)
         code, out, err = capture(lambda: hil_farm_check.main([]))
         self.assertEqual((code, out), (2, ''))
-        self.assertIn('lib/agentrc must be at X', err)
+        self.assertIn('no usable agentrc at X', err)
 
 
 class EngineFixture(unittest.TestCase):
@@ -267,6 +304,7 @@ class EngineFixture(unittest.TestCase):
         patch(self, hil_lock, 'BOARD_LOCK_DIR', str(self.d / 'locks'))
         patch(self, eng, 'RECHECK_WAIT', 0)
         patch(self, farm_profile, 'scan_usb', lambda: {'1-1': {'serial': 'p', 'vidpid': '0483:374b'}})
+        patch(self, hil_flash, 'probe_busy', lambda board: [])   # the engine's busy check: never this host's /proc
 
     def roster(self, board):
         self.cfg.write_text(json.dumps({'boards': [board]}))
@@ -323,7 +361,7 @@ class EngineWithProfile(EngineFixture):
         self.assertEqual((o['returncode'], [a['returncode'] for a in o['attempts']]), (1, [0]))
 
     def test_an_lm4flash_board_is_unsupported_and_untouched(self):
-        self.roster(dict(BOARD, flasher={'name': 'lm4flash', 'uid': 'P', 'args': ''}))
+        self.roster(dict(BOARD, flasher={'name': 'lm4flash', 'uid': 'P'}))
         code, doc = self.run_engine()
         r, = doc['rows']
         self.assertEqual((code, r['status'], r['coverage'], self.ran), (0, 'unsupported', 'unsupported', []))
@@ -359,21 +397,31 @@ class EngineWithProfile(EngineFixture):
 
 
 class Retain(unittest.TestCase):
-    """_retain: an openocd_esp session the provider left running joins the engine's ledger once,
-    as a pending run the engine never rechecks, so nothing more starts on the board."""
+    """_retain: what the provider's pending_entries (and this run's hil_flash.left_pending) hold open
+    for the board's USJ joins the engine's ledger once, so nothing more starts on the board and its
+    task ends failed with that evidence: a session retained; a tracked child, once the provider's
+    recheck leaves it open past the wait, an unreceipted entry or an unreadable record as a run
+    without a receipt, never one the engine rechecks and tidies."""
+    TRACKED = {'token': 't', 'supervisor': {'pid': 1, 'start': '1', 'lock': [1, 2]}, 'lock': '/s/r.lock',
+               'record': '/s/r.json', 'log': '/s/r.log', 'survivors': None}
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        patch(self, hil_lock, 'BOARD_LOCK_DIR', td.name)
+        self.oe = fake_openocd_esp(self, td.name)
+        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
+                                          'args': '-f board/esp32p4-builtin.cfg'})
+        self.pending = self.oe.pending(self.board['flasher']['uid'])
 
     def test_a_pending_session_stops_the_reservation(self):
         ctx = context(self)
-        patch(self, hil_flash, 'cleanup_pending', {})
-        farm_profile._retain(ctx, BOARD)
-        tracked = {'token': 't', 'supervisor': {'pid': 1, 'start': '1', 'lock': [1, 2]}, 'lock': '/s/r.lock',
-                   'record': '/s/r.json', 'log': '/s/r.log', 'survivors': None}
-        hil_flash.cleanup_pending['b'] = (tracked,)       # run_tracked's: ctx.run's own, ledgered there
-        farm_profile._retain(ctx, BOARD)
+        farm_profile._retain(ctx, self.board)
+        farm_profile._retain(ctx, BOARD)                  # no openocd_esp flasher: no record read
         self.assertEqual(ctx.ledger, [])
-        hil_flash.cleanup_pending['b'] = ('/x/receipt.json',)
-        farm_profile._retain(ctx, BOARD)
-        farm_profile._retain(ctx, BOARD)
+        self.pending.add([{'receipt': '/x/receipt.json'}])
+        farm_profile._retain(ctx, self.board)
+        farm_profile._retain(ctx, self.board)
         self.assertEqual(ctx.ledger, [{'cmd': 'openocd_esp session, receipt /x/receipt.json', 'cleanup': 'pending',
                                        'receipt': None, 'retained': ['/x/receipt.json']}])
         with self.assertRaises(eng.Outstanding):
@@ -385,58 +433,133 @@ class Retain(unittest.TestCase):
         ctx = context(self)
         native = {'pid': 4242, 'startTime': '99', 'argv': ['openocd'], 'ports': [None, None, 6666], 'token': 'x',
                   'log': '/w/openocd.log', 'closed': False, 'tool': 'hil_openocd_esp', 'init': 'ok', 'submitted': 3}
-        patch(self, hil_flash, 'cleanup_pending', {'b': (native,)})
-        farm_profile._retain(ctx, BOARD)
-        self.assertEqual(ctx.ledger, [{'cmd': 'openocd_esp session, receipt openocd_esp session pid 4242 start 99, '
-                                              'receipt file unwritten, log /w/openocd.log',
+        self.pending.add([{'receipt': native}])
+        farm_profile._retain(ctx, self.board)
+        self.assertEqual(ctx.ledger, [{'cmd': 'openocd_esp session pid 4242 start 99, receipt file unwritten, '
+                                              'log /w/openocd.log',
                                        'cleanup': 'pending', 'receipt': None, 'retained': [native]}])
+
+    def test_a_tracked_child_left_open_is_an_entry_the_engine_never_rechecks(self):
+        ctx = context(self)
+        patch(self, eng.hil_process, 'recheck', lambda receipt: 'pending')
+        patch(self, eng.hil_process, 'tidy', lambda receipt: self.fail(f'tidied {receipt}'))
+        self.pending.add([{'receipt': self.TRACKED}])
+        farm_profile._retain(ctx, self.board)
+        farm_profile._retain(ctx, self.board)
+        self.assertEqual(ctx.ledger, [{'cmd': 'esptool child, record /s/r.json', 'cleanup': 'pending',
+                                       'receipt': None}])
+        with self.assertRaises(eng.Outstanding):
+            ctx.run(['reset'], timeout=1)
+
+    def live_child(self):
+        """(receipt, end) of a real run_tracked esptool stand-in that runs until end(), listed in the
+        USJ's pending record as read_security lists a child its call left open. The call that started
+        it never tidies it (tidy patched for its lifetime), as one that returned it pending."""
+        state = Path(self.pending.path).parent / 'state'
+        state.mkdir(mode=0o700)
+        go = state / 'go'
+        cmd = [sys.executable, '-c', f'import os, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.02)']
+        untidied = mock.patch.object(eng.hil_process, 'tidy', lambda receipt: None)
+        untidied.start()
+        call = threading.Thread(target=eng.hil_process.run_tracked, args=(cmd,),
+                                kwargs={'timeout': 30, 'settle': 0, 'state_dir': str(state)})
+        call.start()
+        receipt = None
+
+        def end():
+            go.touch()
+            call.join()
+            # the supervisor holds its lock a moment past its report
+            deadline = time.monotonic() + 10
+            while receipt and eng.hil_process.recheck(receipt) == 'pending' and time.monotonic() < deadline:
+                time.sleep(0.01)
+            untidied.stop()
+        self.addCleanup(lambda: go.exists() or end())
+        for _ in range(500):
+            _, found = eng.hil_process.recheck_dir(str(state))
+            if found and 'unrecheckable' not in found[0]:
+                break
+            time.sleep(0.01)
+        receipt, = found
+        self.pending.add([{'receipt': receipt}])
+        return receipt, end
+
+    def test_a_child_ending_after_retain_leaves_its_usj_admitted(self):
+        receipt, end = self.live_child()
+        patch(self, eng, 'RECHECK_WAIT', 0)
+        ctx = eng.Context(args(), str(Path(receipt['lock']).parent))
+        farm_profile._retain(ctx, self.board)
+        end()
+        self.assertEqual([e['cleanup'] for e in ctx.open_runs()], ['pending'])   # the real recheck and tidy
+        self.assertTrue(all(Path(receipt[k]).exists() for k in ('lock', 'record', 'log')))
+        self.assertEqual(self.oe.pending_refusal(self.board['flasher']['uid']), '')
+
+    def test_a_child_ending_within_the_wait_leaves_nothing_open(self):
+        receipt, end = self.live_child()
+        patch(self, eng, 'RECHECK_WAIT', 30)
+        ctx = eng.Context(args(), str(Path(receipt['lock']).parent))
+        timer = threading.Timer(0.3, end)
+        timer.start()
+        self.addCleanup(timer.join)
+        farm_profile._retain(ctx, self.board)
+        self.assertEqual((ctx.ledger, ctx.open_runs()), ([], []))
+        timer.join()
+        self.assertEqual(self.oe.pending_refusal(self.board['flasher']['uid']), '')
+
+    def test_an_unreceipted_entry_or_an_unreadable_record_stays_open(self):
+        for name, setup in (('unreceipted', lambda: self.pending.add(
+                                [{'receipt': {'unreceipted': 'read_security: cleanup unknown', 'serial': 's'}}])),
+                            ('unreadable', lambda: Path(self.pending.path).write_text('{not json'))):
+            with self.subTest(name):
+                ctx = context(self)
+                setup()
+                farm_profile._retain(ctx, self.board)
+                (entry,) = ctx.ledger
+                self.assertEqual((entry['cleanup'], entry['receipt']), ('unknown', None))
+                self.assertIn('left no receipt' if name == 'unreceipted' else 'unreadable', entry['cmd'])
+                self.assertEqual(len(ctx.open_runs()), 1)
+                self.pending.clear(lambda e: False, note='test')
 
 
 class EngineOpenocdEsp(EngineFixture):
     """An openocd_esp board through the engine: a reset session ended `done` leaves the board
-    released, and one the provider left running stops the board, whose lock the engine hands to a
-    cleanup holder naming the receipt."""
+    released, and one the provider left running (listed in its pending record, as the fake's
+    latch does) stops the board, logs the receipt and releases the lock with the cleanup
+    unproven; a record that still lists it refuses the next check's reset (the fake refuses as
+    the provider's _admit_session and pending_refusal do)."""
 
     def setUp(self):
         super().setUp()
         self.RECEIPT = str(self.d / 'receipt.json')
         patch(self, eng.hil_process, 'run_tracked', lambda *a, **kw: self.fail('ran a tracked child'))
-        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:E0:C9:02',
+        self.board = dict(BOARD, flasher={'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01',
                                           'args': '-f board/esp32p4-builtin.cfg'})
         self.roster(self.board)
-        patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:e0:c9:02', 'vidpid': '303a:1001'}})
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        patch(self, farm_profile, 'scan_usb', lambda: {'1-4': {'serial': '30:ed:a0:00:00:01', 'vidpid': '303a:1001'}})
         real = hil_util.openocd_esp()
-        for var in real.CI_JOB_ENV:
-            os.environ.pop(var, None)
-        patch(self, hil_flash, 'cleanup_pending', {})
         patch(self, hil_flash, 'OPENOCD_ESP_DIR', self.d / 'openocd_esp')
         self.sessions, self.outcomes = [], []
-        self.addCleanup(self.end_holder)
+        serial = self.board['flasher']['uid']
 
         def reset(flasher, *, retains_lock, **kw):
             self.assertIs(retains_lock, True)
+            real._admit_session(retains_lock)
+            if why := real.pending_refusal(serial):
+                raise RuntimeError(why)
             self.sessions.append('reset')
             cleanup = self.outcomes.pop(0) if self.outcomes else 'done'
             if isinstance(cleanup, BaseException):
                 cleanup.operation = types.SimpleNamespace(cleanup='pending', receipts=(self.RECEIPT,))
+                real.latch(serial, cleanup.operation, 'test reset')
                 raise cleanup
-            return types.SimpleNamespace(
+            op = types.SimpleNamespace(
                 returncode=0 if cleanup == 'done' else 1, stdout='', stderr=None, cleanup=cleanup,
                 receipts=(self.RECEIPT,) if cleanup == 'pending' else (),
                 session={'failure': 'reset run failed', 'log': '/x/openocd.log', 'dir': str(self.d / 'none')})
-        fake = types.SimpleNamespace(admit=real.admit, refusal=real.refusal, reset_openocd_esp=reset)
-        patch(self, hil_util, 'openocd_esp', lambda: fake)
+            real.latch(serial, op, 'test reset')
+            return op
+        fake_openocd_esp(self, self.d / 'locks', reset_openocd_esp=reset)
         self.real = real
-
-    def end_holder(self):
-        rec = hil_lock.read_record('b')
-        if hil_lock.is_cleanup_holder(rec):
-            # a release refuses until the retained session's receipt reads as `hil_openocd_esp.py end` leaves it
-            Path(self.RECEIPT).write_text(json.dumps({'tool': 'hil_openocd_esp', 'closed': True, 'cleanup': 'done'}))
-            hil_lock.release_token(rec['token'])
 
     def test_a_done_session_is_ok_and_released(self):
         code, doc = self.run_engine()
@@ -445,36 +568,69 @@ class EngineOpenocdEsp(EngineFixture):
                          (0, 'ok', 'released', True, ['reset']))
         self.assertIsNone(hil_lock.read_record('b'))
 
-    def assert_held_by_a_cleanup_holder(self, r):
+    def assert_released_with_failure(self, r):
         self.assertEqual(self.sessions, ['reset'])
-        self.assertEqual((r['status'], r['coverage'], r['cleanup']['blocker']), ('blocked', 'blocked-after',
-                                                                                 'cleanup-holder'))
+        self.assertEqual((r['status'], r['coverage'], r['cleanup']['released']), ('blocked', 'blocked-after', True))
         self.assertTrue(any(self.RECEIPT in e for e in r['cleanup']['evidence']), r['cleanup'])
-        rec = hil_lock.read_record('b')
-        self.assertTrue(hil_lock.is_cleanup_holder(rec), rec)
-        self.assertEqual((rec['token'], rec['protected']), (r['cleanup']['token'], True))
-        self.assertIn(self.RECEIPT, rec['detail'])
-        self.assertEqual((r['cleanup']['retained'], rec['retained']), ([self.RECEIPT], [self.RECEIPT]))
+        self.assertIsNone(hil_lock.read_record('b'))
+        fh = hil_lock.take_board_lock('b', 'peer')
+        try:
+            failure, = fh.cleanup_failures
+            self.assertIn(self.RECEIPT, failure['detail'])
+            self.assertEqual((r['cleanup']['retained'], failure['retained']), ([self.RECEIPT], [self.RECEIPT]))
+        finally:
+            hil_lock.release_board_lock(fh)
 
-    def test_a_session_left_running_hands_the_lock_to_a_cleanup_holder(self):
+    def test_a_session_left_running_is_logged_and_the_lock_released(self):
         self.outcomes = ['pending']
         code, doc = self.run_engine()
         r, = doc['rows']
         self.assertEqual((code, r['check_status']), (4, 'failed'))
-        self.assert_held_by_a_cleanup_holder(r)
+        self.assert_released_with_failure(r)
+        code, doc = self.run_engine()                     # the record still lists it: no second session
+        self.assertEqual(self.sessions, ['reset'])
+        self.assertIn(self.RECEIPT, json.dumps(doc['rows'][0]))
 
-    def test_one_left_running_by_a_raising_reset_is_held_the_same_way(self):
+    def test_one_left_running_by_a_raising_reset_is_logged_the_same_way(self):
         self.outcomes = [RuntimeError('interrupted mid-session')]
         code, doc = self.run_engine()
         r, = doc['rows']
         self.assertEqual(code, 4)
-        self.assert_held_by_a_cleanup_holder(r)
+        self.assert_released_with_failure(r)
 
-    def test_under_a_ci_job_it_is_refused_before_any_session(self):
-        os.environ[self.real.CI_JOB_ENV[0]] = '1'
+    def test_the_next_check_reports_the_open_cleanup_failure(self):
+        failure = hil_lock.log_cleanup_failure('b', 'earlier', detail='old session', retained=[self.RECEIPT])
         code, doc = self.run_engine()
         r, = doc['rows']
-        self.assertEqual((code, r['status'], r['cleanup']['released'], self.sessions), (1, 'failed', True, []))
+        self.assertEqual((code, r['status']), (0, 'ok'))
+        self.assertEqual(r['previousCleanupFailure'], failure)
+
+    def test_a_tracked_or_unreadable_entry_fails_the_cleanup_with_its_evidence(self):
+        tracked = dict(Retain.TRACKED)
+        serial = self.board['flasher']['uid']
+        patch(self, eng.hil_process, 'recheck', lambda receipt: 'pending')
+        for name, setup, want in (
+                ('tracked', lambda: self.real.pending(serial).add([{'receipt': tracked}]),
+                 [{'unrecheckable': ['esptool child, record /s/r.json']}]),
+                ('unreadable', lambda: Path(self.real.pending(serial).path).write_text('{not json'), None)):
+            with self.subTest(name):
+                setup()
+                code, doc = self.run_engine()
+                r, = doc['rows']
+                self.assertEqual((r['cleanup']['result'], r['cleanup']['released'], self.sessions),
+                                 ('unresolved', True, []))
+                fh = hil_lock.take_board_lock('b', 'peer')
+                try:
+                    failure = fh.cleanup_failures[-1]
+                finally:
+                    hil_lock.release_board_lock(fh)
+                if want:
+                    self.assertEqual(failure['receipts'], want)
+                else:
+                    (marker,) = failure['receipts']
+                    self.assertIn('unreadable', json.dumps(marker))
+                self.real.pending(serial).clear(lambda e: False, note='test')
+                hil_lock.resolve_restored('b', fh.cleanup_failures, evidence='test')
 
 
 class RealProcessChain(EngineFixture):

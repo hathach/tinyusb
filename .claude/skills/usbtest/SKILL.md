@@ -10,7 +10,7 @@ description: Use when bringing up examples/device/usbtest (0525:a4a0) on a new M
 data-toggle and unlink storms. The example README describes every case and tier; the host runner
 is `test/hil/usbtest.py`. It picks the cases, their options and the recovery; the driver loading and
 binding, bounded case run and host check (`hil_usbtest.py`) and the Reset_TT (`hil_tt.py`) are
-agentrc's `hil` provider, loaded from the pinned `lib/agentrc`.
+agentrc's `hil` provider, loaded from the agentrc `test/hil/helper/agentrc.py` selects.
 
 **The battery tests the DCD, not the firmware.** A failed case points at the DCD path it
 exercises (map below). Reproduce that one case, root-cause it on hardware before changing
@@ -43,9 +43,12 @@ python3 .claude/skills/usbtest/scripts/run_case.py --config <this host's config>
 
 `--after leave` keeps usbtest running for a debug session. `--variant` is required when the board
 has several. It refuses with exit 2 and the reason before touching hardware, including on a host
-that is not Linux and while any battery or another `run_case.py` runs on the host; pass
-`--allow-concurrent` only when another battery's load on the board's host controller does not
-matter for what you are measuring. A wedged device is never parked. The last stdout
+that is not Linux, while any battery or another `run_case.py` runs on the host, and when the busy
+check under the lock names a live user of the board's probe or cannot rule one out; pass
+`--allow-concurrent` (it never skips the busy check) only when another battery's load on the board's
+host controller does not matter for what you are measuring. A wedged device is never parked, and any
+end but a park or a clean `--after leave` is logged as a failed cleanup for the next take to report
+(the HIL contract's Reservation). The last stdout
 line is its JSON verdict; each of its `cases` carries `usbtest.py`'s `detail`, and `stderr` and
 `dmesg` when it captured them.
 
@@ -62,10 +65,10 @@ ch32v307v_r1_1v0-usbhs). On a WCH-Link (`target/wch-riscv.cfg`) openocd's shutdo
 core, so the drill SIGKILLs a halted openocd instead. On nanoch32v203-fsdev the WCH-LinkE attach
 (openocd 0ce743125) itself rewrote RCC, taking the USB clock off 48 MHz, so case 27 failed -EPIPE
 instead of hanging and the drill stayed inconclusive (2026-10-06).
-The halt runs through openocd. A board whose recovery flasher is not openocd (the hfp stlink
-boards) names the openocd halt with `--halt-openocd`, whose interface and target cfgs must match
-its probe and MCU, e.g. `--halt-openocd "-f interface/stlink.cfg -f target/stm32l4x.cfg"` for
-stm32l412nucleo; it injects the wedge only, and the recovery under test stays the board's own.
+The halt runs through openocd. A board whose recovery flasher is not openocd (an `stlink` one)
+names the openocd halt with `--halt-openocd`, whose interface and target cfgs must match its
+probe and MCU, e.g. `--halt-openocd "-f interface/stlink.cfg -f target/stm32l4x.cfg"` for an
+STM32L4; it injects the wedge only, and the recovery under test stays the board's own.
 `STM32_Programmer_CLI -halt` cannot stand in: the core ran again after the CLI exited (DHCSR,
 stm32g0b1nucleo, CubeProgrammer v2.23.0).
 Its `cleanup` is the drill's own reset and never stands in for the harness's recovery. Boards
@@ -84,15 +87,14 @@ whose recovery flasher is not convoy-safe or has no probe reset are refused.
   node while scanning, even with `-D` (`tools/usb/testusb.c` find_testdev), and opening a node
   takes its device lock, so one stuck peer or hub stalls every case on the host. `-A <node>`
   confines the scan to the DUT (`hil_usbtest.py` does this; `-A` must come first, it clears `-D`).
-  When testusb runs without `sudo -n`, a hold on the DUT's own lock that ends within the 30 s
+  A hold on the DUT's own lock that ends within the 30 s
   watch is a FAIL `timeout after Ns (the kill landed Ns late; ...)` that stops the battery; one
   that outlasts the watch becomes HUNG.
 - **The binding stays.** The firmware is Gadget Zero (`0525:a4a0`), an id in usbtest's static
   table, so usbtest binds it by itself; `usbtest.py` only reprobes an unbound interface (usbfs
   CONNECT) and never unbinds: that takes the uninterruptible device lock. Recovery of a HUNG case is one
   step: a probe reset, or a reflash where the flasher has none (esptool); never a root-port
-  cycle (`usb-kernel-recover`). Only the killed testusb reaping afterwards clears `wedged`, so
-  under `sudo -n` (node not writable, the child is the wrapper) it stays set. A manual run
+  cycle (`usb-kernel-recover`). Only the killed testusb reaping afterwards clears `wedged`. A manual run
   without `--recover-board` leaves a HUNG device wedged. `wedged` is also set with no HUNG case
   when the serial matches two devices or cannot be read after a case; stderr names which
   (`reported wedged: ...`).
@@ -122,8 +124,9 @@ under a timer.
 | 71                 | EPROTO: the device answered wrong or too slowly after host retries                         |
 | NOTRUN             | testusb opened the device and the kernel skipped the case: profile or parameter gate       |
 | FAIL "did not run" | testusb never reached the ioctl (open or usage error): read the case's captured `stderr`   |
-| HUNG               | testusb not reaped 35 s after SIGKILL; under `sudo -n` 5 s and unconfirmed (wrapper only)  |
+| HUNG               | testusb not reaped 35 s after SIGKILL                                                      |
 | BUDGET             | never dispatched: the battery stopped first; its detail names why                          |
+| SKIP               | never dispatched: the device's bcdDevice quirk bits declare it unsupported at this speed   |
 
 | Failing case(s)    | Exercises                                  | First suspect                                                              |
 |--------------------|--------------------------------------------|----------------------------------------------------------------------------|
@@ -140,14 +143,28 @@ Case 29 (`test_toggle_sync`: clear halt, write, clear halt, write) is the most c
 reset the toggle to DATA0 **and** keep the pending transfer armed (fixed that way in rp2040
 ad7acc849, fsdev 046463687, ch32_usbhs d63a45509).
 
+WCH SuperSpeed silicon fails cases 13 (CH569, CH32H417) and 14, 21 (CH569) for good and quirk-skips them
+(`QUIRK_SKIPS`); the errata are in `docs/reference/device_issues.rst`. The 14/21 strike rate depends on the host: an
+onboard AMD xHCI ran clean and once retired the quirk by mistake, so run it on a uPD720201 before removing a quirk.
+
 Escalate in order:
 1. The case's `detail` and captured `dmesg` in the JSON verdict (`TEST n` lines bracket each case).
 2. usbmon (`usb-kernel-debug`): URB-level truth. It cannot show data toggles or NAKs, so a toggle
    desync and a dead endpoint look the same (Submits without Completes); tell them apart on the
    target.
-3. Target-side evidence: `target-debug` (`esp-target-debug` on Espressif) on the failing case.
+3. Target-side evidence: `target-debug` on the failing case.
 4. The reference manual and errata (`read-doc`) before changing any register-level code: DCD
    comments have been wrong about what the hardware can do.
+5. **Prove or refute "it's the silicon" with a vendor-stack A/B.** Build the vendor's reference
+   firmware, patch in the gadget-zero 0x5b/0x5c control store (mirror its existing control-OUT
+   request, ~10 lines) and give it Gadget Zero's `0525:a4a0` so usbtest binds it from its static
+   table (`new_id` is gone since 6.12.108), flash it to the same board and port and run the failing
+   case. The same failure is an erratum (document and quirk-skip it); a clean run puts the
+   difference in our DCD. Nothing else closes the debate.
+6. **A flake may be value-gated, not random:** sweep one parameter at a time.
+   `L=513; testusb -A <node> -D <node> -t 14 -c 4000 -s "$L" -v "$((L-1))"` alternates lengths 1
+   and L; sweeping L exposed a wLength-mod-4 gate that the stock `-s 512 -v 61` (one hot length in its
+   9-cycle) diluted into "0.3% random".
 
 ## Isochronous rules
 
@@ -186,6 +203,11 @@ From USB 2.0 §8.5.5 (Calibre book 775, p. 229-230):
    to chase, not noise.
 5. Add the board to the HIL roster (`test/hil/*.json`) when roster edits are in the task's scope;
    otherwise hand it to the owner. Automated PR repair never touches the rosters.
+6. **A silicon-impossible case gets a quirk flag, not a dodge.** Once proven an erratum (vendor-stack
+   A/B above), advertise it in bcdDevice bits 4-7 (`USBTEST_QUIRKS` in `src/usb_descriptors.h`;
+   skip table `QUIRK_SKIPS` in `usbtest.py`, keyed by link speed) so the battery skips it visibly
+   ("27/30 passed, 3 skipped") instead of flaking. Never mask an erratum by tuning parameters or
+   dropping the board. Prove an erratum on more than one host before removing its quirk.
 
 ## Wrong profile
 

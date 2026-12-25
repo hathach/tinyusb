@@ -374,13 +374,13 @@ static bool hidh_set_idle(uint8_t daddr, uint8_t itf_num, uint16_t idle_rate,
 // Check if HID interface is ready to receive report
 bool tuh_hid_receive_ready(uint8_t dev_addr, uint8_t idx) {
   hidh_interface_t* p_hid = get_hid_itf(dev_addr, idx);
-  TU_VERIFY(p_hid);
+  TU_VERIFY(p_hid && p_hid->ep_in);
   return !usbh_edpt_busy(dev_addr, p_hid->ep_in);
 }
 
 bool tuh_hid_receive_report(uint8_t daddr, uint8_t idx) {
   hidh_interface_t* p_hid = get_hid_itf(daddr, idx);
-  TU_VERIFY(p_hid);
+  TU_VERIFY(p_hid && p_hid->ep_in); // no IN endpoint, or it was not opened
   hidh_epbuf_t* epbuf = get_hid_epbuf(idx);
 
   // claim endpoint
@@ -395,13 +395,13 @@ bool tuh_hid_receive_report(uint8_t daddr, uint8_t idx) {
 }
 bool tuh_hid_receive_abort(uint8_t dev_addr, uint8_t idx) {
   hidh_interface_t* p_hid = get_hid_itf(dev_addr, idx);
-  TU_VERIFY(p_hid);
+  TU_VERIFY(p_hid && p_hid->ep_in);
   return tuh_edpt_abort_xfer(dev_addr, p_hid->ep_in);
 }
 
 bool tuh_hid_send_ready(uint8_t dev_addr, uint8_t idx) {
   hidh_interface_t* p_hid = get_hid_itf(dev_addr, idx);
-  TU_VERIFY(p_hid);
+  TU_VERIFY(p_hid && p_hid->ep_out);
   return !usbh_edpt_busy(dev_addr, p_hid->ep_out);
 }
 
@@ -500,29 +500,39 @@ void hidh_close(uint8_t daddr) {
 //--------------------------------------------------------------------+
 uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
   (void) rhport;
-  (void) max_len;
+  const uint8_t *desc_end = (const uint8_t *) desc_itf + max_len;
 
+  TU_VERIFY(tu_desc_len_valid((const uint8_t *) desc_itf, desc_end, sizeof(tusb_desc_interface_t)), 0);
   TU_VERIFY(TUSB_CLASS_HID == desc_itf->bInterfaceClass, 0);
   TU_LOG_DRV("[%u] HID opening Interface %u\r\n", daddr, desc_itf->bInterfaceNumber);
 
-  // len = interface + hid + n*endpoints
-  const uint16_t drv_len = (uint16_t)(sizeof(tusb_desc_interface_t) + sizeof(tusb_hid_descriptor_hid_t) +
-                                      desc_itf->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
-  TU_ASSERT(drv_len <= max_len, 0);
-  const uint8_t *p_desc = (const uint8_t *)desc_itf;
-
+  // Validate the HID and endpoint descriptors before allocating. A descriptor longer than defined is valid and its
+  // extra bytes are skipped (USB 2.0 9.5), so walk by bLength within max_len.
   // HID descriptor: mostly right after interface descriptor, in some rare case it might be after endpoint descriptors
-  p_desc = tu_desc_next(p_desc);
-  const tusb_hid_descriptor_hid_t *desc_hid;
-  if (tu_desc_type(p_desc) == HID_DESC_TYPE_HID) {
+  const uint8_t                   *p_desc   = tu_desc_next(desc_itf);
+  const tusb_hid_descriptor_hid_t *desc_hid = NULL;
+  if (tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
+      tu_desc_type(p_desc) == HID_DESC_TYPE_HID) {
     // HID after interface
-    desc_hid = (const tusb_hid_descriptor_hid_t *)p_desc;
+    desc_hid = (const tusb_hid_descriptor_hid_t *) p_desc;
     p_desc   = tu_desc_next(p_desc);
-  } else {
-    // HID after endpoint
-    desc_hid = (const tusb_hid_descriptor_hid_t *)(p_desc + sizeof(tusb_desc_endpoint_t) * desc_itf->bNumEndpoints);
-    TU_ASSERT(tu_desc_type(desc_hid) == HID_DESC_TYPE_HID, 0);
   }
+
+  const uint8_t *desc_ep_first = p_desc;
+  for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
+    TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
+    p_desc = tu_desc_next(p_desc);
+  }
+
+  if (desc_hid == NULL) {
+    // HID after endpoint
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
+                tu_desc_type(p_desc) == HID_DESC_TYPE_HID, 0);
+    desc_hid = (const tusb_hid_descriptor_hid_t *) p_desc;
+    p_desc   = tu_desc_next(p_desc);
+  }
+  const uint16_t drv_len = (uint16_t) (p_desc - (const uint8_t *) desc_itf);
 
   // Allocate new interface
   hidh_interface_t *p_hid = find_new_itf();
@@ -531,17 +541,24 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
   p_hid->itf_num = desc_itf->bInterfaceNumber;
 
   // Endpoint Descriptors
+  p_desc = desc_ep_first;
   for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType, 0);
-    TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
+    const uint16_t mps = tu_edpt_packet_size(desc_ep);
 
     if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
-      p_hid->ep_in = desc_ep->bEndpointAddress;
-      p_hid->epin_size = tu_edpt_packet_size(desc_ep);
+      // every IN transfer is wMaxPacketSize long: leave an endpoint the buffer cannot hold unopened
+      if (mps > CFG_TUH_HID_EPIN_BUFSIZE) {
+        TU_LOG_DRV("  skip IN wMaxPacketSize %u > CFG_TUH_HID_EPIN_BUFSIZE\r\n", mps);
+      } else {
+        TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
+        p_hid->ep_in = desc_ep->bEndpointAddress;
+        p_hid->epin_size = mps;
+      }
     } else {
+      TU_ASSERT(tuh_edpt_open(daddr, desc_ep), 0);
       p_hid->ep_out = desc_ep->bEndpointAddress;
-      p_hid->epout_size = tu_edpt_packet_size(desc_ep);
+      p_hid->epout_size = mps;
     }
 
     p_desc = tu_desc_next(p_desc);
@@ -554,7 +571,9 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
 
   // Per HID Specs: default is Report protocol
   p_hid->protocol_mode = HID_PROTOCOL_REPORT;
-  if (HID_SUBCLASS_BOOT == desc_itf->bInterfaceSubClass) {
+  // only keyboard and mouse are defined for the boot subclass, 3-255 are reserved: treat those as non-boot
+  if (HID_SUBCLASS_BOOT == desc_itf->bInterfaceSubClass &&
+      desc_itf->bInterfaceProtocol <= HID_ITF_PROTOCOL_MOUSE) {
     p_hid->itf_protocol = desc_itf->bInterfaceProtocol;
   }
 
@@ -593,33 +612,31 @@ bool hidh_set_config(uint8_t daddr, uint8_t itf_num) {
 
 static void process_set_config(tuh_xfer_t* xfer) {
   // Stall is a valid response for SET_IDLE, sometime SET_PROTOCOL as well
-  // therefore we could ignore its result
-  if (!(xfer->setup->bRequest == HID_REQ_CONTROL_SET_IDLE ||
-        xfer->setup->bRequest == HID_REQ_CONTROL_SET_PROTOCOL)) {
-    TU_ASSERT(xfer->result == XFER_RESULT_SUCCESS,);
-  }
-
+  // therefore we could ignore its result. Only the report descriptor request (CONFIG_COMPLETE) checks it.
   uintptr_t const state = xfer->user_data;
   uint8_t const itf_num = (uint8_t) tu_le16toh(xfer->setup->wIndex);
   uint8_t const daddr = xfer->daddr;
+  TU_VERIFY(tuh_connected(daddr),);
 
   uint8_t const idx = tuh_hid_itf_get_index(daddr, itf_num);
   hidh_interface_t* p_hid = get_hid_itf(daddr, idx);
   TU_VERIFY(p_hid,);
 
+  bool queued = true;
   switch (state) {
     case CONFG_SET_IDLE: {
       // Idle rate = 0 mean only report when there are changes
       const uint16_t idle_rate = 0;
       const uintptr_t next_state = (p_hid->itf_protocol != HID_ITF_PROTOCOL_NONE)
                                    ? CONFIG_SET_PROTOCOL : CONFIG_GET_REPORT_DESC;
-      hidh_set_idle(daddr, itf_num, idle_rate, process_set_config, next_state);
+      queued = hidh_set_idle(daddr, itf_num, idle_rate, process_set_config, next_state);
       break;
     }
 
     case CONFIG_SET_PROTOCOL:
   #if CFG_TUH_HID_SET_PROTOCOL_ON_ENUM
-      hidh_set_protocol(daddr, p_hid->itf_num, _hidh_default_protocol, process_set_config, CONFIG_GET_REPORT_DESC);
+      queued = hidh_set_protocol(daddr, p_hid->itf_num, _hidh_default_protocol, process_set_config,
+                                 CONFIG_GET_REPORT_DESC);
       break;
   #else
       TU_ATTR_FALLTHROUGH;
@@ -635,15 +652,21 @@ static void process_set_config(tuh_xfer_t* xfer) {
         TU_LOG_DRV("HID Skip Report Descriptor since it is too large %u bytes\r\n", p_hid->report_desc_len);
         config_driver_mount_complete(daddr, idx, NULL, 0);
       } else {
-        tuh_descriptor_get_hid_report(daddr, itf_num, p_hid->report_desc_type, 0,
-                                      usbh_get_enum_buf(), p_hid->report_desc_len,
-                                      process_set_config, CONFIG_COMPLETE);
+        queued = tuh_descriptor_get_hid_report(daddr, itf_num, p_hid->report_desc_type, 0,
+                                               usbh_get_enum_buf(), p_hid->report_desc_len,
+                                               process_set_config, CONFIG_COMPLETE);
       }
       break;
 
     case CONFIG_COMPLETE: {
+      if (xfer->result != XFER_RESULT_SUCCESS) {
+        TU_LOG_DRV("HID Get Report Descriptor failed, mount without it\r\n");
+        config_driver_mount_complete(daddr, idx, NULL, 0);
+        break;
+      }
+      // a device may return less than wReportLength: pass only what it sent, not the rest of the enum buffer
       const uint8_t *desc_report = usbh_get_enum_buf();
-      const uint16_t desc_len    = tu_le16toh(xfer->setup->wLength);
+      const uint16_t desc_len    = (uint16_t) xfer->actual_len;
 
       config_driver_mount_complete(daddr, idx, desc_report, desc_len);
       break;
@@ -651,6 +674,11 @@ static void process_set_config(tuh_xfer_t* xfer) {
 
     default:
       break;
+  }
+
+  // a request that failed to queue never calls back: mount without the descriptor so enumeration continues
+  if (!queued) {
+    config_driver_mount_complete(daddr, idx, NULL, 0);
   }
 }
 
@@ -669,6 +697,9 @@ static void config_driver_mount_complete(uint8_t daddr, uint8_t idx, uint8_t con
 //--------------------------------------------------------------------+
 // Report Descriptor Parser
 //--------------------------------------------------------------------+
+
+// nesting depth of PUSH items whose Usage Page is restored by the matching POP
+#define RI_USAGE_PAGE_STACK_MAX 4
 
 uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, uint8_t arr_count,
                                         uint8_t const* desc_report, uint16_t desc_len) {
@@ -691,10 +722,33 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 //  uint8_t ri_report_count = 0;
 //  uint8_t ri_report_size = 0;
 
-  uint8_t ri_collection_depth = 0;
+  // every item takes at least one byte of the uint16_t desc_len, so the depth cannot wrap
+  uint16_t ri_collection_depth = 0;
+
+  // Usage Page is a global item (HID 1.11 6.2.2.7): it stays in effect until another one replaces it, so a later
+  // top-level collection that does not repeat it uses this one
+  uint16_t ri_usage_page = 0;
+
+  // PUSH/POP save and restore the global items (HID 1.11 6.2.2.7), which includes the Usage Page. Only the Usage Page
+  // is kept, in a small fixed stack: pushes beyond it are counted so their POPs still pair up, but the page they
+  // would restore is lost and a POP of those leaves the current page. Like the collection depth, the count cannot
+  // wrap: every item takes at least one byte of the uint16_t desc_len.
+  uint16_t ri_usage_page_stack[RI_USAGE_PAGE_STACK_MAX];
+  uint16_t ri_push_depth = 0;
   while (desc_len && report_num < arr_count) {
     header.byte = *desc_report++;
     desc_len--;
+
+    // long item (HID 1.11 6.2.2.3): bDataSize, bLongItemTag, then bDataSize bytes of data. No long item tag is
+    // defined, so skip it whole; decoding it as a short item would parse its data as items
+    if (header.byte == 0xFE) {
+      if (desc_len == 0) break;
+      uint16_t const long_size = (uint16_t) (2u + desc_report[0]);
+      if (long_size > desc_len) break;
+      desc_report += long_size;
+      desc_len -= long_size;
+      continue;
+    }
 
     uint8_t const tag = header.tag;
     uint8_t const type = header.type;
@@ -722,10 +776,15 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
           case RI_MAIN_OUTPUT: break;
           case RI_MAIN_FEATURE: break;
           case RI_MAIN_COLLECTION:
+            // a top-level collection starts a new entry: it takes the usage page in effect
+            if (ri_collection_depth == 0) info->usage_page = ri_usage_page;
             ri_collection_depth++;
             break;
 
           case RI_MAIN_COLLECTION_END:
+            // ignore an unbalanced END_COLLECTION: decrementing would wrap the counter to 65535
+            // and the rest of the descriptor would no longer be parsed
+            if (ri_collection_depth == 0) break;
             ri_collection_depth--;
             if (ri_collection_depth == 0) {
               info++;
@@ -740,13 +799,9 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
       case RI_TYPE_GLOBAL:
         switch (tag) {
           case RI_GLOBAL_USAGE_PAGE:
-            // only take in account the "usage page" before REPORT ID
-            if (ri_collection_depth == 0) {
-              // zero-extend: a shorter payload must not leave a stale high byte
-              // from a previous usage page item in the same report
-              info->usage_page = 0;
-              memcpy(&info->usage_page, desc_report, TU_MIN(size, sizeof(info->usage_page)));
-            }
+            // zero-extend: a shorter payload must not leave a stale high byte from a previous usage page item
+            ri_usage_page = 0;
+            memcpy(&ri_usage_page, desc_report, TU_MIN(size, sizeof(ri_usage_page)));
             break;
 
           case RI_GLOBAL_LOGICAL_MIN: break;
@@ -768,8 +823,18 @@ uint8_t tuh_hid_parse_report_descriptor(tuh_hid_report_info_t* report_info_arr, 
 
           case RI_GLOBAL_UNIT_EXPONENT: break;
           case RI_GLOBAL_UNIT: break;
-          case RI_GLOBAL_PUSH: break;
-          case RI_GLOBAL_POP: break;
+          case RI_GLOBAL_PUSH:
+            if (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ri_usage_page_stack[ri_push_depth] = ri_usage_page;
+            ri_push_depth++;
+            break;
+
+          case RI_GLOBAL_POP:
+            // ignore an unbalanced POP
+            if (ri_push_depth > 0) {
+              ri_push_depth--;
+              if (ri_push_depth < RI_USAGE_PAGE_STACK_MAX) ri_usage_page = ri_usage_page_stack[ri_push_depth];
+            }
+            break;
 
           default: break;
         }

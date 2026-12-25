@@ -6,6 +6,7 @@ family:samd2x_l2x
 family:samd5x_e5x
 family:xmc4000
 mcu:CH32V20X
+mcu:CH32V307
 mcu:ESP32P4
 mcu:ESP32S2
 mcu:ESP32S3
@@ -22,6 +23,7 @@ mcu:MIMXRT10XX
 mcu:MIMXRT11XX
 mcu:MIMXRT1XXX
 mcu:MSP432E4
+mcu:NRF54
 mcu:RAXXX
 mcu:RP2040
 mcu:RW61X

@@ -1,7 +1,7 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022 SudoMaker, Ltd.
  * SPDX-FileCopyrightText: Copyright (c) 2020 Koji Kitayama
  * SPDX-FileCopyrightText: Copyright (c) 2022 Ha Thach (tinyusb.org)
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2024 SudoMaker, Ltd.
  * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.

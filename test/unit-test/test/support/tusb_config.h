@@ -74,7 +74,6 @@
 //--------------------------------------------------------------------
 
 #define CFG_TUD_TASK_QUEUE_SZ    100
-#define CFG_TUD_ENDPOINT0_SIZE    64
 
 //------------- CLASS -------------//
 //#define CFG_TUD_CDC              0
@@ -88,7 +87,9 @@
 //------------- CDC -------------//
 
 // FIFO size of CDC TX and RX
+#ifndef CFG_TUD_CDC_RX_BUFSIZE
 #define CFG_TUD_CDC_RX_BUFSIZE   512
+#endif
 #define CFG_TUD_CDC_TX_BUFSIZE   512
 
 //------------- MSC -------------//

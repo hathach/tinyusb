@@ -98,25 +98,13 @@ extern "C" {
 #define CFG_TUD_MEM_SECTION
 #endif
 
-#ifndef CFG_TUD_MEM_ALIGN
-#define CFG_TUD_MEM_ALIGN __attribute__((aligned(4)))
-#endif
-
 #ifndef CFG_TUH_MEM_SECTION
 #define CFG_TUH_MEM_SECTION CFG_TUD_MEM_SECTION
-#endif
-
-#ifndef CFG_TUH_MEM_ALIGN
-#define CFG_TUH_MEM_ALIGN CFG_TUD_MEM_ALIGN
 #endif
 
 //--------------------------------------------------------------------
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
-
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-#define CFG_TUD_ENDPOINT0_SIZE 64
-#endif
 
 //------------- CLASS -------------//
 #define CFG_TUD_CDC 1

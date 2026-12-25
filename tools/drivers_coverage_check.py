@@ -29,9 +29,8 @@ INFO lines on stdout: each waiver with the pinned boards it suppresses, and
 drivers with no rig board.
 
 The HIL family mapping reuses tools/change_impact.py's rule-3/4 machinery
-(port_families()/port_option_gates()/board_roles(), the same data and role
-filter that pick which rig boards a src/portable/ diff selects) rather than
-a second heuristic.
+(builds_port()/board_roles(), the same port and role filters that pick which
+rig boards a src/portable/ diff selects) rather than a second heuristic.
 """
 import functools
 import json
@@ -84,14 +83,6 @@ def list_driver_paths(portable_dir):
             if stem.startswith(('dcd_', 'hcd_')) or stem in ('ehci', 'ohci'):
                 paths[stem] = os.path.join(root, f)
     return paths
-
-
-def _port_scope(driver_path, gates_by_port, repo_root):
-    """(port, families building it, build options gating it) for one driver source."""
-    port = _driver_port(driver_path, repo_root)
-    if not port:
-        return None, set(), set()
-    return port, change_impact.port_families(port, repo_root), gates_by_port.get(port, set())
 
 
 def _load_object(path):
@@ -236,24 +227,17 @@ def hil_gaps(repo_root=REPO):
     A driver is covered when a roster board (a) has the matching role for the
     driver - device for dcd_*, host for hcd_*/ehci/ohci, checked against
     change_impact.board_roles(), exactly the `board_roles(b) & roles` filter
-    rule 3/4 applies - and (b) either its family is in the driver's port's
-    family set (change_impact.port_families - the same family.cmake references
-    rule 3/4 reads for a src/portable/ diff) or it turns on a build option
-    that gates the port regardless of family (change_impact.port_option_gates/
-    board_options - e.g. analog/max3421's MAX3421_HOST)."""
+    rule 3/4 applies - and (b) compiles the driver's port, by its family or by
+    a build option (change_impact.builds_port, as rule 3/4 again)."""
     roster_boards = _hil_roster_boards(repo_root)
-    gates_by_port = change_impact.port_option_gates(repo_root)
     driver_paths = list_driver_paths(os.path.join(repo_root, 'src', 'portable'))
     out = []
     for d in sorted(driver_paths):
-        _port, fams, gates = _port_scope(driver_paths[d], gates_by_port, repo_root)
+        port = _driver_port(driver_paths[d], repo_root)
         # not change_impact._port_roles: bare ehci.c/ohci.c would read as "both" roles there
         role = 'host' if _is_host_driver(d) else 'device'
-        covered = any(
-            (change_impact.board_family(b['name'], repo_root) in fams or
-             (gates and change_impact.board_options(b, repo_root) & gates)) and
-            role in change_impact.board_roles(b)
-            for b in roster_boards)
+        covered = any(port and change_impact.builds_port(b, port, repo_root) and role in change_impact.board_roles(b)
+                      for b in roster_boards)
         if not covered:
             out.append(('INFO', f'hil: {d} has no board on the rig'))
     return out

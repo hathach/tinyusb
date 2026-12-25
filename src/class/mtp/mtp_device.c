@@ -77,11 +77,12 @@ typedef struct {
   uint8_t ep_out;
 
   uint8_t ep_event;
-  uint8_t ep_sz_fs;
+  uint16_t ep_sz_in; // bulk IN max packet size of the live link: up to 64 FS / 512 HS / 1024 SS
   // Bulk Only Transfer (BOT) Protocol
   uint8_t  phase;
   bool cmd_waiting; // the saved command waits for a data IN abandoned on Cancel to retire
   bool out_first;   // data OUT: the next packet starts with the container header
+  bool out_owed;    // data OUT callback running for a packet that does not end the phase
 
   uint32_t total_len;
   uint32_t xferred_len;
@@ -96,8 +97,11 @@ typedef struct {
 TU_VERIFY_STATIC(CFG_TUD_MTP_EP_BUFSIZE <= UINT16_MAX, "usbd_edpt_xfer() length is 16-bit");
 // A data OUT phase of unknown length ends on a short packet, seen as a read shorter than the
 // buffer: the buffer has to be a whole number of bulk packets.
-TU_VERIFY_STATIC(CFG_TUD_MTP_EP_BUFSIZE % (TUD_OPT_HIGH_SPEED ? 512 : 64) == 0,
+TU_VERIFY_STATIC(CFG_TUD_MTP_EP_BUFSIZE % TUD_EPSIZE_BULK_MAX == 0,
                  "CFG_TUD_MTP_EP_BUFSIZE must be a multiple of the bulk max packet size");
+// the OUT ZLP test in mtpd_xfer_cb() masks with CFG_TUD_MTP_EP_BUFSIZE - 1
+TU_VERIFY_STATIC((CFG_TUD_MTP_EP_BUFSIZE & (CFG_TUD_MTP_EP_BUFSIZE - 1)) == 0,
+                 "CFG_TUD_MTP_EP_BUFSIZE must be a power of 2");
 
 typedef struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_MTP_EP_BUFSIZE);
@@ -335,6 +339,15 @@ bool tud_mtp_response_send(mtp_container_info_t* p_container) {
 
   const uint32_t len = p_container->header->len;
   TU_VERIFY(len >= sizeof(mtp_container_header_t) && len <= CFG_TUD_MTP_EP_BUFSIZE);
+
+  if (p_mtp->out_owed) {
+    // Answered while the host still owes data: device-initiated cancel, the bulk endpoints are
+    // halted once the data callback returns. Queue nothing on ep_in: a DCD that kept a loaded IN
+    // packet across the stall and clear-halt would hand this response to the next command.
+    p_mtp->phase = MTP_PHASE_RESPONSE;
+    return true;
+  }
+
   TU_VERIFY(usbd_edpt_claim(p_mtp->rhport, p_mtp->ep_in));
 
   // Headerless view (2nd+ data packet): its header lives in io_header and its payload starts where
@@ -368,8 +381,8 @@ bool tud_mtp_mounted(void) {
 bool tud_mtp_event_send(mtp_event_t* event) {
   mtpd_interface_t* p_mtp = &_mtpd_itf;
   TU_VERIFY(p_mtp->ep_event != 0);
+  TU_VERIFY(usbd_edpt_claim(p_mtp->rhport, p_mtp->ep_event)); // fails while the previous event is in flight
   _mtpd_epbuf.buf_event = *event;
-  TU_VERIFY(usbd_edpt_claim(p_mtp->rhport, p_mtp->ep_event)); // Claim the endpoint
   return usbd_edpt_xfer(p_mtp->rhport, p_mtp->ep_event, (uint8_t*) &_mtpd_epbuf.buf_event, sizeof(mtp_event_t), false);
 }
 
@@ -395,8 +408,11 @@ uint16_t mtpd_open(uint8_t rhport, tusb_desc_interface_t const* itf_desc, uint16
             MTP_SUBCLASS_STILL_IMAGE == itf_desc->bInterfaceSubClass &&
             MTP_PROTOCOL_PIMA_15470 == itf_desc->bInterfaceProtocol, 0);
 
+  const uint8_t* desc_end = (const uint8_t*) itf_desc + max_len;
   // mtp driver length is fixed
-  const uint16_t mtpd_itf_size = sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t);
+  uint16_t mtpd_itf_size = sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t);
+  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
+  mtpd_itf_size += usbd_ss_ep_companion_len(tu_desc_next(itf_desc), desc_end, 3);
 
   // Max length must be at least 1 interface + 3 endpoints
   TU_ASSERT(itf_desc->bNumEndpoints == 3 && max_len >= mtpd_itf_size);
@@ -412,13 +428,17 @@ uint16_t mtpd_open(uint8_t rhport, tusb_desc_interface_t const* itf_desc, uint16
   p_mtp->ep_event = ep_desc_int->bEndpointAddress;
 
   // Open endpoint pair
-  const tusb_desc_endpoint_t* ep_desc_bulk = (const tusb_desc_endpoint_t*) tu_desc_next(ep_desc_int);
-  TU_ASSERT(usbd_open_edpt_pair(rhport, (const uint8_t*)ep_desc_bulk, 2, TUSB_XFER_BULK, &p_mtp->ep_out, &p_mtp->ep_in), 0);
+  const uint8_t* p_bulk = usbd_skip_ss_ep_companion(tu_desc_next(ep_desc_int), desc_end);
+  const tusb_desc_endpoint_t* ep_desc_bulk = (const tusb_desc_endpoint_t*) p_bulk;
+  TU_ASSERT(usbd_open_edpt_pair(rhport, (const uint8_t*)ep_desc_bulk, desc_end, 2, TUSB_XFER_BULK, &p_mtp->ep_out, &p_mtp->ep_in), 0);
   TU_ASSERT(prepare_new_command(p_mtp), 0);
 
-  if (tud_speed_get() == TUSB_SPEED_FULL) {
-    p_mtp->ep_sz_fs = (uint8_t)tu_edpt_packet_size(ep_desc_bulk);
+  // full-speed bulk IN and OUT may report different wMaxPacketSize; data IN ends against the IN one
+  const tusb_desc_endpoint_t* ep_desc_in = ep_desc_bulk;
+  if (tu_edpt_dir(ep_desc_in->bEndpointAddress) != TUSB_DIR_IN) {
+    ep_desc_in = (const tusb_desc_endpoint_t*) usbd_skip_ss_ep_companion(tu_desc_next(ep_desc_bulk), desc_end);
   }
+  p_mtp->ep_sz_in = tu_edpt_packet_size(ep_desc_in);
 
   return mtpd_itf_size;
 }
@@ -631,7 +651,7 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
       // For OUT endpoint, threshold is endpoint buffer size, since we always queue fixed size
       uint16_t threshold;
       if (is_data_in) {
-        threshold = (p_mtp->ep_sz_fs > 0) ? p_mtp->ep_sz_fs : 512; // full speed bulk if set
+        threshold = p_mtp->ep_sz_in; // the live link's bulk IN MPS
       } else {
         threshold = CFG_TUD_MTP_EP_BUFSIZE;
       }
@@ -695,13 +715,18 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
           cb_data.io_container = headerless_packet;
           cb_data.io_container.payload_bytes = xferred_bytes;
         }
-        if (xferred_bytes > 0 && tud_mtp_data_xfer_cb(&cb_data) < 0) {
-          p_mtp->phase = MTP_PHASE_ERROR; // application aborts: stall rather than arm another read
-          break;
+        if (xferred_bytes > 0) {
+          p_mtp->out_owed = !is_complete;
+          if (tud_mtp_data_xfer_cb(&cb_data) < 0) {
+            p_mtp->out_owed = false;
+            p_mtp->phase = MTP_PHASE_ERROR; // application aborts: stall rather than arm another read
+            break;
+          }
+          p_mtp->out_owed = false;
         }
         if (!is_complete && p_mtp->phase == MTP_PHASE_RESPONSE) { //-V560 phase changes in the callbacks above
-          // Answered before the host finished sending: device-initiated cancel. Stalling ep_in
-          // also retires the queued response.
+          // Answered before the host finished sending: device-initiated cancel. The response was
+          // not queued (tud_mtp_response_send), the halt alone ends the transaction.
           p_mtp->phase = MTP_PHASE_ERROR;
           break;
         }

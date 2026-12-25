@@ -135,6 +135,10 @@
       "inherits": "default"
     },
     {
+      "name": "ch32h417_r0",
+      "inherits": "default"
+    },
+    {
       "name": "ch32v103c_bluepill",
       "inherits": "default"
     },
@@ -152,6 +156,10 @@
     },
     {
       "name": "ch32v307v_r1_1v0",
+      "inherits": "default"
+    },
+    {
+      "name": "ch32v407_r0",
       "inherits": "default"
     },
     {
@@ -192,6 +200,10 @@
     },
     {
       "name": "daisyseed",
+      "inherits": "default"
+    },
+    {
+      "name": "dk_s124",
       "inherits": "default"
     },
     {
@@ -284,6 +296,10 @@
     },
     {
       "name": "hpm6750evk2",
+      "inherits": "default"
+    },
+    {
+      "name": "hydrausb3_v1",
       "inherits": "default"
     },
     {
@@ -463,6 +479,10 @@
       "inherits": "default"
     },
     {
+      "name": "nanoch32h417",
+      "inherits": "default"
+    },
+    {
       "name": "nanoch32v203",
       "inherits": "default"
     },
@@ -552,6 +572,10 @@
     },
     {
       "name": "ra4m1_ek",
+      "inherits": "default"
+    },
+    {
+      "name": "ra4m2_ek",
       "inherits": "default"
     },
     {
@@ -656,6 +680,10 @@
     },
     {
       "name": "stm32c542nucleo",
+      "inherits": "default"
+    },
+    {
+      "name": "stm32c5a3nucleo",
       "inherits": "default"
     },
     {
@@ -899,6 +927,10 @@
       "inherits": "default"
     },
     {
+      "name": "weact_ch32x035_core_board",
+      "inherits": "default"
+    },
+    {
       "name": "xmc4500_relax",
       "inherits": "default"
     },
@@ -931,7 +963,15 @@
       "inherits": "default single config"
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "inherits": "default single config"
+    },
+    {
       "name": "adafruit_metro_esp32s2",
+      "inherits": "default single config"
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
       "inherits": "default single config"
     },
     {
@@ -956,6 +996,14 @@
     },
     {
       "name": "espressif_s2_devkitc",
+      "inherits": "default single config"
+    },
+    {
+      "name": "espressif_s31_function_core",
+      "inherits": "default single config"
+    },
+    {
+      "name": "espressif_s31_korvo_1",
       "inherits": "default single config"
     },
     {
@@ -1013,9 +1061,19 @@
       "configurePreset": "adafruit_magtag_29gray"
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "description": "Build preset for the adafruit_metro_esp32p4 board",
+      "configurePreset": "adafruit_metro_esp32p4"
+    },
+    {
       "name": "adafruit_metro_esp32s2",
       "description": "Build preset for the adafruit_metro_esp32s2 board",
       "configurePreset": "adafruit_metro_esp32s2"
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
+      "description": "Build preset for the adafruit_metro_esp32s3 board",
+      "configurePreset": "adafruit_metro_esp32s3"
     },
     {
       "name": "adafruit_metro_rp2350",
@@ -1143,6 +1201,11 @@
       "configurePreset": "ch32f205r-r0"
     },
     {
+      "name": "ch32h417_r0",
+      "description": "Build preset for the ch32h417_r0 board",
+      "configurePreset": "ch32h417_r0"
+    },
+    {
       "name": "ch32v103c_bluepill",
       "description": "Build preset for the ch32v103c_bluepill board",
       "configurePreset": "ch32v103c_bluepill"
@@ -1166,6 +1229,11 @@
       "name": "ch32v307v_r1_1v0",
       "description": "Build preset for the ch32v307v_r1_1v0 board",
       "configurePreset": "ch32v307v_r1_1v0"
+    },
+    {
+      "name": "ch32v407_r0",
+      "description": "Build preset for the ch32v407_r0 board",
+      "configurePreset": "ch32v407_r0"
     },
     {
       "name": "ch582m_evt",
@@ -1216,6 +1284,11 @@
       "name": "daisyseed",
       "description": "Build preset for the daisyseed board",
       "configurePreset": "daisyseed"
+    },
+    {
+      "name": "dk_s124",
+      "description": "Build preset for the dk_s124 board",
+      "configurePreset": "dk_s124"
     },
     {
       "name": "double_m33_express",
@@ -1271,6 +1344,16 @@
       "name": "espressif_s2_devkitc",
       "description": "Build preset for the espressif_s2_devkitc board",
       "configurePreset": "espressif_s2_devkitc"
+    },
+    {
+      "name": "espressif_s31_function_core",
+      "description": "Build preset for the espressif_s31_function_core board",
+      "configurePreset": "espressif_s31_function_core"
+    },
+    {
+      "name": "espressif_s31_korvo_1",
+      "description": "Build preset for the espressif_s31_korvo_1 board",
+      "configurePreset": "espressif_s31_korvo_1"
     },
     {
       "name": "espressif_s3_devkitc",
@@ -1376,6 +1459,11 @@
       "name": "hpm6750evk2",
       "description": "Build preset for the hpm6750evk2 board",
       "configurePreset": "hpm6750evk2"
+    },
+    {
+      "name": "hydrausb3_v1",
+      "description": "Build preset for the hydrausb3_v1 board",
+      "configurePreset": "hydrausb3_v1"
     },
     {
       "name": "itsybitsy_m0",
@@ -1598,6 +1686,11 @@
       "configurePreset": "msp_exp432e401y"
     },
     {
+      "name": "nanoch32h417",
+      "description": "Build preset for the nanoch32h417 board",
+      "configurePreset": "nanoch32h417"
+    },
+    {
       "name": "nanoch32v203",
       "description": "Build preset for the nanoch32v203 board",
       "configurePreset": "nanoch32v203"
@@ -1711,6 +1804,11 @@
       "name": "ra4m1_ek",
       "description": "Build preset for the ra4m1_ek board",
       "configurePreset": "ra4m1_ek"
+    },
+    {
+      "name": "ra4m2_ek",
+      "description": "Build preset for the ra4m2_ek board",
+      "configurePreset": "ra4m2_ek"
     },
     {
       "name": "ra4m3_ek",
@@ -1841,6 +1939,11 @@
       "name": "stm32c542nucleo",
       "description": "Build preset for the stm32c542nucleo board",
       "configurePreset": "stm32c542nucleo"
+    },
+    {
+      "name": "stm32c5a3nucleo",
+      "description": "Build preset for the stm32c5a3nucleo board",
+      "configurePreset": "stm32c5a3nucleo"
     },
     {
       "name": "stm32f070rbnucleo",
@@ -2143,6 +2246,11 @@
       "configurePreset": "waveshare_openh743i"
     },
     {
+      "name": "weact_ch32x035_core_board",
+      "description": "Build preset for the weact_ch32x035_core_board board",
+      "configurePreset": "weact_ch32x035_core_board"
+    },
+    {
       "name": "xmc4500_relax",
       "description": "Build preset for the xmc4500_relax board",
       "configurePreset": "xmc4500_relax"
@@ -2264,6 +2372,19 @@
       ]
     },
     {
+      "name": "adafruit_metro_esp32p4",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "adafruit_metro_esp32p4"
+        },
+        {
+          "type": "build",
+          "name": "adafruit_metro_esp32p4"
+        }
+      ]
+    },
+    {
       "name": "adafruit_metro_esp32s2",
       "steps": [
         {
@@ -2273,6 +2394,19 @@
         {
           "type": "build",
           "name": "adafruit_metro_esp32s2"
+        }
+      ]
+    },
+    {
+      "name": "adafruit_metro_esp32s3",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "adafruit_metro_esp32s3"
+        },
+        {
+          "type": "build",
+          "name": "adafruit_metro_esp32s3"
         }
       ]
     },
@@ -2602,6 +2736,19 @@
       ]
     },
     {
+      "name": "ch32h417_r0",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "ch32h417_r0"
+        },
+        {
+          "type": "build",
+          "name": "ch32h417_r0"
+        }
+      ]
+    },
+    {
       "name": "ch32v103c_bluepill",
       "steps": [
         {
@@ -2663,6 +2810,19 @@
         {
           "type": "build",
           "name": "ch32v307v_r1_1v0"
+        }
+      ]
+    },
+    {
+      "name": "ch32v407_r0",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "ch32v407_r0"
+        },
+        {
+          "type": "build",
+          "name": "ch32v407_r0"
         }
       ]
     },
@@ -2793,6 +2953,19 @@
         {
           "type": "build",
           "name": "daisyseed"
+        }
+      ]
+    },
+    {
+      "name": "dk_s124",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "dk_s124"
+        },
+        {
+          "type": "build",
+          "name": "dk_s124"
         }
       ]
     },
@@ -2936,6 +3109,32 @@
         {
           "type": "build",
           "name": "espressif_s2_devkitc"
+        }
+      ]
+    },
+    {
+      "name": "espressif_s31_function_core",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "espressif_s31_function_core"
+        },
+        {
+          "type": "build",
+          "name": "espressif_s31_function_core"
+        }
+      ]
+    },
+    {
+      "name": "espressif_s31_korvo_1",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "espressif_s31_korvo_1"
+        },
+        {
+          "type": "build",
+          "name": "espressif_s31_korvo_1"
         }
       ]
     },
@@ -3209,6 +3408,19 @@
         {
           "type": "build",
           "name": "hpm6750evk2"
+        }
+      ]
+    },
+    {
+      "name": "hydrausb3_v1",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "hydrausb3_v1"
+        },
+        {
+          "type": "build",
+          "name": "hydrausb3_v1"
         }
       ]
     },
@@ -3785,6 +3997,19 @@
       ]
     },
     {
+      "name": "nanoch32h417",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "nanoch32h417"
+        },
+        {
+          "type": "build",
+          "name": "nanoch32h417"
+        }
+      ]
+    },
+    {
       "name": "nanoch32v203",
       "steps": [
         {
@@ -4080,6 +4305,19 @@
         {
           "type": "build",
           "name": "ra4m1_ek"
+        }
+      ]
+    },
+    {
+      "name": "ra4m2_ek",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "ra4m2_ek"
+        },
+        {
+          "type": "build",
+          "name": "ra4m2_ek"
         }
       ]
     },
@@ -4418,6 +4656,19 @@
         {
           "type": "build",
           "name": "stm32c542nucleo"
+        }
+      ]
+    },
+    {
+      "name": "stm32c5a3nucleo",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "stm32c5a3nucleo"
+        },
+        {
+          "type": "build",
+          "name": "stm32c5a3nucleo"
         }
       ]
     },
@@ -5198,6 +5449,19 @@
         {
           "type": "build",
           "name": "waveshare_openh743i"
+        }
+      ]
+    },
+    {
+      "name": "weact_ch32x035_core_board",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "weact_ch32x035_core_board"
+        },
+        {
+          "type": "build",
+          "name": "weact_ch32x035_core_board"
         }
       ]
     },

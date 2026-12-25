@@ -120,6 +120,11 @@ add_ceedling_test(
   "${CEEDLING_WORKDIR}/../../src/tusb.c;${CEEDLING_WORKDIR}/../../src/device/usbd.c;${CEEDLING_WORKDIR}/../../src/common/tusb_fifo.c"
   "${CEEDLING_BUILD_DIR}/test/mocks/test_usbd/mock_dcd.c;${CEEDLING_BUILD_DIR}/test/mocks/test_usbd/mock_msc_device.c"
   )
+target_compile_definitions(test_usbd PRIVATE  # project.yml :test_usbd: and :test_usbd.c:
+  TUP_DCD_MEM_ALIGN=4
+  CFG_TUD_EDPT_XFER_FIFO=1
+  CFG_TUD_SPEED_SUPER=1
+  )
 
 add_ceedling_test(
   test_msc_device
@@ -127,6 +132,11 @@ add_ceedling_test(
   "${CEEDLING_WORKDIR}/../../src/tusb.c;${CEEDLING_WORKDIR}/../../src/device/usbd.c;${CEEDLING_WORKDIR}/../../src/class/msc/msc_device.c;${CEEDLING_WORKDIR}/../../src/common/tusb_fifo.c"
   "${CEEDLING_BUILD_DIR}/test/mocks/test_msc_device/mock_dcd.c"
   )
+target_compile_definitions(test_msc_device PRIVATE  # project.yml :test_msc_device:
+  CFG_TUSB_SYSVIEW=4
+  CFG_TUD_MSC_PAD_SHORT_REPLY=1
+  )
+target_include_directories(test_msc_device PRIVATE ${CEEDLING_WORKDIR}/test/support/fake_vendor)
 
 add_ceedling_test(
   test_audio_host
@@ -136,11 +146,32 @@ add_ceedling_test(
   )
 target_compile_definitions(test_audio_host PRIVATE
   CFG_TUH_ENABLED=1
-  CFG_TUH_AUDIO=1
+  CFG_TUH_AUDIO=2
   CFG_TUH_AUDIO_PROTOCOLS=3
   CFG_TUSB_DEBUG=0
   CFG_TUH_AUDIO_EPIN_BUFSIZE=1024
   CFG_TUH_AUDIO_EPOUT_BUFSIZE=1024
   )
 
+add_ceedling_test(
+  test_dwc2_split
+  ${CEEDLING_WORKDIR}/test/host/dwc2/test_dwc2_split.c
+  ""
+  "${CEEDLING_BUILD_DIR}/test/mocks/test_dwc2_split/mock_dwc2_test.c"
+  )
+
+target_compile_definitions(test_dwc2_split PRIVATE
+  CFG_TUSB_MCU=OPT_MCU_NONE
+  CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+  CFG_TUH_MAX_SPEED=OPT_MODE_HIGH_SPEED
+  CFG_TUD_ENABLED=0
+  CFG_TUSB_DEBUG=0
+  TUP_USBIP_DWC2
+  TUP_RHPORT_HIGHSPEED=1
+  CFG_TUH_HUB=1
+  CFG_TUH_DWC2_SLAVE_ENABLE=1
+  CFG_TUH_DWC2_DMA_ENABLE=1
+  )
+
 enable_testing()
+add_subdirectory(host)

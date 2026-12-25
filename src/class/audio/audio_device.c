@@ -126,6 +126,22 @@ tu_static CFG_TUD_MEM_SECTION struct {
   TUD_EPBUF_DEF(buf_3, CFG_TUD_AUDIO_FUNC_3_EP_OUT_SZ_MAX);
   #endif
 } lin_buf_out;
+
+// Size of a function's OUT linear buffer, CFG_TUD_AUDIO_FUNC_n_EP_OUT_SZ_MAX
+static uint16_t audiod_lin_buf_out_size(uint8_t func_id) {
+  switch (func_id) {
+  #if CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX > 0
+    case 0: return CFG_TUD_AUDIO_FUNC_1_EP_OUT_SZ_MAX;
+  #endif
+  #if CFG_TUD_AUDIO > 1 && CFG_TUD_AUDIO_FUNC_2_EP_OUT_SZ_MAX > 0
+    case 1: return CFG_TUD_AUDIO_FUNC_2_EP_OUT_SZ_MAX;
+  #endif
+  #if CFG_TUD_AUDIO > 2 && CFG_TUD_AUDIO_FUNC_3_EP_OUT_SZ_MAX > 0
+    case 2: return CFG_TUD_AUDIO_FUNC_3_EP_OUT_SZ_MAX;
+  #endif
+    default: return 0;
+  }
+}
 #endif// CFG_TUD_AUDIO_ENABLE_EP_OUT && !CFG_TUD_EDPT_DEDICATED_HWFIFO
 
 // Control buffer
@@ -375,11 +391,11 @@ TU_ATTR_WEAK bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_reque
 tu_static CFG_TUD_MEM_SECTION audiod_function_t _audiod_fct[CFG_TUD_AUDIO];
 
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
-static bool audiod_rx_xfer_isr(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_received);
+static bool audiod_rx_done(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_received, bool is_isr);
 #endif
 
 #if CFG_TUD_AUDIO_ENABLE_EP_IN
-static bool audiod_tx_xfer_isr(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_sent);
+static bool audiod_tx_done(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_sent, bool is_isr);
 #endif
 
 static bool audiod_get_interface(uint8_t rhport, tusb_control_request_t const *p_request);
@@ -447,18 +463,21 @@ tu_fifo_t *tud_audio_n_get_ep_out_ff(uint8_t func_id) {
   return NULL;
 }
 
-static bool audiod_rx_xfer_isr(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_received) {
+static bool audiod_rx_done(uint8_t rhport, audiod_function_t* audio, uint16_t n_bytes_received, bool is_isr) {
   uint8_t idx_audio_fct = audiod_get_audio_fct_idx(audio);
 
   #if !CFG_TUD_EDPT_DEDICATED_HWFIFO
-  // Data currently is in linear buffer, copy into EP OUT FIFO
-  TU_VERIFY(0 < tu_fifo_write_n(&audio->ep_out_ff, audio->lin_buf_out, n_bytes_received));
+  // Data currently is in linear buffer, copy into EP OUT FIFO. A zero-length packet has no data, but the endpoint
+  // must still be re-armed.
+  if (n_bytes_received > 0) {
+    TU_VERIFY(0 < tu_fifo_write_n(&audio->ep_out_ff, audio->lin_buf_out, n_bytes_received));
+  }
 
   // Schedule for next receive
-  TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_out, audio->lin_buf_out, audio->ep_out_sz, true));
+  TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_out, audio->lin_buf_out, audio->ep_out_sz, is_isr));
   #else
   // Data is already placed in EP FIFO, schedule for next receive
-  TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_out, &audio->ep_out_ff, audio->ep_out_sz, true));
+  TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_out, &audio->ep_out_ff, audio->ep_out_sz, is_isr));
   #endif
 
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
@@ -510,7 +529,7 @@ void tud_audio_n_set_ep_in_fifo_threshold(uint8_t func_id, uint16_t threshold) {
   }
 }
 
-static bool audiod_tx_xfer_isr(uint8_t rhport, audiod_function_t * audio, uint16_t n_bytes_sent) {
+static bool audiod_tx_done(uint8_t rhport, audiod_function_t * audio, uint16_t n_bytes_sent, bool is_isr) {
   uint8_t idx_audio_fct = audiod_get_audio_fct_idx(audio);
 
   // Only send something if current alternate interface is not 0 as in this case nothing is to be sent due to UAC2 specifications
@@ -527,10 +546,10 @@ static bool audiod_tx_xfer_isr(uint8_t rhport, audiod_function_t * audio, uint16
   #endif
   #if !CFG_TUD_EDPT_DEDICATED_HWFIFO
   tu_fifo_read_n(&audio->ep_in_ff, audio->lin_buf_in, n_bytes_tx);
-  TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_in, audio->lin_buf_in, n_bytes_tx, true));
+  TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_in, audio->lin_buf_in, n_bytes_tx, is_isr));
   #else
   // Send everything in ISO EP FIFO
-  TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_in, &audio->ep_in_ff, n_bytes_tx, true));
+  TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_in, &audio->ep_in_ff, n_bytes_tx, is_isr));
   #endif
 
   // Call a weak callback here - a possibility for user to get informed former TX was completed and data gets now loaded into EP in buffer
@@ -608,7 +627,7 @@ uint32_t tud_audio_feedback_update(uint8_t func_id, uint32_t cycles) {
       break;
 
     case AUDIO_FEEDBACK_METHOD_FREQUENCY_FIXED: {
-      uint64_t fb64 = (((uint64_t) cycles) * audio->feedback.compute.fixed.sample_freq) << (16 - (audio->feedback.frame_shift - 1));
+      uint64_t fb64 = (((uint64_t) cycles) * audio->feedback.compute.fixed.sample_freq) << (16 - audio->feedback.frame_shift);
       feedback = (uint32_t) (fb64 / audio->feedback.compute.fixed.mclk_freq);
     } break;
 
@@ -815,7 +834,7 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint
     }
 
     // Verify next interface is Audio Streaming (subclass 2), not MIDI Streaming (subclass 3)
-    if (p_desc_end - p_desc >= (int)sizeof(tusb_desc_interface_t)) {
+    if (tu_desc_len_valid(p_desc, p_desc_end, sizeof(tusb_desc_interface_t))) {
       tusb_desc_interface_t const *next_itf = (tusb_desc_interface_t const *) p_desc;
       TU_VERIFY(next_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
                 next_itf->bInterfaceSubClass == AUDIO_SUBCLASS_STREAMING, 0);
@@ -888,7 +907,9 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint
         uint8_t const *p_desc_end = p_desc + _audiod_fct[i].desc_length;
         // Condition modified from p_desc < p_desc_end to prevent gcc>=12 strict-overflow warning
         while (p_desc_end - p_desc > 0) {
-          if (tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT) {
+          // Only isochronous EPs, so the AC interrupt EP is never taken for a data or feedback EP
+          if (tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT &&
+              ((tusb_desc_endpoint_t const *) p_desc)->bmAttributes.xfer == TUSB_XFER_ISOCHRONOUS) {
             // Unified UAC1/UAC2 endpoint processing
             tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) p_desc;
             bool is_feedback_ep = false;
@@ -932,21 +953,25 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint
           p_desc = tu_desc_next(p_desc);
         }
 
+        // An allocation failure means the ISO endpoints exceed what the MCU provides (endpoint numbers or
+        // FIFO/packet memory): the configuration is too large for this port, so the open fails on purpose.
+        // Lower the settings that size the EPs (sample rate, channel count, bit resolution, hence wMaxPacketSize
+        // and CFG_TUD_AUDIO_FUNC_x_EP_IN/OUT_SZ_MAX) or the number of audio functions.
   #if CFG_TUD_AUDIO_ENABLE_EP_IN
         if (ep_in != 0) {
-          usbd_edpt_iso_alloc(rhport, ep_in, ep_in_size);
+          TU_ASSERT(usbd_edpt_iso_alloc(rhport, ep_in, ep_in_size));
         }
   #endif
 
   #if CFG_TUD_AUDIO_ENABLE_EP_OUT
         if (ep_out != 0) {
-          usbd_edpt_iso_alloc(rhport, ep_out, ep_out_size);
+          TU_ASSERT(usbd_edpt_iso_alloc(rhport, ep_out, ep_out_size));
         }
   #endif
 
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
         if (ep_fb != 0) {
-          usbd_edpt_iso_alloc(rhport, ep_fb, 4);
+          TU_ASSERT(usbd_edpt_iso_alloc(rhport, ep_fb, 4));
         }
   #endif
       }
@@ -1071,8 +1096,9 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
   audiod_function_t *audio = &_audiod_fct[func_id];
 
 // Look if there is an EP to be closed - for this driver, there are only 3 possible EPs which may be closed (only AS related EPs can be closed, AC EP (if present) is always open)
+// A closed EP has address and AS interface number 0: without the address check, SET_INTERFACE to interface 0 closes EP0
 #if CFG_TUD_AUDIO_ENABLE_EP_IN
-  if (audio->ep_in_as_intf_num == itf) {
+  if (audio->ep_in != 0 && audio->ep_in_as_intf_num == itf) {
     audio->ep_in_as_intf_num = 0;
     audio->ep_in_alt = 0;
   #ifndef TUP_DCD_EDPT_ISO_ALLOC
@@ -1096,7 +1122,7 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
 #endif// CFG_TUD_AUDIO_ENABLE_EP_IN
 
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
-  if (audio->ep_out_as_intf_num == itf) {
+  if (audio->ep_out != 0 && audio->ep_out_as_intf_num == itf) {
     audio->ep_out_as_intf_num = 0;
     audio->ep_out_alt = 0;
   #ifndef TUP_DCD_EDPT_ISO_ALLOC
@@ -1114,7 +1140,9 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
     // Close corresponding feedback EP
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
     #ifndef TUP_DCD_EDPT_ISO_ALLOC
-    usbd_edpt_close(rhport, audio->ep_fb);
+    if (audio->ep_fb != 0) { // an alternate setting without a feedback EP
+      usbd_edpt_close(rhport, audio->ep_fb);
+    }
     #endif
     audio->ep_fb = 0;
     tu_memclr(&audio->feedback, sizeof(audio->feedback));
@@ -1201,6 +1229,10 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
 
             // Prepare for incoming data
   #if !CFG_TUD_EDPT_DEDICATED_HWFIFO
+            // Each transfer is one packet into the linear buffer, which must hold it: a smaller
+            // CFG_TUD_AUDIO_FUNC_n_EP_OUT_SZ_MAX than this setting's wMaxPacketSize would let a full packet write past
+            // it. Failing here stalls SET_INTERFACE, so the host cannot select this setting
+            TU_VERIFY(TUD_VALIDATE_BASIC(audio->ep_out_sz <= audiod_lin_buf_out_size(func_id)));
             TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_out, audio->lin_buf_out, audio->ep_out_sz, false));
   #else
             TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_out, &audio->ep_out_ff, audio->ep_out_sz, false));
@@ -1285,8 +1317,12 @@ static bool audiod_control_complete(uint8_t rhport, tusb_control_request_t const
           // Check if entity is present and get corresponding driver index
           TU_VERIFY(audiod_verify_entity_exists(itf, entityID, &func_id));
 
+          // Invoke callback
+          bool ret = tud_audio_set_req_entity_cb(rhport, p_request, get_ctrl_buffer());
+
 #if CFG_TUD_AUDIO_ENABLE_EP_IN && CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL
-          if (tud_audio_n_version(func_id) == 2) {
+          // Commit the new TX rate only once the application accepted it, a stalled request keeps the current one
+          if (ret && tud_audio_n_version(func_id) == 2) {
             uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
             if (_audiod_fct[func_id].bclock_id_tx == entityID && ctrlSel == AUDIO20_CS_CTRL_SAM_FREQ && p_request->bRequest == AUDIO20_CS_REQ_CUR) {
               _audiod_fct[func_id].sample_rate_tx = tu_unaligned_read32(get_ctrl_buffer());
@@ -1295,8 +1331,7 @@ static bool audiod_control_complete(uint8_t rhport, tusb_control_request_t const
           }
 #endif
 
-          // Invoke callback
-          return tud_audio_set_req_entity_cb(rhport, p_request, get_ctrl_buffer());
+          return ret;
         } else {
           // Find index of audio driver structure and verify interface really exists
           TU_VERIFY(audiod_verify_itf_exists(itf, &func_id));
@@ -1312,30 +1347,31 @@ static bool audiod_control_complete(uint8_t rhport, tusb_control_request_t const
         // Check if entity is present and get corresponding driver index
         TU_VERIFY(audiod_verify_ep_exists(ep, &func_id));
 
+        // Invoke callback
+        bool ret = tud_audio_set_req_ep_cb(rhport, p_request, get_ctrl_buffer());
+
 #if CFG_TUD_AUDIO_ENABLE_EP_IN && CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL
-          if (tud_audio_n_version(func_id) == 1) {
-            if (_audiod_fct[func_id].ep_in == ep) {
-              uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
-              if (ctrlSel == AUDIO10_EP_CTRL_SAMPLING_FREQ && p_request->bRequest == AUDIO10_CS_REQ_SET_CUR) {
-                _audiod_fct[func_id].sample_rate_tx = tu_unaligned_read32(get_ctrl_buffer()) & 0x00FFFFFF;
-                audiod_calc_tx_packet_sz(&_audiod_fct[func_id]);
-              }
+        // Commit the new TX rate only once the application accepted it, a stalled request keeps the current one
+        if (ret && tud_audio_n_version(func_id) == 1) {
+          if (_audiod_fct[func_id].ep_in == ep) {
+            uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
+            if (ctrlSel == AUDIO10_EP_CTRL_SAMPLING_FREQ && p_request->bRequest == AUDIO10_CS_REQ_SET_CUR) {
+              _audiod_fct[func_id].sample_rate_tx = tu_unaligned_read32(get_ctrl_buffer()) & 0x00FFFFFF;
+              audiod_calc_tx_packet_sz(&_audiod_fct[func_id]);
             }
           }
+        }
 #endif
 
-          // Invoke callback
-          bool ret = tud_audio_set_req_ep_cb(rhport, p_request, get_ctrl_buffer());
-
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT && CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
-          if (ret && tud_audio_n_version(func_id) == 1) {
-            if (_audiod_fct[func_id].ep_out == ep) {
-              uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
-              if (ctrlSel == AUDIO10_EP_CTRL_SAMPLING_FREQ && p_request->bRequest == AUDIO10_CS_REQ_SET_CUR) {
-                audiod_fb_params_prepare(func_id, _audiod_fct[func_id].ep_out_alt);
-              }
+        if (ret && tud_audio_n_version(func_id) == 1) {
+          if (_audiod_fct[func_id].ep_out == ep) {
+            uint8_t ctrlSel = TU_U16_HIGH(p_request->wValue);
+            if (ctrlSel == AUDIO10_EP_CTRL_SAMPLING_FREQ && p_request->bRequest == AUDIO10_CS_REQ_SET_CUR) {
+              audiod_fb_params_prepare(func_id, _audiod_fct[func_id].ep_out_alt);
             }
           }
+        }
 #endif
         return ret;
       } break;
@@ -1445,38 +1481,53 @@ bool audiod_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_
 
 bool audiod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   (void) result;
-  (void) xferred_bytes;
 
-  #if CFG_TUD_AUDIO_ENABLE_INTERRUPT_EP
-  // Search for interface belonging to given end point address and proceed as required
   for (uint8_t func_id = 0; func_id < CFG_TUD_AUDIO; func_id++) {
     audiod_function_t *audio = &_audiod_fct[func_id];
+    (void) func_id;
 
+#if !TUP_USBD_XFER_ISR
+  #if CFG_TUD_AUDIO_ENABLE_EP_IN
+    if (audio->ep_in == ep_addr) {
+      audiod_tx_done(rhport, audio, (uint16_t) xferred_bytes, false);
+      return true;
+    }
+  #endif
+
+  #if CFG_TUD_AUDIO_ENABLE_EP_OUT
+    if (audio->ep_out == ep_addr) {
+      audiod_rx_done(rhport, audio, (uint16_t) xferred_bytes, false);
+      return true;
+    }
+    #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
+    if (audio->ep_fb == ep_addr) {
+      audiod_fb_send(func_id, false);
+      return true;
+    }
+    #endif
+  #endif
+#endif // !TUP_USBD_XFER_ISR
+
+  #if CFG_TUD_AUDIO_ENABLE_INTERRUPT_EP
     // Data transmission of control interrupt finished
     if (audio->ep_int == ep_addr) {
-      // According to USB2 specification, maximum payload of interrupt EP is 8 bytes on low speed, 64 bytes on full speed, and 1024 bytes on high speed (but only if an alternate interface other than 0 is used - see specification p. 49)
-      // In case there is nothing to send we have to return a NAK - this is taken care of by PHY ???
-      // In case of an erroneous transmission a retransmission is conducted - this is taken care of by PHY ???
-
-      // I assume here, that things above are handled by PHY
-      // All transmission is done - what remains to do is to inform job was completed
-
       tud_audio_int_done_cb(rhport);
       return true;
     }
-
-  }
-  #else
-  (void) rhport;
-  (void) ep_addr;
   #endif
 
+    (void) audio;
+  }
+
+  (void) rhport;
+  (void) ep_addr;
+  (void) xferred_bytes;
   return false;
 }
 
+#if TUP_USBD_XFER_ISR
 bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   (void) result;
-  (void) xferred_bytes;
 
   // Search for interface belonging to given end point address and proceed as required
   for (uint8_t func_id = 0; func_id < CFG_TUD_AUDIO; func_id++)
@@ -1496,7 +1547,7 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
       // This is the only place where we can fill something into the EPs buffer!
 
       // Load new data
-      audiod_tx_xfer_isr(rhport, audio, (uint16_t) xferred_bytes);
+      audiod_tx_done(rhport, audio, (uint16_t) xferred_bytes, true);
       return true;
     }
 #endif
@@ -1504,7 +1555,7 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
     // New audio packet received
     if (audio->ep_out == ep_addr) {
-      audiod_rx_xfer_isr(rhport, audio, (uint16_t) xferred_bytes);
+      audiod_rx_done(rhport, audio, (uint16_t) xferred_bytes, true);
       return true;
     }
   #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
@@ -1521,6 +1572,7 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
 
   return false;
 }
+#endif // TUP_USBD_XFER_ISR
 
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT && CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
 
@@ -1557,13 +1609,18 @@ static bool audiod_fb_params_prepare(uint8_t func_id, uint8_t alt) {
           return false;
         }
 
-        // Check if parameters really allow for a power of two division
-        if ((fb_param.frequency.mclk_freq % fb_param.sample_freq) == 0 && tu_is_power_of_two(fb_param.frequency.mclk_freq / fb_param.sample_freq)) {
+        // A power-of-two mclk/fs ratio makes the feedback a left shift of the cycle count, as long as the shift
+        // is not negative (a large ratio with a long interval); otherwise use the general computation
+        uint32_t const ratio = fb_param.frequency.mclk_freq / fb_param.sample_freq;
+        if ((fb_param.frequency.mclk_freq % fb_param.sample_freq) == 0 && tu_is_power_of_two(ratio) &&
+            tu_log2(ratio) <= 16 - audio->feedback.frame_shift) {
           audio->feedback.compute_method = AUDIO_FEEDBACK_METHOD_FREQUENCY_POWER_OF_2;
-          audio->feedback.compute.power_of_2 = (uint8_t) (16 - (audio->feedback.frame_shift - 1) - tu_log2(fb_param.frequency.mclk_freq / fb_param.sample_freq));
+          audio->feedback.compute.power_of_2 = (uint8_t) (16 - audio->feedback.frame_shift - tu_log2(ratio));
         } else if (audio->feedback.compute_method == AUDIO_FEEDBACK_METHOD_FREQUENCY_FLOAT) {
-          audio->feedback.compute.float_const = (float) fb_param.sample_freq / (float) fb_param.frequency.mclk_freq * (1UL << (16 - (audio->feedback.frame_shift - 1)));
+          audio->feedback.compute.float_const = (float) fb_param.sample_freq / (float) fb_param.frequency.mclk_freq * (1UL << (16 - audio->feedback.frame_shift));
         } else {
+          // FIXED, or a POWER_OF_2 request whose ratio failed the check above: the union now holds fixed
+          audio->feedback.compute_method = AUDIO_FEEDBACK_METHOD_FREQUENCY_FIXED;
           audio->feedback.compute.fixed.sample_freq = fb_param.sample_freq;
           audio->feedback.compute.fixed.mclk_freq = fb_param.frequency.mclk_freq;
         }
@@ -1579,8 +1636,10 @@ static bool audiod_fb_params_prepare(uint8_t func_id, uint8_t alt) {
         audio->feedback.compute.fifo_count.nom_value = nominal;
         audio->feedback.compute.fifo_count.rate_const[0] = (uint16_t) ((audio->feedback.max_value - nominal) / fifo_threshold);
         audio->feedback.compute.fifo_count.rate_const[1] = (uint16_t) ((nominal - audio->feedback.min_value) / fifo_threshold);
-        // On HS feedback is more sensitive since packet size can vary every MSOF, could cause instability
-        if (tud_speed_get() == TUSB_SPEED_HIGH) {
+        // On HS feedback is more sensitive since packet size can vary every MSOF, could cause
+        // instability. SuperSpeed is microframed too, so test "not full speed" rather than
+        // "== high speed" - matching frame_div/k above, which already resolve SUPER that way.
+        if (tud_speed_get() != TUSB_SPEED_FULL) {
           audio->feedback.compute.fifo_count.rate_const[0] /= 8;
           audio->feedback.compute.fifo_count.rate_const[1] /= 8;
         }
@@ -1640,9 +1699,9 @@ TU_ATTR_FAST_FUNC void audiod_sof_isr(uint8_t rhport, uint32_t frame_count) {
     audiod_function_t *audio = &_audiod_fct[i];
 
     if (audio->ep_fb != 0) {
-      // HS shift need to be adjusted since SOF event is generated for frame only
-      uint8_t const hs_adjust = (TUSB_SPEED_HIGH == tud_speed_get()) ? 3 : 0;
-      uint32_t const interval = 1UL << (audio->feedback.frame_shift - hs_adjust);
+      // DCDs report every SOF, frame_count counting frames (FS) or microframes (HS), the unit of frame_shift.
+      // RUSB2 at HS reports only 1 ms frames (frame << 3): an interval below 1 ms still runs once per frame there.
+      uint32_t const interval = 1UL << audio->feedback.frame_shift;
       if (0 == (frame_count & (interval - 1))) {
         tud_audio_feedback_interval_isr(i, frame_count, audio->feedback.frame_shift);
       }

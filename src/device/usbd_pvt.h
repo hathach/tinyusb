@@ -38,7 +38,7 @@ typedef struct {
   uint16_t (* open             ) (uint8_t rhport, tusb_desc_interface_t const * desc_intf, uint16_t max_len);
   bool     (* control_xfer_cb  ) (uint8_t rhport, uint8_t stage, tusb_control_request_t const * request);
   bool     (* xfer_cb          ) (uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
-  bool     (* xfer_isr         ) (uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes); // optional, return false to defer to xfer_cb()
+  bool     (* xfer_isr         ) (uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes); // optional, return false to defer to xfer_cb(); never called if TUP_USBD_XFER_ISR = 0
   void     (* sof              ) (uint8_t rhport, uint32_t frame_count); // optional
 } usbd_class_driver_t;
 
@@ -67,6 +67,10 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr);
 
 // Submit a usb transfer
+// OUT: with TUP_DCD_EDPT_OUT_WHOLE_PACKET (e.g. dwc2 DMA, samd) the controller writes a full packet whatever the
+// transfer has left: the buffer must hold total_bytes rounded up to the packet size (EP0 goes to the usbd control
+// buffer, which does), or a host sending more than armed writes past it. Other controllers cut a longer packet to the
+// transfer.
 bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t total_bytes, bool is_isr);
 
 // Submit a usb ISO transfer by use of a FIFO (ring buffer) - all bytes in FIFO get transmitted
@@ -94,7 +98,8 @@ void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr);
 bool usbd_edpt_stalled(uint8_t rhport, uint8_t ep_addr);
 
 // Abort an in-flight transfer on a non-control endpoint and release its claim, so the endpoint
-// can be armed again
+// can be armed again. A stall is cleared. Without dcd_edpt_abort_xfer() in the DCD, or on a stalled
+// endpoint, it is a stall and clear-stall, which also resets the data toggle.
 void usbd_edpt_abort(uint8_t rhport, uint8_t ep_addr);
 
 // Allocate packet buffer used by ISO endpoints
@@ -114,8 +119,47 @@ bool usbd_edpt_ready(uint8_t rhport, uint8_t ep_addr) {
 // Enable SOF interrupt
 void usbd_sof_enable(uint8_t rhport, sof_consumer_t consumer, bool en);
 
-bool usbd_open_edpt_pair(uint8_t rhport, uint8_t const* p_desc, uint8_t ep_count, uint8_t xfer_type, uint8_t* ep_out, uint8_t* ep_in);
-void usbd_defer_func(osal_task_func_t func, void *param, bool in_isr);
+// Open a pair of IN & OUT endpoints from consecutive endpoint descriptors (companion-aware at
+// SuperSpeed). desc_end bounds the walk (typically the interface descriptor + max_len).
+bool usbd_open_edpt_pair(uint8_t rhport, uint8_t const* p_desc, const uint8_t* desc_end, uint8_t ep_count, uint8_t xfer_type, uint8_t* ep_out, uint8_t* ep_in);
+
+// SuperSpeed: advance past endpoint companion descriptor(s) if present
+TU_ATTR_ALWAYS_INLINE static inline
+const uint8_t* usbd_skip_ss_ep_companion(const uint8_t* p_desc, const uint8_t* desc_end) {
+#if CFG_TUD_SPEED_SUPER
+  while (tu_desc_in_bounds(p_desc, desc_end) &&
+         (TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION == tu_desc_type(p_desc) ||
+          TUSB_DESC_SUPERSPEED_ISO_ENDPOINT_COMPANION == tu_desc_type(p_desc))) {
+    p_desc = tu_desc_next(p_desc);
+  }
+#else
+  (void) desc_end;
+#endif
+  return p_desc;
+}
+
+// SuperSpeed: total length of the endpoint companion descriptor(s) belonging to the next ep_count
+// endpoint descriptors starting at p_desc, for class drivers to add to their driver length.
+// Always 0 in a non-SuperSpeed build (no companion exists). Both companion types are accounted
+// (6-byte bulk/interrupt, 8-byte isochronous), and the walk is bounds-checked against desc_end.
+TU_ATTR_ALWAYS_INLINE static inline
+uint16_t usbd_ss_ep_companion_len(const uint8_t* p_desc, const uint8_t* desc_end, uint8_t ep_count) {
+#if CFG_TUD_SPEED_SUPER
+  uint16_t total = 0;
+  while (ep_count-- > 0 && tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
+    const uint8_t* p_comp = tu_desc_next(p_desc);
+    p_desc = usbd_skip_ss_ep_companion(p_comp, desc_end);
+    total = (uint16_t) (total + (p_desc - p_comp));
+  }
+  return total;
+#else
+  (void) p_desc; (void) desc_end; (void) ep_count;
+  return 0;
+#endif
+}
+
+// Queue func(param) to run in the usbd task. False if the event could not be queued (OS_NONE: queue full).
+bool usbd_defer_func(osal_task_func_t func, void *param, bool in_isr);
 
 // Call func(param) in the usbd task once its event queue is found empty, i.e. after every event
 // queued before this call. Nothing is queued, so it neither blocks nor is lost on a full queue.

@@ -28,6 +28,8 @@
    manufacturer: Espressif
 */
 
+#include <fcntl.h>
+
 #include "bsp/board_api.h"
 #include "board.h"
 
@@ -40,6 +42,11 @@
 #ifdef NEOPIXEL_PIN
 #include "led_strip.h"
 static led_strip_handle_t led_strip;
+#endif
+
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #endif
 
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
@@ -57,6 +64,15 @@ static bool usb_init(uint8_t rhport, bool is_host);
 
 // Initialize on-board peripherals : led, button, uart and USB
 void board_init(void) {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+  // without the driver, the console flushes its TX FIFO only on '\n', so a partial line never reaches the host
+  usb_serial_jtag_driver_config_t usj_config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+  if (usb_serial_jtag_driver_install(&usj_config) == ESP_OK) {
+    usb_serial_jtag_vfs_use_driver();
+    fcntl(fileno(stdin), F_SETFL, O_NONBLOCK); // keep board_getchar() non-blocking, as it was without the driver
+  }
+#endif
+
 #ifdef NEOPIXEL_PIN
   #ifdef NEOPIXEL_POWER_PIN
   gpio_reset_pin(NEOPIXEL_POWER_PIN);
@@ -102,6 +118,12 @@ void board_init(void) {
   gpio_reset_pin(HIL_TS3USB30_MODE_PIN);
   gpio_set_direction(HIL_TS3USB30_MODE_PIN, GPIO_MODE_OUTPUT);
   gpio_set_level(HIL_TS3USB30_MODE_PIN, CFG_TUD_ENABLED ? HIL_TS3USB30_MODE_DEVICE : (1-HIL_TS3USB30_MODE_DEVICE));
+#endif
+
+#if CFG_TUH_ENABLED && defined(USB_HOST_VBUS_EN_PIN)
+  gpio_reset_pin(USB_HOST_VBUS_EN_PIN);
+  gpio_set_level(USB_HOST_VBUS_EN_PIN, 1); // before the direction, so the pin never drives the reset-time 0
+  gpio_set_direction(USB_HOST_VBUS_EN_PIN, GPIO_MODE_OUTPUT);
 #endif
 
 #if CFG_TUH_ENABLED && CFG_TUH_MAX3421
@@ -182,19 +204,23 @@ static usb_phy_handle_t phy_hdl;
 bool usb_init(uint8_t rhport, bool is_host) {
   (void) rhport;
   // Configure USB PHY
-  usb_phy_config_t phy_conf = {
-    .controller = USB_PHY_CTRL_OTG,
 #if defined(CONFIG_SOC_USB_UTMI_PHY_NUM) && CONFIG_SOC_USB_UTMI_PHY_NUM > 0
-    .target = USB_PHY_TARGET_UTMI,
+  #if CONFIG_IDF_TARGET_ESP32P4
+  const bool is_utmi = (rhport == 1); // port0 is OTG FS on the internal FSLS PHY
+  #else
+  const bool is_utmi = true;
+  #endif
 #else
-    .target = USB_PHY_TARGET_INT,
+  const bool is_utmi = false;
 #endif
 
+  usb_phy_config_t phy_conf = {
+    .controller = USB_PHY_CTRL_OTG,
+    .target = is_utmi ? USB_PHY_TARGET_UTMI : USB_PHY_TARGET_INT,
     // maybe we can use USB_OTG_MODE_DEFAULT and switch using dwc2 driver
     .otg_mode = is_host ? USB_OTG_MODE_HOST : USB_OTG_MODE_DEVICE,
-    // https://github.com/hathach/tinyusb/issues/2943#issuecomment-2601888322
-    // Set speed to undefined (auto-detect) to avoid timinng/racing issue with S3 with host such as macOS
-    .otg_speed = USB_PHY_SPEED_UNDEFINED,
+    // the PHY's speed: on ESP32-P4 in device role, usb_new_phy() replaces the internal PHY with UTMI unless it is full
+    .otg_speed = is_utmi ? USB_PHY_SPEED_HIGH : USB_PHY_SPEED_FULL,
   };
 
   esp_err_t const err = usb_new_phy(&phy_conf, &phy_hdl);

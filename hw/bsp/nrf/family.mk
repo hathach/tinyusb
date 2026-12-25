@@ -6,7 +6,6 @@ include $(TOP)/$(BOARD_PATH)/board.mk
 
 ifeq (${MCU_VARIANT},nrf54lm20a_enga)
 	CPU_CORE = cortex-m33
-	CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF54
 	LD_FILE_DEFAULT = ${FAMILY_PATH}/linker/${MCU_VARIANT}_xxaa_application.ld
 	SRC_C += ${NRFX_PATH}/mdk/system_nrf54l.c
 	SRC_S += ${NRFX_PATH}/mdk/gcc_startup_$(MCU_VARIANT)_application.S
@@ -15,7 +14,6 @@ ifeq (${MCU_VARIANT},nrf54lm20a_enga)
 else
 ifeq (${MCU_VARIANT},nrf54h20)
 	CPU_CORE = cortex-m33
-	CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF54
 	LD_FILE_DEFAULT = ${FAMILY_PATH}/linker/${MCU_VARIANT}_xxaa_application.ld
 	SRC_C += ${NRFX_PATH}/mdk/system_nrf54h.c
 	SRC_S += ${NRFX_PATH}/mdk/gcc_startup_$(MCU_VARIANT)_application.S
@@ -24,7 +22,6 @@ ifeq (${MCU_VARIANT},nrf54h20)
 else
 ifeq (${MCU_VARIANT},nrf5340)
 	CPU_CORE = cortex-m33
-	CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF5X
 	LD_FILE_DEFAULT = ${FAMILY_PATH}/linker/${MCU_VARIANT}_xxaa_application.ld
 	SRC_C += ${NRFX_PATH}/mdk/system_$(MCU_VARIANT)_application.c \
 					 ${NRFX_PATH}/drivers/src/nrfx_usbreg.c
@@ -34,7 +31,6 @@ ifeq (${MCU_VARIANT},nrf5340)
 else
 
 	CPU_CORE = cortex-m4
-	CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF5X
 	LD_FILE_DEFAULT = ${FAMILY_PATH}/linker/${MCU_VARIANT}_xxaa.ld
 	SRC_C += ${NRFX_PATH}/mdk/system_$(MCU_VARIANT).c
 	SRC_S += ${NRFX_PATH}/mdk/gcc_startup_$(MCU_VARIANT).S

@@ -94,7 +94,7 @@ TU_ATTR_ALWAYS_INLINE static inline void ifx_usbhs_ss_enable(USBHS_Type* wrapper
 }
 
 // MCU specific to enable dwc2 clock before any access to register
-TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
+TU_ATTR_ALWAYS_INLINE static inline bool dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
   // Enable and divide the USBHS peripheral-group clock (Infineon SS clock tree).
   Cy_SysClk_PeriGroupSlaveInit(IFX_USBHS_PERI_INST, IFX_USBHS_PERI_GROUP,
                                IFX_USBHS_REG_BIT_POS, IFX_USBHS_PERI_HF_SRC);
@@ -119,6 +119,8 @@ TU_ATTR_ALWAYS_INLINE static inline void dwc2_clock_init(uint8_t rhport, tusb_ro
       break;
     }
   }
+
+  return true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void dwc2_int_set(uint8_t rhport, tusb_role_t role, bool enabled) {

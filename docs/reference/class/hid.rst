@@ -66,9 +66,7 @@ the report descriptor exactly.
        must remain valid.
    * - ``tud_hid_get_report_cb()``
      - Fills a control GET_REPORT response and returns its byte count.  Returning
-       zero stalls the request, except when the host asks for a nonzero report
-       ID with ``wLength`` above 1: TinyUSB has already placed the ID byte, so
-       a one-byte response is sent instead.
+       zero stalls the request.
    * - ``tud_hid_set_report_cb()``
      - Receives an output or feature report from either the control endpoint or
        interrupt OUT endpoint.
@@ -101,9 +99,11 @@ controller can expose several interfaces.
      - What it controls
    * - ``CFG_TUH_HID_EPIN_BUFSIZE``
      - ``64`` bytes
-     - Interrupt IN buffer per HID instance; must be at least the endpoint's
-       ``wMaxPacketSize`` (not checked).  Reports longer than one packet are not
-       assembled.
+     - Interrupt IN buffer per HID instance.  An IN endpoint whose
+       ``wMaxPacketSize`` exceeds it is not opened: the interface still mounts
+       (with its OUT endpoint, if any) and ``tuh_hid_receive_report()`` returns
+       false.
+       Reports longer than one packet are not assembled.
    * - ``CFG_TUH_HID_EPOUT_BUFSIZE``
      - ``64`` bytes
      - Largest interrupt OUT report that can be sent per HID instance.
@@ -164,6 +164,14 @@ Use ``tuh_hid_send_report()`` for an interrupt OUT report and
    * - ``tuh_hid_receive_ready()`` / ``tuh_hid_receive_report()``
      - Tests and arms one interrupt IN transfer.  Re-arm it after every receive
        callback for continuous input.
+   * - ``tuh_hid_report_failed_cb()``
+     - Invoked instead of the receive callback when an interrupt IN transfer
+       fails.  The weak default re-arms after a transient error
+       (``XFER_RESULT_FAILED``, ``XFER_RESULT_TIMEOUT``) and stops polling
+       after ``XFER_RESULT_STALLED`` or ``XFER_RESULT_ABORTED``.  A stalled
+       endpoint stays halted until ``CLEAR_FEATURE(ENDPOINT_HALT)``, which the
+       host stack has no API for yet (`#4315
+       <https://github.com/hathach/tinyusb/issues/4315>`__).
    * - ``tuh_hid_send_ready()`` / ``tuh_hid_send_report()``
      - Tests and queues one interrupt OUT report.  The send callback releases
        the internal endpoint buffer; the source is copied before return.

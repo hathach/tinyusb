@@ -258,5 +258,38 @@ class UsbErrorMapping(unittest.TestCase):
         self.assertNotIsInstance(mtp_raw.UsbLink._wrap(timeout), Stall)
 
 
+class OpenChecksSerial(unittest.TestCase):
+    """UsbLink.open reopens by bus/address, which a re-enumeration can hand to another board."""
+
+    def _open(self, serial_number):
+        usb, core, util = (unittest.mock.MagicMock() for _ in range(3))
+        core.USBError = type('USBError', (Exception,), {})
+        dev = unittest.mock.MagicMock()
+        if isinstance(serial_number, Exception):
+            type(dev).serial_number = unittest.mock.PropertyMock(side_effect=serial_number)
+        else:
+            dev.serial_number = serial_number
+        core.find.return_value = dev
+        usb.core, usb.util = core, util
+        with unittest.mock.patch.dict(sys.modules, {'usb': usb, 'usb.core': core, 'usb.util': util}):
+            with self.assertRaises(RawError) as cm:
+                mtp_raw.UsbLink.open(1, 7, 'ABCD')
+        util.claim_interface.assert_not_called()
+        return str(cm.exception)
+
+    def test_another_boards_serial_is_refused(self):
+        self.assertIn("'EF01'", self._open('EF01'))
+
+    def test_no_serial_is_refused(self):
+        self.assertIn('None', self._open(None))
+
+    def test_unreadable_serial_is_a_raw_error(self):
+        self.assertIn('unreadable', self._open(ValueError('The device has no langid')))
+
+    def test_matching_serial_goes_on_to_the_interface(self):
+        # case-insensitive, like the libmtp phase's check; no MTP interface here, so that is what fails
+        self.assertIn('still-image', self._open('abcd'))
+
+
 if __name__ == '__main__':
     unittest.main()

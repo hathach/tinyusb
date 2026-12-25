@@ -32,6 +32,7 @@
 typedef struct {
   uint8_t attrs;
   uint8_t alt;
+  uint8_t alt_max; // highest bAlternateSetting of the DFU interface
   uint8_t state;
   uint8_t status;
 
@@ -145,6 +146,7 @@ void dfu_moded_reset(uint8_t rhport) {
   (void) rhport;
   _dfu_ctx.attrs = 0;
   _dfu_ctx.alt = 0;
+  _dfu_ctx.alt_max = 0;
   reset_state();
 }
 
@@ -159,33 +161,43 @@ bool dfu_moded_deinit(void) {
 uint16_t dfu_moded_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, uint16_t max_len) {
   (void) rhport;
 
+  const uint8_t* const desc_start = (const uint8_t*) itf_desc;
+  const uint8_t* const desc_end   = desc_start + max_len;
+  TU_VERIFY(itf_desc->bInterfaceClass == TUSB_CLASS_APPLICATION_SPECIFIC &&
+            itf_desc->bInterfaceSubClass == TUD_DFU_APP_SUBCLASS && itf_desc->bInterfaceProtocol == DFU_PROTOCOL_DFU, 0);
+
   //------------- Interface (with Alt) descriptor -------------//
   const uint8_t itf_num = itf_desc->bInterfaceNumber;
   uint8_t alt_count = 0;
+  const uint8_t* p_desc = desc_start;
 
-  uint16_t drv_len = 0;
-  TU_VERIFY(itf_desc->bInterfaceSubClass == TUD_DFU_APP_SUBCLASS && itf_desc->bInterfaceProtocol == DFU_PROTOCOL_DFU, 0);
-
-  while(itf_desc->bInterfaceSubClass == TUD_DFU_APP_SUBCLASS && itf_desc->bInterfaceProtocol == DFU_PROTOCOL_DFU) {
-    TU_ASSERT(max_len > drv_len, 0);
+  while (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_INTERFACE) {
+    // a whole interface descriptor, which also moves the walk forward
+    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
+    const tusb_desc_interface_t* alt_desc = (const tusb_desc_interface_t*) p_desc;
+    if (alt_desc->bInterfaceSubClass != TUD_DFU_APP_SUBCLASS || alt_desc->bInterfaceProtocol != DFU_PROTOCOL_DFU) {
+      break;
+    }
 
     // Alternate must have the same interface number
-    TU_ASSERT(itf_desc->bInterfaceNumber == itf_num, 0);
+    TU_ASSERT(alt_desc->bInterfaceNumber == itf_num, 0);
 
     // Alt should increase by one every time
-    TU_ASSERT(itf_desc->bAlternateSetting == alt_count, 0);
+    TU_ASSERT(alt_desc->bAlternateSetting == alt_count, 0);
     alt_count++;
 
-    drv_len += tu_desc_len(itf_desc);
-    itf_desc = (const tusb_desc_interface_t*) tu_desc_next(itf_desc);
+    p_desc = tu_desc_next(p_desc);
   }
 
   //------------- DFU Functional descriptor -------------//
-  const tusb_desc_dfu_functional_t*func_desc = (const tusb_desc_dfu_functional_t*) itf_desc; //-V1027 descriptor walk casts by bDescriptorType
-  TU_ASSERT(tu_desc_type(func_desc) == TUSB_DESC_FUNCTIONAL, 0);
-  drv_len += sizeof(tusb_desc_dfu_functional_t);
+  TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_dfu_functional_t)) &&
+            tu_desc_type(p_desc) == TUSB_DESC_FUNCTIONAL, 0);
+  const tusb_desc_dfu_functional_t* func_desc = (const tusb_desc_dfu_functional_t*) p_desc;
+  const uint16_t drv_len = (uint16_t) ((p_desc - desc_start) + tu_desc_len(p_desc));
 
   _dfu_ctx.attrs = func_desc->bAttributes;
+  // at least one alt was counted; with 256 alts the counter wrapped to 0 and minus 1 gives 255
+  _dfu_ctx.alt_max = (uint8_t) (alt_count - 1u);
 
   // CFG_TUD_DFU_XFER_BUFSIZE has to be set to the buffer size used in TUD_DFU_DESCRIPTOR
   const uint16_t transfer_size = tu_le16toh( tu_unaligned_read16((const uint8_t*) func_desc + offsetof(tusb_desc_dfu_functional_t, wTransferSize)) );
@@ -206,8 +218,12 @@ bool dfu_moded_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
     switch (request->bRequest) {
       case TUSB_REQ_SET_INTERFACE:
         if (stage == CONTROL_STAGE_SETUP) {
+          // alt is passed to the application callbacks as the partition index:
+          // an alternate setting the interface does not have is a Request Error
+          TU_VERIFY(request->wValue <= _dfu_ctx.alt_max);
+
           // Switch Alt interface and reset state machine
-          _dfu_ctx.alt = (uint8_t)request->wValue;
+          _dfu_ctx.alt = (uint8_t) request->wValue;
           reset_state();
           return tud_control_status(rhport, request);
         }
@@ -264,6 +280,9 @@ bool dfu_moded_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
       case DFU_REQUEST_UPLOAD:
         if (stage == CONTROL_STAGE_SETUP) {
           TU_VERIFY(_dfu_ctx.attrs & DFU_ATTR_CAN_UPLOAD);
+          // dfuIDLE only (DFU 1.1 A.2): an upload never leaves it, this driver has no dfuUPLOAD-IDLE.
+          // In dfuDNLOAD-SYNC and dfuDNBUSY _transfer_buf still holds the download block.
+          TU_VERIFY(_dfu_ctx.state == DFU_IDLE);
           TU_VERIFY(request->wLength <= CFG_TUD_DFU_XFER_BUFSIZE);
 
           const uint16_t xfer_len = tud_dfu_upload_cb(_dfu_ctx.alt, request->wValue, _transfer_buf,
@@ -299,6 +318,8 @@ bool dfu_moded_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
         break;
 
       case DFU_REQUEST_GETSTATUS:
+        // device-to-host (DFU 1.1 Table 3.1): an OUT data stage would write host data into the reply on the stack
+        TU_VERIFY(request->bmRequestType_bit.direction == TUSB_DIR_IN);
         switch (_dfu_ctx.state) {
           case DFU_DNLOAD_SYNC:
             return process_download_get_status(rhport, stage, request);

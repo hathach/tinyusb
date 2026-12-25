@@ -11,7 +11,6 @@
 
 #include "host/hcd.h"
 #include "host/usbh.h"
-#include "host/usbh_pvt.h"
 
 //--------------------------------------------------------------------+
 //
@@ -63,8 +62,7 @@ enum {
 };
 
 enum {
-  TIME_TO_EXIT_SUSPEND_MS = 4u, // datasheet: PWRDOWN = 1 to 0 to OSCOKIRQ = 3 ms + 1 ms margin
-  TIME_CHIPRES_DELAY_MS   = 2u  // CHIPRES hold: 2 guarantees >= 1 ms actual despite ms-tick quantization
+  TIME_OSCOK_TIMEOUT_MS   = 10u, // datasheet: OSCOKIRQ after 3 ms typ, crystal dependent, no max given
 };
 
 enum {
@@ -160,7 +158,6 @@ enum {
 enum {
   EP_STATE_IDLE        = 0,
   EP_STATE_COMPLETE    = 1,
-  EP_STATE_ABORTING    = 2,
   EP_STATE_ATTEMPT_1   = 3, // Number of attempts to transfer in a frame. Incremented after each NAK
   EP_STATE_ATTEMPT_MAX = 15
 };
@@ -197,7 +194,7 @@ typedef struct {
   uint8_t* buf;
 } max3421_ep_t;
 
-TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 12, "size is not correct");
+TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 8 + sizeof(uint8_t*), "size is not correct"); // 12 on 32-bit targets
 
 typedef struct {
   volatile uint16_t frame_count;
@@ -219,17 +216,26 @@ typedef struct {
     uint8_t hxfr;
   }sndfifo_owner;
 
-  bool busy_lock; // busy transferring
-
-#if OSAL_MUTEX_REQUIRED
-  OSAL_MUTEX_DEF(spi_mutexdef);
-  osal_mutex_t spi_mutex;
-#endif
+  bool xact_busy; // transaction in flight or handler owns starting the next one
+  bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
+  bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
+  max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
+  bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
   max3421_ep_t ep[CFG_TUH_MAX3421_ENDPOINT_TOTAL]; // [0] is reserved for addr0
 } max3421_data_t;
 
 static max3421_data_t _hcd_data;
+
+#if OSAL_MUTEX_REQUIRED
+// Outside _hcd_data, which hcd_init() clears, created once and never deleted: hcd_deinit() cannot keep a task-context
+// handler from taking _handler_mutex afterwards, only make it return, and the application may call the register API
+// across a failed init or a deinit
+static OSAL_MUTEX_DEF(_handler_mutexdef);
+static osal_mutex_t _handler_mutex;
+static OSAL_MUTEX_DEF(_spi_mutexdef);
+static osal_mutex_t _spi_mutex;
+#endif
 
 // max NAK before giving up in a frame. 0 means infinite NAKs
 static tuh_configure_max3421_t _tuh_cfg = {
@@ -248,7 +254,7 @@ static tuh_configure_max3421_t _tuh_cfg = {
 static void max3421_spi_lock(uint8_t rhport, bool in_isr) {
   // disable interrupt and mutex lock (for pre-emptive RTOS) if not in_isr
   if (!in_isr) {
-    (void) osal_mutex_lock(_hcd_data.spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
     tuh_max3421_int_api(rhport, false);
   }
 
@@ -263,8 +269,37 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
   // mutex unlock and re-enable interrupt
   if (!in_isr) {
     tuh_max3421_int_api(rhport, true);
-    (void) osal_mutex_unlock(_hcd_data.spi_mutex);
+    (void) osal_mutex_unlock(_spi_mutex);
   }
+}
+
+// Serializes a task-context interrupt handler (e.g. ESP32), which masking INT cannot stop once it runs, with task
+// work. ISR calls skip it: task-side code masks INT instead. With max_nak = 0, NAK retries can hold it indefinitely.
+static void handler_lock(bool in_isr) {
+  if (!in_isr) {
+    (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  }
+}
+
+static void handler_unlock(bool in_isr) {
+  if (!in_isr) {
+    (void) osal_mutex_unlock(_handler_mutex);
+  }
+}
+
+// Keep the interrupt handler, task or ISR, off driver state. INT is masked under spi_mutex like an SPI frame, so
+// unmasking it cannot land inside another task's frame. Masking is core-local: see tuh_max3421_int_api().
+// usbh makes no endpoint call after hcd_deinit().
+static void max3421_driver_lock(uint8_t rhport) {
+  handler_lock(false);
+  (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  tuh_max3421_int_api(rhport, false);
+}
+
+static void max3421_driver_unlock(uint8_t rhport) {
+  tuh_max3421_int_api(rhport, true);
+  (void) osal_mutex_unlock(_spi_mutex);
+  handler_unlock(false);
 }
 
 uint8_t tuh_max3421_reg_read(uint8_t rhport, uint8_t reg, bool in_isr) {
@@ -291,6 +326,15 @@ bool tuh_max3421_reg_write(uint8_t rhport, uint8_t reg, uint8_t data, bool in_is
   _hcd_data.hirq = rx_buf[0];
 
   return ret;
+}
+
+// Wait out the partial tick the ms clock is in, so a coarse RTOS tick (10 ms on ESP-IDF's default 100 Hz) cannot cut
+// short a wait measured from the returned value
+static uint32_t ms_next_tick(void) {
+  const uint32_t prev_ms = tusb_time_millis_api();
+  uint32_t now_ms;
+  while ((now_ms = tusb_time_millis_api()) == prev_ms) {}
+  return now_ms;
 }
 
 //--------------------------------------------------------------------
@@ -323,6 +367,7 @@ TU_ATTR_ALWAYS_INLINE static inline void peraddr_write(uint8_t rhport, uint8_t d
 
 TU_ATTR_ALWAYS_INLINE static inline void hxfr_write(uint8_t rhport, uint8_t data, bool in_isr) {
   _hcd_data.hxfr = data;
+  _hcd_data.hxfrdn_pending = true;
   reg_write(rhport, HXFR_ADDR, data, in_isr);
 }
 
@@ -372,25 +417,6 @@ static void hwfifo_receive(uint8_t rhport, uint8_t * buffer, uint16_t len, bool 
   max3421_spi_unlock(rhport, in_isr);
 }
 
-// Read and drop len bytes of RCVFIFO in one SPI transfer, in small chunks to keep the stack small
-static void hwfifo_drain(uint8_t rhport, uint8_t len, bool in_isr) {
-  uint8_t hirq;
-  const uint8_t reg = RCVVFIFO_ADDR;
-  uint8_t drain[4];
-
-  max3421_spi_lock(rhport, in_isr);
-
-  tuh_max3421_spi_xfer_api(rhport, &reg, &hirq, 1);
-  _hcd_data.hirq = hirq;
-  while (len > 0) {
-    const uint8_t n = tu_min8(len, sizeof(drain));
-    tuh_max3421_spi_xfer_api(rhport, NULL, drain, n);
-    len -= n;
-  }
-
-  max3421_spi_unlock(rhport, in_isr);
-}
-
 //--------------------------------------------------------------------+
 // Endpoint helper
 //--------------------------------------------------------------------+
@@ -421,12 +447,40 @@ TU_ATTR_ALWAYS_INLINE static inline max3421_ep_t * find_opened_ep(uint8_t daddr,
   }
 }
 
+TU_ATTR_ALWAYS_INLINE static inline uint8_t hxfr_dir(uint8_t hxfr) {
+  return (uint8_t) ((hxfr & (HXFR_SETUP | HXFR_OUT_NIN)) ? TUSB_DIR_OUT : TUSB_DIR_IN);
+}
+
+// Whether ep owns the transaction in flight, whose HXFRDN is still to come. Caller keeps the handler out.
+// Not xact_busy: it stays set after HXFRDN until the next transaction starts, e.g. over xfer_complete_isr()'s post.
+static bool is_xact_in_flight(max3421_ep_t const * ep) {
+  return _hcd_data.hxfrdn_pending && ep == _hcd_data.xact_ep;
+}
+
+// By slot, not (daddr, ep, dir): a closed endpoint reopened must not receive its predecessor's in-flight result
+static void ep_clear(max3421_ep_t* ep) {
+  if (ep == _hcd_data.xact_ep) {
+    _hcd_data.xact_ep = NULL;
+  }
+  tu_memclr(ep, sizeof(max3421_ep_t));
+}
+
+TU_ATTR_ALWAYS_INLINE static inline void sndfifo_owner_clear(void) {
+  _hcd_data.sndfifo_owner.daddr = 0xff;
+  _hcd_data.sndfifo_owner.hxfr = 0xff;
+}
+
+// By (daddr, hxfr), not slot: a closed endpoint reopened, or a control endpoint's stage, is the same owner
+TU_ATTR_ALWAYS_INLINE static inline bool sndfifo_is_owner(max3421_ep_t const * ep) {
+  return ep->daddr == _hcd_data.sndfifo_owner.daddr && ep->hxfr == _hcd_data.sndfifo_owner.hxfr;
+}
+
 // free all endpoints belong to device address
 static void free_ep(uint8_t daddr) {
   for (size_t i=1; i<CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
     max3421_ep_t* ep = &_hcd_data.ep[i];
     if (ep->daddr == daddr) {
-      tu_memclr(ep, sizeof(max3421_ep_t));
+      ep_clear(ep);
     }
   }
 }
@@ -492,7 +546,14 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   _hcd_data.peraddr = 0xff; // invalid
 
 #if OSAL_MUTEX_REQUIRED
-  _hcd_data.spi_mutex = osal_mutex_create(&_hcd_data.spi_mutexdef);
+  if (_handler_mutex == NULL) {
+    _handler_mutex = osal_mutex_create(&_handler_mutexdef);
+  }
+  TU_ASSERT(_handler_mutex != NULL);
+  if (_spi_mutex == NULL) {
+    _spi_mutex = osal_mutex_create(&_spi_mutexdef);
+  }
+  TU_ASSERT(_spi_mutex != NULL);
 #endif
 
   // full duplex, interrupt negative edge
@@ -507,18 +568,23 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // Software reset via CHIPRES. Per the Programming Guide, CHIPRES stops the internal oscillator;
   // clearing it restarts the oscillator, and OSCOKIRQ latches on the resulting OSCOK 0->1 edge.
   // Back-to-back writes hold reset for only ~us, too short for the high-Q crystal to actually stop,
-  // so no edge is generated and OSCOK never re-latches - this is the startup hang. Hold reset >= 1 ms
+  // so no edge is generated and OSCOK never re-latches - this is the startup hang. Hold reset across a full ms tick
   // (datasheet "PWRDOWN = 1 to oscillator stop = 5 us") so the oscillator fully stops and the edge fires.
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
-  const uint32_t reset_start_ms = tusb_time_millis_api();
-  while (tusb_time_millis_api() - reset_start_ms < TIME_CHIPRES_DELAY_MS) {} // hold reset so the oscillator stops
+  ms_next_tick();
+  ms_next_tick();
   reg_write(rhport, USBCTL_ADDR, 0, false);
 
-  // Wait for OSCOK (12 MHz oscillator + 48 MHz PLL relock). Bounded as a safety net, so the host never
-  // hangs if the edge is still missed on some board - the clock is running regardless.
-  const uint32_t oscok_start_ms = tusb_time_millis_api();
-  while (!(reg_read(rhport, USBIRQ_ADDR, false) & USBIRQ_OSCOK_IRQ) &&
-         (tusb_time_millis_api() - oscok_start_ms < TIME_TO_EXIT_SUSPEND_MS)) {}
+  // Wait for OSCOK (12 MHz oscillator + 48 MHz PLL relock): the chip is not ready to operate before it
+  const uint32_t oscok_start_ms = ms_next_tick();
+  while (!(reg_read(rhport, USBIRQ_ADDR, false) & USBIRQ_OSCOK_IRQ)) {
+    if (tusb_time_millis_api() - oscok_start_ms >= TIME_OSCOK_TIMEOUT_MS) {
+      TU_LOG1("MAX3421: OSCOK timeout\r\n");
+      reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
+      reg_write(rhport, USBCTL_ADDR, USBCTL_PWRDOWN, false);
+      return false;
+    }
+  }
 
   // Mode: Host and DP/DM pull down
   mode_write(rhport, MODE_DPPULLDN | MODE_DMPULLDN | MODE_HOST, false);
@@ -531,6 +597,11 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   // Enable IRQ
   hien_write(rhport, DEFAULT_HIEN, false);
+
+  // Only now: each SPI access above unmasks INT, and a handler, task or ISR, must not reach the chip mid-setup
+  handler_lock(false);
+  _hcd_data.inited = true;
+  handler_unlock(false);
 
   tuh_max3421_int_api(rhport, true);
 
@@ -546,14 +617,15 @@ bool hcd_deinit(uint8_t rhport) {
   // disable interrupt
   tuh_max3421_int_api(rhport, false);
 
+  // Masking INT does not stop a task-context handler: wait for it to leave. One entering later, or resuming after an
+  // unlocked event post, sees inited false and returns without touching the chip.
+  handler_lock(false);
+  _hcd_data.inited = false;
+  handler_unlock(false);
+
   // reset max3421 and power down
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
   reg_write(rhport, USBCTL_ADDR, USBCTL_PWRDOWN, false);
-
-  #if OSAL_MUTEX_REQUIRED
-  osal_mutex_delete(_hcd_data.spi_mutex);
-  _hcd_data.spi_mutex = NULL;
-  #endif
 
   return true;
 }
@@ -604,9 +676,19 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 }
 
 // HCD closes all opened endpoints belong to this device
+// usbh then releases their buffers without hcd_edpt_abort_xfer()/hcd_edpt_close(), so no transfer may survive this
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  (void) rhport;
-  (void) dev_addr;
+  max3421_driver_lock(rhport);
+  if (dev_addr == 0) {
+    max3421_ep_t* ep0 = &_hcd_data.ep[0];
+    // ep[0] stays allocated, so freeing does not drop its in-flight HXFRDN: abort it
+    if (is_xact_in_flight(ep0)) {
+      _hcd_data.xact_aborted = true;
+    }
+    ep0->state = EP_STATE_IDLE;
+  }
+  free_ep(dev_addr);
+  max3421_driver_unlock(rhport);
 }
 
 //--------------------------------------------------------------------+
@@ -641,18 +723,17 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * e
 }
 
 bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
-  (void) rhport;
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   tusb_dir_t const ep_dir = tu_edpt_dir(ep_addr);
+  max3421_driver_lock(rhport);
+
   max3421_ep_t * ep = find_ep_not_addr0(daddr, ep_num, ep_dir);
-
-  if (!ep) {
-    return false; // not opened
+  if (ep != NULL) {
+    ep_clear(ep);
   }
+  max3421_driver_unlock(rhport);
 
-  tu_memclr(ep, sizeof(max3421_ep_t));
-
-  return true;
+  return ep != NULL; // false if not opened
 }
 
 /* The microcontroller repeatedly writes the SNDFIFO register R2 to load the FIFO with up to 64 data bytes.
@@ -686,7 +767,7 @@ static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_i
   }
 
   // Only write to sndfifo and sdnbc register if it is not a NAKed retry
-  if (!(ep->daddr == _hcd_data.sndfifo_owner.daddr && ep->hxfr == _hcd_data.sndfifo_owner.hxfr)) {
+  if (!sndfifo_is_owner(ep)) {
     // skip SNDBAV IRQ check, overwrite sndfifo if needed
     const uint8_t xact_len = (uint8_t) tu_min16(ep->total_len - ep->xferred_len, ep->packet_size);
     hwfifo_send(rhport, ep->buf, xact_len, in_isr);
@@ -716,6 +797,7 @@ static void xact_setup(uint8_t rhport, max3421_ep_t *ep, bool in_isr) {
 }
 
 static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_isr) {
+  _hcd_data.xact_ep = ep; // NAK retries and further packets of this transfer keep it
   if (ep->hxfr_bm.ep_num == 0 ) {
     // setup
     if (ep->hxfr_bm.is_setup) {
@@ -739,85 +821,82 @@ static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool 
   }
 }
 
+// Queue ep's transfer and start its first transaction if idle. Caller holds max3421_driver_lock().
+static void xfer_start(uint8_t rhport, max3421_ep_t *ep) {
+  // HXFR alone resends a non-ACKed SNDFIFO packet: one ep left behind must not pass as this transfer's NAK retry
+  if (sndfifo_is_owner(ep)) {
+    sndfifo_owner_clear();
+  }
+  ep->xferred_len = 0;
+  ep->state = EP_STATE_ATTEMPT_1;
+
+  if (!_hcd_data.xact_busy) {
+    _hcd_data.xact_busy = true;
+    xact_generic(rhport, ep, true, true); // in_isr = true: max3421_driver_lock() holds spi_mutex and masks INT
+  }
+}
+
 // Submit a transfer, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
+  max3421_driver_lock(rhport);
+
+  // looked up under the lock: device close frees endpoints under it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
-  TU_VERIFY(ep);
+  if (ep != NULL) {
+    if (ep_num == 0) {
+      // control transfer can switch direction
+      ep->hxfr_bm.is_out = ep_dir ? 0 : 1;
+      ep->hxfr_bm.is_setup = 0;
+      ep->data_toggle = 1;
+    }
 
-  if (ep_num == 0) {
-    // control transfer can switch direction
-    ep->hxfr_bm.is_out = ep_dir ? 0 : 1;
-    ep->hxfr_bm.is_setup = 0;
-    ep->data_toggle = 1;
+    ep->buf = buffer;
+    ep->total_len = buflen;
+    xfer_start(rhport, ep);
   }
+  max3421_driver_unlock(rhport);
 
-  ep->buf = buffer;
-  ep->total_len = buflen;
-  ep->xferred_len = 0;
-  ep->state = EP_STATE_ATTEMPT_1;
-
-  bool has_xfer = false;
-
-  usbh_spin_lock(false);
-  if (!_hcd_data.busy_lock) {
-    _hcd_data.busy_lock = true;
-    has_xfer = true;
-  }
-  usbh_spin_unlock(false);
-
-  // carry out transfer if not busy
-  if (has_xfer) {
-    xact_generic(rhport, ep, true, false);
-  }
-
-  return true;
+  return ep != NULL;
 }
 
 bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   uint8_t const ep_num = tu_edpt_number(ep_addr);
   uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
+  max3421_driver_lock(rhport);
+
+  // looked up under the lock: the handler may complete the transfer while this waits for it
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
-  TU_VERIFY(ep);
-
-  if (EP_STATE_ATTEMPT_1 <= ep->state && ep->state < EP_STATE_ATTEMPT_MAX) {
-    hcd_int_disable(rhport);
-    ep->state = EP_STATE_ABORTING;
-    hcd_int_enable(rhport);
+  // COMPLETE with its HXFRDN still to come counts: that HXFRDN would complete the transfer after this abort
+  const bool pending = (ep != NULL) && (ep->state >= EP_STATE_ATTEMPT_1 ||
+                                        (ep->state == EP_STATE_COMPLETE && is_xact_in_flight(ep)));
+  if (pending) {
+    if (is_xact_in_flight(ep)) {
+      _hcd_data.xact_aborted = true; // its HXFRDN may come after a new transfer on ep
+    }
+    ep->state = EP_STATE_IDLE;
   }
+  max3421_driver_unlock(rhport);
 
-  return true;
+  return pending; // false once completed: its queued event releases the endpoint
 }
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
-  (void) rhport;
+  max3421_driver_lock(rhport);
 
   max3421_ep_t* ep = find_opened_ep(daddr, 0, 0);
-  TU_ASSERT(ep);
-
-  ep->hxfr_bm.is_out = 1;
-  ep->hxfr_bm.is_setup = 1;
-  ep->buf = (uint8_t*)(uintptr_t) setup_packet;
-  ep->total_len = 8;
-  ep->xferred_len = 0;
-  ep->state = EP_STATE_ATTEMPT_1;
-
-  bool has_xfer = false;
-
-  usbh_spin_lock(false);
-  if (!_hcd_data.busy_lock) {
-    _hcd_data.busy_lock = true;
-    has_xfer = true;
+  if (ep != NULL) {
+    ep->hxfr_bm.is_out = 1;
+    ep->hxfr_bm.is_setup = 1;
+    ep->buf = (uint8_t*)(uintptr_t) setup_packet;
+    ep->total_len = 8;
+    xfer_start(rhport, ep);
   }
-  usbh_spin_unlock(false);
+  max3421_driver_unlock(rhport);
 
-  // carry out transfer if not busy
-  if (has_xfer) {
-    xact_setup(rhport, ep, false);
-  }
-
+  TU_ASSERT(ep != NULL);
   return true;
 }
 
@@ -848,8 +927,12 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
 
       // port reset anyway, this will help to stable bus signal for next connection
       reg_write(rhport, HCTL_ADDR, HCTL_BUSRST, in_isr);
+      handler_unlock(in_isr); // see xfer_complete_isr()
       hcd_event_device_remove(rhport, in_isr);
-      reg_write(rhport, HCTL_ADDR, 0, in_isr);
+      handler_lock(in_isr);
+      if (_hcd_data.inited) {
+        reg_write(rhport, HCTL_ADDR, 0, in_isr);
+      }
       break;
 
     default: {
@@ -873,9 +956,30 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
       uint8_t const daddr = 1;
       free_ep(daddr);
 
+      handler_unlock(in_isr); // see xfer_complete_isr()
       hcd_event_device_attach(rhport, in_isr);
+      handler_lock(in_isr);
       break;
     }
+  }
+}
+
+// Start the next pending endpoint after cur_ep, or release the bus if there is none
+static void xact_next_pending(uint8_t rhport, max3421_ep_t *cur_ep, bool in_isr) {
+  max3421_ep_t * next_ep = find_next_pending_ep(cur_ep);
+  if (next_ep) {
+    xact_generic(rhport, next_ep, true, in_isr);
+  }else {
+    // no more pending
+    _hcd_data.xact_busy = false;
+  }
+}
+
+static void save_data_toggle(max3421_ep_t *ep, uint8_t hrsl) {
+  if (ep->hxfr_bm.is_out) {
+    ep->data_toggle = (hrsl & HRSL_SNDTOGRD) ? 1u : 0u;
+  }else {
+    ep->data_toggle = (hrsl & HRSL_RCVTOGRD) ? 1u : 0u;
   }
 }
 
@@ -883,25 +987,19 @@ static void xfer_complete_isr(uint8_t rhport, max3421_ep_t *ep, xfer_result_t re
   const uint8_t ep_dir = 1 - ep->hxfr_bm.is_out;
   const uint8_t ep_addr = tu_edpt_addr(ep->hxfr_bm.ep_num, ep_dir);
 
-  // save data toggle
-  if (ep_dir) {
-    ep->data_toggle = (hrsl & HRSL_RCVTOGRD) ? 1u : 0u;
-  }else {
-    ep->data_toggle = (hrsl & HRSL_SNDTOGRD) ? 1u : 0u;
-  }
+  save_data_toggle(ep, hrsl);
 
   ep->state = EP_STATE_IDLE;
-  hcd_event_xfer_complete(ep->daddr, ep_addr, ep->xferred_len, result, in_isr);
+  const uint8_t daddr = ep->daddr;
+  const uint16_t xferred_len = ep->xferred_len;
 
-  // Find next pending endpoint
-  max3421_ep_t * next_ep = find_next_pending_ep(ep);
-  if (next_ep) {
-    xact_generic(rhport, next_ep, true, in_isr);
-  }else {
-    // no more pending
-    usbh_spin_lock(in_isr);
-    _hcd_data.busy_lock = false;
-    usbh_spin_unlock(in_isr);
+  // posted unlocked: the usbh task that drains a full event queue may be waiting in hcd_device_close() for the lock
+  handler_unlock(in_isr);
+  hcd_event_xfer_complete(daddr, ep_addr, xferred_len, result, in_isr);
+  handler_lock(in_isr);
+
+  if (_hcd_data.inited) {
+    xact_next_pending(rhport, ep, in_isr); // ep may be freed by now, only its slot is used
   }
 }
 
@@ -910,25 +1008,27 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   const uint8_t hresult = hrsl & HRSL_RESULT_MASK;
   const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
   const uint8_t hxfr_type = _hcd_data.hxfr & 0xf0;
-  const uint8_t ep_dir = ((hxfr_type & HXFR_SETUP) || (hxfr_type & HXFR_OUT_NIN)) ? 0 : 1;
+  const uint8_t ep_dir = hxfr_dir(_hcd_data.hxfr);
 
-  max3421_ep_t *ep = find_opened_ep(_hcd_data.peraddr, ep_num, ep_dir);
-  TU_VERIFY(ep, );
+  max3421_ep_t *ep = _hcd_data.xact_ep;
+  if (ep == NULL || _hcd_data.xact_aborted) {
+    // closed or aborted while in flight: its buffer may be released and an aborted ep may hold a new transfer, so drop
+    // the result and keep scheduling. Its SNDFIFO owner is released when a transfer on its (daddr, hxfr) starts.
+    _hcd_data.xact_aborted = false;
+    if (ep != NULL && ep_num != 0) {
+      save_data_toggle(ep, hrsl); // keep the toggle in sync; a control transfer sets its own per stage
+    }
+    xact_next_pending(rhport, (ep != NULL) ? ep : &_hcd_data.ep[0], in_isr);
+    return;
+  }
 
   xfer_result_t xfer_result;
   switch(hresult) {
     case HRSL_NAK:
-      if (ep->state == EP_STATE_ABORTING) {
-        ep->state = EP_STATE_IDLE;
-      } else {
-        if (ep_num == 0) {
-          // control endpoint -> retry immediately and return
-          hxfr_write(rhport, _hcd_data.hxfr, in_isr);
-          return;
-        }
-        if (EP_STATE_ATTEMPT_1 <= ep->state && ep->state < EP_STATE_ATTEMPT_MAX) {
-          ep->state++;
-        }
+      // a frame restart or endpoint switch restores the toggle from ep: save it now, mid-transfer
+      save_data_toggle(ep, hrsl);
+      if (EP_STATE_ATTEMPT_1 <= ep->state && ep->state < EP_STATE_ATTEMPT_MAX) {
+        ep->state++;
       }
 
       max3421_ep_t * next_ep = find_next_pending_ep(ep);
@@ -940,9 +1040,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
         xact_generic(rhport, next_ep, true, in_isr);
       } else {
         // no more pending in this frame -> clear busy
-        usbh_spin_lock(in_isr);
-        _hcd_data.busy_lock = false;
-        usbh_spin_unlock(in_isr);
+        _hcd_data.xact_busy = false;
       }
       return;
 
@@ -985,10 +1083,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
     }
   } else {
     // SETUP or OUT transfer
-
-    // clear sndfifo owner since data is sent
-    _hcd_data.sndfifo_owner.daddr = 0xff;
-    _hcd_data.sndfifo_owner.hxfr = 0xff;
+    sndfifo_owner_clear(); // data is sent
 
     uint8_t xact_len;
 
@@ -1030,8 +1125,7 @@ void print_hirq(uint8_t hirq) {
   #define print_hirq(hirq)
 #endif
 
-// Interrupt handler
-void hcd_int_handler(uint8_t rhport, bool in_isr) {
+static void handle_int(uint8_t rhport, bool in_isr) {
   uint8_t hirq = reg_read(rhport, HIRQ_ADDR, in_isr) & _hcd_data.hien;
   if (!hirq) { return; }
   //  print_hirq(hirq);
@@ -1053,46 +1147,36 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
     }
 
     // start usb transfer if not busy
-    if (ep_retry != NULL) {
-      bool has_xfer = false;
-
-      usbh_spin_lock(in_isr);
-      if (!_hcd_data.busy_lock) {
-        _hcd_data.busy_lock = true;
-        has_xfer = true;
-      }
-      usbh_spin_unlock(in_isr);
-
-      if (has_xfer) {
-        xact_generic(rhport, ep_retry, true, in_isr);
-      }
+    if (ep_retry != NULL && !_hcd_data.xact_busy) {
+      _hcd_data.xact_busy = true;
+      xact_generic(rhport, ep_retry, true, in_isr);
     }
   }
 
   if (hirq & HIRQ_CONDET_IRQ) {
     handle_connect_irq(rhport, in_isr);
+    if (!_hcd_data.inited) {
+      return; // hcd_deinit() ran while it posted an event unlocked
+    }
   }
 
   // queue more transfer in handle_xfer_done() can cause hirq to be set again while external IRQ may not catch and/or
   // not call this handler again. So we need to loop until all IRQ are cleared
   while (hirq & (HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
     if (hirq & HIRQ_RCVDAV_IRQ) {
-      const uint8_t ep_num = _hcd_data.hxfr_bm.ep_num;
-      max3421_ep_t* ep = find_opened_ep(_hcd_data.peraddr, ep_num, 1);
+      // an aborted transaction's buffer may be released: handle_xfer_done() drops its result
+      max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : _hcd_data.xact_ep;
       uint8_t xact_len = 0;
 
       // RCVDAV_IRQ can trigger 2 times (dual buffered)
       while (hirq & HIRQ_RCVDAV_IRQ) {
         const uint8_t rcvbc = reg_read(rhport, RCVBC_ADDR, in_isr);
-        if (ep) {
-          xact_len = (uint8_t) tu_min16(rcvbc, ep->total_len - ep->xferred_len);
-          if (xact_len) {
-            hwfifo_receive(rhport, ep->buf, xact_len, in_isr);
-            ep->buf += xact_len;
-            ep->xferred_len += xact_len;
-          }
-        } else if (rcvbc) {
-          hwfifo_drain(rhport, rcvbc, in_isr); // data received for an endpoint that is no longer open
+        // ep is NULL if closed or aborted while its IN was in flight: release the FIFO unread
+        xact_len = (ep != NULL) ? (uint8_t) tu_min16(rcvbc, ep->total_len - ep->xferred_len) : 0;
+        if (xact_len) {
+          hwfifo_receive(rhport, ep->buf, xact_len, in_isr);
+          ep->buf += xact_len;
+          ep->xferred_len += xact_len;
         }
 
         // ack RCVDVAV IRQ
@@ -1100,14 +1184,18 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
         hirq = reg_read(rhport, HIRQ_ADDR, in_isr);
       }
 
-      if (ep && (xact_len < ep->packet_size || ep->xferred_len >= ep->total_len)) {
+      if (ep != NULL && (xact_len < ep->packet_size || ep->xferred_len >= ep->total_len)) {
         ep->state = EP_STATE_COMPLETE;
       }
     }
 
     if (hirq & HIRQ_HXFRDN_IRQ) {
       hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
+      _hcd_data.hxfrdn_pending = false;
       handle_xfer_done(rhport, in_isr);
+      if (!_hcd_data.inited) {
+        return; // hcd_deinit() ran while it posted an event unlocked
+      }
     }
 
     hirq = reg_read(rhport, HIRQ_ADDR, in_isr);
@@ -1118,6 +1206,21 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
   if (hirq) {
     hirq_write(rhport, hirq, in_isr);
   }
+}
+
+// Interrupt handler
+void hcd_int_handler(uint8_t rhport, bool in_isr) {
+#if OSAL_MUTEX_REQUIRED
+  // before the first hcd_init(), e.g. a warm MAX3421's INT; once created the mutex is never deleted
+  if (!in_isr && _handler_mutex == NULL) {
+    return;
+  }
+#endif
+  handler_lock(in_isr);
+  if (_hcd_data.inited) { // a task-context handler may have waited out hcd_deinit()
+    handle_int(rhport, in_isr);
+  }
+  handler_unlock(in_isr);
 }
 
 #endif

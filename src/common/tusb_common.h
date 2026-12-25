@@ -20,6 +20,7 @@
 #define TU_MIN(_x, _y)                ( ( (_x) < (_y) ) ? (_x) : (_y) )
 #define TU_MAX(_x, _y)                ( ( (_x) > (_y) ) ? (_x) : (_y) )
 #define TU_DIV_CEIL(n, d)             (((n) + (d) - 1) / (d))
+#define TU_ROUND_UP(n, d)             (TU_DIV_CEIL(n, d) * (d)) // round n up to a multiple of d
 #define TU_DIV_ROUND_NEAREST(v, d)    (((v) + (d)/2) / (d) ) // round to nearest integer
 
 #define TU_U16(_high, _low)           ((uint16_t) ((((uint16_t) (_high)) << 8) | ((uint16_t) (_low))))
@@ -233,7 +234,12 @@ TU_ATTR_ALWAYS_INLINE static inline bool tu_is_power_of_two(uint32_t value) {
 }
 
 //------------- Unaligned Access -------------//
-#if TUP_ARCH_STRICT_ALIGN
+// Packed structs are used everywhere except when the MCU forbids unaligned access on a core that allows it
+// (TUP_MCU_STRICT_ALIGN && !TUP_ARCH_STRICT_ALIGN), which falls back to byte-wise access below.
+// Unaligned-capable cores (e.g. Cortex-M3/M4/M7/M33) use them too rather than a plain uint32_t*/uint16_t* cast:
+// dereferencing a misaligned one is undefined behavior in C, and the compiler may then emit LDRD/LDM/STRD/STM or
+// merge accesses, which fault on Cortex-M. A packed access still compiles to a single unaligned LDR/STR(H) there.
+#if !TUP_MCU_STRICT_ALIGN || TUP_ARCH_STRICT_ALIGN
 
 // Rely on compiler to generate correct code for unaligned access
 typedef struct { uint16_t val; } TU_ATTR_PACKED tu_unaligned_uint16_t;
@@ -259,7 +265,7 @@ TU_ATTR_ALWAYS_INLINE static inline void tu_unaligned_write16(void *mem, uint16_
   ua16->val = value;
 }
 
-#elif TUP_MCU_STRICT_ALIGN
+#else
 
 // MCU such as LPC_IP3511 Highspeed cannot access unaligned memory on USB_RAM although it is ARM M4.
 // We have to manually pick up bytes since tu_unaligned_uint32_t will still generate unaligned code
@@ -287,25 +293,6 @@ TU_ATTR_ALWAYS_INLINE static inline void tu_unaligned_write16(void* mem, uint16_
   volatile uint8_t* buf8 = (uint8_t*) mem;
   buf8[0] = tu_u16_low(value);
   buf8[1] = tu_u16_high(value);
-}
-
-#else
-
-// MCU that could access unaligned memory natively
-TU_ATTR_ALWAYS_INLINE static inline uint32_t tu_unaligned_read32(const void *mem) {
-  return *((uint32_t const *) mem);
-}
-
-TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_unaligned_read16(const void *mem) {
-  return *((uint16_t const *) mem);
-}
-
-TU_ATTR_ALWAYS_INLINE static inline void tu_unaligned_write32(void *mem, uint32_t value) {
-  *((uint32_t *) mem) = value;
-}
-
-TU_ATTR_ALWAYS_INLINE static inline void tu_unaligned_write16(void *mem, uint16_t value) {
-  *((uint16_t *) mem) = value;
 }
 
 #endif
@@ -368,8 +355,21 @@ TU_ATTR_ALWAYS_INLINE static inline uint8_t tu_desc_subtype(void const* desc) {
   return ((uint8_t const*) desc)[DESC_OFFSET_SUBTYPE];
 }
 
+// true if the descriptor at p_desc fits before desc_end with bLength >= min_len; min_len >= 2 keeps tu_desc_type()
+// inside it and tu_desc_next() advancing. A descriptor longer than min_len is valid (USB 2.0 9.5).
+TU_ATTR_ALWAYS_INLINE static inline bool tu_desc_len_valid(const uint8_t *p_desc, const uint8_t *desc_end,
+                                                           size_t min_len) {
+  const ptrdiff_t remaining = desc_end - p_desc;
+  if (remaining <= 0) {
+    return false;
+  }
+  const size_t desc_len = tu_desc_len(p_desc);
+  return (desc_len >= min_len) && (desc_len <= (size_t)remaining);
+}
+
+// true if the descriptor at p_desc can be read and walked, see tu_desc_len_valid()
 TU_ATTR_ALWAYS_INLINE static inline bool tu_desc_in_bounds(const uint8_t *p_desc, const uint8_t *desc_end) {
-  return p_desc < desc_end && tu_desc_next(p_desc) <= desc_end;
+  return tu_desc_len_valid(p_desc, desc_end, 2u);
 }
 
 // find descriptor that match byte1 (type)

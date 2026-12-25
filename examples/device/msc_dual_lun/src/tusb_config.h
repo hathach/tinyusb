@@ -78,17 +78,9 @@
 #define CFG_TUSB_MEM_SECTION
 #endif
 
-#ifndef CFG_TUSB_MEM_ALIGN
-#define CFG_TUSB_MEM_ALIGN        __attribute__ ((aligned(4)))
-#endif
-
 //--------------------------------------------------------------------
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
-
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-#define CFG_TUD_ENDPOINT0_SIZE    64
-#endif
 
 //------------- CLASS -------------//
 #define CFG_TUD_CDC               0
@@ -97,8 +89,8 @@
 #define CFG_TUD_MIDI              0
 #define CFG_TUD_VENDOR            0
 
-// MSC Buffer size of Device Mass storage
-#define CFG_TUD_MSC_EP_BUFSIZE    512
+// MSC Buffer size of Device Mass storage, must be >= bulk max packet size (SS 1024)
+#define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 1024 : 512)
 
 #ifdef __cplusplus
  }

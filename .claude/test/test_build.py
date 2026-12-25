@@ -580,8 +580,13 @@ class VerdictTest(unittest.TestCase):
                     self.assertEqual(build.stale_options('cmake-build/cmake-build-stm32f723disco-DMA', set()), stale)
 
     def test_shared_uses_the_canonical_hil_dir(self):
-        with mock.patch.object(build, 'run', return_value=(0, row('stm32f407disco', 'all', OK))) as run, \
-             mock.patch.object(build, 'missing_deps', return_value=[]):
+        # a scratch ROOT: a developer's real cmake-build-stm32f407disco (configured by a code-size run) is not stale here
+        import tempfile
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(build, 'ROOT', Path(root)), \
+             mock.patch.object(build, 'family_of', return_value='stm32f4'), \
+             mock.patch.object(build, 'run', return_value=(0, row('stm32f407disco', 'all', OK))) as run, \
+             mock.patch.object(build, 'missing_deps', return_value=[]), \
+             mock.patch.object(build.tools_build, 'cmake_registered_targets', return_value=None):
             r = build.build_one('stm32f407disco', [], [], [], [], True, False, False)
         self.assertNotIn('--build-name', run.call_args[0][0])
         self.assertEqual(r['buildDir'], 'cmake-build/cmake-build-stm32f407disco')
@@ -631,6 +636,27 @@ class VariantsTest(unittest.TestCase):
             ('ch', ['LOG=2', 'RHPORT_DEVICE=1'], ['-DU=1'], 'ch-hs'),
         ])
 
+    def test_a_named_parked_board_builds_all_its_variants(self):
+        roster = {**self.ROSTER, 'boards-skip': [
+            {'name': 'parked', 'variant': [{'name': 'parked', 'flags': ''},
+                                           {'name': 'parked-DMA', 'flags': '-DDMA=1'}]}]}
+        self.config.write_text(json.dumps(roster))
+        rc, calls = self.main('--board', 'parked', '--board', 'pico', '--shared', '--variants', str(self.config))
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [('parked', [], [], 'parked'), ('parked', [], ['-DDMA=1'], 'parked-DMA'),
+                                 ('pico', [], ['-DA=1', '-DB=2'], 'pico')])
+
+    def test_a_board_named_twice_in_the_roster_is_refused(self):
+        for roster in [{'boards': [{'name': 'b'}], 'boards-skip': [{'name': 'b', 'variant': [{'name': 'b-x'}]}]},
+                       {'boards': [{'name': 'b'}, {'name': 'b', 'variant': [{'name': 'b-x'}]}]}]:
+            self.config.write_text(json.dumps(roster))
+            with mock.patch.object(build, 'build_one') as b1, mock.patch('sys.stdout'), \
+                 mock.patch.object(sys, 'stderr') as err, self.assertRaises(SystemExit) as cm:
+                build.main(['--board', 'b', '--shared', '--variants', str(self.config)])
+            self.assertEqual(cm.exception.code, 2, roster)
+            self.assertIn('more than once', err.write.call_args[0][0])
+            b1.assert_not_called()
+
     def test_a_malformed_variant_is_a_resolution_error(self):
         for variant in [[{'name': 'v', 'flags': None}], [{'flags': '-DA=1'}], [{'name': 'v', 'defines': 'X=1'}],
                         [{'name': ''}], ['x'], [None], {'name': 'v'}, 'v', 5]:
@@ -646,7 +672,8 @@ class VariantsTest(unittest.TestCase):
     def test_variants_match_the_ci_matrix_builds_of_every_rig_roster(self):
         import shlex
         import subprocess
-        for config in sorted((build.ROOT / 'test' / 'hil').glob('*.json')):
+        # test/hil/agentrc.json is CI's agentrc pin, not a roster
+        for config in sorted(p for p in (build.ROOT / 'test' / 'hil').glob('*.json') if p.name != 'agentrc.json'):
             out = subprocess.run([sys.executable, str(build.ROOT / '.github/scripts/hil_ci_set_matrix.py'), str(config)],
                                  capture_output=True, text=True, check=True).stdout
             ci = set()
@@ -656,8 +683,11 @@ class VariantsTest(unittest.TestCase):
                 name = argv[argv.index('--build-name') + 1] if '--build-name' in argv else board
                 ci.add((board, name, tuple(a[2:] for a in argv if a.startswith('-D')),
                         tuple(a.partition('=')[2] for a in argv if a.startswith('--cflag='))))
-            boards = [b['name'] for b in json.loads(config.read_text())['boards']]
-            ours = {(b, n, tuple(d), tuple(f)) for b, n, d, f in build.roster_variants(boards, config)}
+            roster = json.loads(config.read_text())['boards']
+            # the SystemView capture's traced leg: hil-build alone builds it, and hil_remote.py refuses --sysview-out
+            traced = {(b['name'], sv['name']) for b in roster if (sv := build.hil_report.sysview_build(b))}
+            ci = {leg for leg in ci if leg[:2] not in traced}
+            ours = {(b, n, tuple(d), tuple(f)) for b, n, d, f in build.roster_variants([b['name'] for b in roster], config)}
             self.assertEqual(ours, ci, config.name)
 
     def test_refused_without_board_and_shared_or_for_a_board_off_the_roster(self):
@@ -777,6 +807,13 @@ class DepsTest(unittest.TestCase):
             self.git(outer / 'dep', 'cat-file', '-e', pin)  # the fetched objects landed in the dep's own store
             self.assertEqual(self.git(outer, 'rev-parse', 'HEAD'), outer_head)
             self.assertEqual(self.git(outer, 'config', '--bool', 'core.bare'), 'false')
+
+    def test_get_a_dep_names_an_unknown_dependency(self):
+        import io
+        get_deps = build.tools_build.build_utils.get_deps
+        with mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(get_deps.get_a_dep('lib/nope'), 1)
+        self.assertEqual(out.getvalue(), 'lib/nope is not found in dependency list\n')
 
     def test_family_deps_come_from_get_deps_table(self):
         self.assertIn('hw/mcu/nordic/nrfx', [d for d, e in build.tools_build.build_utils.get_deps.deps_optional.items() if 'nrf' in e[2].split()])

@@ -7,15 +7,15 @@ a table can never contain something the JSON does not. This module owns tinyusb'
 that document: the cell vocabulary, the one classifier both artifacts share, rendering, the
 writers, and the fold to one machine-readable verdict per board. Publication, the `_hil`
 metadata beside the native fields and the per-attempt records under hil_report.attempts/ are
-agentrc's hil_report_core (the `hil` skill's report document), loaded from lib/agentrc at
-the pin on first use.
+agentrc's hil_report_core (the `hil` skill's report document), loaded from the agentrc
+helper/agentrc.py selects on first use.
 
 Dual-mode by design: imported as `helper.hil_report` by hil_test.py, and run as a script by
 the operator (the HIL contract's Results section, .claude/skills/hil-contract/SKILL.md). A
 script run puts test/hil/helper on sys.path rather than test/hil, so this module imports no
 sibling helper at module level and loads its agentrc loader by path. The same property makes
 it the home of board_variants(), the roster reading the builders (check_build.py, the CI
-matrix) import by path without lib/agentrc.
+matrix) import by path without agentrc.
 """
 import argparse
 import importlib.util
@@ -41,13 +41,15 @@ LOCKED_CELL = 'board-locked'
 # flash like LOCKED_CELL, but rig-side, not contention a re-admission waits out. Its value is
 # '❌ <the error>'.
 LOCK_UNAVAILABLE_CELL = 'lock-unavailable'
-# refused by a recovery blocker (`hil` Board locks: a cleanup holder, live or dead, a protected
-# record left on a free flock, a takeover journal): refused before any flash like LOCKED_CELL,
-# but it never frees on its own, so a blocker, never waited out. Its value is '❌ <the refusal,
-# naming the holder>'.
+# a live cleanup holder from an older helper: refused before any flash, never waited out.
+# Its value is '❌ <the refusal, naming the holder>'.
 RECOVERY_BLOCKER_CELL = 'recovery-blocker'
-# the cells of a board refused its lock, one per row
-_REFUSAL_CELLS = (LOCKED_CELL, LOCK_UNAVAILABLE_CELL, RECOVERY_BLOCKER_CELL)
+# the busy check under the taken lock named live users of the board's probe, or could not rule
+# them out: refused before any flash, the lock released with nothing logged. Its value is
+# '❌ probe in use by <users>' or '❌ probe check: <why it is inconclusive>'.
+PROBE_BUSY_CELL = 'probe-busy'
+# the cells of a board refused admission, one per row
+_REFUSAL_CELLS = (LOCKED_CELL, LOCK_UNAVAILABLE_CELL, RECOVERY_BLOCKER_CELL, PROBE_BUSY_CELL)
 # 'fail' when the board's usbtest battery reported the device wedged (a HUNG case its
 # recovery could not clear, or a device it could no longer identify), so the rest of the
 # board was skipped
@@ -59,10 +61,16 @@ POOL_TIMEOUT_CELL = 'pool-timeout'
 # shape, different cause, and naming the cause is the whole point of the column -- a board
 # marked pool-timeout by an abort that never timed out sends the reader after the guard.
 RUN_ABORTED_CELL = 'run-aborted'
-# a board whose openocd_esp session the provider left running: its lock went to a cleanup holder
-# (hil_test.retain_board_lock), and its value is '❌ <receipt, then holder and token, or the
-# protected record left as the recovery blocker>'
+# an unproven cleanup: the task released its lock and logged the failure and receipts.
+# Its value is '❌ <receipt, cleanup log path and any log error>'.
 CLEANUP_PENDING_CELL = 'cleanup-pending'
+# earlier open failures observed at the take, informational rather than test results
+PREVIOUS_CLEANUP_CELL = 'previous-cleanup-failure'
+# the row's tests whose fail is a parsed per-case verdict (hil_test's TestFail.parsed: a usbtest battery that
+# ran every case), comma-separated: a retry would only re-observe it, so sequence() keeps it final. A battery
+# that never ran or stopped early is not listed and stays retryable. Provenance only: never a table column or a
+# counted result, though it stays in the JSON evidence like the other markers.
+FINAL_CELL = 'final-fail'
 # its value for a board hil_test.py --build did not test because check_build.py refused the
 # build: nothing ran, so the board's earlier cells stand beside it
 BUILD_REFUSED = f'{REPORT_CELL["fail"]} build refused'
@@ -88,7 +96,7 @@ def _agentrc():
 
 
 def core():
-    """agentrc's hil_report_core at the pin, loaded on first use: importing this module for
+    """agentrc's hil_report_core, loaded on first use: importing this module for
     board_variants() loads no provider."""
     global _core
     if _core is None:
@@ -206,7 +214,7 @@ def render_matrix(rows_all: list) -> str:
     per-row duration as the trailing column."""
     seen = set()
     for _, cells, _ in rows_all:
-        seen.update(cells)
+        seen.update(k for k in cells if k != FINAL_CELL)
     if not seen:
         return 'No tests were run.'
 
@@ -230,7 +238,8 @@ def render_matrix(rows_all: list) -> str:
     # tally run cells (not-run cells are absent from the dicts). A cell is a bare status or
     # a metric string carrying its own icon ("❌ 29/30"), so classify by the leading icon --
     # through cell_state, the same call the per-board verdict makes.
-    kinds = [cell_state(v) for _, cells, _ in rows_all for v in cells.values()]
+    kinds = [cell_state(v) for _, cells, _ in rows_all
+             for v in _result_cells(cells, include_board_state=True).values()]
     failed = kinds.count('fail')
     skipped = kinds.count('skip')
     passed = kinds.count('pass')
@@ -448,6 +457,7 @@ def accumulate_report(mret: list, report_dir: Path, fresh: bool, scope: str = ''
                     stale[0].pop(k, None)
                 stale[0].pop(WEDGED_CELL, None)
                 stale[0].pop(CLEANUP_PENDING_CELL, None)
+                stale[0].pop(PREVIOUS_CLEANUP_CELL, None)
                 # and the pool-timeout mark: write_timeout_report stamps it on a board that
                 # never reported, and update() below MERGES, so without this a board that
                 # passed clean on the retry kept a red cell for ever.
@@ -471,6 +481,8 @@ def accumulate_report(mret: list, report_dir: Path, fresh: bool, scope: str = ''
             # a row that ran is no longer pool-timed-out, whatever it is keyed by
             row[0].pop(POOL_TIMEOUT_CELL, None)
             row[0].pop(RUN_ABORTED_CELL, None)
+            if PREVIOUS_CLEANUP_CELL not in ran[row_label]:
+                row[0].pop(PREVIOUS_CLEANUP_CELL, None)
             # nor wedged: this attempt's row says so or it does not
             if WEDGED_CELL not in cells:
                 row[0].pop(WEDGED_CELL, None)
@@ -482,7 +494,12 @@ def accumulate_report(mret: list, report_dir: Path, fresh: bool, scope: str = ''
             if any(k in cells for k in _REFUSAL_CELLS):
                 for k in _REFUSAL_CELLS:
                     row[0].pop(k, None)
+            # a re-run test's finality is this attempt's; a test it left alone keeps the earlier one
+            final = [t for t in _final_tests(row[0]) if t not in cells] + _final_tests(cells)
             row[0].update(cells)
+            row[0].pop(FINAL_CELL, None)
+            if final:
+                row[0][FINAL_CELL] = ','.join(final)
             if dur is not None:
                 row[1] = dur
 
@@ -565,6 +582,25 @@ def board_variants(board: dict) -> list:
     return out
 
 
+def sysview_build(board: dict) -> dict | None:
+    """The traced build a roster board's "sysview" entry captures, None without one: its variant's
+    defines and flags plus -DSYSVIEW=4 (and the entry's buffer), named <variant>-sysview so it never
+    replaces a test or parking image. A board with several variants raises ValueError: which one
+    the capture traces is not decided."""
+    sv = board.get('sysview')
+    if not sv:
+        return None
+    variants = board_variants(board)
+    if len(variants) != 1:
+        raise ValueError(f'board {board["name"]} has {len(variants)} variants: its sysview entry cannot '
+                         f'tell which one to trace')
+    v = variants[0]
+    defines = [*v['defines'], 'SYSVIEW=4']
+    if 'buffer' in sv:
+        defines.append(f'SYSVIEW_BUFFER_SIZE={sv["buffer"]}')
+    return {'name': f'{v["name"]}-sysview', 'example': sv['example'], 'defines': defines, 'flags': v['flags']}
+
+
 def variants_of(cfg: dict, board: str) -> list:
     for b in cfg.get('boards', []):
         if b['name'] == board:
@@ -572,8 +608,18 @@ def variants_of(cfg: dict, board: str) -> list:
     return [board]
 
 
-# cells that say why a board did not run, never a test's result
-_MARKER_CELLS = (*_REFUSAL_CELLS, WEDGED_CELL)
+# board-level information, never a test's result
+_MARKER_CELLS = (*_REFUSAL_CELLS, WEDGED_CELL, PREVIOUS_CLEANUP_CELL, FINAL_CELL)
+
+
+def _result_cells(cells: dict, *, include_board_state=False) -> dict:
+    """Test cells; the table also counts board refusals and wedges, never informational notices."""
+    return {k: v for k, v in cells.items()
+            if k not in _MARKER_CELLS or (include_board_state and k not in (PREVIOUS_CLEANUP_CELL, FINAL_CELL))}
+
+
+def _final_tests(cells: dict) -> list:
+    return [t for t in cells.get(FINAL_CELL, '').split(',') if t]
 
 
 def _board_rows(report: dict) -> dict:
@@ -663,26 +709,29 @@ def _results(cfg: dict, boards: list, report: dict) -> list:
         # failure, not a first-try pass
         earlier = {n: history[n] for n in sorted(set(mine) | {board}) if n in history}
         kept = {'history': earlier} if earlier else {}
-        unusable = next((cells[LOCK_UNAVAILABLE_CELL] for cells in mine.values()
-                         if LOCK_UNAVAILABLE_CELL in cells), None)
+        unusable = next((cells[k] for cells in mine.values() for k in (LOCK_UNAVAILABLE_CELL, PROBE_BUSY_CELL)
+                         if k in cells), None)
+        previous = [c[PREVIOUS_CLEANUP_CELL] for c in mine.values() if PREVIOUS_CLEANUP_CELL in c]
+        found = '; previous cleanup failure: ' + '; '.join(previous) if previous else ''
+        # a refusal whose lock did not end as asked: the admitted path lists this cell among `bad`
+        pending = ''.join(f'; {CLEANUP_PENDING_CELL}: {c[CLEANUP_PENDING_CELL]}'
+                          for c in mine.values() if CLEANUP_PENDING_CELL in c)
         if unusable is not None and not aborted and not board_wedged:
-            results.append(({'board': board, 'ran': False, 'pass': False, 'locked': False,
-                             'wedged': False, 'skipped': [], **kept, 'detail': unusable}, mine, False))
+            results.append(({'board': board, 'ran': False, 'pass': False, 'locked': False, 'wedged': False,
+                             'skipped': [], **kept, 'detail': unusable + pending + found}, mine, False))
             continue
         blocked = next((cells[RECOVERY_BLOCKER_CELL] for cells in mine.values()
                         if RECOVERY_BLOCKER_CELL in cells), None)
         if blocked is not None and not aborted and not board_wedged:
             results.append(({'board': board, 'ran': False, 'pass': False, 'locked': False, 'wedged': False,
-                             'skipped': [], **kept, 'detail': f'recovery blocker; not flashed: {blocked}'},
+                             'skipped': [], **kept, 'detail': f'recovery blocker; not flashed: {blocked}{pending}'},
                             mine, False))
             continue
         locked = not aborted and not board_wedged and any(LOCKED_CELL in cells for cells in mine.values())
         bad = []
         skipped = []
         for vname, cells in sorted(mine.items()):
-            for test, val in sorted(cells.items()):
-                if test in _MARKER_CELLS:
-                    continue
+            for test, val in sorted(_result_cells(cells).items()):
                 state = cell_state(val)
                 if state == 'fail':
                     bad.append(f'{vname} {test}: {val}')
@@ -697,10 +746,11 @@ def _results(cfg: dict, boards: list, report: dict) -> list:
         elif bad:
             detail = '; '.join(bad) + (f'; skipped: {", ".join(skipped)}' if skipped else '')
         else:
-            cells_ok = sum(len(c) for c in mine.values()) - len(skipped)
+            cells_ok = sum(len(_result_cells(c, include_board_state=True)) for c in mine.values()) - len(skipped)
             detail = f'{len(mine)} variant(s), {cells_ok} cell(s) ok'
             if skipped:
                 detail += f', {len(skipped)} skipped: {", ".join(skipped)}'
+        detail += found
         # a build refusal never flashed this attempt, whatever test history an --accumulate
         # re-run kept in the row
         results.append(({'board': board, 'ran': not unbuilt, 'pass': ok,
@@ -724,7 +774,7 @@ def summarize(cfg: dict, boards: list, report: dict) -> dict:
 def normalised_rows(cfg: dict, boards: list, report: dict) -> list:
     """`boards`' rows of `report` in the shared rules' shape ({board, verdict, detail, evidence},
     the `hil` skill's Verdicts), folded from summarize()'s: wedged, never heard back from
-    (pool-timeout, run-aborted), left to a cleanup holder or refused by a recovery blocker is a
+    (pool-timeout, run-aborted), left with a logged cleanup failure or refused by a legacy cleanup holder is a
     blocker; locked, build refused, unbuilt or skipped is not-run. A configured board without
     a report row gets no row, which apply_run_rules makes a blocker. Unlike the snapshot, a
     board passes only with a passing test cell."""
@@ -732,7 +782,7 @@ def normalised_rows(cfg: dict, boards: list, report: dict) -> list:
 
 
 def _normalised(r: dict, cells: dict) -> dict:
-    tests = [v for c in cells.values() for t, v in c.items() if t not in _MARKER_CELLS]
+    tests = [v for c in cells.values() for v in _result_cells(c).values()]
     unreported = any(POOL_TIMEOUT_CELL in c or CLEANUP_PENDING_CELL in c or RECOVERY_BLOCKER_CELL in c
                      or c.get(RUN_ABORTED_CELL, BUILD_REFUSED) != BUILD_REFUSED for c in cells.values())
     failed = any(cell_state(v) == 'fail' for v in tests)
@@ -767,9 +817,10 @@ def _attempt(cfg: dict, roster: dict, reading) -> tuple:
     run = core().apply_run_rules(schema(), boards, [_normalised(r, c) for r, c, missing in results if not missing],
                                  meta['termination'], body['caveat'].strip())
     cells = {r['board']: c for r, c, _ in results}
-    # a usbtest battery's per-case verdicts stand (Results): its fail is never retried
+    # a parsed per-case verdict stands (Results): its fail is never retried. Only the writer's FINAL_CELL says
+    # one exists -- a battery that never ran shows the same '❌ 0/N' as one whose every case failed.
     final = frozenset(r['board'] for r in run['rows'] if r['verdict'] == 'fail' and any(
-        cell_state(c.get('device/usbtest', '')) == 'fail' for c in cells[r['board']].values()))
+        cell_state(c.get(t, '')) == 'fail' for c in cells[r['board']].values() for t in _final_tests(c)))
     return run, {r['board'] for r, _, _ in results if r['locked']}, final, cells, own is not None
 
 
@@ -799,7 +850,7 @@ def sequence(config_path, requested: list, report_dir: Path) -> dict:
     tests on the same rows. `current` is the last attempt's own run, its rows the requested boards'.
     summarize() stays the snapshot verdict."""
     c, s = core(), schema()
-    cfg = json.loads(Path(config_path).read_text())
+    cfg = json.loads(Path(config_path).read_text(encoding='utf-8'))
     roster = c.roster_identity(config_path)
     chain, locked_before, cells_before = [], None, {}
     for ctx in c.read_chain(report_dir, s):
@@ -877,7 +928,7 @@ def main(argv: list | None = None) -> int:
         if argv[:1] == ['sequence']:
             return _sequence(argv[1:])
         return _summarize(argv)
-    except (ImportError, OSError) as e:   # ImportError: lib/agentrc off its pin, the message names the fetch
+    except (ImportError, OSError) as e:   # ImportError: no usable agentrc, the message names the remedy
         print(f'error: {e}', file=sys.stderr)
     except Exception as e:  # noqa: BLE001 - only the core's refusal, which names its stage
         if _core is None or not isinstance(e, _core.ReportError):
@@ -895,7 +946,7 @@ def _report_args(argv: list, **parser) -> tuple | None:
                     help='boards to report on; default: every board in the config')
     ap.add_argument('--report-dir', default='.', help=f'where {REPORT_JSON} lives (default: cwd)')
     a = ap.parse_args(argv)
-    cfg = json.loads(Path(a.config_file).read_text())
+    cfg = json.loads(Path(a.config_file).read_text(encoding='utf-8'))
     jpath = Path(a.report_dir) / REPORT_JSON
     if not jpath.is_file():
         print(f'error: {jpath} not found -- did hil_test.py run in this directory?', file=sys.stderr)

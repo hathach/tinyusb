@@ -3,9 +3,9 @@
 # Unit tests proving hil_test's storage and MTP helpers cannot hang the worker: a
 # wedged device blocks the call in D state forever (child process or in-process ioctl),
 # so these paths go through a bounded runner. Fakes stand in for the wedge (a real one
-# cannot be manufactured on demand): a PATH-injected `mtype` script and a
+# cannot be manufactured on demand): a PATH-injected `dd` script and a
 # PYTHONPATH-injected `pymtp` module, each with a mode that blocks forever.
-# Scope: mtype, the gio unmount, the libmtp session, the arecord/iperf reaps, and the
+# Scope: the disk read, the gio unmount, the libmtp session, the arecord/iperf reaps, and the
 # printer read (a process now, via run_alongside, so a killed reader takes its fd with
 # it -- usblp allows ONE opener, and a blocked thread kept the node for the worker's life).
 # Known residue (unbounded, backstopped only by the pool guard): hid open/write and
@@ -20,26 +20,33 @@
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
+import signal
 import subprocess
 import sys
 import threading
 from contextlib import redirect_stderr, redirect_stdout
-from multiprocessing import TimeoutError as MpTimeoutError
 import time
 import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 # the modules under test live in the parent dir (test/hil), not here
 sys.path.insert(0, os.path.dirname(TEST_DIR))
 
+if sys.platform == 'win32':
+    raise unittest.SkipTest("hil_test imports agentrc's rig harness (fcntl locks, process groups): POSIX only")
+
 import usbtest_harness
 import hil_flash
 import hil_test
+import session_child
 
 
 def write_script(path: Path, body: str) -> None:
@@ -75,6 +82,64 @@ def run_bounded(fn, timeout: float):
     return not t.is_alive(), exc[0] if exc else None
 
 
+def example_disk(files: dict) -> bytes:
+    """The disk of device/cdc_msc and device/msc_dual_lun (their msc_disk*.c): a boot sector, one FAT12 sector, one
+    root directory sector after its volume label, then one cluster per file."""
+    disk = bytearray(16 * 512)
+    disk[11:24] = bytes.fromhex('00020101000110001000f80100')
+    disk[510:512] = b'\x55\xaa'
+    disk[512:517] = b'\xf8\xff\xff\xff\x0f'
+    disk[1024:1036] = b'TinyUSB MSC\x08'
+    for i, (name, data) in enumerate(files.items()):
+        entry = name + b'\x20' + bytes(14) + (i + 2).to_bytes(2, 'little') + len(data).to_bytes(4, 'little')
+        disk[1056 + 32 * i:1088 + 32 * i] = entry
+        disk[1536 + 512 * i:1536 + 512 * i + len(data)] = data
+    return bytes(disk)
+
+
+README = b'README  TXT'
+
+
+class Fat12File(unittest.TestCase):
+    def patched(self, at, data):
+        disk = bytearray(example_disk({README: b'hello'}))
+        disk[at:at + len(data)] = data
+        return bytes(disk)
+
+    def test_reads_each_example_name(self):
+        disk = example_disk({README: b'R\xffEADME', b'README1 TXT': b'one'})
+        self.assertEqual(hil_test.fat12_file(disk, 'README.TXT'), b'R\xffEADME')
+        self.assertEqual(hil_test.fat12_file(disk, 'README1.TXT'), b'one')
+
+    def test_skips_the_long_name_entry_that_mtools_writes_out_of_bounds_on(self):
+        disk = self.patched(1024, b'\x40' + b'A' * 10 + b'\x0f\0\0' + b'A' * 12 + b'\0\0' + b'A' * 4)
+        self.assertEqual(hil_test.fat12_file(disk, 'README.TXT'), b'hello')
+        with self.assertRaisesRegex(ValueError, 'no README.TXT'):   # nor is one a file by its name
+            hil_test.fat12_file(self.patched(1056 + 11, b'\x0f'), 'README.TXT')
+
+    def test_a_zero_entry_ends_the_directory_and_a_deleted_one_does_not(self):
+        with self.assertRaisesRegex(ValueError, 'no README.TXT'):
+            hil_test.fat12_file(self.patched(1024, b'\0'), 'README.TXT')
+        self.assertEqual(hil_test.fat12_file(self.patched(1024, b'\xe5'), 'README.TXT'), b'hello')
+
+    def test_any_other_image_is_a_value_error(self):
+        entry = 1056
+        for what, disk in {
+            'nothing': b'', 'truncated': example_disk({README: b'hello'})[:-1], 'zeros': bytes(8192),
+            'ones': b'\xff' * 8192, 'no signature': self.patched(510, b'\0\0'),
+            'sector size': self.patched(11, b'\0\0'), 'cluster size': self.patched(13, b'\x80'),
+            'FATs past the end': self.patched(16, b'\xff'), 'FAT size': self.patched(22, b'\xff\xff'),
+            'root entries': self.patched(17, b'\xff\xff'), 'reserved': self.patched(14, b'\xff\xff'),
+            'cluster 0': self.patched(entry + 26, b'\0\0'), 'cluster 1': self.patched(entry + 26, b'\1\0'),
+            'cluster past the end': self.patched(entry + 26, b'\x0f\0'),
+            'last cluster': self.patched(entry + 26, b'\xff\xff'),
+            'size': self.patched(entry + 28, b'\xff\xff\xff\xff'), 'over a cluster': self.patched(entry + 28, b'\1\2'),
+            'directory': self.patched(entry + 11, b'\x10'), 'label': self.patched(entry + 11, b'\x08'),
+        }.items():
+            with self.subTest(what), self.assertRaises(ValueError):
+                hil_test.fat12_file(disk, 'README.TXT')
+
+
 class ReadDiskFile(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -82,10 +147,10 @@ class ReadDiskFile(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         # fake block device node: get_disk_dev is patched to this existing path
         self.dev = tmp / 'fakedev'
-        self.dev.write_bytes(b'')
+        self.dev.write_bytes(example_disk({README: b'R\xffEADME-DATA'}))
         # addCleanup, not tearDown: tearDown does NOT run when setUp raises, and a leaked
         # PATH entry points at a temp bin dir this class already deleted.
-        for name in ('get_disk_dev', '_enum_timeout', 'MTYPE_TIMEOUT'):
+        for name in ('get_disk_dev', '_enum_timeout', 'DISK_READ_TIMEOUT'):
             self.addCleanup(setattr, hil_test, name, getattr(hil_test, name))
         hil_test.get_disk_dev = lambda uid, vendor, lun: str(self.dev)
         hil_test._enum_timeout = 1   # the wait these tests must outlast; keep it small
@@ -93,33 +158,47 @@ class ReadDiskFile(unittest.TestCase):
         self.bin.mkdir()
         self.addCleanup(os.environ.__setitem__, 'PATH', os.environ['PATH'])
         os.environ['PATH'] = f'{self.bin}:{os.environ["PATH"]}'
-        self.pidfile = tmp / 'mtype.pid'
-        self.addCleanup(self._reap_mtype)
+        self.pidfile = tmp / 'dd.pid'
+        self.addCleanup(self._reap_dd)
 
-    def _reap_mtype(self):
-        if self.pidfile.exists():  # reap a leaked hang-mode mtype
+    def _reap_dd(self):
+        if self.pidfile.exists():  # reap a leaked hang-mode dd
             try:
                 os.kill(int(self.pidfile.read_text()), 9)
             except (OSError, ValueError):
                 pass
 
-    def test_returns_exact_bytes_despite_stderr_noise(self):
-        # \377 is invalid UTF-8 and stderr noise must not leak into the data
-        write_script(self.bin / 'mtype', r"printf 'R\377EADME-DATA'; printf 'vfat warning' >&2")
-        data = hil_test.read_disk_file('uid0', 0, 'README.TXT')
-        self.assertEqual(data, b'R\xffEADME-DATA')
+    def test_returns_exact_bytes(self):
+        self.assertEqual(hil_test.read_disk_file('uid0', 0, 'README.TXT'), b'R\xffEADME-DATA')
 
-    def test_failure_message_carries_mtype_stderr_and_fname(self):
-        write_script(self.bin / 'mtype', "printf 'mtype: cannot read' >&2; exit 1")
+    def test_stderr_noise_stays_out_of_the_data(self):
+        write_script(self.bin / 'dd', f"printf noise >&2; cat '{self.dev}'")
+        self.assertEqual(hil_test.read_disk_file('uid0', 0, 'README.TXT'), b'R\xffEADME-DATA')
+
+    def test_failure_message_carries_dd_stderr_and_fname(self):
+        hil_test._enum_timeout = 0   # one attempt
+        write_script(self.bin / 'dd', f"cat '{self.dev}'; printf 'dd: cannot read' >&2; exit 1")
         with self.assertRaises(AssertionError) as cm:
             hil_test.read_disk_file('uid0', 0, 'README.TXT')
         self.assertIn('cannot read', str(cm.exception))
         self.assertIn('README.TXT', str(cm.exception))
 
-    def test_empty_read_fails_immediately_with_fname(self):
-        # rc 0 with no data is a real answer (bad sectors, empty file), not "not ready":
-        # fail at once like the old assert did, naming the file — don't spin the budget
-        write_script(self.bin / 'mtype', 'exit 0')
+    def test_the_previous_examples_disk_is_waited_out(self):
+        hil_test._enum_timeout = 10
+        new, seen = self.dev.with_name('new'), self.dev.with_name('seen')
+        new.write_bytes(example_disk({b'README0 TXT': b'LUN0'}))
+        write_script(self.bin / 'dd', f"if [ -e '{seen}' ]; then cat '{new}'; else touch '{seen}'; cat '{self.dev}'; fi")
+        self.assertEqual(hil_test.read_disk_file('uid0', 0, 'README0.TXT'), b'LUN0')
+
+    def test_an_unsupported_disk_fails_with_why(self):
+        hil_test._enum_timeout = 0   # one attempt
+        self.dev.write_bytes(bytes(8192))
+        with self.assertRaisesRegex(AssertionError, 'README.TXT.*no disk of the MSC examples'):
+            hil_test.read_disk_file('uid0', 0, 'README.TXT')
+
+    def test_empty_file_fails_immediately_with_fname(self):
+        # an empty file is a real answer, not "not ready": fail at once, don't spin the budget
+        self.dev.write_bytes(example_disk({README: b''}))
         t0 = time.monotonic()
         with self.assertRaises(AssertionError) as cm:
             hil_test.read_disk_file('uid0', 0, 'README.TXT')
@@ -130,12 +209,13 @@ class ReadDiskFile(unittest.TestCase):
                         'read_disk_file spun the enumeration budget on a real answer')
         self.assertIn('README.TXT', str(cm.exception))
 
-    def test_hung_mtype_cannot_hang_the_worker(self):
-        # a D-state child never exits; the bounded runner must give up without it
-        write_script(self.bin / 'mtype', f'echo $$ > {self.pidfile}; exec sleep 1000')
-        hil_test.MTYPE_TIMEOUT = 2
+    def test_hung_dd_cannot_hang_the_worker(self):
+        # a D-state child never exits; the bounded runner must give up without it and start no other
+        hil_test._enum_timeout = 60
+        write_script(self.bin / 'dd', f'echo $$ > {self.pidfile}; exec sleep 1000')
+        hil_test.DISK_READ_TIMEOUT = 2
         finished, exc = run_bounded(lambda: hil_test.read_disk_file('uid0', 0, 'README.TXT'), 20)
-        self.assertTrue(finished, 'read_disk_file hung on a stuck mtype')
+        self.assertTrue(finished, 'read_disk_file hung on a stuck dd')
         self.assertIsInstance(exc, AssertionError)
 
 
@@ -174,6 +254,8 @@ class UsbtestRecovery(unittest.TestCase):
                          usbtest.RECOVER_RESET_TIMEOUT + fixed)
         self.assertEqual(usbtest.recovery_reserve({'name': 'esptool', 'args': ''}),
                          usbtest.RECOVER_FLASH_TIMEOUT + fixed)
+        self.assertEqual(usbtest.recovery_reserve({'name': 'openocd_esp', 'uid': '86666369'}),
+                         usbtest.RECOVER_RESET_TIMEOUT + _hu.openocd_esp().CLEANUP_TIMEOUT + fixed)
 
     def test_the_reserve_leaves_room_for_the_work_no_step_bounds(self):
         """The step timeout does not cover the roster json.loads, the child's first import,
@@ -213,8 +295,9 @@ class BuildBoardContract(unittest.TestCase):
         self.assertIn('was configured with CFLAGS_CLI', printed)
         self.assertEqual(self.build(1, 'Traceback')[0], (1, False))
 
-    def run_main(self, cfg, prior_rows, argv, refuse, results=()):
-        """main() over a fake rig in a temp report dir: (exit code, report dir, pool, hints)."""
+    def run_main(self, cfg, prior_rows, argv, refuse, results=(), interrupt=None, raises=SystemExit):
+        """main() over a fake rig in a temp report dir: (exit code, or what main raised other than
+        SystemExit, report dir, run_boards, hints)."""
         from unittest import mock
         from helper import hil_report
         for g in ('verbose', 'test_only', 'max_retry', 'skip_flash'):
@@ -227,30 +310,35 @@ class BuildBoardContract(unittest.TestCase):
         (d / 'rig.json').write_text(json.dumps(cfg))
         hil_report.write_report(d, {'rows': prior_rows, 'scope': '', 'caveat': ''})
         (d / 'rig.json.failed').write_text('--accumulate -b stale')
-        pool = mock.MagicMock()   # main() enters it as a context manager
-        pool.imap_unordered.return_value.next.side_effect = list(results)
+        def run_boards(boards, deadline, out, seed):
+            out.extend(results)
+            if interrupt is not None:
+                raise interrupt
+            return out
+        dispatch = mock.Mock(side_effect=run_boards)
         with mock.patch.object(sys, 'argv', ['hil_test.py', str(d / 'rig.json'), '--build', *argv]), \
              mock.patch.dict(os.environ, {'HIL_REPORT_DIR': str(d)}), \
              mock.patch.object(hil_test, 'build_board', lambda b, c: (1, False) if b['name'] in refuse else (0, True)), \
-             mock.patch.object(hil_test, '_start_pool', return_value=pool), \
+             mock.patch.object(hil_test, 'run_boards', dispatch), \
              mock.patch.object(hil_test, '_load_controller_hints', return_value={}), \
              mock.patch.object(hil_test, '_save_controller_hints') as hints, \
              mock.patch.object(hil_test, 'log_line'), \
-             redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exited:
+             redirect_stdout(io.StringIO()), self.assertRaises(raises) as exited:
             hil_test.main()
-        return exited.exception.code, d, pool, hints
+        e = exited.exception
+        return (e.code if isinstance(e, SystemExit) else e), d, dispatch, hints
 
     def test_a_refused_board_is_reported_failed_over_its_accumulated_pass(self):
         from helper import hil_report
-        cfg = {'boards': [{'name': 'bad', 'uid': '1', 'flasher': {'name': 'jlink'},
+        cfg = {'boards': [{'name': 'bad', 'uid': '1', 'flasher': {'name': 'jlink', 'uid': 'p'},
                            'variant': [{'name': 'bad-a'}, {'name': 'bad-b'}]},
-                          {'name': 'good', 'uid': '2', 'flasher': {'name': 'jlink'}}]}
+                          {'name': 'good', 'uid': '2', 'flasher': {'name': 'jlink', 'uid': 'p'}}]}
         prior = [{'board': n, 'cells': {'device/cdc_msc': 'pass'}, 'duration': '1s'}
                  for n in ('bad-a', 'bad-b', 'good')]
         good_row = ('good', 0, [], [('good', {'device/cdc_msc': 'pass'}, '1s')], None)
-        rc, d, pool, hints = self.run_main(cfg, prior, ['--accumulate'], {'bad'}, [good_row])
+        rc, d, dispatch, hints = self.run_main(cfg, prior, ['--accumulate'], {'bad'}, [good_row])
         self.assertEqual(rc, 1)
-        self.assertEqual([b['name'] for b in pool.imap_unordered.call_args[0][1]], ['good'])
+        self.assertEqual([b['name'] for b in dispatch.call_args[0][0]], ['good'])
         self.assertEqual([r[0] for r in hints.call_args[0][0]], ['good'], 'a refused board never ran')
         doc = json.loads((d / hil_report.REPORT_JSON).read_text())
         cells = {r['board']: r['cells'] for r in doc['rows']}
@@ -261,17 +349,62 @@ class BuildBoardContract(unittest.TestCase):
         self.assertEqual([(r['ran'], r['pass']) for r in verdict['results']], [(False, False), (True, True)])
         self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b bad')
 
+    def test_an_interrupted_run_reports_what_finished_and_names_the_rest(self):
+        """SIGTERM (or Ctrl-C) reaches main after run_boards stopped its board processes: the rows
+        that finished are the report's, the rest are named in its banner and the re-run spec."""
+        from helper import hil_report
+        cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'p'}}
+                          for i, n in enumerate(('done', 'cut'))]}
+        done = ('done', 0, [], [('done', {'device/cdc_msc': 'pass'}, '1s')], None)
+        for interrupt, rc in ((hil_test.RunInterrupted(signal.SIGTERM), 143), (KeyboardInterrupt(), 130)):
+            with self.subTest(rc=rc):
+                code, d, _, _ = self.run_main(cfg, [], [], set(), [done], interrupt=interrupt)
+                self.assertEqual(code, rc)
+                doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+                self.assertEqual([r['board'] for r in doc['rows']], ['done'])
+                self.assertEqual(doc['_hil']['termination'], 'aborted')
+                self.assertIn(f'interrupted by {"SIGTERM" if rc == 143 else "SIGINT"}', doc['caveat'])
+                self.assertIn('cut', doc['caveat'])
+                self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b cut')
+
+    def test_a_sigterm_as_a_timed_out_or_failed_run_reports_still_writes_it_and_exits_bounded(self):
+        """The signal lands inside the abort report's spec write: it must not escape the except
+        clause past the spec, the report and _exit_past_left_boards."""
+        from unittest import mock
+        from helper import hil_report
+        cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'p'}}
+                          for i, n in enumerate(('done', 'cut'))]}
+        done = ('done', 0, [], [('done', {'device/cdc_msc': 'pass'}, '1s')], None)
+        write_spec = hil_test._write_failed_spec
+        def signalled(*args):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return write_spec(*args)
+        for cause, raised, termination in ((hil_test.PoolGuardExpired(), RuntimeError, 'timeout'),
+                                           (ValueError('worker failed'), ValueError, 'aborted')):
+            with self.subTest(cause=type(cause).__name__), \
+                 mock.patch.object(hil_test, '_write_failed_spec', side_effect=signalled), \
+                 mock.patch.object(hil_test, '_exit_past_left_boards') as bounded_exit:
+                # BaseException: an escaped RunInterrupted must fail this test, not stop the runner
+                e, d, _, _ = self.run_main(cfg, [], [], set(), [done], interrupt=cause, raises=BaseException)
+                self.assertIs(type(e), raised)
+                bounded_exit.assert_called_once()
+                self.assertEqual(bounded_exit.call_args[0][0], 1)
+                doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+                self.assertEqual([r['board'] for r in doc['rows']], ['done'])
+                self.assertEqual(doc['_hil']['termination'], termination)
+                self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b cut')
+
     def all_refused(self, argv):
         from helper import hil_report
-        cfg = {'boards': [{'name': 'bad', 'uid': '1', 'flasher': {'name': 'jlink'},
+        cfg = {'boards': [{'name': 'bad', 'uid': '1', 'flasher': {'name': 'jlink', 'uid': 'p'},
                            'variant': [{'name': 'bad-a'}, {'name': 'bad-b'}]},
-                          {'name': 'worse', 'uid': '2', 'flasher': {'name': 'jlink'}}]}
+                          {'name': 'worse', 'uid': '2', 'flasher': {'name': 'jlink', 'uid': 'p'}}]}
         prior = ([{'board': n, 'cells': {'device/cdc_msc': 'pass'}, 'duration': '1s'}
                   for n in ('bad-a', 'bad-b', 'worse')]
                  + [{'board': 'bad', 'cells': {hil_report.LOCKED_CELL: 'held'}, 'duration': None}])
-        rc, d, pool, _ = self.run_main(cfg, prior, argv, {'bad', 'worse'})
+        rc, d, dispatch, _ = self.run_main(cfg, prior, argv, {'bad', 'worse'})
         self.assertNotIn(rc, (0, None))
-        pool.imap_unordered.assert_not_called()
+        dispatch.assert_not_called()
         doc = json.loads((d / hil_report.REPORT_JSON).read_text())
         cells = {r['board']: r['cells'] for r in doc['rows']}
         for n in ('bad-a', 'bad-b', 'worse'):
@@ -298,12 +431,96 @@ class BuildBoardContract(unittest.TestCase):
         for c in cells.values():
             self.assertEqual(c, {hil_report.RUN_ABORTED_CELL: hil_report.BUILD_REFUSED})
 
+    def test_a_refused_roster_entry_aborts_only_the_legs_its_flasher_selects(self):
+        """build.yml runs one roster as an --exclude-flasher leg and a --flasher leg: an entry the
+        registry refuses aborts the leg its flasher puts it in, reporting that leg's selection."""
+        from helper import hil_report
+        cfg = {'boards': [{'name': 'bad', 'flasher': {'name': 'esptool', 'uid': 'p1'}},   # no uid
+                          {'name': 'good', 'uid': '2', 'flasher': {'name': 'jlink', 'uid': 'p2'}},
+                          {'name': 'esp', 'uid': '3', 'flasher': {'name': 'esptool', 'uid': 'p3'}}]}
+        good_row = ('good', 0, [], [('good', {'device/cdc_msc': 'pass'}, '1s')], None)
+        rc, _, dispatch, _ = self.run_main(cfg, [], ['--exclude-flasher', 'esptool'], set(), [good_row])
+        self.assertEqual(rc, 0)
+        self.assertEqual([b['name'] for b in dispatch.call_args[0][0]], ['good'])
+        rc, d, dispatch, _ = self.run_main(cfg, [], ['--flasher', 'esptool'], set())
+        self.assertEqual(rc, 1)
+        dispatch.assert_not_called()
+        doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+        self.assertEqual((doc['_hil']['termination'], doc['_hil']['selection']), ('aborted', ['bad', 'esp']))
+        self.assertIn('bad: no uid', doc['caveat'])
+        # an unregistered probe names no flasher: the leg that takes every other flasher reports it
+        cfg['boards'][0] = {'name': 'bad', 'uid': '1', 'probe': 'hil-bounded-unregistered-probe'}
+        esp_row = ('esp', 0, [], [('esp', {'device/cdc_msc': 'pass'}, '1s')], None)
+        rc, _, dispatch, _ = self.run_main(cfg, [], ['--flasher', 'esptool', '--skip-flash'], set(), [esp_row])
+        self.assertEqual(rc, 0)
+        self.assertEqual([b['name'] for b in dispatch.call_args[0][0]], ['esp'])
+        rc, d, dispatch, _ = self.run_main(cfg, [], ['--exclude-flasher', 'esptool'], set())
+        self.assertEqual(rc, 1)
+        doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+        self.assertEqual(doc['_hil']['selection'], ['bad', 'good'])
+
+    def test_a_roster_copy_of_dev_attached_aborts_the_leg_selecting_it(self):
+        """The attached devices are agentrc's board registry's now: a roster's tests.dev_attached left
+        on a selected board aborts its leg rather than being silently ignored."""
+        from helper import hil_report
+        stale = {'dev_attached': [{'vid_pid': '1a86_55d4', 'serial': 'X'}]}
+        cfg = {'boards': [{'name': 'old', 'uid': '1', 'flasher': {'name': 'esptool', 'uid': 'p1'}, 'tests': stale},
+                          {'name': 'good', 'uid': '2', 'flasher': {'name': 'jlink', 'uid': 'p2'}}]}
+        good_row = ('good', 0, [], [('good', {'device/cdc_msc': 'pass'}, '1s')], None)
+        rc, _, dispatch, _ = self.run_main(cfg, [], ['--exclude-flasher', 'esptool'], set(), [good_row])
+        self.assertEqual(rc, 0)
+        rc, d, dispatch, _ = self.run_main(cfg, [], ['--flasher', 'esptool'], set())
+        self.assertEqual(rc, 1)
+        dispatch.assert_not_called()
+        self.assertIn('old: tests.dev_attached is now', json.loads((d / hil_report.REPORT_JSON).read_text())['caveat'])
+
+    def test_an_unreadable_registry_aborts_every_leg_naming_it(self):
+        """Without the registry no probe board names its flasher: a --flasher leg must not drop them
+        all and report 'No boards left' instead of the registry's problem."""
+        from unittest import mock
+        from helper import hil_report
+        cfg = {'boards': [{'name': 'a', 'uid': '1', 'probe': 'p1'}, {'name': 'b', 'uid': '2', 'probe': 'p2'}]}
+        why = 'board registry /x/boards.json: Expecting value: line 1 column 1 (char 0)'
+        with mock.patch.object(hil_test.hil_util.hil_boards(), 'registry', side_effect=ValueError(why)):
+            for argv in (['--flasher', 'esptool', '--flasher', 'openocd_esp'], ['--exclude-flasher', 'esptool']):
+                rc, d, dispatch, _ = self.run_main(cfg, [], argv, set())
+                self.assertEqual(rc, 1)
+                dispatch.assert_not_called()
+                doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+                self.assertEqual(doc['_hil']['termination'], 'aborted', argv)
+                self.assertIn(why, doc['caveat'])
+
+    def test_an_unreadable_registry_aborts_a_roster_with_a_nameless_entry(self):
+        from unittest import mock
+        from helper import hil_report
+        cfg = {'boards': ['oops', {'probe': 'p0'}, {'name': 'good', 'uid': '2', 'probe': 'p2'}]}
+        why = 'board registry /x/boards.json: Expecting value: line 1 column 1 (char 0)'
+        with mock.patch.object(hil_test.hil_util.hil_boards(), 'registry', side_effect=ValueError(why)):
+            rc, d, dispatch, _ = self.run_main(cfg, [], [], set())
+        self.assertEqual(rc, 1)
+        dispatch.assert_not_called()
+        doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+        self.assertEqual((doc['_hil']['termination'], doc['_hil']['selection']), ('aborted', ['good']))
+        self.assertIn(why, doc['caveat'])
+
+    def test_a_refused_entry_without_a_name_reaches_the_abort(self):
+        from helper import hil_report
+        cfg = {'boards': ['oops', {'probe': 'hil-bounded-unregistered-probe'},
+                          {'name': 'good', 'uid': '2', 'flasher': {'name': 'jlink', 'uid': 'p2'}}]}
+        rc, d, dispatch, _ = self.run_main(cfg, [], [], set())
+        self.assertEqual(rc, 1)
+        dispatch.assert_not_called()
+        doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+        self.assertEqual((doc['_hil']['termination'], doc['_hil']['selection']), ('aborted', ['good']))
+        self.assertIn('<unnamed>: not an object', doc['caveat'])
+        self.assertIn('<unnamed>: no uid', doc['caveat'])
+
     def test_an_unselected_malformed_variant_does_not_crash_the_report(self):
         from helper import hil_report
-        cfg = {'boards': [{'name': 'good', 'uid': '1', 'flasher': {'name': 'jlink'}},
-                          {'name': 'owner', 'uid': '3', 'flasher': {'name': 'jlink'},
+        cfg = {'boards': [{'name': 'good', 'uid': '1', 'flasher': {'name': 'jlink', 'uid': 'p'}},
+                          {'name': 'owner', 'uid': '3', 'flasher': {'name': 'jlink', 'uid': 'p'},
                            'variant': [None, {'name': 'owner-a'}]},
-                          {'name': 'unselected', 'uid': '2', 'flasher': {'name': 'jlink'}, 'variant': [None]}]}
+                          {'name': 'unselected', 'uid': '2', 'flasher': {'name': 'jlink', 'uid': 'p'}, 'variant': [None]}]}
         good_row = ('good', 0, [], [('good', {'device/cdc_msc': 'pass'}, '1s')], None)
         for refuse, results, cell in (({'good'}, [], {hil_report.RUN_ABORTED_CELL: hil_report.BUILD_REFUSED}),
                                       (set(), [good_row], {'device/cdc_msc': 'pass'})):
@@ -338,7 +555,6 @@ class RemoteStaging(unittest.TestCase):
         # the rig executes and require each file in HARNESS_FILES, read by ast so this
         # suite needs nothing the wrapper imports.
         import ast
-        from helper import agentrc
         hil_dir = Path(TEST_DIR).parents[0]
         repo = hil_dir.parents[1]
         wrapper = repo / '.claude/skills/hil-contract/scripts/hil_remote.py'
@@ -360,46 +576,83 @@ class RemoteStaging(unittest.TestCase):
                     else:
                         yield node.module.replace('.', '/') + '.py'
 
-        def loaded_paths(pyfile):
-            # agentrc.load('<rel>', ...) and agentrc.load_file('<rel>') bring in lib/agentrc files
-            # no import walk can see: hil_load, the one it executes and that one's FILES, the
-            # files it loads or launches by path
-            for node in ast.walk(ast.parse(pyfile.read_text())):
-                if (isinstance(node, ast.Call) and ast.unparse(node.func) in ('agentrc.load', 'agentrc.load_file')
-                        and node.args and isinstance(node.args[0], ast.Constant)):
-                    rel = node.args[0].value
-                    yield from (f'lib/agentrc/{f}' for f in (agentrc.HIL_LOAD, rel, *agentrc.files_of(rel)))
-
-        seeds = ['hil_test.py', 'usbtest.py', 'mtp_test.py']  # CLI + spawned helpers
+        seeds = ['hil_test.py', 'usbtest.py', 'mtp_test.py', 'net_test.py', 'usbtmc_test.py',  # CLI + spawned helpers
+                 'wch_uart_flash.py']
         for f in seeds:  # a renamed seed must fail loudly, not fall out of the walk
             self.assertTrue((hil_dir / f).exists(), f'stale RemoteStaging seed: {f}')
-        todo, seen, loaded = list(seeds), set(), set()
+        todo, seen = list(seeds), set()
         while todo:
             f = todo.pop()
             if f in seen or not (hil_dir / f).exists():
                 continue  # stdlib/site-packages imports have no test/hil file
             seen.add(f)
             todo += list(imported_paths(hil_dir / f))
-            loaded |= set(loaded_paths(hil_dir / f))
         for f in sorted(seen):
             self.assertIn(f'test/hil/{f}', staged,
                           f'{f} runs on the rig but hil_remote.py does not stage it')
-        self.assertTrue(loaded, 'no agentrc.load call seen: the walk went vacuous')
-        # FILES is the provider's by-path closure (agentrc's tests/test_hil_load.py checks it)
-        self.assertIn('lib/agentrc/skills/hil/scripts/pyocd/user_script.py', loaded, 'the FILES walk went vacuous')
-        self.assertIn('lib/agentrc/skills/target-debug/scripts/esp_session.py', loaded,
-                      'the FILES walk missed the openocd_esp session helper')
-        for f in ('hil_tt.py', 'hil_usbtest.py', 'hil_lock.py', 'usb_observe.py'):
-            self.assertIn(f'lib/agentrc/skills/hil/scripts/{f}', loaded, f'the load walk missed {f}')
-        for f in sorted(loaded):
-            self.assertIn(f, staged, f'{f} is loaded on the rig but hil_remote.py does not stage it')
+        # agentrc reaches the rig as the staged closure of the bootstrap's SCRIPTS, not by HARNESS_FILES
+        self.assertIn('test/hil/helper/agentrc.py', staged)
+        self.assertFalse([f for f in staged if f.startswith(('lib/', '.agentrc/'))], 'agentrc is staged as .agentrc/')
         # test/hil/pyocd/ is pyocd's project dir, which the provider requires to exist on the rig
         self.assertIn('test/hil/pyocd/README.md', staged, 'the pyocd project dir does not reach the rig')
 
-    def test_the_staged_tree_runs_without_the_checkout(self):
-        # HARNESS_FILES alone, where the rig gets them: hil_test loads the flash provider from
-        # the staged lib/agentrc at import, and refuses there when a provider file is missing
+    def test_every_agentrc_file_a_script_loads_is_in_the_closure_of_scripts(self):
+        # agentrc.load/load_file/path_of('<rel>') bring in agentrc files no import walk can see: each target must
+        # be one of the bootstrap's SCRIPTS, whose closure (their FILES, transitively) is the identity a receipt
+        # binds and the rig gets staged; a target elsewhere loads on a dev PC and is refused there
         import ast
+        from helper import agentrc
+        repo = Path(TEST_DIR).parents[2]
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        tracked = subprocess.run(['git', '-C', str(repo), 'ls-files', '*.py'], capture_output=True, text=True,
+                                 env=env, check=True).stdout.split()
+
+        def value(node, consts):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return node.value
+            if isinstance(node, ast.Name):
+                return consts.get(node.id)
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                a, b = value(node.left, consts), value(node.right, consts)
+                return a + b if a is not None and b is not None else None
+            return None
+
+        targets = {}
+        for rel in tracked:
+            if rel.startswith(('lib/', 'hw/', 'test/hil/test/', '.claude/test/')):
+                continue   # vendored code, and tests, which stub these calls
+            tree = ast.parse((repo / rel).read_text(encoding='utf-8'))
+            consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                      and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
+                      for t in n.targets if isinstance(t, ast.Name)}
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ('load', 'load_file', 'path_of') and node.args
+                        and ast.unparse(node.func.value) in ('agentrc', "helper('agentrc')")):
+                    target = value(node.args[0], consts)
+                    self.assertIsNotNone(target, f'{rel}:{node.lineno}: {ast.unparse(node)} names no literal path')
+                    targets.setdefault(target, rel)
+        self.assertIn('skills/target-debug/scripts/sysview_record.py', targets, 'the SCRIPTS + "..." walk went vacuous')
+        for f in ('hil_tt.py', 'hil_usbtest.py', 'hil_lock.py', 'usb_observe.py', 'hil_remote_core.py'):
+            self.assertIn(f'skills/hil/scripts/{f}', targets, f'the load walk missed {f}')
+        for target, rel in sorted(targets.items()):
+            self.assertIn(target, agentrc.SCRIPTS, f'{rel} loads {target}, which is not in helper/agentrc.py SCRIPTS')
+        ident = agentrc.identity()
+        # FILES is a script's by-path closure (agentrc's tests/test_hil_load.py checks it)
+        for f in ('skills/hil/scripts/pyocd/user_script.py', 'skills/target-debug/scripts/esp_session.py',
+                  agentrc.HIL_LOAD, agentrc.SOURCE):
+            self.assertIn(f, ident['files'], f'the closure missed {f}')
+        with TemporaryDirectory() as td:
+            agentrc.helper().stage(ident, td)
+            self.assertEqual(agentrc.helper().read_staged(Path(td) / '.agentrc', agentrc.SCRIPTS)['files'],
+                             ident['files'], 'the staged closure is the identity\'s')
+
+    def test_the_staged_tree_runs_without_the_checkout(self):
+        # HARNESS_FILES and the staged .agentrc alone, where the rig gets them: hil_test loads the flash
+        # provider from the staged copy at import, whatever CI or AGENTRC_DIR say, and a staged copy that is
+        # not its manifest's refuses there, never falling back to another agentrc
+        import ast
+        from helper import agentrc
         repo = Path(TEST_DIR).parents[2]
         wrapper = repo / '.claude/skills/hil-contract/scripts/hil_remote.py'
         staged = next(ast.literal_eval(n.value) for n in ast.parse(wrapper.read_text()).body
@@ -413,30 +666,34 @@ class RemoteStaging(unittest.TestCase):
             for rel in staged:
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(repo / rel, root / rel)
+            agentrc.helper().stage(agentrc.identity(), root)
             env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
-            r = subprocess.run([sys.executable, '-c', code], cwd=root, env=env,
-                               capture_output=True, text=True, timeout=60)
+            env.update(CI='true', AGENTRC_DIR=str(root / 'no-agentrc'))
+
+            def run():
+                return subprocess.run([sys.executable, '-c', code], cwd=root, env=env,
+                                      capture_output=True, text=True, timeout=60)
+            r = run()
             self.assertEqual(r.returncode, 0, r.stderr)
-            scripts = root / 'lib/agentrc/skills/hil/scripts'
+            scripts = root / '.agentrc/skills/hil/scripts'
             self.assertEqual(r.stdout.splitlines()[:4], [str(scripts / 'hil_flash.py'), str(scripts / 'hil_process.py'),
                                                          str(scripts / 'pyocd/run_pyocd.py'),
                                                          str(scripts / 'hil_openocd_esp.py')])
-            self.assertEqual(os.path.normpath(r.stdout.splitlines()[4]),
-                             str(root / 'lib/agentrc/skills/target-debug/scripts/esp_session.py'))
+            esp_session = root / '.agentrc/skills/target-debug/scripts/esp_session.py'
+            self.assertEqual(os.path.normpath(r.stdout.splitlines()[4]), str(esp_session))
             self.assertEqual(r.stdout.splitlines()[5:], [str(scripts / 'hil_tt.py'), str(scripts / 'hil_usbtest.py')])
-            (root / 'lib/agentrc/skills/target-debug/scripts/esp_session.py').unlink()
-            r = subprocess.run([sys.executable, '-c', code], cwd=root, env=env,
-                               capture_output=True, text=True, timeout=60)
+            saved = esp_session.read_bytes()
+            esp_session.unlink()
+            r = run()
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn('has no skills/target-debug/scripts/esp_session.py', r.stderr)
-            shutil.copy(repo / 'lib/agentrc/skills/target-debug/scripts/esp_session.py',
-                        root / 'lib/agentrc/skills/target-debug/scripts/esp_session.py')
-            (scripts / 'pyocd/user_script.py').unlink()
-            r = subprocess.run([sys.executable, '-c', code], cwd=root, env=env,
-                               capture_output=True, text=True, timeout=60)
+            self.assertIn('ImportError: staged agentrc skills/target-debug/scripts/esp_session.py is missing',
+                          r.stderr.strip().splitlines()[-1])
+            esp_session.write_bytes(saved + b'\n')
+            r = run()
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn('ImportError: lib/agentrc at', r.stderr.strip().splitlines()[-1])
-            self.assertIn('has no skills/hil/scripts/pyocd/user_script.py', r.stderr)
+            self.assertIn('differ from their manifest: skills/target-debug/scripts/esp_session.py',
+                          r.stderr.strip().splitlines()[-1])
+            self.assertIn('stage the run again', r.stderr.strip().splitlines()[-1])
 
 
 class _MtpFakeRig:
@@ -517,6 +774,7 @@ class _MtpFakeRig:
 
 
 @unittest.skipIf(sys.version_info < (3, 11), 'fake-pymtp steering needs PYTHONSAFEPATH')
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc: mtp_test.py --pidfile reads /proc/self/stat')
 class DeviceMtp(_MtpFakeRig, unittest.TestCase):
     """test_device_mtp end to end: the real mtp_test.py subprocess under run_cmd,
     with the scripted pymtp fake steered in via PYTHONPATH."""
@@ -544,14 +802,93 @@ class DeviceMtp(_MtpFakeRig, unittest.TestCase):
         self.assertTrue(finished)
         self.assertIsInstance(exc, AssertionError)
 
-    def test_hung_mtp_stack_cannot_hang_the_worker(self):
-        # in-process libmtp blocking in a usbfs ioctl (D state) hangs whatever thread
-        # made the call, forever — the session must be somewhere disposable
+    def _timed_out_session(self, alive):
+        """test_device_mtp over a session run_cmd times out, `alive` standing in for the survival check."""
+        self.addCleanup(setattr, hil_test, 'board_wedged', hil_test.board_wedged)
+        hil_test.board_wedged = ''
         os.environ['FAKE_PYMTP_MODE'] = 'hang'
         hil_test.MTP_SESSION_MARGIN = 3
+        recorded = []
+
+        def check(pidfile):
+            recorded.append(Path(pidfile).read_text().split())
+            return alive(pidfile)
+        usbtest_harness.patch(self, hil_test, '_session_alive', check)
         finished, exc = run_bounded(lambda: hil_test.test_device_mtp(self.board), 25)
-        self.assertTrue(finished, 'test_device_mtp hung on a wedged MTP stack')
+        self.assertTrue(finished)
         self.assertIsInstance(exc, AssertionError)
+        self.assertEqual([len(r) for r in recorded], [2], 'the child records "<pid> <starttime>" first')
+        return exc
+
+    def test_a_reaped_timeout_latches_no_wedge(self):
+        exc = self._timed_out_session(hil_test._session_alive)
+        self.assertIn('the session was reaped', str(exc))
+        self.assertEqual(hil_test.board_wedged, '')
+
+    def test_a_session_that_outlives_its_kill_latches_the_wedge(self):
+        # rc 124 alone is not the wedge: only a session still holding the device stops retries and the park
+        exc = self._timed_out_session(lambda pidfile: 'pid 4242')
+        self.assertIn('MTP session pid 4242 outlived SIGKILL', str(exc))
+        self.assertEqual(hil_test.board_wedged, 'fakeboard: MTP session pid 4242 outlived SIGKILL and holds the device')
+        self.assertFalse(hil_test._should_park(self.board, False), 'no park through the held node')
+
+
+
+class SessionPidfile(unittest.TestCase):
+    """session_child.write_pidfile's record, read back by hil_test._session_alive."""
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+    def test_the_record_round_trips_and_a_recycled_or_missing_pid_is_told_apart(self):
+        with TemporaryDirectory() as d:
+            pidfile = Path(d) / 'pid'
+            session_child.write_pidfile(str(pidfile))
+            self.assertEqual(hil_test._session_alive(str(pidfile)), f'pid {os.getpid()}')
+            pid, start = pidfile.read_text().split()
+            pidfile.write_text(f'{pid} {int(start) + 1}\n')
+            self.assertEqual(hil_test._session_alive(str(pidfile)), '', 'another starttime is a recycled pid')
+            pidfile.write_text('')
+            self.assertEqual(hil_test._session_alive(str(pidfile)), 'with an unrecorded pid')
+
+    def test_stat_fields_are_split_after_the_last_paren(self):
+        with TemporaryDirectory() as d:
+            stat = Path(d) / 'stat'
+            stat.write_text('42 (a) b) S ' + ' '.join(map(str, range(4, 22))) + ' 777 0\n')
+            self.assertEqual(session_child.proc_state_start(str(stat)), ('S', '777'))
+            stat.write_text('42 (a) S 1 2\n')
+            self.assertIsNone(session_child.proc_state_start(str(stat)), 'a short record')
+            stat.write_text('42 a S ' + ' '.join(map(str, range(4, 24))) + '\n')
+            self.assertIsNone(session_child.proc_state_start(str(stat)), 'a record without the comm parenthesis')
+            self.assertIsNone(session_child.proc_state_start(str(Path(d) / 'gone')))
+
+    def test_an_unreadable_identity_writes_no_record(self):
+        usbtest_harness.patch(self, session_child, 'proc_state_start', lambda path: None)
+        with TemporaryDirectory() as d:
+            pidfile = Path(d) / 'pid'
+            with self.assertRaises(RuntimeError):
+                session_child.write_pidfile(str(pidfile))
+            self.assertFalse(pidfile.exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+    def test_a_live_thread_behind_an_exited_leader_keeps_the_session_alive(self):
+        # defensive: a live non-leader thread behind an exited (Z) leader still counts as the session alive
+        child = ('import ctypes, sys, threading, time\n'
+                 'import session_child\n'
+                 'session_child.write_pidfile(sys.argv[1])\n'
+                 'threading.Thread(target=time.sleep, args=(30,)).start()\n'
+                 'ctypes.CDLL(None).pthread_exit(None)\n')
+        with TemporaryDirectory() as d:
+            pidfile = Path(d) / 'pid'
+            p = subprocess.Popen([sys.executable, '-c', child, str(pidfile)], cwd=os.path.dirname(TEST_DIR))
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            deadline = time.monotonic() + 10
+            while (session_child.proc_state_start(f'/proc/{p.pid}/stat') or ('',))[0] != 'Z':
+                self.assertLess(time.monotonic(), deadline, 'the leader never exited')
+                time.sleep(0.05)
+            self.assertEqual(hil_test._session_alive(str(pidfile)), f'pid {p.pid}')
+            p.kill()
+            p.wait()
+            self.assertEqual(hil_test._session_alive(str(pidfile)), '', 'a reaped session is not alive')
 
 
 class ThroughputPayloadBound(unittest.TestCase):
@@ -569,6 +906,96 @@ class ThroughputPayloadBound(unittest.TestCase):
         self.assertGreaterEqual(hil_test.dd_timeout(1), 30)  # setup + flush floor
         # still an INNER bound: run_cmd's own timeout must stay the outer one
         self.assertLess(hil_test.dd_timeout(16), hil_test.hil_util.CMD_TIMEOUT)
+
+
+class ThroughputScratchFile(unittest.TestCase):
+    """The MSC read-back file is private to its attempt and removed however the attempt ends."""
+
+    def setUp(self):
+        from helper import hil_util, usb_observe
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        node = str(Path(tmp.name) / 'node')
+        Path(node).touch()
+        usbtest_harness.patch(self, hil_test, 'get_disk_dev', lambda *a: node)
+        usbtest_harness.patch(self, hil_util, 'get_serial_dev', lambda *a: node)
+        usbtest_harness.patch(self, usb_observe, 'usb_scan', lambda **k: [])
+        usbtest_harness.patch(self, sys, 'stdout', usbtest_harness.Out())
+        # a space in the scratch dir makes the dd commands carry a shell-quoted path
+        spaced = Path(tmp.name) / 'tmp dir'
+        spaced.mkdir()
+        usbtest_harness.patch(self, hil_test.tempfile, 'tempdir', str(spaced))
+        self.cmds, self.fail = [], ''
+
+        def run_cmd(cmd, **k):
+            self.cmds.append(cmd)
+            rc = 1 if self.fail and self.dd_scratch(cmd, (f'{self.fail}=',)) else 0
+            return types.SimpleNamespace(returncode=rc, stdout=b'1048576 bytes copied, 1 s, 1.0 MB/s')
+        usbtest_harness.patch(self, hil_util, 'run_cmd', run_cmd)
+
+    @staticmethod
+    def dd_scratch(cmd, ops=('if=', 'of=')):
+        """The scratch path a dd command names in one of `ops`, decoded from its shell quoting."""
+        if not isinstance(cmd, str) or 'cdc_msc_tp_' not in cmd:
+            return None
+        return next((t.split('=', 1)[1] for t in shlex.split(cmd)
+                     if t.startswith(ops) and 'cdc_msc_tp_' in t), None)
+
+    def scratch(self):
+        return [p for p in map(self.dd_scratch, self.cmds) if p]
+
+    def test_each_attempt_gets_its_own_file_and_removes_it(self):
+        seen = set()
+        for fail in ('', 'of', 'if', ''):   # pass, failed read, failed write, pass
+            with self.subTest(fail=fail):
+                self.cmds, self.fail = [], fail
+                if fail:
+                    with self.assertRaisesRegex(AssertionError, 'MSC dd (read|write) failed'):
+                        hil_test.test_device_cdc_msc_throughput({'uid': 'U'})
+                else:
+                    hil_test.test_device_cdc_msc_throughput({'uid': 'U'})
+                path, = set(self.scratch())
+                self.assertFalse(os.path.exists(path))
+                seen.add(path)
+        self.assertEqual(len(seen), 4, "a later attempt reused an earlier one's file")
+
+
+class UsbtmcCell(unittest.TestCase):
+    """A session that exits 0 must have reported a case: an empty one is no pass."""
+
+    def cell(self, out):
+        usbtest_harness.patch(self, hil_test, '_run_session', lambda *a: (0, out))
+        return hil_test.test_device_usbtmc({'name': 'b', 'uid': 'U'})
+
+    def test_empty_output_fails_and_passes_and_skips_count(self):
+        for out in ('', 'found device U\n'):
+            with self.subTest(out=out), self.assertRaisesRegex(AssertionError, 'no case results'):
+                self.cell(out)
+        self.assertEqual(self.cell('PASS a\nPASS b\n'), '✅ 2/2')
+        self.assertEqual(self.cell('PASS a\nSKIP b (high speed)\n'), '✅ 1/2 (1 skipped)')
+        self.assertEqual(self.cell('SKIP b (high speed)\n'), '✅ 0/1 (1 skipped)')
+
+
+class MidiDevice(unittest.TestCase):
+    """The by-id lookup survives a link that vanishes or names no control node."""
+
+    def lookup(self, links):
+        def readlink(path):
+            target = links[path]
+            if isinstance(target, Exception):
+                raise target
+            return target
+        usbtest_harness.patch(self, hil_test.glob, 'glob', lambda pattern: list(links))
+        usbtest_harness.patch(self, hil_test.os, 'readlink', readlink)
+        usbtest_harness.patch(self, hil_test.os.path, 'exists', lambda p: p == '/dev/snd/midiC3D0')
+        return hil_test.get_midi_dev('U')
+
+    def test_a_vanished_or_malformed_link_is_skipped(self):
+        self.assertEqual(self.lookup({'a': FileNotFoundError('gone'), 'b': '../controlC3'}), '/dev/snd/midiC3D0')
+        self.assertEqual(self.lookup({'a': '../pcmC3D0p', 'b': '../controlCx', 'c': '../controlC3'}),
+                         '/dev/snd/midiC3D0')
+        self.assertIsNone(self.lookup({'a': FileNotFoundError('gone')}))
+        self.assertIsNone(self.lookup({'a': '../controlC4'}))   # its midi node is not there yet
 
 
 class FindDeviceCache(unittest.TestCase):
@@ -674,7 +1101,7 @@ class RunCaseConfirmsByReap(unittest.TestCase):
 
         usbtest_harness.patch(self, usbtest.hil_usbtest.subprocess, 'Popen', Popen)
         usbtest_harness.patch(self, usbtest.hil_usbtest, 'dmesg_tail', lambda: '')
-        usbtest_harness.patch(self, usbtest.hil_usbtest, 'needs_sudo', lambda node: False)
+        usbtest_harness.patch(self, usbtest.hil_usbtest, 'node_writable', lambda node: True)
         r = usbtest.run_case(1, dict(usbtest_harness.DEV), '/bin/true', False, 7)
         self.assertEqual((r['status'], r['num']), ('HUNG', 1))
         self.assertEqual(r['_proc'].waited, usbtest.WEDGE_CONFIRM_S)
@@ -683,8 +1110,8 @@ class RunCaseConfirmsByReap(unittest.TestCase):
 class HangRecoveryOnTheMainPath(unittest.TestCase):
     """The transitions through usbtest.main(): a HUNG case aborts the battery; ONE recovery
     step runs through the convoy-safe flasher (reset where it has one, else reflash); the
-    child reaping afterwards is the only thing that clears `wedged`; an unverifiable child
-    (sudo) keeps the hang; a late-cleared timeout also aborts but is not a wedge."""
+    child reaping afterwards is the only thing that clears `wedged`; a late-cleared timeout
+    also aborts but is not a wedge."""
 
     def _main(self, proc=None, recover=None, reset=True, raising_reset=False, late=False):
         """Returns (json or None, stderr, exception or None, sysfs writes). self.ladder
@@ -704,7 +1131,7 @@ class HangRecoveryOnTheMainPath(unittest.TestCase):
                     'detail': f'testusb stuck in D state after {timeout}s', '_proc': proc}
         usbtest_harness.stub_device(self, usbtest, run_case)
         patch(usbtest, 'bind_usbtest', lambda d: None)
-        patch(usbtest.hil_usbtest, 'sysfs_write', lambda path, data: writes.append((str(path), data)))
+        patch(usbtest.hil_usbtest, 'sysfs_write', lambda verb, *args: writes.append((verb, *args)))
         patch(usbtest.time, 'sleep', lambda s: self.ladder.append(('sleep', s)))
         if recover:
             # a convoy-safe openocd board whose reset and reflash are stubs
@@ -803,12 +1230,6 @@ class HangRecoveryOnTheMainPath(unittest.TestCase):
         self.assertEqual(self._steps(), ['reset', 'settle'])
         self.assertFalse(data['wedged'], 'the reset landed before the flasher raised')
 
-    def test_under_sudo_the_hang_cannot_be_cleared(self):
-        data, err, _exc, _w = self._main(proc=None, recover=True)
-        self.assertTrue(data['wedged'])
-        self.assertEqual(self._steps(), ['reset', 'settle'], 'the step still runs; only the verdict is withheld')
-        self.assertIn('cannot confirm', err)
-
     def test_the_settle_keeps_its_validated_minimum(self):
         import usbtest
         self.assertGreaterEqual(usbtest.RECOVER_SETTLE, 5, 'validated minimum: metro_m4_express UF2 double-tap')
@@ -845,6 +1266,7 @@ class UnidentifiedDeviceIsNotAHang(unittest.TestCase):
         self.assertIn('its serial read gave up', self._stderr(None, True))
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc: mtp_test.py --pidfile reads /proc/self/stat')
 class MtpGioOrdering(_MtpFakeRig, unittest.TestCase):
     """gio must not run until the device is READY.
 
@@ -931,23 +1353,29 @@ class RunWhileContract(unittest.TestCase):
             self.hil_util.run_alongside(['sh', '-c', 'printf X'], boom, 5)
 
     def test_the_child_is_reaped_even_when_work_raises(self):
-        seen = {}
+        """Checked on our own child, never by a machine-wide pgrep: an identical child of
+        another run (parallel pre-commit in another worktree) read as our leak."""
+        argv = ['sleep', '20']
+        stranger = subprocess.Popen(argv)
+        self.addCleanup(stranger.wait)
+        self.addCleanup(stranger.kill)
+        children = []
+        real_popen = subprocess.Popen
+
+        def spy(a, **kw):
+            children.append(real_popen(a, **kw))
+            return children[-1]
 
         def boom():
             raise AssertionError('x')
-        # a duration no other process would plausibly pick: `pgrep -f` searches the WHOLE
-        # machine, so a bare `sleep 20` matched an unrelated background job -- another
-        # agent session's retry loop, in the case that exposed this -- and failed a test
-        # about our own child. Observed failing 3/3 in isolation while that loop ran.
-        sentinel = '20.0451'
+        usbtest_harness.patch(self, subprocess, 'Popen', spy)
         with self.assertRaises(AssertionError):
-            self.hil_util.run_alongside(['sleep', sentinel], boom, 1)
-        # nothing of ours is left running: the reap ran on the error path too
-        import subprocess
-        out = subprocess.run(['pgrep', '-f', f'^sleep {sentinel}'],
-                             capture_output=True, text=True)
-        seen['strays'] = [p for p in out.stdout.split() if p]
-        self.assertEqual(seen['strays'], [], 'work() raising leaked the child')
+            self.hil_util.run_alongside(argv, boom, 1)
+        (child,) = children
+        # read before any poll()/wait() of ours, which would reap a leaked child itself
+        self.assertIsNotNone(child.returncode, 'work() raising leaked the child')
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
 
     def test_an_abandoned_child_is_in_its_own_session(self):
         """killpg on it reaps whatever it spawned, and it cannot take our group with it."""
@@ -973,8 +1401,8 @@ class RunWhileContract(unittest.TestCase):
 
 class UsbtestOuterBoundIsOneValue(unittest.TestCase):
     """run_cmd's kill is the ONE bound, and it must carry a recovery reserve only when a
-    recovery can actually run. Otherwise a board on a path that cannot recover holds a pool
-    worker idle for the difference."""
+    recovery can actually run. Otherwise a board on a path that cannot recover holds its
+    board process idle for the difference."""
 
     def _invoke(self, flasher, skip_flash=False, recover=None):
         from helper import hil_util, usb_observe
@@ -1020,7 +1448,7 @@ class UsbtestOuterBoundIsOneValue(unittest.TestCase):
 
     def test_the_reserve_follows_the_flasher_not_a_fleet_constant(self):
         """A flasher with a reset primitive reserves the reset bound, one without (esptool)
-        the reflash bound: the difference is dead time a pool worker would otherwise hold."""
+        the reflash bound: the difference is dead time a board process would otherwise hold."""
         import usbtest
         ocd = self._invoke({'name': 'openocd', 'vid_pid': '0x1366 0x1024',
                             'args': '-f target/rp2040.cfg'})
@@ -1121,6 +1549,39 @@ class UsbtestRetryPolicy(unittest.TestCase):
     def test_a_transient_failure_is_retried(self):
         self.assertEqual(self._attempts(hil_test.TestFail('usbtest did not run')), 3)
 
+    def test_only_a_per_case_verdict_reports_final(self):
+        # the report's FINAL_CELL comes from this status: hil_report.sequence never infers it from '0/N'
+        for exc, want in ((hil_test.TestFail('29/30', metric='❌ 29/30', parsed=True), 'final'),
+                          (hil_test.TestFail('usbtest did not run', metric='❌ 0/30'), 'fail')):
+            with self.subTest(want):
+                self._patch(hil_flash, 'find_firmware', lambda *a, **k: Path('/nonexistent/fw.elf'))
+                self._patch(hil_test, 'skip_flash', True)
+                self._patch(hil_test, 'max_retry', 2)
+                self._patch(hil_test, 'log_line', lambda *a, **k: None)
+
+                def fake_test(board, exc=exc):
+                    raise exc
+                self._patch(hil_test, 'test_fake_example', fake_test)
+                got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': 'openocd'}},
+                                            'v', 'fake/example')
+                self.assertEqual(got, (1, want, exc.metric))
+
+
+class UnwrittenTest(unittest.TestCase):
+    def test_a_stub_is_a_skip_not_a_pass(self):
+        """device/hid_composite_freertos asserts nothing yet: a good flash alone is no pass."""
+        flashed = subprocess.CompletedProcess(args='flash', returncode=0, stdout='')
+        with mock.patch.object(hil_flash, 'find_firmware', return_value=Path('/nonexistent/fw.elf')), \
+                mock.patch.object(hil_flash, 'flash_primitive', return_value=lambda *a: flashed) as flash, \
+                mock.patch.object(hil_test, 'reset_dut_tt', return_value=True), \
+                mock.patch.object(hil_test, 'skip_flash', False), \
+                mock.patch.object(hil_test, 'max_retry', 1, create=True), \
+                mock.patch.object(hil_test, 'log_line'):
+            got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': 'openocd'}}, 'v',
+                                        'device/hid_composite_freertos')
+        flash.assert_called_once()
+        self.assertEqual(got, (0, 'skip', None))
+
 
 class UsbtestOuterKillStaysRetryable(unittest.TestCase):
     """rc 124 is run_cmd's timer expiring, NOT proof the DUT is wedged -- a healthy
@@ -1174,65 +1635,6 @@ class UsbtestOuterKillStaysRetryable(unittest.TestCase):
         self.assertFalse(cm.exception.parsed)
 
 
-class PoolGuardKeepsWhatFinished(unittest.TestCase):
-    """The guard's 30-minute predecessor fired on 5 of the last 8 HIL jobs, so this is the
-    common failure, not an edge case: map_async discarded every board that had finished and
-    left the re-run spec unwritten, so CI re-tested all ~26 to find the one that wedged.
-
-    Calls hil_test.drain_pool -- the loop main() actually runs. The predecessor of this test
-    built its own ThreadPool and its own drain loop and asserted on those, so deleting the
-    production drain outright left it green."""
-
-    class _It:
-        """Stands in for imap_unordered: yields, then blocks past any deadline."""
-
-        def __init__(self, ready):
-            self.ready, self.i = ready, 0
-
-        def next(self, timeout=None):
-            if self.i < len(self.ready):
-                self.i += 1
-                return self.ready[self.i - 1]
-            raise MpTimeoutError
-
-    def test_finished_rows_survive_a_guard_expiry(self):
-        boards = [{'name': 'fast1'}, {'name': 'fast2'}, {'name': 'wedged'}]
-        rows = [('fast1', 0, [], [], None), ('fast2', 0, [], [], None)]
-        with self.assertRaises(hil_test.PoolDrainTimeout) as cm:
-            hil_test.drain_pool(self._It(rows), boards, time.monotonic() + 5)
-        self.assertEqual([r[0] for r in cm.exception.finished], ['fast1', 'fast2'])
-
-    def test_an_expired_deadline_stops_before_asking_for_more(self):
-        """Left <= 0 must not be handed to it.next() as a zero/negative timeout."""
-        boards = [{'name': 'a'}, {'name': 'b'}]
-        it = self._It([('a', 0, [], [], None)])
-        with self.assertRaises(hil_test.PoolDrainTimeout) as cm:
-            hil_test.drain_pool(it, boards, time.monotonic() - 1)     # already past
-        self.assertEqual(cm.exception.finished, [])
-        self.assertEqual(it.i, 0, 'asked the pool for a result after the deadline')
-
-    def test_rows_collected_before_the_deadline_expires_are_kept_too(self):
-        """The OTHER raise site: boards finish, then the clock runs out between results.
-        Both sites must carry the rows -- a bare raise here loses a worker-width of rig
-        time just as map_async did, and the it.next() path alone does not prove it."""
-        class Slow(self._It):
-            def next(self, timeout=None):
-                time.sleep(0.2)                       # each result eats into the deadline
-                return super().next(timeout)
-
-        boards = [{'name': n} for n in ('a', 'b', 'c', 'd')]
-        rows = [(n, 0, [], [], None) for n in ('a', 'b', 'c', 'd')]
-        with self.assertRaises(hil_test.PoolDrainTimeout) as cm:
-            hil_test.drain_pool(Slow(rows), boards, time.monotonic() + 0.3)
-        self.assertTrue(cm.exception.finished, 'rows collected before the expiry were lost')
-
-    def test_every_board_finishing_returns_them_all(self):
-        boards = [{'name': 'a'}, {'name': 'b'}]
-        rows = [('a', 0, [], [], None), ('b', 1, [], [], None)]
-        got = hil_test.drain_pool(self._It(rows), boards, time.monotonic() + 5)
-        self.assertEqual(got, rows)
-
-
 class WedgedBoardCosts(unittest.TestCase):
     """Two decisions the board_wedged latch makes, tested as decisions rather than through
     test_board's loop -- the loop-level predecessor of these tests reimplemented that loop
@@ -1267,12 +1669,13 @@ class WedgedBoardCosts(unittest.TestCase):
         """The park is a flash like any other: on a D-state-held node it blocks, survives
         SIGKILL and leaves a stray -- added by the path that just declared the board wedged
         and skipped every test for exactly that reason."""
+        board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd'}}
         hil_test.board_wedged = ''
-        self.assertTrue(hil_test._should_park(False), 'a healthy board must still park')
+        self.assertTrue(hil_test._should_park(board, False), 'a healthy board must still park')
         hil_test.board_wedged = 'usbtest HUNG'
-        self.assertFalse(hil_test._should_park(False),
+        self.assertFalse(hil_test._should_park(board, False),
                          'the teardown park would flash through the poisoned node')
-        self.assertFalse(hil_test._should_park(True), '--skip-flash must still suppress it')
+        self.assertFalse(hil_test._should_park(board, True), '--skip-flash must still suppress it')
 
 
 class CleanupPendingAtTheVariantBoundary(unittest.TestCase):
@@ -1285,16 +1688,16 @@ class CleanupPendingAtTheVariantBoundary(unittest.TestCase):
 
         def test_example(board, variant, example):
             flashed.append((variant, example))
-            hil_flash.cleanup_pending['b'] = ('/x/receipt.json',)
+            hil_test.hil_util.openocd_esp().pending(board['flasher']['uid']).add([{'receipt': '/x/receipt.json'}])
             return 0, 'pass', None
 
-        board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd_esp'}, 'tests': [],
+        board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd_esp', 'uid': '30:ED:A0:00:00:01'}, 'tests': [],
                  'variant': [{'name': 'v1'}, {'name': 'v2'}]}
         with mock.patch.object(hil_test, 'skip_flash', False), \
              mock.patch.object(hil_test, 'shuffle_seed', None), \
-             mock.patch.object(hil_flash, 'cleanup_pending', {}), \
-             mock.patch.object(hil_test.hil_lock, 'acquire_board_lock', return_value=object()), \
-             mock.patch.object(hil_test, 'retain_board_lock', return_value='retained'), \
+             TemporaryDirectory() as locks, \
+             mock.patch.object(hil_test.hil_lock, 'BOARD_LOCK_DIR', locks), \
+             mock.patch.object(hil_flash, 'probe_busy', return_value=[]), \
              mock.patch.object(hil_test.usbtest, 'strays_on', return_value=[]), \
              mock.patch.object(hil_test, '_tests_for', return_value=(['device/cdc_msc'], [])), \
              mock.patch.object(hil_test, 'test_example', test_example), \
@@ -1363,6 +1766,16 @@ class WedgeVerdictReachesTheLatch(unittest.TestCase):
         self.assertFalse(self._run('{"cases": [{"num": 10, "status": "HUNG"', rc=124))
         self.assertIsInstance(self.raised, hil_test.TestFail)
         self.assertIn('usbtest did not run', str(self.raised))
+        self.assertEqual((self.raised.metric, self.raised.parsed), (hil_test.USBTEST_NOT_RUN, False))
+
+    def test_a_battery_that_ran_counts_its_own_tier(self):
+        """The denominator is the battery's own case count: 22 at tier 1, 30 at tier 4."""
+        for tier, total in ((1, 22), (4, 30)):
+            with self.subTest(tier=tier):
+                js = (f'{{"serial":"U","speed":"480","tier":{tier},"passed":{total - 1},"failed":1,"notrun":0,'
+                      f'"wedged":false,"cases":[{{"num":5,"status":"FAIL"}}]}}')
+                self._run(js)
+                self.assertEqual((self.raised.metric, self.raised.parsed), (f'❌ {total - 1}/{total}', True))
 
 
 class WedgedBoardCannotReportAPass(unittest.TestCase):
@@ -1432,6 +1845,18 @@ class UsbtestFailureLine(unittest.TestCase):
 
     def test_empty_groups_are_omitted(self):
         self.assertIn(' (NOTRUN: [1, 2])', self.line(['PASS', 'NOTRUN', 'NOTRUN']))
+
+    def test_skips_stay_in_the_denominator_and_out_of_the_groups(self):
+        data = {'passed': 1, 'failed': 1, 'notrun': 0, 'skipped': 3, 'wedged': False,
+                'cases': [{'num': n, 'status': st} for n, st in enumerate(['PASS', 'SKIP', 'SKIP', 'FAIL', 'SKIP'])]}
+        with self.assertRaises(hil_test.TestFail) as e:
+            hil_test._usbtest_verdict({'name': 'b'}, data, '', 1, 1, True, {'name': 'openocd'})
+        self.assertIn('usbtest 1/5 (FAIL: [3])', str(e.exception))
+
+    def test_a_skipping_pass_names_its_skips(self):
+        data = {'passed': 25, 'failed': 0, 'notrun': 0, 'skipped': 5, 'wedged': False, 'cases': []}
+        self.assertEqual(f'{hil_test.hil_report.REPORT_CELL["pass"]} 25/30 (5 skipped)',
+                         hil_test._usbtest_verdict({'name': 'b'}, data, '', 25, 0, True, {'name': 'openocd'}))
 
 
 class WedgeMessageNamesTheCause(unittest.TestCase):
@@ -1766,8 +2191,8 @@ class ControllerCacheMerge(unittest.TestCase):
 
 
 class UsbtestAbsentDeviceVerdict(unittest.TestCase):
-    """An absent device fails before the battery is launched, and the cell needs the 0/30
-    denominator or the row reads as a bare failure."""
+    """An absent device fails before the battery is launched: the cell says the battery did not run, with no
+    count, since the device's tier sizes the battery (22 cases at tier 1, 30 at tier 4) and is never learned."""
 
     def setUp(self):
         self.addCleanup(setattr, hil_test, 'board_wedged', hil_test.board_wedged)
@@ -1783,12 +2208,14 @@ class UsbtestAbsentDeviceVerdict(unittest.TestCase):
             raise AssertionError('launched a battery for an absent device')
         hil_util.run_cmd = boom
 
-    def test_a_readable_bus_without_the_device_says_absent_with_a_denominator(self):
+    def test_a_readable_bus_without_the_device_says_absent_without_a_count(self):
         with self.assertRaises(hil_test.TestFail) as cm:
             hil_test.test_device_usbtest({'name': 'b', 'uid': 'NOPE',
                                           'flasher': {'name': 'stlink', 'uid': 'X'}})
         self.assertIn('no 0525:a4a0 device', str(cm.exception))
-        self.assertIn('0/30', cm.exception.metric)
+        self.assertEqual(cm.exception.metric, hil_test.USBTEST_NOT_RUN)
+        self.assertNotRegex(cm.exception.metric, r'\d')
+        self.assertFalse(cm.exception.parsed)   # retryable, and never the report's final-fail
 
 class UsbtestNeverCleansUp(unittest.TestCase):
     """main's finally writes nothing: a driver-wide unbind cut peer batteries and has wedged a

@@ -119,6 +119,12 @@ qm set <vmid> --machine q35 --cpu host \
 
 Debian 13, 16 vCPU, 18 GB RAM.
 
+`ci` is provisioned and checked by agentrc's [`hil-farm-setup`][farm-setup]: its setup installs the
+pinned tools, udev rules and the Renesas firmware below, and its `verify.sh` checks them. The rest
+of this section is the same ground by hand, for a rig outside that procedure.
+
+[farm-setup]: https://github.com/hathach/agentrc/tree/main/skills/hil-farm-setup
+
 ### Renesas firmware
 
 The controllers' ROM firmware is not reliable under HIL churn: Address Device fails with
@@ -148,12 +154,11 @@ not the Proxmox host.
    sudo reboot
    ```
 
-4. Confirm the controller is running it. The first check is the one
-   `test/hil/usbtest.py` gates its own battery on — anything lower and it refuses to
-   run, failing that board's `usbtest` cell:
+4. Confirm the controller is running it, after every reboot. The HIL battery does not check
+   it; on a farm host `verify.sh` does (`renesas_fw_check.sh`), by hand:
 
    ```bash
-   sudo setpci -s <bdf> 0x6c.l   # whole dword, must be >= 00202609
+   sudo setpci -s <bdf> 0x6c.l   # version is bits 23:8, must be >= 2026 (2.0.2.6); ffffffff = unreadable
    dmesg | grep 'hcc params'     # 0x014051cf = firmware loaded, 0x014050cf = ROM fallback
    ```
 
@@ -173,8 +178,8 @@ written is expected — it busy-waits over PCI config space for ~30 s.
 | Build                       | `cmake`, `ninja-build`, and a toolchain per family: `gcc-arm-none-eabi`, a RISC-V GCC, ESP-IDF                                            |
 | Flashing                    | One tool per `Flasher` value — see below                                                                                                  |
 | Test harness                | `pip install -r test/hil/requirements.txt` — hidapi, pyserial, esptool, pyusb (the raw MTP cases)                                         |
-| Host-side test tools        | `dfu-util`, `mtools`, `libmtp9`, `libmtp-runtime`, `alsa-utils` (apt) — the DFU, MSC, MTP and audio tests shell out to these              |
-| USB inspection and recovery | `pciutils` (the `usbtest` firmware gate), `uhubctl` (apt), `tshark` for usbmon capture, `testusb` from the kernel's `tools/usb/testusb.c` |
+| Host-side test tools        | `dfu-util` and the apt packages atop `test/hil/requirements.txt` — the DFU, MTP, audio and network tests use them                         |
+| USB inspection and recovery | `pciutils` (the Renesas firmware read), `uhubctl` (apt), `tshark` for usbmon capture, `testusb` from the kernel's `tools/usb/testusb.c` |
 
 The `Flasher` column in Attached boards names a tool from the table below; only the ones your own
 boards use have to be installed. The mapping is not always guessable:
@@ -202,6 +207,9 @@ for g in adm dialout plugdev users wireshark; do
 done
 ```
 
+A farm host gets its own copy from `hil-farm-setup` instead, with the `adm` group as `hil` and
+without the catch-all hidraw rule.
+
 Add the vendor rules for the probes you use (J-Link, picotool). `uhubctl` needs one too
 and no package ships it — without it every port toggle wants root:
 
@@ -216,9 +224,12 @@ Flasher CLIs and toolchains must be reachable from *non-interactive* shells — 
 Actions runner nor `hil_remote.py` sources a login profile. Keep them in `~/.local/bin` and
 `~/bin` (symlinks are fine) and add both to the runner's `.path`.
 
-`pciutils` and passwordless sudo are hard requirements, not conveniences:
-`test/hil/usbtest.py` shells out as `sudo -n` for `setpci`, `modprobe`, `dmesg` and
-`testusb`, and exits outright if it cannot read the host controller's firmware version.
+Root is needed only by agentrc's `hil_root.py`, through `sudo -n`: loading `usbtest`, its
+pattern parameter, its kernel log lines, Reset_TT, and moving a board's USB network
+interface into the network test's own namespace (`netns`). A rig grants its CI user sudo
+on its installed copy, `/usr/local/sbin/hil_root`, and nothing else; elsewhere passwordless
+sudo runs the checkout's copy. `testusb` never runs under sudo: the device node must be writable
+(`tools/88-tinyusb.rules`).
 
 The `usbtest` battery additionally needs `testusb` built from the kernel tools and
 `CONFIG_USB_TEST=m` available.
@@ -245,10 +256,10 @@ One box: boards, their probes, and the two leaf hubs serving them.
 
 Boards that run **host** or **dual** tests additionally need a USB peripheral plugged
 into the board's *own* USB port — a USB-serial adapter and/or a flash drive for the host
-stack to enumerate. Ten `ci` boards have these, recorded as `dev_attached` in the rig
-config and matched by exact VID:PID and serial, so a substitute part means updating the
-config. The two Espressif
-boards also use a TS3USB30 mux to drive device and host tests through one connector.
+stack to enumerate. Each board's are recorded as `dev_attached` in agentrc's
+board registry (`skills/hil/boards.json`, beside the board's flasher) and matched by exact
+VID:PID and serial, so a substitute part means an agentrc commit and a bump of
+`test/hil/agentrc.json`.
 
 Why the rule matters:
 
@@ -297,8 +308,18 @@ Both files are the source of truth — this table is generated from them.
    full matrix when it cannot tell. The same pass scopes the build matrix.
 4. Each board is arbitrated by a kernel flock in `/tmp/tinyusb-hil-locks/`, so interactive
    work and CI can share the rig without colliding.
+   A task releases its lock when it ends, including when cleanup is unproven: the harness
+   logs that failure and its receipts in `<lock>.cleanup.jsonl` and reports a
+   `cleanup-pending` blocker. A later run reports earlier open failures in
+   `previous-cleanup-failure`, excluded from test counts. A successful park resolves only
+   failures whose own cleanup evidence is proven ended.
 5. Each rig job uploads its report as an artifact; `pr_comment.yml` downloads them and
    posts the combined tables onto the pull request.
+6. A pull request from a fork only builds in its own run: none of its code runs on a rig.
+   After that run, `pr_comment.yml`'s `hil-fork` tests the firmware it built on both
+   rigs with the default branch's harness and rosters, so a change to `test/hil/` or to a
+   new example's test is not exercised until it is on a branch of this repository.
+   `hil-hfp-iar` does not run for it, as it builds the source on the rig.
 
 From a development PC, the same run can be driven remotely. `REMOTE` and `CONFIG`
 default to `ci`, so point them at your own:
@@ -333,10 +354,10 @@ REMOTE=myrig.lan CONFIG=$PWD/test/hil/local.json python3 .claude/skills/hil-cont
 ## A minimal rig
 
 None of the above is a prerequisite. The VM, the uPD720201 cards and the leaf hubs are
-what let one machine hold 27 boards and recover them unattended — the harness itself runs
-fine against boards plugged straight into a development PC's own USB ports, on whatever
-xHCI that PC already has. All it takes is the boards, their debug probes, and a
-`test/hil/local.json` describing them in the same shape as `tinyusb.json`.
+what let one machine hold every board in Attached boards and recover them unattended — the
+harness itself runs fine against boards plugged straight into a development PC's own USB
+ports, on whatever xHCI that PC already has. All it takes is the boards, their debug probes,
+and a `test/hil/local.json` describing them in the same shape as `tinyusb.json`.
 
 Host-side prerequisites, beyond a cross toolchain:
 
@@ -344,18 +365,31 @@ Host-side prerequisites, beyond a cross toolchain:
 python3 tools/get_deps.py <family>            # MCU SDKs for your boards
 pip install -r test/hil/requirements.txt      # hidapi, pyserial, esptool, pyusb
 sudo apt install cmake ninja-build uhubctl \
-                 dfu-util mtools libmtp9 libmtp-runtime alsa-utils
+                 dfu-util libmtp9 libmtp-runtime alsa-utils \
+                 iproute2 iperf udev util-linux
 ```
 
 `cmake` and `ninja-build` are needed by any run and `uhubctl` by recovery; the rest only
-by the tests that shell out to them, so dropping one just fails the DFU, MSC, MTP or audio
-cells on an otherwise healthy rig. `test/hil/requirements.txt` names those at the top,
-along with `iperf` for the `device/net_lwip_*` tests, which are off in the default matrix.
+by the tests that shell out to them, so dropping one just fails the DFU, MTP, audio or
+network cells on an otherwise healthy rig. `test/hil/requirements.txt` names each at
+the top with the test that needs it. `device/net_lwip_webserver` is in the default device
+list, so every board with `"device": true` runs it unless its roster entry skips it. It
+also needs unprivileged user namespaces and passwordless `sudo` for agentrc's
+`hil_root netns`; `iperf` matters only on builds with the lwiperf server.
 
-Only two of this page's host-controller concerns carry over. `test/hil/usbtest.py` refuses
-a DUT behind a MosChip MCS9990 (`9710:9990`) outright, and it applies the Renesas firmware
-check only when the DUT really is behind a uPD720201/02 — on a stock Intel or AMD xHCI
-there is nothing to install, and `pciutils` is only needed for that check.
+Only one of this page's host-controller concerns carries over: `test/hil/usbtest.py` refuses
+a DUT behind a MosChip MCS9990 (`9710:9990`) outright. The Renesas firmware matters only on a
+uPD720201/02, and `pciutils` only for its manual read; a stock Intel or AMD xHCI needs neither.
+
+The harness loads agentrc's shared HIL scripts (board locks, flashing, `hil_root`) and
+refuses to start without them. Outside CI it loads the installed agentrc,
+`${AGENTRC_DIR:-$HOME/.claude}`: run `python3 <agentrc checkout>/install.py install --skill`, or
+point `AGENTRC_DIR` at an agentrc checkout; CI tests the commit `test/hil/agentrc.json`
+pins. Check what it selected before the first run:
+
+```bash
+python3 test/hil/helper/agentrc.py check      # the selected agentrc as JSON; exit 1 names the fix
+```
 
 ```bash
 cd examples && cmake --preset <board> && cmake --build --preset <board>
