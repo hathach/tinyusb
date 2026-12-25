@@ -1608,6 +1608,69 @@ class HungIcdiProbe(unittest.TestCase):
         self.assertEqual(self._flash('lm4flash', 124, retries=3), ((1, 'fail'), True, 1))
         self.assertEqual(self._flash('lm4flash', 1, retries=3), ((1, 'fail'), False, 3))
 
+    def _board(self, flash_rc):
+        """((err_count, failed_tests), {variant: cells}, summary, flashed) of a board, `flash_rc`: {firmware: rc}"""
+        flashed = []
+
+        def flash(_board, fw):
+            flashed.append(fw)
+            return subprocess.CompletedProcess(args='flash', returncode=flash_rc.get(fw, 0), stdout='')
+
+        board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'lm4flash', 'uid': 'P'},
+                 'variant': [{'name': 'v1'}, {'name': 'v2'}],
+                 'tests': {'only': ['device/cdc_msc', 'device/dfu']}}
+        with TemporaryDirectory() as tmp, \
+                mock.patch.object(hil_test.hil_lock, 'BOARD_LOCK_DIR', tmp), \
+                mock.patch.object(hil_flash, 'probe_busy', return_value=[]), \
+                mock.patch.object(hil_flash, 'find_firmware', lambda variant, example, **_: f'{variant}/{example}'), \
+                mock.patch.object(hil_flash, 'flash_primitive', return_value=flash), \
+                mock.patch.object(hil_flash, 'rescue_openocd', return_value=False), \
+                mock.patch.object(hil_test.usbtest, 'strays_on', return_value=[]), \
+                mock.patch.object(hil_test, '_surviving_sessions', return_value=[]), \
+                mock.patch.object(hil_test, 'reset_dut_tt', return_value=True), \
+                mock.patch.object(hil_test, 'test_device_cdc_msc', return_value=None), \
+                mock.patch.object(hil_test, 'test_device_dfu', return_value=None), \
+                mock.patch.object(hil_test, 'skip_flash', False), \
+                mock.patch.object(hil_test, 'shuffle_seed', None), \
+                mock.patch.object(hil_test, 'test_only', []), \
+                mock.patch.object(hil_test, 'board_test', {}), \
+                mock.patch.object(hil_test, 'max_retry', 1), \
+                mock.patch.object(hil_test, 'board_wedged', ''), \
+                mock.patch.object(hil_test, 'log_line'):
+            result = hil_test.test_board(board)
+            hil_test.hil_report.accumulate_report([result], Path(tmp), True)
+            report = json.loads((Path(tmp) / 'hil_report.json').read_text(encoding='utf-8'))
+        summary = hil_test.hil_report.summarize({'boards': [board]}, ['b'], report)['results'][0]
+        return result[1:3], {name: cells for name, cells, _ in result[3]}, summary, flashed
+
+    PASSED = {'device/cdc_msc': 'pass', 'device/dfu': 'pass'}
+
+    def test_a_timeout_in_the_final_park_alone_fails_the_board(self):
+        counted, cells, summary, flashed = self._board({'v1/device/board_test': 124})
+        self.assertEqual(flashed[-1], 'v1/device/board_test')
+        self.assertEqual(counted, (1, []), 'one error, and the whole board re-runs')
+        self.assertEqual(cells, {'v1': {**self.PASSED, hil_test.hil_report.WEDGED_CELL: 'fail'}, 'v2': self.PASSED})
+        self.assertEqual((summary['pass'], summary['wedged']), (False, True))
+
+    def test_a_park_timeout_after_a_failed_test_reruns_the_whole_board(self):
+        counted, *_ = self._board({'v2/device/dfu': 1, 'v1/device/board_test': 124})
+        self.assertEqual(counted, (2, []))
+
+    def test_an_ordinary_park_failure_stays_advisory(self):
+        counted, cells, summary, flashed = self._board({'v1/device/board_test': 1})
+        self.assertEqual(flashed[-1], 'v1/device/board_test')
+        self.assertEqual(counted, (0, []))
+        self.assertEqual(cells, {'v1': self.PASSED, 'v2': self.PASSED})
+        self.assertEqual((summary['pass'], summary['wedged']), (True, False))
+
+    def test_a_timeout_before_the_park_is_charged_once(self):
+        counted, cells, summary, flashed = self._board({'v2/device/dfu': 124})
+        self.assertEqual(flashed[-1], 'v2/device/dfu', 'no park through a probe that does not answer')
+        self.assertEqual(counted, (1, ['device/dfu']))
+        self.assertEqual(cells['v1'], self.PASSED)
+        self.assertEqual(cells['v2'], {**self.PASSED, 'device/dfu': 'fail', hil_test.hil_report.WEDGED_CELL: 'fail'})
+        self.assertTrue(summary['wedged'])
+
 
 class UsbtestOuterKillStaysRetryable(unittest.TestCase):
     """rc 124 is run_cmd's timer expiring, NOT proof the DUT is wedged -- a healthy

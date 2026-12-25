@@ -2490,7 +2490,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
                 sv_capture = None, f'{type(e).__name__}: {e}', True
     finally:
         # park: flash board_test last to disable the board's usb, after the capture too and when
-        # it is interrupted; teardown, not a test, so it is not recorded in the report.
+        # it is interrupted; teardown, not a test, so only a wedge it latches is recorded in the report.
         park_error = None
         if _should_park(board, skip_flash):
             park_ec, park_status, _ = test_example(board, variants[0]['name'], 'device/board_test')
@@ -2498,6 +2498,11 @@ def _board_battery(board: Board, parked: list) -> tuple:
                 parked.append(True)
             park_error = ('park flash failed' if park_ec else
                           'no park (device/board_test) firmware' if park_status == 'skip' else None)
+            if board_wedged:
+                # latched by the park itself, after the rows were built; any other park failure stays advisory
+                rows[0][1][hil_report.WEDGED_CELL] = 'fail'
+                err_count += 1
+                board_wide_fail = True
         elif sv_capture and sv_capture[2]:
             # the capture left the board wedged or a provider cleanup pending
             park_error = f'not parked: {_park_refusal(board)}'
