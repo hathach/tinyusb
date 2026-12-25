@@ -471,15 +471,11 @@ static inline void const* _end_of_control_descriptor(void const *desc)
   return ((uint8_t const*) desc) + vc->std.bLength + tu_le16toh(vc->ctl.wTotalLength);
 }
 
-/** Find the first entity descriptor with the entity ID
- *  specified by the argument belonging to the current video control descriptor.
+/** Check whether the current video control descriptor has a Unit or Terminal with the entity ID.
  *
  * @param[in] desc      The video control interface descriptor.
- * @param[in] entityid  The target entity id.
- *
- * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
-static void const* _find_desc_entity(void const *desc, uint_fast8_t entityid)
+ * @param[in] entityid  The target entity id. */
+static bool _has_entity(void const *desc, uint_fast8_t entityid)
 {
   void const *end = _end_of_control_descriptor(desc);
   for (void const *cur = desc; cur < end; cur = _find_desc(cur, end, TUSB_DESC_CS_INTERFACE)) {
@@ -487,11 +483,11 @@ static void const* _find_desc_entity(void const *desc, uint_fast8_t entityid)
     if ((VIDEO_CS_ITF_VC_INPUT_TERMINAL  <= itf->bDescriptorSubtype
          && itf->bDescriptorSubtype < VIDEO_CS_ITF_VC_MAX)
         && itf->bEntityId == entityid) {
-      return itf;
+      return true;
     }
     cur = _next_desc(cur, end);
   }
-  return end;
+  return false;
 }
 
 /** Return the end of the video streaming descriptor. */
@@ -1116,8 +1112,8 @@ static int handle_video_ctl_req(uint8_t rhport, uint8_t stage,
       if (0 == entity_id) {
         return handle_video_ctl_cs_req(rhport, stage, request, ctl_idx);
       } else {
-        TU_VERIFY(_find_desc_entity(_get_desc_vc(&_videod_itf[ctl_idx]), entity_id), VIDEO_ERROR_INVALID_REQUEST);
-        return VIDEO_ERROR_NONE;
+        TU_VERIFY(_has_entity(_get_desc_vc(&_videod_itf[ctl_idx]), entity_id), VIDEO_ERROR_INVALID_UNIT);
+        return VIDEO_ERROR_INVALID_CONTROL; // no Unit or Terminal control is implemented
       }
     }
 
