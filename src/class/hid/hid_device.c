@@ -100,7 +100,7 @@ bool tud_hid_n_report(uint8_t instance, uint8_t report_id, void const *report, u
 
   // refuse before claiming, so that no return leaves the endpoint claimed. Address 0 is not opened yet
   const uint8_t id_len = report_id ? 1 : 0;
-  TU_VERIFY(ep_in != 0 && len + id_len <= CFG_TUD_HID_EP_BUFSIZE && (report != NULL || len == 0));
+  TU_VERIFY(ep_in != 0 && (uint32_t) len + id_len <= CFG_TUD_HID_EP_BUFSIZE && (report != NULL || len == 0));
   TU_VERIFY(usbd_edpt_claim(rhport, ep_in));
 
   // prepare data
