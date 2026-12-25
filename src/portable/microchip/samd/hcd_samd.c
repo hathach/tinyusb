@@ -527,9 +527,6 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
   uint8_t pipe;
   volatile usb_pipe_status_t* pipe_status;
   const uint8_t ep_addr = ep_desc->bEndpointAddress;
-  const uint8_t bmAttributes = (ep_desc->bmAttributes.xfer)       |
-                              ((ep_desc->bmAttributes.sync) << 2) |
-                              ((ep_desc->bmAttributes.usage) << 4);
 
   // configure the pipe
   pipe = samd_configure_pipe(dev_addr, ep_addr);
@@ -540,7 +537,7 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
   // initial configuration
   pipe_status = &usb_pipe_status_table[pipe];
   USB->HOST.HostPipe[pipe].PCFG.reg &= ~USB_HOST_PCFG_PTYPE_Msk;
-  USB->HOST.HostPipe[pipe].PCFG.bit.PTYPE = bmAttributes + 1;
+  USB->HOST.HostPipe[pipe].PCFG.bit.PTYPE = samd_eptype(ep_desc->bmAttributes.xfer);
   USB->HOST.HostPipe[pipe].BINTERVAL.reg = ep_desc->bInterval;
   USB->HOST.HostPipe[pipe].PSTATUSCLR.reg = USB_HOST_PSTATUSCLR_DTGL;
   USB->HOST.HostPipe[pipe].PINTENCLR.reg = USB_HOST_PINTENCLR_MASK;
