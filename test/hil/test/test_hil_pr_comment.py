@@ -261,29 +261,32 @@ class TestHilReportLayout(unittest.TestCase):
         self.assertNotIn('no affected boards', posted)
 
     def test_the_rig_takes_a_forks_firmware_under_the_ceiling_alone(self):
-        def sized(*sizes, name='binaries-{}', first=7000000001):
+        def sized(*sizes, name='binaries-gcc-{}', first=7000000001):
             return [{'id': i, 'name': name.format(i), 'size_in_bytes': s} for i, s in enumerate(sizes, first)]
 
         limit = 512 << 20
         unread = 'refused=the sizes of its artifacts could not be read\n'
         over = f'refused=its artifacts are {limit + 1} bytes, over the {limit} limit\n'
-        cases = {'at the limit': ([sized(limit - 2, 1), sized(1, name='binaries-b', first=3)], {},
+        cases = {'at the limit': ([sized(limit - 2, 1), sized(1, name='binaries-gcc-b', first=3)], {},
                                  'built=true\nartifacts=7000000001,7000000002,3\n'),
-                 'over it on two pages': ([sized(limit), sized(1, name='binaries-b{}')], {}, over),
-                 'a rerun\'s latest': ([sized(limit, 5, name='binaries-a')], {}, 'built=true\nartifacts=7000000002\n'),
+                 'over it on two pages': ([sized(limit), sized(1, name='binaries-gcc-b{}')], {}, over),
+                 'a rerun\'s latest': ([sized(limit, 5, name='binaries-gcc-a')], {},
+                                       'built=true\nartifacts=7000000002\n'),
                  'no firmware': ([sized(limit + 1, name='code-size-{}')], {}, ''),
                  'names and digests no build gives': (
                      [sized(1, name='binaries-arm-gcc--b x --cflag=-DA=1') +
-                      sized(1, name='binaries-##[group]x', first=1) + sized(1, name='binaries-x\n##[error]y', first=2) +
-                      sized(1, name='binaries-x\n', first=3) + sized(1, name='binaries-::x', first=4) +
-                      sized(1, name='::warning::y\nbinaries-z', first=8) +
-                      [dict(a, digest=d) for a, d in zip(sized(1, 1, 1, name='binaries-d{}', first=5),
+                      sized(1, name='binaries-gcc-##[group]x', first=1) +
+                      sized(1, name='binaries-gcc-x\n##[error]y', first=2) +
+                      sized(1, name='binaries-gcc-x\n', first=3) + sized(1, name='binaries-gcc-::x', first=4) +
+                      sized(1, name='::warning::y\nbinaries-gcc-z', first=8) +
+                      sized(1, name='binaries-d9', first=9) +
+                      [dict(a, digest=d) for a, d in zip(sized(1, 1, 1, name='binaries-gcc-d{}', first=5),
                                                          ('sha256:' + 'a' * 64, '##[group]x',
                                                           'sha256:' + 'a' * 64 + '\n'))]],
                      {}, 'built=true\nartifacts=7000000001,5\n'),
                  'a latest with a bad digest': (
-                     [sized(1, name='binaries-a', first=1) +
-                      [dict(sized(1, name='binaries-a', first=2)[0], digest='::x')]], {}, ''),
+                     [sized(1, name='binaries-gcc-a', first=1) +
+                      [dict(sized(1, name='binaries-gcc-a', first=2)[0], digest='::x')]], {}, ''),
                  'no size': ([sized(None)], {}, None),
                  'no listing': ([sized(1)], {'GH_FAIL': '1'}, unread),
                  'no JSON': (None, {}, unread)}

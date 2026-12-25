@@ -65,7 +65,8 @@ jobs:
           # take only what build_util.yml and upload-artifact can give. Of each name the latest, the one
           # download-artifact takes
           if ! { list=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100") &&
-                 sized=$(jq -rs '[.[].artifacts[] | select(.name | test("\\Abinaries-[-A-Za-z0-9_ .=+]+\\z"))]
+                 sized=$(jq -rs '[.[].artifacts[]
+                   | select(.name | test("\\Abinaries-[A-Za-z0-9_.]+-[-A-Za-z0-9_ .=+]+\\z"))]
                    | group_by(.name)
                    | map(max_by(.id) | select((.digest // "") | test("\\A(sha256:[0-9a-f]{64})?\\z")))
                    | if length == 0 then empty
