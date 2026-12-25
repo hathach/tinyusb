@@ -39,8 +39,9 @@ static volatile uint8_t* tmr0_ctrl_mod(void);
 #include "../../../../../src/portable/wch/wch_ss1/dcd_wch_ss1.c"
 
 enum {
-  RHPORT      = 0,
-  TRAIN_TICKS = 8 // training is exhausted at this tick once terminations were seen
+  RHPORT            = 0,
+  TRAIN_TICKS       = 8,   // training is exhausted at this tick once terminations were seen
+  LINK_CTRL_IN_INIT = 0x12 // LINK_CTRL while usb30_hw_init() sets the controller up
 };
 
 uint32_t test_tmr0_regs[0x10 / 4];
@@ -52,6 +53,7 @@ static bool          tick_pending;
 static unsigned      ticks_taken;
 static uint32_t      link_pending; // LINK_INT_FLAG bits waiting for the link vector
 static bool          link_disabled;
+static unsigned      setups_served;
 static unsigned      usb2_inits;
 static bool          usb2_attached;
 
@@ -105,7 +107,15 @@ static void take_irqs(void) {
     dcd_int_handler(RHPORT);
     usbss.LINK_INT_FLAG = 0; // write 1 to clear
   }
+  if ((usbss.USB_STATUS & USBSS_USB_STATUS_EP_EVT) && irq_enabled[USBSS_IRQn]) {
+    dcd_int_handler(RHPORT);
+  }
   in_isr = false;
+}
+
+static void latch_setup(void) {
+  usbss.USB_STATUS   = USBSS_USB_STATUS_EP_EVT;
+  usbss.UEP0_RX_CTRL = USBSS_EP_RX_SETUP;
 }
 
 static void raise_tick(void) {
@@ -129,6 +139,9 @@ static void preemption_point(void) {
     usbss.LINK_INT_FLAG = 0;
     link_pending        = 0;
   }
+  if (usbss.USB_STATUS == USBSS_USB_STATUS_CLEAR_INIT) { // write 1 to clear
+    usbss.USB_STATUS = 0;
+  }
   const bool disabled = (usbss.LINK_CTRL & USBSS_LINK_CTRL_GO_DISABLED) != 0;
   if (disabled && !link_disabled) {
     link_pending |= USBSS_LINK_IF_DISABLE;
@@ -142,6 +155,8 @@ static void preemption_point(void) {
   const event_t now = event;
   event             = NOTHING;
   event_in_hold     = _fb_irq_hold;
+
+  const unsigned served = setups_served;
   switch (now) {
     case TICK:
       for (unsigned i = 0; i < tick_count; i++) {
@@ -151,12 +166,17 @@ static void preemption_point(void) {
     case UNLOCK: // usbd_spin_lock() and usbd_spin_unlock() on an OSAL that masks the vectors in them (ThreadX)
       dcd_int_disable(RHPORT);
       tick_pending = (R8_TMR0_CTRL_MOD == RB_TMR_COUNT_EN);
+      latch_setup();
       dcd_int_enable(RHPORT);
+      if (event_in_hold) {
+        TEST_ASSERT_EQUAL_MESSAGE(served, setups_served, "SETUP served under the hold");
+      }
       break;
     case LATE_UNMASK: // the rest of a dcd_int_enable() that another task preempted after its _fb_irq_hold check
-      // latched while masked: a tick and a rejected link, each brings USB2 up
+      // latched while masked: a tick and a rejected link, each brings USB2 up, and a SETUP
       tick_pending            = (R8_TMR0_CTRL_MOD == RB_TMR_COUNT_EN);
       link_pending           |= USBSS_LINK_IF_DISABLE;
+      latch_setup();
       irq_enabled[USBSS_IRQn] = true;
       irq_enabled[LINK_IRQn]  = true;
       irq_enabled[TMR0_IRQn]  = true;
@@ -227,8 +247,13 @@ static bool test_mutex_unlock(osal_mutex_t mutex) {
 }
 
 void dcd_event_handler(dcd_event_t const* evt, bool isr) {
-  (void) evt;
   (void) isr;
+  if (evt->event_id == DCD_EVENT_SETUP_RECEIVED) {
+    // not by _hw_reinit_deferred: a connect that does not set it must fail here
+    TEST_ASSERT_NOT_EQUAL_MESSAGE(LINK_CTRL_IN_INIT, usbss.LINK_CTRL, "SETUP served under the init");
+    setups_served++;
+    usbss.USB_STATUS = 0; // the driver has re-armed EP0
+  }
 }
 
 bool usbd_defer_func(osal_task_func_t func, void* param, bool isr) {
@@ -581,7 +606,7 @@ void test_tick_or_unlock_while_connecting_or_disconnecting(void) {
   }
 }
 
-// a vector unmasked behind the hold must find nothing to serve; the next unlock masks it again
+// a vector unmasked behind the hold must not serve an endpoint under the init; the next unlock masks it again
 void test_late_unmask_while_connecting_or_disconnecting(void) {
   for (unsigned s = 0; s < TU_ARRAY_SIZE(port_ticks); s++) {
     for (unsigned i = 0; i < TU_ARRAY_SIZE(task_ops); i++) {
@@ -596,6 +621,7 @@ void test_late_unmask_while_connecting_or_disconnecting(void) {
 
 // the same with the link enabled
 void test_late_unmask_with_the_link_enabled(void) {
+  setups_served = 0;
   for (unsigned i = 0; i < TU_ARRAY_SIZE(task_ops); i++) {
     for (unsigned n = 1;; n++) {
       setUp();
@@ -608,6 +634,7 @@ void test_late_unmask_with_the_link_enabled(void) {
       expect_last_op();
     }
   }
+  TEST_ASSERT_GREATER_THAN(0, setups_served); // the vector is delivered where the driver allows it
 }
 
 // a connect starved for a whole training window (no terminations seen: 4 ticks) still trains USB3 with a full window,
