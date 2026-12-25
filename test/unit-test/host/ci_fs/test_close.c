@@ -63,8 +63,7 @@ static void test_failed_first_token(void) {
   assert_idle();
 }
 
-// The close starts no transfer of another device that waits for its turn. They go on in the next frame, with the retry
-// setting of their type.
+// The close starts no transfer of another device that waits for its turn. They go on in the next frame.
 static void test_next_pipe(uint8_t type, uint8_t ep_addr, bool two_tokens) {
   reset();
   open_ep(1, two_tokens ? 0x01 : 0, two_tokens ? TUSB_XFER_BULK : TUSB_XFER_CONTROL);
@@ -88,7 +87,7 @@ static void test_next_pipe(uint8_t type, uint8_t ep_addr, bool two_tokens) {
   int const num = find_pipe(2, ep_addr);
   assert(num >= 0 && _hcd.on_bus == TU_BIT(num) && events == 0 && sie.count == 0);
   assert(regs.TOKEN == token_of(TOK_PID_IN, ep_addr) && regs.ADDR == 2);
-  assert(!!(regs.EP[0].CTL & USB_ENDPT_RETRYDIS_MASK) == (type != TUSB_XFER_CONTROL));
+  assert(regs.EP[0].CTL & USB_ENDPT_RETRYDIS_MASK);
   assert(_hcd.bdt[IN][sie.odd[IN]].own); // the bank the SIE uses next
 
   run_waiting(2, ep_addr);

@@ -6,7 +6,7 @@ static uint8_t const setup[8];
 // The SETUP to device 2 is on the bus with the settings of a control transfer, and completes
 static void run_setup(void) {
   assert(regs.TOKEN == token_of(TOK_PID_SETUP, 0) && regs.ADDR == 2);
-  assert(!(regs.EP[0].CTL & (USB_ENDPT_EPCTLDIS_MASK | USB_ENDPT_RETRYDIS_MASK)));
+  assert(!(regs.EP[0].CTL & USB_ENDPT_EPCTLDIS_MASK));
   buffer_descriptor_t const* bd = &_hcd.bdt[OUT][sie.odd[OUT]];
   assert(bd->own && bd->bc == 8 && bd->data == 0);
   unsigned const count = events;

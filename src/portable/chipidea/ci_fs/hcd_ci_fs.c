@@ -157,7 +157,16 @@ static int select_next_pipenum(int pipenum)
   return __builtin_ctz(above ? above : wip);
 }
 
-/* When transfer is completed, return true. */
+/* Queue the next token of the pipe, whose ENDPT0 and ADDR are set */
+static void queue_token(const pipe_state_t *pipe)
+{
+  unsigned const pid = pipe->setup ? TOK_PID_SETUP : tu_edpt_dir(pipe->ep_addr) ? TOK_PID_IN : TOK_PID_OUT;
+  while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
+  CI_REG->TOKEN = tu_edpt_number(pipe->ep_addr) | (pid << USB_TOKEN_TOKENPID_SHIFT);
+  _hcd.tokens++;
+}
+
+/* Return false when the transfer is completed. */
 static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
 {
   pipe_state_t *pipe = &_hcd.pipe[pipenum];
@@ -165,6 +174,8 @@ static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
   unsigned const rem = pipe->remaining - bc;
 
   pipe->remaining = rem;
+  pipe->buffer   += bc; /* where resume_transfer() goes on after a NAK */
+  pipe->data     ^= 1;
   if (rem && bc == pipe->max_packet_size) {
     int const next_rem = rem - pipe->max_packet_size;
     if (next_rem > 0) {
@@ -173,17 +184,12 @@ static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
       bd->bc    = next_rem > pipe->max_packet_size ? pipe->max_packet_size: next_rem;
       __DSB();
       bd->own   = 1; /* This bit must be set last */
-      while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
-      CI_REG->TOKEN = CI_REG->TOKEN; /* Queue the same token as the last */
-      _hcd.tokens++;
+      queue_token(pipe);
     } else if (TUSB_DIR_IN == tu_edpt_dir(pipe->ep_addr)) { /* IN */
-      while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
-      CI_REG->TOKEN = CI_REG->TOKEN;
-      _hcd.tokens++;
+      queue_token(pipe);
     }
     return true;
   }
-  pipe->data = bd->data ^ 1;
   return false;
 }
 
@@ -210,15 +216,16 @@ static bool resume_transfer(int pipenum)
 
   unsigned flags = CI_REG->EP[0].CTL & USB_ENDPT_HOSTWOHUB_MASK;
   flags |= USB_ENDPT_EPRXEN_MASK | USB_ENDPT_EPTXEN_MASK;
+  flags |= USB_ENDPT_RETRYDIS_MASK; /* a NAKed token would keep the bus from every other pipe */
   switch (pipe->xfer) {
   case TUSB_XFER_CONTROL:
     flags |= USB_ENDPT_EPHSHK_MASK;
     break;
   case TUSB_XFER_ISOCHRONOUS:
-    flags |= USB_ENDPT_EPCTLDIS_MASK | USB_ENDPT_RETRYDIS_MASK;
+    flags |= USB_ENDPT_EPCTLDIS_MASK;
     break;
   default:
-    flags |= USB_ENDPT_EPHSHK_MASK | USB_ENDPT_EPCTLDIS_MASK | USB_ENDPT_RETRYDIS_MASK;
+    flags |= USB_ENDPT_EPHSHK_MASK | USB_ENDPT_EPCTLDIS_MASK;
     break;
   }
   // TU_LOG1("  resume pipenum %d flags %x\r\n", pipenum, flags);
@@ -226,28 +233,19 @@ static bool resume_transfer(int pipenum)
   CI_REG->EP[0].CTL = flags;
   CI_REG->ADDR  = (CI_REG->ADDR & USB_ADDR_LSEN_MASK) | pipe->dev_addr;
 
-  unsigned const token = tu_edpt_number(pipe->ep_addr) |
-    ((pipe->setup ? TOK_PID_SETUP : tu_edpt_dir(pipe->ep_addr) ? TOK_PID_IN : TOK_PID_OUT) << USB_TOKEN_TOKENPID_SHIFT);
   do {
-    while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
-    CI_REG->TOKEN = token;
-    _hcd.tokens++;
+    queue_token(pipe);
   } while (--num_tokens);
   if (ie) NVIC_EnableIRQ(CI_FS_IRQN);
   return true;
 }
 
-static void suspend_transfer(int pipenum, buffer_descriptor_t *bd)
+/* Retry in the next frame, at pipe->buffer with pipe->data. Do not take the toggle from bd->data: it read DATA1 at the
+ * first NAK of a DATA0 bulk IN on frdm_k64f. */
+static void suspend_transfer(int pipenum)
 {
-  pipe_state_t *pipe = &_hcd.pipe[pipenum];
-  pipe->buffer  = bd->addr;
-  // Do not take the retry toggle from bd->data: it read DATA1 at the first NAK
-  // of a DATA0 bulk IN on frdm_k64f.
-  if ((TUSB_XFER_INTERRUPT == pipe->xfer) ||
-      (TUSB_XFER_BULK == pipe->xfer)) {
-    _hcd.pending |= TU_BIT(pipenum);
-    CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
-  }
+  _hcd.pending |= TU_BIT(pipenum);
+  CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
 }
 
 static void process_tokdne(uint8_t rhport)
@@ -255,7 +253,6 @@ static void process_tokdne(uint8_t rhport)
   (void)rhport;
   const unsigned s = CI_REG->STAT;
   CI_REG->INT_STAT = USB_ISTAT_TOKDNE_MASK; /* fetch the next token if received */
-  uint8_t const dir_in = (s & USB_STAT_TX_MASK) ? TUSB_DIR_OUT: TUSB_DIR_IN;
   unsigned const odd   = (s & USB_STAT_ODD_MASK) ? 1 : 0;
 
   buffer_descriptor_t *bd = (buffer_descriptor_t *)&_hcd.bda[s];
@@ -287,7 +284,7 @@ static void process_tokdne(uint8_t rhport)
         _hcd.result = XFER_RESULT_SUCCESS;
         break;
       case TOK_PID_NAK:
-        suspend_transfer(pipenum, bd);
+        suspend_transfer(pipenum);
         break;
       case TOK_PID_STALL:
         _hcd.result = XFER_RESULT_STALLED;
@@ -300,9 +297,10 @@ static void process_tokdne(uint8_t rhport)
   }
 
   // All pipes share the BDT: an IN that ends early must not leave the BD armed for its next packet to the SIE
-  if (TUSB_DIR_IN == dir_in) ((buffer_descriptor_t *)&_hcd.bda[s ^ USB_STAT_ODD_MASK])->own = 0;
+  if (!(s & USB_STAT_TX_MASK)) ((buffer_descriptor_t *)&_hcd.bda[s ^ USB_STAT_ODD_MASK])->own = 0;
 
-  // An OUT may have a second token queued, which still uses the buffer. After a NAK its packet is sent again.
+  // An OUT may have a second token queued, which still uses the buffer. After a NAK its packet has the wrong data
+  // toggle: the device ignores it (USB 2.0 8.6), and it is sent again.
   _hcd.dropped = _hcd.tokens > 0;
   if (_hcd.dropped) return;
 
@@ -310,7 +308,7 @@ static void process_tokdne(uint8_t rhport)
   if ((_hcd.in_progress & TU_BIT(pipenum)) && _hcd.result != XFER_RESULT_INVALID) {
     _hcd.in_progress  &= ~TU_BIT(pipenum);
     pipe_state_t *pipe = &_hcd.pipe[pipenum];
-    hcd_event_xfer_complete(pipe->dev_addr, tu_edpt_addr(CI_REG->TOKEN & USB_TOKEN_TOKENENDPT_MASK, dir_in),
+    hcd_event_xfer_complete(pipe->dev_addr, pipe->ep_addr,
                             pipe->length - pipe->remaining, (xfer_result_t)_hcd.result, true);
     _hcd.result = XFER_RESULT_INVALID;
   }
@@ -452,9 +450,8 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport)
   return speed;
 }
 
-/* Called in task context. A token of the device on the bus is ended first: with RETRYDIS set the next NAK does it (K64
- * RM 46.4.23). That this also works on a token already being retried, while clearing USBENSOFEN does not stop it, is
- * measured on K64, not documented. */
+/* Called in task context. Waits until the tokens of the device ended. They do so with the next handshake or timeout, as
+ * RETRYDIS is set for all. */
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr)
 {
   const unsigned ie = NVIC_GetEnableIRQ(CI_FS_IRQN);
@@ -475,7 +472,6 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr)
     _hcd.result   = XFER_RESULT_INVALID;
     _hcd.pending |= _hcd.in_progress; /* start nothing here: the other pipes go on in the next frame */
     CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
-    CI_REG->EP[0].CTL |= USB_ENDPT_RETRYDIS_MASK; /* resume_transfer() writes it anew */
     uint32_t const start_ms = tusb_time_millis_api();
     while (_hcd.on_bus & pipes) {
       bool const expired = (uint32_t)(tusb_time_millis_api() - start_ms) > 3; /* it may have to wait for a frame */
