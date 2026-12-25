@@ -54,15 +54,20 @@ bool tud_video_n_frame_xfer(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *bu
  * @param[in] stm_idx    Destination streaming interface index */
 void tud_video_frame_xfer_complete_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx);
 
-/** Invoked when an accepted frame is aborted by COMMIT, endpoint halt or transfer failure.
+/** Invoked when an accepted frame is aborted by COMMIT, SET_INTERFACE on a bulk stream, endpoint halt or transfer
+ * failure.
  * For a COMMIT, the queued payload drains before this callback runs; if it was the frame's
  * final payload and succeeds, tud_video_frame_xfer_complete_cb() runs instead. If that
  * payload's completion was lost, the COMMIT runs this callback at once.
+ * After SET_INTERFACE on a bulk stream it runs once the queued payload drained, even for the frame's final payload, or
+ * at once if that payload's completion was lost.
+ * A payload drains only when the host reads the endpoint again. A host that stops the stream for good never does, so
+ * do not wait for this callback without a limit: the driver then owns the frame until the next stream or a bus reset.
  * The frame buffer can now be reused. The default implementation calls
  * tud_video_frame_xfer_complete_cb() so existing applications release their buffers.
  * This callback does not report delivery of a complete frame to the host.
  * A refused initial tud_video_n_frame_xfer() returns false without a callback.
- * SET_INTERFACE, bus reset and unconfiguration drop a queued frame without any callback.
+ * Any other SET_INTERFACE, bus reset and unconfiguration drop a queued frame without any callback.
  *
  * @param[in] ctl_idx    Destination control interface index
  * @param[in] stm_idx    Destination streaming interface index */

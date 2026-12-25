@@ -137,9 +137,9 @@ CFG_TUD_MEM_SECTION static videod_streaming_epbuf_t _videod_streaming_epbuf[CFG_
 static video_probe_and_commit_control_t _videod_commit_param;
 
 /* Serializes frame ownership between tud_video_n_frame_xfer() in an application task and the
- * COMMIT, halt and transfer-completion handlers in the usbd task. The complete and abort
- * callbacks run after it is released; tud_video_prepare_payload_cb() runs under it on the submit
- * path. SET_INTERFACE and bus reset clear the frame without taking it. */
+ * COMMIT, SET_INTERFACE, halt and transfer-completion handlers in the usbd task. The complete and
+ * abort callbacks run after it is released; tud_video_prepare_payload_cb() runs under it on the
+ * submit path. Bus reset clears the frame without taking it. */
 #if OSAL_MUTEX_REQUIRED
 static osal_mutex_def_t _videod_mutexdef;
 static osal_mutex_t     _videod_mutex;
@@ -895,6 +895,8 @@ static bool _init_vs_configuration(videod_streaming_interface_t *stm) {
   return true;
 }
 
+static bool _payload_pending(uint8_t rhport, videod_streaming_interface_t const *stm);
+
 /** Set the alternate setting to own video streaming interface.
  *
  * @param[in,out] stm      Streaming interface context.
@@ -904,6 +906,17 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
   uint_fast8_t i;
   TU_LOG_DRV("    reopen VS %d\r\n", altnum);
   uint8_t const *desc = _videod_itf[stm->index_vc].beg;
+
+  /* Find a alternate interface */
+  uint8_t const *beg = desc + stm->desc.beg;
+  uint8_t const *end = desc + stm->desc.end;
+  uint8_t const *cur = _find_desc_itf(beg, end, _desc_itfnum(beg), altnum);
+  TU_VERIFY(cur < end);
+
+  /* A bulk stream has only setting 0 (UVC 1.5 2.4.3), so selecting it again keeps the open endpoint. */
+  bool const same_bulk = (stm->desc.cur == (uint16_t)(cur - desc)) && stm->desc.ep[0] &&
+    (TUSB_XFER_BULK == ((tusb_desc_endpoint_t const *)(desc + stm->desc.ep[0]))->bmAttributes.xfer);
+  bool const draining = same_bulk && _payload_pending(rhport, stm);
 
 #ifndef TUP_DCD_EDPT_ISO_ALLOC
   /* Close endpoints of previous settings. */
@@ -920,14 +933,14 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
   }
 #endif
 
-  /* clear transfer management information */
-  _clear_frame(stm);
-
-  /* Find a alternate interface */
-  uint8_t const *beg = desc + stm->desc.beg;
-  uint8_t const *end = desc + stm->desc.end;
-  uint8_t const *cur = _find_desc_itf(beg, end, _desc_itfnum(beg), altnum);
-  TU_VERIFY(cur < end);
+  if (draining) {
+    /* As after a COMMIT. Aborting the payload would not take back a completion already in the event queue, which would
+     * then hit the next frame. */
+    stm->frame_abort_pending = true;
+  } else if (!same_bulk) {
+    /* clear transfer management information */
+    _clear_frame(stm);
+  }
 
   uint_fast8_t numeps = ((tusb_desc_interface_t const *)cur)->bNumEndpoints;
   TU_ASSERT(numeps <= TU_ARRAY_SIZE(stm->desc.ep));
@@ -951,7 +964,15 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
 #endif
     } else {
       TU_VERIFY(TUSB_XFER_BULK == ep->bmAttributes.xfer);
-      TU_ASSERT(usbd_edpt_open(rhport, ep));
+      if (!same_bulk) {
+        TU_ASSERT(usbd_edpt_open(rhport, ep));
+      } else if (!draining || TUSB_SPEED_SUPER == tud_speed_get()) {
+        /* Reset the data toggle and a halt (USB 2.0 9.1.1.5, 9.4.5). Not with a payload queued, which some DCDs drop:
+         * the host then discards at most its first packet as a retry (USB 2.0 8.6.4) and is in step again. A
+         * SuperSpeed host never accepts a wrong sequence number, and there the DCDs send the rest of the payload
+         * again. */
+        usbd_edpt_clear_stall(rhport, ep->bEndpointAddress);
+      }
     }
     stm->desc.ep[i] = (uint16_t) (cur - desc);
     TU_LOG_DRV("    open EP%02x\r\n", _desc_ep_addr(cur));
@@ -1147,7 +1168,16 @@ static int handle_video_stm_std_req(uint8_t rhport, uint8_t stage,
 
     case TUSB_REQ_SET_INTERFACE:
       if (stage == CONTROL_STAGE_SETUP) {
-        TU_VERIFY(_open_vs_itf(rhport, self, request->wValue), VIDEO_ERROR_UNKNOWN);
+        /* A frame submitted while the endpoint is reset would lose its payload and never complete. */
+        (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+        bool const opened = _open_vs_itf(rhport, self, request->wValue);
+        /* A frame without a payload pending lost its completion to a full event queue. */
+        bool const lost = self->bufsize && !_payload_pending(rhport, self);
+        (void)osal_mutex_unlock(_videod_mutex);
+        if (lost) {
+          _finish_frame(self, true);
+        }
+        TU_VERIFY(opened, VIDEO_ERROR_UNKNOWN);
         tud_control_status(rhport, request);
       }
       return VIDEO_ERROR_NONE;
@@ -1310,8 +1340,8 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
                * a completion already queued behind this control request. Retain
                * bufsize to reject new frames until that callback releases it. */
               if (_payload_pending(rhport, stm)) {
-                /* A successful final payload still completes the whole frame. */
-                stm->frame_abort_pending = stm->offset < stm->bufsize;
+                /* A successful final payload still completes the whole frame, unless SET_INTERFACE aborted it. */
+                stm->frame_abort_pending = stm->frame_abort_pending || stm->offset < stm->bufsize;
               } else if (stm->bufsize) {
                 /* Its completion was dropped; keep the header so the next frame toggles FID. */
                 _clear_frame(stm);
@@ -1320,7 +1350,7 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
                 /* initialize payload header only when no payload owns it */
                 tusb_video_payload_header_t *hdr = (tusb_video_payload_header_t*)stm_epbuf->buf;
                 hdr->bHeaderLength = sizeof(*hdr);
-                hdr->bmHeaderInfo  = 0;
+                hdr->bmHeaderInfo  = hdr->FrameID; /* an aborted frame's last payload may precede the next frame */
               }
               (void)osal_mutex_unlock(_videod_mutex);
               if (dropped) {

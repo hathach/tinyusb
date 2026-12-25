@@ -77,11 +77,12 @@ Frame flow
      - Releases the queued frame after all of its UVC payloads complete.  The
        default abort callback also forwards here for legacy applications.
    * - ``tud_video_frame_xfer_abort_cb()``
-     - Releases an accepted frame aborted by COMMIT, endpoint halt, or
-       transfer failure.  This does not report delivery of a complete frame.
-       Its default weak implementation calls
-       ``tud_video_frame_xfer_complete_cb()``.  SET_INTERFACE, bus reset and
-       unconfiguration drop a queued frame with no callback.
+     - Releases an accepted frame aborted by COMMIT, SET_INTERFACE on a bulk
+       stream, endpoint halt, or transfer failure.  This does not report
+       delivery of a complete frame.  Its default weak implementation calls
+       ``tud_video_frame_xfer_complete_cb()``.  SET_INTERFACE on an isochronous
+       stream, bus reset and unconfiguration drop a queued frame with no
+       callback.
    * - ``tud_video_commit_cb()``
      - Validates and applies the host's committed format, frame index, and
        interval; return a ``video_error_code_t`` value.
@@ -103,7 +104,14 @@ an abort from full-frame completion.  A COMMIT keeps the queued payload and
 buffer ownership until that payload drains; if it was the final payload and
 succeeds, the frame completes normally.  An endpoint halt, refused continuation,
 or a COMMIT after the payload completion was lost releases the frame without
-waiting for a completion that will not arrive.
+waiting for a completion that will not arrive.  SET_INTERFACE on a bulk stream
+also waits for the queued payload, unless its completion was lost, and always
+aborts the frame.
+
+A queued bulk payload drains only when the host reads the endpoint again.  A host
+that stops the stream for good never does: the driver then owns the frame, with
+no callback, until the next stream or a bus reset.  Do not wait for the callback
+without a limit, and do not reuse the buffer meanwhile.
 
 ``tud_video_n_streaming()`` turning false during PROBE does not release a
 queued frame: the driver still owns it and keeps sending it.  Bus reset and
@@ -111,16 +119,12 @@ unconfiguration drop a queued frame with no callback; the host configures the
 device again before streaming resumes, so reset the application's frame state in
 ``tud_mount_cb()``.
 
-SET_INTERFACE also drops a queued frame with no callback, and on a bulk
-interface or a switch between non-zero alternate settings
+SET_INTERFACE on an isochronous stream also drops a queued frame with no
+callback, and on a switch between non-zero alternate settings
 ``tud_video_n_streaming()`` stays true.  The application cannot tell this from a
 slow host, so do not rewrite a buffer the driver may still own, for example on a
 timeout.  ``tud_video_n_frame_xfer()`` refuses a frame while the driver owns
-one, so once it accepts a new frame the previous buffer is free.  On some ports
-(`#4428 <https://github.com/hathach/tinyusb/issues/4428>`_, e.g. rp2040) the
-endpoint stays busy and every submit is refused until a bus reset or a change
-of configuration (a repeated SET_CONFIGURATION with the same value is ignored);
-recover in ``tud_mount_cb()``.
+one, so once it accepts a new frame the previous buffer is free.
 
 Implement ``tud_video_commit_cb()`` to inspect and adopt the format, frame, and
 interval committed by the host.  Generate frames at the negotiated interval;

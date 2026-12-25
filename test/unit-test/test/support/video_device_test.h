@@ -124,7 +124,9 @@ static video_2vs_fixture_t two_stream_descriptor;
 // `claimed` stands for the core's BUSY|CLAIMED bits of the stream endpoint.
 static bool     claimed, accept_commit, in_commit, stalled, refuse_claim, refuse_xfer;
 static unsigned completed, aborted, submitted;
+static unsigned opened, toggle_resets; // of the stream endpoint
 static uint8_t *payload;
+static tusb_speed_t speed;
 static uint16_t payload_length;
 static uint8_t  payload_ep;
 static void    *control_buffer;
@@ -143,6 +145,9 @@ static inline void resubmit_from_callback(void) {
   }
 }
 
+tusb_speed_t tud_speed_get(void) {
+  return speed;
+}
 bool tud_control_xfer(uint8_t rhport, const tusb_control_request_t *request, void *buffer, uint16_t length) {
   (void)rhport;
   control_buffer = buffer;
@@ -162,6 +167,7 @@ bool usbd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *ep) {
   (void)rhport;
   (void)ep;
   TEST_ASSERT_FALSE_MESSAGE(in_commit, "COMMIT must not reopen the bulk endpoint");
+  opened++; // as in the core, an open leaves the endpoint's BUSY|CLAIMED bits
   return true;
 }
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep) {
@@ -220,6 +226,13 @@ void usbd_edpt_abort(uint8_t rhport, uint8_t ep) {
   (void)rhport;
   (void)ep;
   TEST_FAIL_MESSAGE("COMMIT must not abort or reset a bulk endpoint");
+}
+void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep) {
+  (void)rhport;
+  (void)ep;
+  TEST_ASSERT_FALSE_MESSAGE(in_commit, "COMMIT must not reset a bulk endpoint");
+  stalled = false;
+  toggle_resets++;
 }
 void tud_video_frame_xfer_complete_cb(uint_fast8_t ctl, uint_fast8_t stream) {
   (void)ctl;
@@ -396,7 +409,8 @@ static inline void video_test_setup(void) {
   claimed       = false;
   accept_commit = true;
   in_commit = stalled = refuse_claim = refuse_xfer = false;
-  completed = aborted = submitted = 0;
+  completed = aborted = submitted = opened = toggle_resets = 0;
+  speed                             = TUSB_SPEED_HIGH;
   payload                           = NULL;
   resubmit_frame                    = NULL;
   resubmitted                       = false;

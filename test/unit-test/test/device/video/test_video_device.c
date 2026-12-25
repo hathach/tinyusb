@@ -393,18 +393,125 @@ void test_video_second_stream_of_one_vc_uses_its_own_buffer(void) {
   TEST_ASSERT_FALSE(payload[1] & 2); // the frame is not finished yet
 }
 
-void test_video_set_interface_drops_queued_frame_once(void) {
+// #4428: Linux uvcvideo selects setting 0 each time it binds, here with a payload its last stream left queued. The
+// payload drains as after a COMMIT, whether the host still reads it or its completion is queued behind SET_INTERFACE.
+void test_video_set_interface_drains_queued_payload(void) {
   TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  unsigned const opened_before = opened;
   set_interface(0);
-  unsigned const released = completed + aborted;
-  TEST_ASSERT_EQUAL_MESSAGE(0, released, "current behaviour: SET_INTERFACE drops the frame with no callback (#4428)");
+  TEST_ASSERT_EQUAL(opened_before, opened);
+  TEST_ASSERT_EQUAL(0, toggle_resets); // some DCDs drop the payload
+  TEST_ASSERT_EQUAL(0, aborted + completed);
+  TEST_ASSERT_FALSE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
 
-  // A completion queued before SET_INTERFACE neither continues nor releases the dropped frame.
+  commit(); // the host may start the next stream before the payload drained
+  resubmit_frame = frame;
+  resubmit_size  = sizeof(frame);
+  claimed        = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(1, aborted);
+  TEST_ASSERT_EQUAL(0, completed);
+  TEST_ASSERT_TRUE(resubmitted);
+  TEST_ASSERT_EQUAL(2, submitted); // the next frame's first payload, nothing more of the aborted one
+}
+
+// The host may discard the queued payload as a retry (USB 2.0 8.6.4), so the frame is aborted even if it was the last.
+void test_video_set_interface_aborts_frame_with_final_payload_queued(void) {
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, 2));
+  set_interface(0);
+  commit();
   claimed = false;
   TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
-  TEST_ASSERT_EQUAL(released, completed + aborted);
-  TEST_ASSERT_EQUAL(1, submitted);
+  TEST_ASSERT_EQUAL(1, aborted);
+  TEST_ASSERT_EQUAL(0, completed);
+}
+
+void test_video_set_interface_releases_frame_whose_completion_was_lost(void) {
   TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  claimed = false; // the completion was dropped
+  set_interface(0);
+  TEST_ASSERT_EQUAL(1, toggle_resets);
+  TEST_ASSERT_EQUAL(1, aborted);
+  deliver_frame();
+
+  // The same while the frame already waits for its payload to drain
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  set_interface(0);
+  TEST_ASSERT_EQUAL(1, aborted);
+  claimed = false;
+  set_interface(0);
+  TEST_ASSERT_EQUAL(2, aborted);
+  deliver_frame();
+
+  // and for a COMMIT
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  set_interface(0);
+  claimed = false;
+  commit();
+  TEST_ASSERT_EQUAL(3, aborted);
+  deliver_frame();
+}
+
+// The host tells the aborted frame's last payload from the next frame by the FID, also if it drains before the COMMIT.
+void test_video_commit_after_aborted_frame_toggles_fid(void) {
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  uint8_t const fid = payload[1] & 1;
+  set_interface(0);
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(1, aborted);
+  commit();
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  TEST_ASSERT_NOT_EQUAL(fid, payload[1] & 1);
+}
+
+// A SuperSpeed host does not accept a payload with the old sequence number.
+void test_video_set_interface_resets_sequence_of_queued_payload_at_super_speed(void) {
+  speed = TUSB_SPEED_SUPER;
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  set_interface(0);
+  TEST_ASSERT_EQUAL(1, toggle_resets);
+  TEST_ASSERT_EQUAL(0, aborted);
+}
+
+void test_video_set_interface_without_a_frame_resets_toggle(void) {
+  unsigned const opened_before = opened;
+  set_interface(0);
+  TEST_ASSERT_EQUAL(opened_before, opened);
+  TEST_ASSERT_EQUAL(1, toggle_resets);
+  TEST_ASSERT_EQUAL(0, aborted + completed);
+  deliver_frame();
+}
+
+void test_video_set_interface_leaves_other_stream_alone(void) {
+  open_two_streams();
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  claimed = false; // the stub models one endpoint claim; stream 1 has its own endpoint
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 1, frame, sizeof(frame)));
+  set_interface_itf(1, 0);
+
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x82, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(3, submitted);
+  TEST_ASSERT_EQUAL_HEX8(0x82, payload_ep);
+  TEST_ASSERT_EQUAL(0, aborted);
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(3, submitted);
+  TEST_ASSERT_EQUAL(1, aborted);
+}
+
+// The setting does not exist: the host keeps the one it has, and so does the frame.
+void test_video_refused_set_interface_keeps_frame(void) {
+  TEST_ASSERT_TRUE(tud_video_n_frame_xfer(0, 0, frame, sizeof(frame)));
+  tusb_control_request_t request = {.bmRequestType = 0x01,
+                                    .bRequest      = TUSB_REQ_SET_INTERFACE,
+                                    .wValue        = 5,
+                                    .wIndex        = 1};
+  TEST_ASSERT_FALSE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  claimed = false;
+  TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
+  TEST_ASSERT_EQUAL(2, submitted);
+  TEST_ASSERT_EQUAL(0, aborted);
 }
 
 // Built with a real mutex (TUP_MCU_MULTIPLE_CORE): a release callback run under the class lock
