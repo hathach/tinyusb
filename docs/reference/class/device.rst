@@ -132,7 +132,10 @@ Core API and callbacks
    * - ``tud_connected()`` / ``tud_mounted()`` / ``tud_ready()``
      - Reports progressively stronger states: bus activity, configured by the
        host, and configured plus not suspended.  Use ``tud_ready()`` before
-       initiating normal traffic.
+       initiating normal traffic.  Where the controller does not detect VBUS
+       (for example RP2040 and SAMD), unplugging a configured device that stays
+       powered looks like a suspend: only ``tud_ready()`` turns ``false``, and
+       ``tud_umount_cb()`` is not called.  To know whether a cable is plugged in, sense VBUS on the board.
    * - ``tud_suspended()`` / ``tud_remote_wakeup()``
      - Tests suspend state and requests remote wakeup.  Wakeup succeeds only
        when the host enabled it and the device is suspended.
