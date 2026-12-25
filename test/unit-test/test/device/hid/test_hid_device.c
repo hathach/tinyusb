@@ -167,13 +167,15 @@ static bool hid_in_xfer(uint8_t rhport, uint8_t ep, uint8_t* buf, uint16_t len, 
   return true;
 }
 
-// a report that does not fit, or has no data, is refused and leaves the IN endpoint free for the next one (#2087)
+// a report that does not fit, or is NULL with a nonzero length, is refused and leaves the IN endpoint free for the
+// next one (#2087)
 void test_refused_report_leaves_endpoint_free(void) {
   static const uint8_t report[CFG_TUD_HID_EP_BUFSIZE + 1] = { 0x5A, 0xA5 };
   dcd_edpt_xfer_Stub(hid_in_xfer);
 
   TEST_ASSERT_FALSE(tud_hid_report(0, report, sizeof(report)));
   TEST_ASSERT_FALSE(tud_hid_report(REPORT_ID, report, CFG_TUD_HID_EP_BUFSIZE)); // no room for the report ID
+  TEST_ASSERT_FALSE(tud_hid_report(REPORT_ID, report, UINT16_MAX)); // length + report ID must not wrap
   TEST_ASSERT_FALSE(tud_hid_report(0, NULL, 1));
   TEST_ASSERT_EQUAL(0, in_report_len);
 
