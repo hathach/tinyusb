@@ -703,8 +703,13 @@ static void done_queue_isr(uint8_t hostid) {
                                 (qtd->condition_code == OHCI_CCODE_STALL) ? XFER_RESULT_STALLED : XFER_RESULT_FAILED;
     qtd->used = 0; // free TD
     if ((qtd->delay_interrupt == OHCI_INT_ON_COMPLETE_YES) || (event != XFER_RESULT_SUCCESS)) {
-      const ohci_ed_t* ed = gtd_get_ed(qtd);
+      ohci_ed_t* ed = gtd_get_ed(qtd);
       const ohci_ed_word0_t ed_w0 = ed->w0;
+      if (event == XFER_RESULT_FAILED && ed_w0.ep_number != 0) {
+        // Any error halts the ED (OHCI 1.0a §4.6): let the next transfer run. After a STALL the device is halted too,
+        // and EP0 needs nothing: its next TD overwrites HeadP, which holds the halt
+        ed->td_head.halted = 0;
+      }
       const uint32_t xferred_bytes = gtd_get_extra_data(qtd)->expected_bytes - gtd_xfer_byte_left((uint32_t)qtd->buffer_end, (uint32_t)qtd->current_buffer_pointer);
       uint8_t dir = (ed_w0.ep_number == 0) ? (qtd->pid == PID_IN) : (ed_w0.pid == PID_IN);
       const uint8_t ep_addr = tu_edpt_addr(ed_w0.ep_number, dir);

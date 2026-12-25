@@ -23,6 +23,7 @@ static unsigned accesses, frames, clear_delay;
 static unsigned first_frame, irq_from;
 static uint32_t irq_enable;
 static bool frozen, retire, irq_pending;
+static uint32_t retire_code; // ConditionCode a TD retires with: an error halts its ED
 static ohci_gtd_t* in_flight[LIST_COUNT];
 static ohci_ed_t* in_flight_ed; // its HeadP may not change before the frame that starts after it is skipped
 static uint8_t buffer[8][MPS];
@@ -58,7 +59,8 @@ static ohci_gtd_t* fetch_async(uint32_t enable, uint32_t filled, uint32_t head, 
 static void retire_td(ohci_gtd_t* td) {
   ohci_ed_t* ed = gtd_get_ed(td);
   ed->td_head.address = td->next | (ed->td_head.address & 0x0fu);
-  td->condition_code = OHCI_CCODE_NO_ERROR;
+  ed->td_head.halted = (retire_code != OHCI_CCODE_NO_ERROR);
+  td->condition_code = retire_code;
   td->current_buffer_pointer = NULL;
   td->next = regs.done_head;
   regs.done_head = (uint32_t)(uintptr_t)td;
@@ -126,7 +128,7 @@ static void reset(void) {
   in_flight_ed = NULL;
   memset(buffer, CPU_BYTE, sizeof(buffer));
   frozen = retire = irq_pending = false;
-  irq_enable = irq_from = 0;
+  irq_enable = irq_from = retire_code = 0;
   irq_status = irq_clear = accesses = clear_delay = 0;
   frames = first_frame;
   assert(hcd_init(0, NULL));
@@ -246,6 +248,25 @@ static void test_clear_stall(uint8_t type, bool halted, bool frames_start) {
   }
 }
 
+// An error other than a STALL halts the ED too, but the next transfer runs, with the toggle kept
+static void test_xfer_after_error(uint8_t type, uint32_t code) {
+  reset();
+  open_ep(1, 0x81, type, MPS);
+  ohci_ed_t* ed = ed_from_addr(1, 0x81);
+  ed->td_head.toggle = 1;
+  retire = true;
+  retire_code = code;
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer[0], MPS));
+  run_frames(4);
+  assert_buffer(0, DMA_BYTE);
+  assert(ed->td_head.toggle && ed->td_head.halted == (code == OHCI_CCODE_STALL));
+
+  retire_code = OHCI_CCODE_NO_ERROR;
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer[1], MPS));
+  run_frames(4);
+  assert_buffer(1, code == OHCI_CCODE_STALL ? CPU_BYTE : DMA_BYTE);
+}
+
 int main(void) {
   for (first_frame = 0xfffa; first_frame <= 0x10000; first_frame++) { // the frame number wraps in one of the waits
     test_buffer_released(1, 0x81, TUSB_XFER_BULK);
@@ -263,6 +284,9 @@ int main(void) {
     test_clear_stall(TUSB_XFER_BULK, i == 0, i != 2);
     test_clear_stall(TUSB_XFER_INTERRUPT, i == 0, i != 2);
   }
+  test_xfer_after_error(TUSB_XFER_BULK, OHCI_CCODE_DEVICE_NOT_RESPONDING);
+  test_xfer_after_error(TUSB_XFER_INTERRUPT, OHCI_CCODE_DATA_TOGGLE_MISMATCH);
+  test_xfer_after_error(TUSB_XFER_BULK, OHCI_CCODE_STALL);
   puts("OHCI device close and clear stall checks passed");
   return 0;
 }
