@@ -547,7 +547,7 @@ void test_strings_are_read_length_first(void) {
   uint16_t len[8];
   const uint8_t  expected_index[8] = {0, 0, 1, 1, 2, 2, 3, 3};
   const uint16_t expected_len[8]   = {2, 6, 2, 6, 2, 6, 2, 6};
-  TEST_ASSERT_EQUAL(8, read_strings(0xCafe, 0x4000, index, len, 8));
+  TEST_ASSERT_EQUAL(8, read_strings(0x27C1, 0x0859, index, len, 8)); // not the vendor of the WCH touch controller
   TEST_ASSERT_EQUAL_UINT8_ARRAY(expected_index, index, 8);
   TEST_ASSERT_EQUAL_UINT16_ARRAY(expected_len, len, 8);
 }
@@ -561,8 +561,4 @@ void test_strings_of_wch_touch_are_read_whole(void) {
   TEST_ASSERT_EQUAL(4, read_strings(0x27C0, 0x0859, index, len, 8));
   TEST_ASSERT_EQUAL_UINT8_ARRAY(expected_index, index, 4);
   TEST_ASSERT_EQUAL_UINT16_ARRAY(expected_len, len, 4);
-
-  // the same product ID of another vendor is not the touch controller
-  setUp();
-  TEST_ASSERT_EQUAL(8, read_strings(0x27C1, 0x0859, index, len, 8));
 }
