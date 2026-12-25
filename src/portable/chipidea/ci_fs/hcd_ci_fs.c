@@ -33,6 +33,13 @@
 //--------------------------------------------------------------------+
 // TOK_PID_* and buffer_descriptor_t are shared with the device driver in ci_fs_type.h
 
+/* No token starts within this many full-speed byte times before the SOF, so the longest transaction has to fit, in bit
+ * times (USB 2.0 5.11.3), with 48 more for the controller:
+ * - full speed, 64 bytes: 711, and 41 as a hub may end the device's answer that early (EOF1, 11.2.5.2)
+ * - low speed on the root port, 8 bytes: 1394 */
+#define SOF_THLD_FULL_SPEED ((711 + 41 + 48 + 7) / 8)
+#define SOF_THLD_LOW_SPEED  ((1394 + 48 + 7) / 8)
+
 typedef struct TU_ATTR_PACKED
 {
   union {
@@ -320,8 +327,11 @@ static void process_tokdne(uint8_t rhport)
 static void process_attach(uint8_t rhport)
 {
   unsigned ctl = CI_REG->CTL;
+  /* Safe to change here, as SOFs are off: raised while they run, it can hang the controller (K64 erratum e7919) */
+  CI_REG->SOF_THLD = SOF_THLD_FULL_SPEED;
   if (!(ctl & USB_CTL_JSTATE_MASK)) {
     /* The attached device is a low speed device. */
+    CI_REG->SOF_THLD = SOF_THLD_LOW_SPEED;
     CI_REG->ADDR = USB_ADDR_LSEN_MASK;
     CI_REG->EP[0].CTL = USB_ENDPT_HOSTWOHUB_MASK;
   }
@@ -375,8 +385,6 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   }
   CI_REG->CTL &= ~USB_CTL_ODDRST_MASK;
 
-  CI_REG->SOF_THLD = 74; /* for 64-byte packets */
-  // CI_REG->SOF_THLD = 144; /* for low speed 8-byte packets */
   CI_REG->CTL     = USB_CTL_HOSTMODEEN_MASK | USB_CTL_SE0_MASK;
   CI_REG->USBCTRL = USB_USBCTRL_PDE_MASK;
 

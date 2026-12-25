@@ -94,7 +94,7 @@ static inline void take_irq(void) {
 void irq_set(bool enable) { irq_enabled = enable; }
 bool irq_get(void) { return irq_enabled; }
 void hcd_event_handler(hcd_event_t const* e, bool in_isr) {
-  if (e->event_id == HCD_EVENT_DEVICE_REMOVE) { return; }
+  if (e->event_id == HCD_EVENT_DEVICE_ATTACH || e->event_id == HCD_EVENT_DEVICE_REMOVE) { return; }
   assert(in_isr && e->event_id == HCD_EVENT_XFER_COMPLETE);
   events++;
   event = *e;
