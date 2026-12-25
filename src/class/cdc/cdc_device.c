@@ -333,6 +333,10 @@ uint16_t cdcd_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, uint16
                                      p_cdc->rx_stream.ep_buf == NULL ||
                                      tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_CDC_RX_EPSIZE, false)),
                   0);
+        // The software FIFO, CFG_TUD_CDC_RX_BUFSIZE, must hold a packet too: else none is ever received
+        TU_ASSERT(tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN ||
+                    tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_CDC_RX_BUFSIZE, false),
+                  0);
 
         TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
         if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
@@ -356,7 +360,11 @@ uint16_t cdcd_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, uint16
           tu_edpt_stream_clear(stream_rx);
   #endif
 
-          TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0); // prepare for incoming data
+          // prepare for incoming data. Unread data in a persistent FIFO can leave no room for a packet: reading or
+          // flushing it starts the receive then
+          if (!CFG_TUD_CDC_RX_PERSISTENT || tu_fifo_remaining(&stream_rx->ff) >= stream_rx->mps) {
+            TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0);
+          }
         }
       }
 

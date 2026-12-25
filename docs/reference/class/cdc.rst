@@ -22,7 +22,8 @@ Enable ``CFG_TUD_CDC`` with the required port count and add one
    * - ``CFG_TUD_CDC_RX_BUFSIZE`` / ``CFG_TUD_CDC_TX_BUFSIZE``
      - Device bulk maximum
      - Software FIFO capacity in each direction.  Larger FIFOs absorb longer
-       application scheduling gaps.
+       application scheduling gaps.  The RX FIFO must hold at least one packet,
+       the ``_epsize`` of ``TUD_CDC_DESCRIPTOR``.
    * - ``CFG_TUD_CDC_RX_EPSIZE`` / ``CFG_TUD_CDC_TX_EPSIZE``
      - Device bulk maximum
      - Endpoint transfer buffer per direction, at least the ``_epsize`` of
