@@ -1931,12 +1931,17 @@ def _usbtest_verdict(board: Board, data: dict, out: str, passed: int, failed: in
 _dut_port: dict = {}   # board uid -> (busport, speed) last seen: a stuck port stops enumerating
 
 
+def scan_dut(board: Board) -> list:
+    """usb_scan's devices with the board's serial: an example's, then usbtest's."""
+    return usb_observe.usb_scan(vid='cafe', serial=board['uid']) + \
+        usb_observe.usb_scan(vid_pid=(usbtest.VID, usbtest.PID), serial=board['uid'])
+
+
 def reset_dut_tt(board: Board) -> bool:
     """Reset the TT of the board's hub port before a flash (helper/hil_tt): a leaked TT
     buffer from the previous test would otherwise fail this one's enumeration. False when
     hil_tt.reset_tt could not confirm the reset."""
-    found = usb_observe.usb_scan(vid='cafe', serial=board['uid']) + \
-        usb_observe.usb_scan(vid_pid=(usbtest.VID, usbtest.PID), serial=board['uid'])
+    found = scan_dut(board)
     if len(found) > 1:
         return True  # one serial on two ports (dual-port parts mid-reflash): no safe target
     if found:
@@ -1952,6 +1957,24 @@ def reset_dut_tt(board: Board) -> bool:
         return hil_tt.reset_tt(*_dut_port[board['uid']],
                                run=lambda cmd, **kw: hil_util.run_cmd(cmd, **kw))
     return True
+
+
+def dut_enumerations(board: Board) -> dict:
+    """{sysfs dir: enumeration_id} of the board's present enumerations. usb_scan leaves out a device whose serial it
+    could not read, so whatever sits on the board's last known port counts too."""
+    found = {dev['dir']: dev['ino'] for dev in scan_dut(board)}
+    if board['uid'] in _dut_port:
+        port_dir = os.path.join(usb_observe.SYS_USB_DEVICES, _dut_port[board['uid']][0])
+        if (ino := usb_observe.enumeration_id(port_dir)) is not None:
+            found[port_dir] = ino
+    return found
+
+
+def await_enumerations_gone(old: dict) -> None:
+    """After a flash, wait for the previous image's enumerations to end: the kernel can lag behind the reset, and a
+    test would open their by-id node. One a re-flash never dropped off the bus stays, so go on without it."""
+    if not wait_until(lambda: all(usb_observe.enumeration_id(d) != ino for d, ino in old.items()), step=0.05):
+        print('previous enumeration still present after the flash', flush=True)
 
 
 def test_example(board: Board, variant: str, example: str) -> tuple[int, str, str | None]:
@@ -2020,6 +2043,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                     # refusing would fail every later test on it; a late Reset_TT from
                     # the timed-out helper can still disturb this attempt, so name it
                     print('Reset_TT unconfirmed before flash', flush=True)
+                old_enumerations = dut_enumerations(board)
                 t_flash = time.monotonic()
                 try:
                     ret = hil_flash.flash_primitive(board['flasher']['name'])(board, str(fw_name))
@@ -2042,6 +2066,8 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                 if not flash_ok and \
                         hil_flash.rescue_openocd(board, hil_util.cmd_stdout_text(ret.stdout)):
                     log_line(f'{variant} {example}: DAP wedged, rescued via Rescue DP')
+                if flash_ok:
+                    await_enumerations_gone(old_enumerations)
             if flash_ok:
                 try:
                     tret = globals()[f'test_{example.replace("/", "_")}'](board)
