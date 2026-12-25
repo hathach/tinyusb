@@ -115,7 +115,7 @@ int board_uart_write(void const * buf, int len)
     messible_in_write(buf8[count]);
     count++;
   }
-  return count;
+  return len; // the rest is dropped: sys_write() retries a short count, forever if no debug reader drains the FIFO
 }
 
 #if CFG_TUSB_OS == OPT_OS_NONE
