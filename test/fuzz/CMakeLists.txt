@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(tinyusb_fuzz C CXX)
 
 cmake_path(SET TOP NORMALIZE ${CMAKE_CURRENT_LIST_DIR}/../..)
-set(TINYUSB_FUZZ_TARGET "" CACHE STRING "Harness to configure: cdc, msc, msc_bot, net, net_ncm, usbh_enum, msch_open or hid_parse; empty for all")
+set(TINYUSB_FUZZ_TARGET "" CACHE STRING "Harness to configure: cdc, msc, msc_bot, net, net_ncm, net_dhcp_dns, usbh_enum, msch_open or hid_parse; empty for all")
 
 if (NOT CMAKE_C_COMPILER_ID MATCHES "Clang" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   message(FATAL_ERROR "fuzz harnesses need clang: configure with CC=clang CXX=clang++")
@@ -54,6 +54,12 @@ function(fuzz_target_common TARGET)
   target_compile_options(${TARGET} PRIVATE -ffunction-sections -fdata-sections -fno-strict-aliasing ${FUZZ_WARNINGS} ${FUZZ_OPTIONS})
   target_link_options(${TARGET} PRIVATE -fuse-ld=lld -Wl,--gc-sections)
   set_target_properties(${TARGET} PROPERTIES C_STANDARD 99 CXX_STANDARD 17 LINKER_LANGUAGE CXX)
+endfunction()
+
+function(fuzz_require_lwip)
+  if (NOT EXISTS ${TOP}/lib/lwip/src/include/lwip/init.h)
+    message(FATAL_ERROR "lib/lwip is missing: run python3 tools/get_deps.py lib/lwip")
+  endif ()
 endfunction()
 
 # Replay the seed archive once (local libFuzzer builds only; OSS-Fuzz exercises its own engines)
@@ -116,9 +122,7 @@ endif ()
 
 if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "net")
   # lwIP headers only (rndis_reports.c needs netif/ethernet.h); fetched by tools/get_deps.py
-  if (NOT EXISTS ${TOP}/lib/lwip/src/include/lwip/init.h)
-    message(FATAL_ERROR "lib/lwip is missing: run python3 tools/get_deps.py lib/lwip")
-  endif ()
+  fuzz_require_lwip()
   fuzz_add_device_harness(net
     SOURCES
       ${TOP}/src/class/cdc/cdc_device.c
@@ -139,6 +143,21 @@ if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "net_ncm")
   target_include_directories(net_ncm PRIVATE ${DIR} ${TOP}/src)
   fuzz_target_common(net_ncm)
   fuzz_add_seed_test(net_ncm SEED ${DIR}/net_ncm_seed_corpus.zip)
+endif ()
+
+# DHCP and DNS servers of lib/networking over lwIP's pbuf code; fuzz.c stubs the UDP API.
+if (TINYUSB_FUZZ_TARGET STREQUAL "" OR TINYUSB_FUZZ_TARGET STREQUAL "net_dhcp_dns")
+  set(DIR ${CMAKE_CURRENT_LIST_DIR}/device/net_dhcp_dns)
+  set(LWIP ${TOP}/lib/lwip/src)
+  fuzz_require_lwip()
+  set(LWIP_SOURCES ${LWIP}/core/def.c ${LWIP}/core/mem.c ${LWIP}/core/memp.c ${LWIP}/core/pbuf.c
+    ${LWIP}/core/ipv4/ip4_addr.c)
+  set_source_files_properties(${LWIP_SOURCES} PROPERTIES COMPILE_OPTIONS -w)
+  add_executable(net_dhcp_dns ${DIR}/fuzz.c ${TOP}/lib/networking/dhserver.c ${TOP}/lib/networking/dnserver.c
+    ${LWIP_SOURCES})
+  target_include_directories(net_dhcp_dns PRIVATE ${DIR} ${TOP}/lib/networking ${LWIP}/include)
+  fuzz_target_common(net_dhcp_dns)
+  fuzz_add_seed_test(net_dhcp_dns SEED ${DIR}/net_dhcp_dns_seed_corpus.zip)
 endif ()
 
 # Host configuration enumeration and control-transfer stages with a synthetic HCD.
