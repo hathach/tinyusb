@@ -736,7 +736,7 @@ bool cdch_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t 
 static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
   const tusb_desc_endpoint_t *ep_out;
   const tusb_desc_endpoint_t *ep_in;
-  p_desc = tu_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in);
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in);
   TU_VERIFY(p_desc, NULL); // the parser asserted
 
   // fits the endpoint buffer: tuh_edpt_open() bounds a bulk size to TUH_EPSIZE_BULK_MAX, see TU_VERIFY_STATIC above

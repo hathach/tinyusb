@@ -492,15 +492,11 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
   p_midi->itf_num = desc_midi->bInterfaceNumber;
   (void) p_midi->itf_num;
 
-  // Skip to the first endpoint, without leaving this interface
-  do {
-    p_desc = tu_desc_next(p_desc);
-  } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
-           TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
 
   const tusb_desc_endpoint_t *ep_out;
   const tusb_desc_endpoint_t *ep_in;
-  p_desc = tu_edpt_pair_parse(p_desc, desc_end, desc_midi->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, desc_midi->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
   TU_VERIFY(p_desc, 0); // the parser asserted
 
   if (ep_out != NULL) {

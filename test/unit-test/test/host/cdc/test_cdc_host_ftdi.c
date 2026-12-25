@@ -46,9 +46,10 @@ bool tuh_descriptor_get_device_local(uint8_t daddr, tusb_desc_device_t *desc) {
   return true;
 }
 
-// tusb.c's parser (tested in test_tu_edpt_pair_parse): linking tusb.c would clash with the stream stubs below
-const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
-                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+// tusb.c's parser (tested in test_tu_desc_edpt_pair_parse): linking tusb.c would clash with the stream stubs below
+const uint8_t *tu_desc_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                                       uint8_t xfer_type, const tusb_desc_endpoint_t **ep_out,
+                                       const tusb_desc_endpoint_t **ep_in) {
   TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
   *ep_out = NULL;
   *ep_in  = NULL;
