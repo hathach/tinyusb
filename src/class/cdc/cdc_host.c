@@ -817,6 +817,9 @@ static void set_config_complete(cdch_interface_t *p_cdc, bool success) {
     const uint8_t idx = get_idx_by_ptr(p_cdc);
     p_cdc->mounted    = true;
     tuh_cdc_mount_cb(idx);
+    if (p_cdc->daddr != daddr) {
+      return; // the callback ran tuh_task(), which removed the device
+    }
     // Prepare for incoming data
     tu_edpt_stream_read_xfer(&p_cdc->stream.rx);
   } else {

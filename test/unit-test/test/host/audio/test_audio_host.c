@@ -297,9 +297,18 @@ bool tuh_connected(uint8_t daddr) {
 }
 
 static uint8_t set_config_complete_count;
+static uint8_t mount_cb_count;
+static bool    unplug_in_mount_cb; // a tuh_task() in the callback removes the device
+
+void tuh_audio_mount_cb(uint8_t idx) {
+  mount_cb_count++;
+  if (unplug_in_mount_cb) {
+    audioh_close(tuh_audio_get_dev_addr(idx));
+  }
+}
 
 void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
-  (void)dev_addr;
+  TEST_ASSERT_NOT_EQUAL_MESSAGE(0, dev_addr, "usbh asserts on address 0");
   (void)itf_num;
   set_config_complete_count++;
 }
@@ -1043,6 +1052,8 @@ static void complete_feedback_xfer(uint32_t feedback_q16, uint8_t length) {
 void setUp(void) {
   device_connected = true;
   set_config_complete_count = 0;
+  unplug_in_mount_cb = false;
+  mount_cb_count = 0;
   test_speed = TUSB_SPEED_FULL;
 
   interface_set_result = true;
@@ -2695,4 +2706,14 @@ void test_audio_host_unplug_during_feature_unit_discovery_does_not_mount(void) {
   TEST_ASSERT_FALSE(tuh_audio_mounted(0));
   TEST_ASSERT_EQUAL_UINT8(0, set_config_complete_count);
   audioh_close(AUDIO_DEV_ADDR);
+}
+
+// The slot of a device removed in its mount callback has no address to complete the configuration with (#4433)
+void test_audio_host_unplug_in_mount_cb_does_not_complete(void) {
+  unplug_in_mount_cb = true;
+  open_descriptors(playback_fu_without_mute_volume, sizeof(playback_fu_without_mute_volume));
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  TEST_ASSERT_EQUAL_UINT8(1, mount_cb_count);
+  TEST_ASSERT_FALSE(tuh_audio_mounted(0));
+  TEST_ASSERT_EQUAL_UINT8(0, set_config_complete_count);
 }

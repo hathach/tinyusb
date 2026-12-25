@@ -307,10 +307,24 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
   return n;
 }
 
+static bool unplug_in_descriptor_cb;
+static bool replace_in_mount_cb; // the device is removed and another one opened, by a tuh_task() in the callback
+
+void tuh_midi2_descriptor_cb(uint8_t idx, const tuh_midi2_descriptor_cb_t *desc_cb_data) {
+  (void) idx; (void) desc_cb_data;
+  if (unplug_in_descriptor_cb) {
+    midih2_close(1);
+  }
+}
+
 void tuh_midi2_mount_cb(uint8_t idx, const tuh_midi2_mount_cb_t *mount_cb_data) {
   (void) idx;
   last_mount = *mount_cb_data;
   mount_count++;
+  if (replace_in_mount_cb) {
+    midih2_close(1);
+    TEST_ASSERT_NOT_EQUAL(0, midih2_open(0, 2, (const tusb_desc_interface_t *) desc_shared, sizeof(desc_shared)));
+  }
 }
 
 void tuh_midi2_umount_cb(uint8_t idx) {
@@ -403,6 +417,8 @@ static void assert_ump_write_goes_to(uint8_t daddr, uint8_t ep_addr) {
 
 void setUp(void) {
   device_connected = true;
+  unplug_in_descriptor_cb = false;
+  replace_in_mount_cb = false;
   reset_records();
   close_supported = true;
   open_refused_ep = 0;
@@ -1070,4 +1086,24 @@ void test_set_interface_unplug_does_not_mount(void) {
   TEST_ASSERT_EQUAL(0, mount_count);
   TEST_ASSERT_EQUAL(1, config_complete_count); // Audio Control passed through only
   TEST_ASSERT_EQUAL(0, closed_count);
+}
+
+// An application callback may run tuh_task(), which can remove the device: no mount is reported for it afterwards,
+// as no unmount would follow (#4433)
+void test_unplug_in_descriptor_cb_does_not_mount(void) {
+  unplug_in_descriptor_cb = true;
+  enumerate(1, desc_shared, sizeof(desc_shared));
+  TEST_ASSERT_EQUAL(0, mount_count);
+  TEST_ASSERT_FALSE(tuh_midi2_mounted(0));
+  TEST_ASSERT_EQUAL(1, config_complete_count); // Audio Control passed through only
+}
+
+// The next device took the slot: its reception starts once it is configured, not with the removed one
+void test_replaced_in_mount_cb_does_not_arm_new_device(void) {
+  replace_in_mount_cb = true;
+  enumerate(1, desc_shared, sizeof(desc_shared));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(1, umount_count);
+  TEST_ASSERT_EQUAL(0, xfer_count);
+  TEST_ASSERT_EQUAL(1, config_complete_count); // Audio Control passed through only
 }

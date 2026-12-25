@@ -2603,10 +2603,14 @@ static void audioh_mount_feature_unit_next(uint8_t idx) {
     ctrl->fu.mount.stream_idx++;
   }
 
-  p_audio->mounted = true;
-  TU_LOG_DRV("  AUDIO mounted: addr = %u index = %u\r\n", p_audio->daddr, idx);
+  const uint8_t daddr = p_audio->daddr;
+  p_audio->mounted    = true;
+  TU_LOG_DRV("  AUDIO mounted: addr = %u index = %u\r\n", daddr, idx);
   tuh_audio_mount_cb(idx);
-  usbh_driver_set_config_complete(p_audio->daddr, p_audio->ac_itf_num);
+  if (p_audio->daddr != daddr) {
+    return; // the callback ran tuh_task(), which removed the device
+  }
+  usbh_driver_set_config_complete(daddr, p_audio->ac_itf_num);
 }
 
 static void audioh_mount_feature_unit_complete(tuh_xfer_t *xfer) {

@@ -706,6 +706,9 @@ static void midih2_set_config_complete(midih2_interface_t *p_midi, uint8_t idx) 
                       p_midi->tx_cable_count_alt0 : p_midi->tx_cable_count_alt1,
   };
   tuh_midi2_descriptor_cb(idx, &desc_cb);
+  if (p_midi->daddr != dev_addr) {
+    return; // the callback ran tuh_task(), which removed the device
+  }
 
   // Mark as mounted
   TU_LOG_DRV("MIDI2 mounted addr = %u, alt = %u, protocol = %u\r\n",
@@ -722,6 +725,9 @@ static void midih2_set_config_complete(midih2_interface_t *p_midi, uint8_t idx) 
     .tx_cable_count = desc_cb.tx_cable_count,
   };
   tuh_midi2_mount_cb(idx, &mount_cb);
+  if (p_midi->daddr != dev_addr) {
+    return; // removed as above
+  }
 
   // Prepare RX transfer
   tu_edpt_stream_read_xfer(&p_midi->ep_stream.rx);

@@ -33,15 +33,17 @@ void cdc_breakpoint_hook(void) {
 //--------------------------------------------------------------------+
 // Host stack and bulk stream stubs. Control requests use the real CDC driver.
 //--------------------------------------------------------------------+
+static uint8_t bus_addr; // address of the device on the bus
+
 bool tuh_vid_pid_get(uint8_t daddr, uint16_t *vid, uint16_t *pid) {
-  TEST_ASSERT_EQUAL(DEV_ADDR, daddr);
+  TEST_ASSERT_EQUAL(bus_addr, daddr);
   *vid = device_desc.idVendor;
   *pid = device_desc.idProduct;
   return true;
 }
 
 bool tuh_descriptor_get_device_local(uint8_t daddr, tusb_desc_device_t *desc) {
-  TEST_ASSERT_EQUAL(DEV_ADDR, daddr);
+  TEST_ASSERT_EQUAL(bus_addr, daddr);
   *desc = device_desc;
   return true;
 }
@@ -68,7 +70,7 @@ const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end
 }
 
 bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
-  TEST_ASSERT_EQUAL(DEV_ADDR, daddr);
+  TEST_ASSERT_EQUAL(bus_addr, daddr);
   TEST_ASSERT_TRUE(desc_ep->bEndpointAddress == EP_IN || desc_ep->bEndpointAddress == EP_OUT ||
                    desc_ep->bEndpointAddress == EP_NOTIF);
   if (desc_ep->bEndpointAddress == edpt_open_fail_addr) {
@@ -160,8 +162,10 @@ uint32_t tu_edpt_stream_read(tu_edpt_stream_t *s, void *buffer, uint32_t bufsize
   return tu_fifo_read_n(&s->ff, buffer, (uint16_t) bufsize);
 }
 
+static uint8_t read_xfer_daddr; // device of the last reception started
+
 uint32_t tu_edpt_stream_read_xfer(tu_edpt_stream_t *s) {
-  (void) s;
+  read_xfer_daddr = s->hwid;
   return 0;
 }
 
@@ -189,7 +193,18 @@ static void open_ftdi_unconfigured(uint16_t version, uint8_t itf_num) {
     7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
     7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
   };
-  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, bus_addr, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+}
+
+static bool replace_in_mount_cb; // the device is removed and another one opened, by a tuh_task() in the callback
+
+void tuh_cdc_mount_cb(uint8_t idx) {
+  (void) idx;
+  if (replace_in_mount_cb) {
+    cdch_close(DEV_ADDR);
+    bus_addr = DEV_ADDR + 1;
+    open_ftdi_unconfigured(0x0600, 0);
+  }
 }
 
 static uint8_t open_ftdi(uint16_t version, uint8_t itf_num) {
@@ -230,6 +245,9 @@ static void check_baudrate(uint8_t idx, uint32_t baud, uint16_t value, uint16_t 
 
 void setUp(void) {
   device_connected = true;
+  bus_addr = DEV_ADDR;
+  replace_in_mount_cb = false;
+  read_xfer_daddr = 0;
   memset(&device_desc, 0, sizeof(device_desc));
   pending = false;
   request_count = callback_count = configured_count = 0;
@@ -528,6 +546,20 @@ void test_close_reports_umount_only_for_mounted_interface(void) {
   open_ftdi(0x0600, 0);
   cdch_close(DEV_ADDR);
   TEST_ASSERT_EQUAL(1, umount_count);
+}
+
+// The next device took the slot of one removed in its mount callback: its reception starts once it is configured, not
+// with the removed one (#4433)
+void test_replaced_in_mount_cb_does_not_arm_new_device(void) {
+  replace_in_mount_cb = true;
+  open_ftdi_unconfigured(0x0600, 0);
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+  complete_request();
+  complete_request();
+  TEST_ASSERT_EQUAL(0, tuh_cdc_itf_get_index(DEV_ADDR + 1, 0));
+  TEST_ASSERT_EQUAL(0, read_xfer_daddr);
+  TEST_ASSERT_EQUAL(0, configured_count);
+  cdch_close(DEV_ADDR + 1);
 }
 
 //--------------------------------------------------------------------+

@@ -49,9 +49,12 @@ bool tuh_edpt_open(uint8_t daddr, const tusb_desc_endpoint_t *desc_ep) {
   return true;
 }
 
+static uint8_t configured_count;
+
 void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
   (void)dev_addr;
   (void)itf_num;
+  configured_count++;
 }
 
 // tu_edpt_stream_read_xfer_complete() references it for device streams, a host stream never calls it
@@ -113,9 +116,17 @@ void tuh_midi_descriptor_cb(uint8_t idx, const tuh_midi_descriptor_cb_t *desc_cb
   desc_cb_element  = desc_cb_data->desc_element;
 }
 
+static bool replace_in_mount_cb; // the device is removed and another one opened, by a tuh_task() in the callback
+
 void tuh_midi_mount_cb(uint8_t idx, const tuh_midi_mount_cb_t *mount_cb_data) {
   (void) idx;
   mount_data = *mount_cb_data;
+  if (replace_in_mount_cb) {
+    midih_close(MIDI_DEV_ADDR);
+    TEST_ASSERT_EQUAL(sizeof(midi_itf_desc), midih_open(0, MIDI_DEV_ADDR + 1,
+                                                        (const tusb_desc_interface_t *)midi_itf_desc,
+                                                        sizeof(midi_itf_desc)));
+  }
 }
 
 void tuh_midi_umount_cb(uint8_t idx) {
@@ -142,6 +153,7 @@ static void receive_packets(const uint8_t *data, uint16_t len) {
 void setUp(void) {
   rx_ep_buf    = NULL;
   umount_count = 0;
+  replace_in_mount_cb = false;
   TEST_ASSERT_TRUE(midih_init());
   TEST_ASSERT_NOT_NULL(rx_ep_buf);
   TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
@@ -329,6 +341,22 @@ void test_close_unmounted_interface_skips_umount_cb(void) {
   midih_close(MIDI_DEV_ADDR);
   TEST_ASSERT_EQUAL(1, umount_count);
   TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_midi_itf_get_index(MIDI_DEV_ADDR, MIDI_ITF_NUM));
+}
+
+// The next device took the slot of one removed in its mount callback: its reception starts once it is configured, not
+// with the removed one (#4433)
+void test_replaced_in_mount_cb_does_not_arm_new_device(void) {
+  midih_close(MIDI_DEV_ADDR);
+  TEST_ASSERT_EQUAL(sizeof(midi_itf_desc),
+                    midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)midi_itf_desc, sizeof(midi_itf_desc)));
+  replace_in_mount_cb = true;
+  read_xfer_ep_addr   = 0;
+  configured_count    = 0;
+  TEST_ASSERT_TRUE(midih_set_config(MIDI_DEV_ADDR, MIDI_ITF_NUM));
+  TEST_ASSERT_EQUAL(MIDI_ITF_NUM, tuh_midi_itf_get_index(MIDI_DEV_ADDR + 1, MIDI_ITF_NUM));
+  TEST_ASSERT_EQUAL_HEX8(0, read_xfer_ep_addr);
+  TEST_ASSERT_EQUAL(0, configured_count);
+  midih_close(MIDI_DEV_ADDR + 1);
 }
 
 // A message larger than the room left in the buffer must stay in the FIFO, not be written past bufsize

@@ -357,6 +357,9 @@ bool midih_set_config(uint8_t dev_addr, uint8_t itf_num) {
     .tx_cable_count = p_midi->tx_cable_count,
   };
   tuh_midi_mount_cb(idx, &mount_cb_data);
+  if (p_midi->daddr != dev_addr) {
+    return true; // the callback ran tuh_task(), which removed the device
+  }
 
   tu_edpt_stream_read_xfer(&p_midi->ep_stream.rx); // prepare for incoming data
 
