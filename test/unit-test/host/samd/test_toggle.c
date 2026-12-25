@@ -60,12 +60,16 @@ static void transfer(uint8_t daddr, uint8_t ep_addr) {
   assert(events == 1);
 }
 
-static void open_ep(uint8_t daddr, uint8_t ep_addr, uint8_t type) {
+static void open_ep_size(uint8_t daddr, uint8_t ep_addr, uint8_t type, uint16_t mps) {
   tusb_desc_endpoint_t const desc = {
     .bLength = sizeof(desc), .bDescriptorType = TUSB_DESC_ENDPOINT, .bEndpointAddress = ep_addr,
-    .bmAttributes = {.xfer = type}, .wMaxPacketSize = 64
+    .bmAttributes = {.xfer = type}, .wMaxPacketSize = mps
   };
   assert(hcd_edpt_open(0, daddr, &desc));
+}
+
+static void open_ep(uint8_t daddr, uint8_t ep_addr, uint8_t type) {
+  open_ep_size(daddr, ep_addr, type, 64);
 }
 
 static unsigned pipes_used(void) {
@@ -118,10 +122,86 @@ static void test_control(void) {
   }
 }
 
+// The stage that runs has the packet size of its device, on an enabled pipe
+static unsigned control_stage(uint16_t mps, uint8_t size_code) {
+  unsigned const pipe = running_pipe();
+  assert(regs.HOST.HostPipe[pipe].PCFG.bit.PTYPE == USB_HOST_PTYPE_CTRL);
+  assert(usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.SIZE == size_code);
+  assert(usb_pipe_status_table[pipe].max_packet_size == mps);
+  return pipe;
+}
+
+static void control_setup(uint8_t daddr, uint16_t mps, uint8_t size_code) {
+  static uint8_t const setup[8] = {0x80, 6, 0, 1, 0, 0, 18, 0};
+  assert(hcd_setup_send(0, daddr, setup));
+  control_stage(mps, size_code);
+}
+
+static void control_data(uint8_t daddr, uint16_t mps, uint8_t size_code) {
+  assert(hcd_edpt_xfer(0, daddr, 0x80, buffer, 18));
+  unsigned const pipe = control_stage(mps, size_code);
+  assert(usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.MULTI_PACKET_SIZE == mps);
+}
+
+static void stage_done(void) {
+  USB->HOST.HostPipe[running_pipe()].PSTATUSSET.reg = USB_HOST_PSTATUSSET_PFREEZE;
+}
+
+static void control_in(uint8_t daddr, uint16_t mps, uint8_t size_code) {
+  control_setup(daddr, mps, size_code);
+  stage_done();
+  control_data(daddr, mps, size_code);
+  stage_done();
+}
+
+static void test_control_two_devices(void) {
+  memset(&regs, 0, sizeof(regs));
+  samd_free_all_pipes();
+  open_ep_size(1, 0, TUSB_XFER_CONTROL, 64);
+  control_in(1, 64, 3);
+  open_ep_size(2, 0, TUSB_XFER_CONTROL, 8);
+  control_in(2, 8, 0);
+  control_in(1, 64, 3);
+  control_in(2, 8, 0);
+  hcd_device_close(0, 2); // had the pipe last
+  control_in(1, 64, 3);
+}
+
+// Enumeration opens EP0 of a new device while a control transfer of another one is under way
+static void test_control_open_between(void) {
+  memset(&regs, 0, sizeof(regs));
+  samd_free_all_pipes();
+  open_ep_size(1, 0, TUSB_XFER_CONTROL, 64);
+  control_setup(1, 64, 3);
+  stage_done();
+  open_ep_size(2, 0, TUSB_XFER_CONTROL, 8);
+  control_data(1, 64, 3);
+  stage_done();
+  control_in(2, 8, 0);
+}
+
+static void test_control_open_during(void) {
+  memset(&regs, 0, sizeof(regs));
+  samd_free_all_pipes();
+  open_ep_size(1, 0, TUSB_XFER_CONTROL, 64);
+  control_setup(1, 64, 3);
+  Usb const before = regs;
+  open_ep_size(2, 0, TUSB_XFER_CONTROL, 8);
+  control_stage(64, 3);
+  assert(memcmp(&before, &regs, sizeof(regs)) == 0);
+  stage_done();
+  control_data(1, 64, 3);
+  stage_done();
+  control_in(2, 8, 0);
+}
+
 int main(void) {
+  test_control_two_devices();
+  test_control_open_between();
+  test_control_open_during();
   test_bulk(0x01, 0x82);
   test_bulk(0x01, 0x81);
   test_control();
-  puts("SAMD data toggles: ok");
+  puts("SAMD data toggles and EP0 sizes: ok");
   return 0;
 }

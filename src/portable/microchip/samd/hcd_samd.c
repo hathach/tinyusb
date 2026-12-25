@@ -50,6 +50,8 @@ CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static volatile usb_pipe_status_t usb_pipe
 
 CFG_TUH_MEM_SECTION CFG_TUH_MEM_ALIGN static volatile uint32_t fake_fnum;
 
+static uint8_t ep0_size[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1]; // by device address: EP0 of all devices share a pipe
+
 // The pipe of an endpoint: one per direction, as a pipe holds a single data toggle
 static uint8_t samd_find_pipe(uint8_t dev_addr, uint8_t ep_addr)
 {
@@ -115,6 +117,15 @@ static uint8_t samd_configure_pipe(uint8_t dev_addr, uint8_t ep_addr)
   pipe_status->ep_addr = ep_addr;
   usb_pipe_table[pipe].HostDescBank[0].CTRL_PIPE.bit.PDADDR = dev_addr;
   usb_pipe_table[pipe].HostDescBank[0].CTRL_PIPE.bit.PEPNUM = tu_edpt_number(ep_addr);
+
+  // EP0 of every device: the pipe may hold the size of another one, or be free since that one closed. The type goes
+  // first, the registers below are held in reset while the pipe is disabled
+  if (tu_edpt_number(ep_addr) == 0) {
+    USB->HOST.HostPipe[pipe].PCFG.bit.PTYPE = USB_HOST_PTYPE_CTRL;
+    const uint16_t mps = ep0_size[dev_addr];
+    pipe_status->max_packet_size = mps;
+    usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.SIZE = USB_PCKSIZE_ENUM(mps);
+  }
 
   // token specific configuration
   USB->HOST.HostPipe[pipe].PCFG.bit.PTOKEN = token;
@@ -542,6 +553,12 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
   const uint8_t bmAttributes = (ep_desc->bmAttributes.xfer)       |
                               ((ep_desc->bmAttributes.sync) << 2) |
                               ((ep_desc->bmAttributes.usage) << 4);
+
+  // the shared pipe may be running a control transfer of another device: each stage configures it
+  if (tu_edpt_number(ep_addr) == 0) {
+    ep0_size[dev_addr] = (uint8_t) ep_desc->wMaxPacketSize;
+    return true;
+  }
 
   // configure the pipe
   pipe = samd_configure_pipe(dev_addr, ep_addr);
