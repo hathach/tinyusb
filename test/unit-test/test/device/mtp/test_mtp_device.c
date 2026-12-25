@@ -1140,6 +1140,83 @@ void test_cancel_in_data_out_rearms_read(void) {
   expect_response(next, MTP_RESP_OK, 0);
 }
 
+// The host cancels with `packets` full-size packets of the data already in the outstanding read: the next command lands
+// behind them in the same read
+static void check_cancel_with_part_filled_read(uint32_t packets, uint8_t nparams) {
+  open_device(TUSB_SPEED_FULL);
+  uint8_t pkt[BUFSIZE];
+  const uint32_t tid = start_data_out(3 * BUFSIZE, pkt);
+  host_out(pkt, BUFSIZE);
+  expect_call(DCD_XFER, EP_OUT, BUFSIZE);
+  host_cancel(tid);
+  expect_no_more_calls(); // no abort: it can reset the data toggle under the host
+
+  app.data_mode = APP_NO_DATA;
+  const uint32_t params[5] = {1, 2, 3, 4, 5};
+  const mtp_container_command_t cmd = make_command(MTP_OP_OPEN_SESSION, params, nparams);
+  const uint32_t abandoned = packets * ep_mps;
+  for (uint32_t i = 0; i < abandoned; i++) pkt[i] = pattern(BUFSIZE - HDR + i);
+  memcpy(pkt + abandoned, &cmd, cmd.header.len);
+  host_out(pkt, abandoned + cmd.header.len);
+  TEST_ASSERT_EQUAL(2, app.cmd_calls);
+  TEST_ASSERT_EQUAL_MEMORY(&cmd, last_command, cmd.header.len);
+  expect_response(cmd.header.transaction_id, MTP_RESP_OK, 0);
+  expect_next_command_ok();
+}
+
+void test_cancel_with_part_filled_read(void) { check_cancel_with_part_filled_read(3, 0); }
+void test_cancel_with_part_filled_read_max_command(void) { check_cancel_with_part_filled_read(7, 5); }
+
+// the abandoned data fills the outstanding read, or ends in a ZLP: nothing of it is a command
+static void check_cancel_with_only_abandoned_data(uint32_t len) {
+  open_device(TUSB_SPEED_FULL);
+  uint8_t pkt[BUFSIZE];
+  const uint32_t tid = start_data_out(3 * BUFSIZE, pkt);
+  host_out(pkt, BUFSIZE);
+  expect_call(DCD_XFER, EP_OUT, BUFSIZE);
+  host_cancel(tid);
+  host_out(pkt, len);
+  expect_command_read();
+  expect_no_more_calls();
+  app.data_mode = APP_NO_DATA;
+  expect_next_command_ok();
+}
+
+void test_cancel_with_read_filled_by_abandoned_data(void) { check_cancel_with_only_abandoned_data(BUFSIZE); }
+void test_cancel_with_abandoned_data_then_zlp(void) { check_cancel_with_only_abandoned_data(2 * 64); }
+
+// only a read left over from a cancelled data OUT is searched: garbage ahead of a command still stalls
+void test_command_behind_garbage_stalls(void) {
+  open_device(TUSB_SPEED_FULL);
+  uint8_t pkt[BUFSIZE] = {0};
+  const mtp_container_command_t cmd = make_command(MTP_OP_OPEN_SESSION, NULL, 0);
+  memcpy(pkt + ep_mps, &cmd, cmd.header.len);
+  host_out(pkt, ep_mps + cmd.header.len);
+  TEST_ASSERT_EQUAL(0, app.cmd_calls);
+  recover_from_error(EP_OUT, EP_IN);
+}
+
+// nor is the read of the ZLP that the transaction after the cancel still owes when it is answered
+void test_command_behind_garbage_stalls_after_cancel(void) {
+  open_device(TUSB_SPEED_FULL);
+  uint8_t pkt[BUFSIZE];
+  const uint32_t tid = start_data_out(3 * BUFSIZE, pkt);
+  host_cancel(tid);
+  start_data_out(BUFSIZE - HDR, pkt); // takes the read left by the cancel
+  app.respond_at_xfer = 1;
+  host_out(pkt, BUFSIZE);
+  const dcd_call_t* resp = expect_call(DCD_XFER, EP_IN, HDR);
+  expect_call(DCD_XFER, EP_OUT, BUFSIZE); // ZLP read
+  host_in_done(resp->len);
+  expect_no_more_calls();
+
+  const mtp_container_command_t cmd = make_command(MTP_OP_OPEN_SESSION, NULL, 0);
+  tu_memclr(pkt, ep_mps);
+  memcpy(pkt + ep_mps, &cmd, cmd.header.len);
+  host_out(pkt, ep_mps + cmd.header.len);
+  recover_from_error(EP_OUT, EP_IN);
+}
+
 // the host abandoned a ZLP it owed: the leftover read absorbs the ZLP if it still comes
 void test_cancel_then_leftover_zlp(void) {
   open_device(TUSB_SPEED_HIGH);
