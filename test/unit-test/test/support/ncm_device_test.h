@@ -18,7 +18,10 @@
 
 enum { ITF_NUM = 0, EP_NOTIF = 0x81, EP_OUT = 0x02, EP_IN = 0x82 };
 
-static uint8_t *out_buf; // buffer of the armed OUT transfer
+static uint8_t *out_buf;     // buffer of the armed OUT transfer
+static uint8_t  in_count;    // IN transfers queued
+static uint16_t in_len;      // length of the last one
+static void    *control_buf; // buffer of the control data stage
 
 uint8_t tud_network_mac_address[6];
 
@@ -42,10 +45,12 @@ bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *d
 
 bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
   (void) rhport;
-  (void) total_bytes;
   (void) is_isr;
   if (ep_addr == EP_OUT) {
     out_buf = buffer;
+  } else if (ep_addr == EP_IN) {
+    in_count++;
+    in_len = total_bytes;
   }
   return true;
 }
@@ -84,8 +89,8 @@ bool tud_control_status(uint8_t rhport, const tusb_control_request_t *request) {
 bool tud_control_xfer(uint8_t rhport, const tusb_control_request_t *request, void *buffer, uint16_t len) {
   (void) rhport;
   (void) request;
-  (void) buffer;
   (void) len;
+  control_buf = buffer;
   return true;
 }
 
