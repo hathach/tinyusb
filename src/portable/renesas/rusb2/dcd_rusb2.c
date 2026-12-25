@@ -1180,6 +1180,31 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t * ff, uint16_
   return r;
 }
 
+// A cancel by the stack. A halt by the host is none: dcd_edpt_clear_stall() arms the receive again, as most classes do
+// not submit it again after CLEAR_FEATURE(ENDPOINT_HALT).
+bool dcd_edpt_abort_xfer(uint8_t rhport, uint8_t ep_addr) {
+  rusb2_reg_t   *rusb = RUSB2_REG(rhport);
+  const unsigned dir  = tu_edpt_dir(ep_addr);
+  const unsigned num  = _dcd.ep[dir][tu_edpt_number(ep_addr)];
+  if (num == 0) {
+    return true; // not open: nothing to abort
+  }
+
+  dcd_int_disable(rhport);
+  _dcd.pipe[num].queued = false;
+  pipe_bemp_disarm(rusb, num);
+  // empties the FIFO and keeps the data toggle, which only SQCLR and SQSET change
+  const bool ok = pipe_reset(rusb, num, RUSB2_PIPE_CTR_ACLRM_Msk);
+  if (ok) {
+    pipe_brdy_clear(rusb, num); // a stale BRDY must not advance a transfer submitted from here on
+    if (dir) {
+      *get_pipectr(rusb, num) = RUSB2_PIPE_CTR_PID_BUF; // an OUT pipe waits for process_pipe_xfer()
+    }
+  }
+  dcd_int_enable(rhport);
+  return ok;
+}
+
 // The pipe of a non-control, non-isochronous IN endpoint, whose halt aborts its transfer; else 0
 static unsigned halting_in_pipe(rusb2_reg_t *rusb, uint8_t ep_addr) {
   const unsigned num = tu_edpt_dir(ep_addr) ? _dcd.ep[TUSB_DIR_IN][tu_edpt_number(ep_addr)] : 0;

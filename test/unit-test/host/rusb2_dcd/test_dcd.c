@@ -29,6 +29,14 @@ static void check_port(const volatile void* hwfifo, const tu_hwfifo_access_t* ac
   if (ep0) { assert(((sel & RUSB2_CFIFOSEL_ISEL_WRITE) != 0) == write); }
 }
 
+// What the driver wrote with the last ACLRM = 1
+static uint16_t aclrm_ctr;
+void bsp_delay(void) {
+  for (unsigned num = 1; num < PIPE_COUNT; num++) {
+    if (*get_pipectr(&regs, num) & RUSB2_PIPE_CTR_ACLRM_Msk) { aclrm_ctr = *get_pipectr(&regs, num); }
+  }
+}
+
 static bool ep0_access;
 void tu_hwfifo_read(const volatile void* hwfifo, uint8_t* dest, uint16_t len, const tu_hwfifo_access_t* access_mode) {
   check_port(hwfifo, access_mode, ep0_access, false);
@@ -54,7 +62,7 @@ static void open_ep(uint8_t ep_addr, uint8_t type) {
   assert(dcd_edpt_open(0, &desc));
 }
 
-static void reset(void) {
+static void reset(uint8_t out_type) {
   memset(&regs, 0, sizeof(regs));
   memset(&_dcd, 0, sizeof(_dcd));
   memset(buf_old, IDLE_BYTE, sizeof(buf_old));
@@ -62,7 +70,7 @@ static void reset(void) {
   events = 0;
   regs.DCPMAXP = 64;
   regs.BRDYENB = regs.BEMPENB = 1;
-  open_ep(EP_OUT, TUSB_XFER_BULK);
+  open_ep(EP_OUT, out_type);
   open_ep(EP_IN, TUSB_XFER_BULK);
 }
 
@@ -91,10 +99,73 @@ static void receive(unsigned num, uint16_t len) {
   interrupt(RUSB2_INTSTS0_BRDY_Msk, (uint16_t)TU_BIT(num), 0);
 }
 
+static uint16_t pid(unsigned num) { return *get_pipectr(&regs, num) & RUSB2_PIPE_CTR_PID_Msk; }
+
 static void expect_complete(uint8_t ep_addr, uint32_t len) {
   assert(events == 1 && last_event.event_id == DCD_EVENT_XFER_COMPLETE);
   assert(last_event.xfer_complete.ep_addr == ep_addr && last_event.xfer_complete.len == len);
   events = 0;
+}
+
+// An abort drops the receive: a packet that comes after it goes nowhere, and the next receive starts afresh. The toggle
+// stays, so only the FIFO is cleared.
+static void test_out_abort(uint8_t type) {
+  reset(type);
+  unsigned const num = _dcd.ep[TUSB_DIR_OUT][EP_OUT];
+  assert(submit(EP_OUT, buf_old, 128));
+  aclrm_ctr = 0;
+  assert(dcd_edpt_abort_xfer(0, EP_OUT));
+  assert(aclrm_ctr == RUSB2_PIPE_CTR_ACLRM_Msk && pid(num) == RUSB2_PIPE_CTR_PID_NAK);
+  receive(num, 64);
+  assert(events == 0 && filled(buf_old, sizeof(buf_old), IDLE_BYTE));
+
+  assert(submit(EP_OUT, buf_new, 64));
+  receive(num, 64);
+  assert(filled(buf_new, 64, FIFO_BYTE));
+  expect_complete(EP_OUT, 64);
+
+  // also from a halted endpoint: clearing the halt afterwards arms nothing
+  assert(submit(EP_OUT, buf_old, 64));
+  dcd_edpt_stall(0, EP_OUT);
+  assert(dcd_edpt_abort_xfer(0, EP_OUT));
+  dcd_edpt_clear_stall(0, EP_OUT);
+  receive(num, 64);
+  assert(events == 0 && filled(buf_old, sizeof(buf_old), IDLE_BYTE));
+}
+
+// The same for a packet that waits for the host: nothing is reported, and the endpoint sends the next transfer
+static void test_in_abort(void) {
+  reset(TUSB_XFER_BULK);
+  unsigned const num = _dcd.ep[TUSB_DIR_IN][tu_edpt_number(EP_IN)];
+  *get_pipectr(&regs, num) |= RUSB2_PIPE_CTR_INBUFM_Msk;
+  assert(submit(EP_IN, buf_old, 64));
+  assert(regs.BEMPENB & TU_BIT(num));
+  assert(dcd_edpt_abort_xfer(0, EP_IN));
+  assert(!(regs.BEMPENB & TU_BIT(num)) && pid(num) == RUSB2_PIPE_CTR_PID_BUF);
+  regs.INTSTS0 = RUSB2_INTSTS0_BEMP_Msk | RUSB2_INTSTS0_BRDY_Msk;
+  regs.BEMPSTS = regs.BRDYSTS = (uint16_t)TU_BIT(num);
+  dcd_int_handler(0);
+  assert(events == 0);
+
+  assert(submit(EP_IN, buf_new, 64)); // INBUFM is 0: the host took the packet at once
+  expect_complete(EP_IN, 64);
+}
+
+// CLEAR_FEATURE(ENDPOINT_HALT) keeps the receive, whether the host halted the endpoint before or only resets the
+// toggle: most classes do not submit it again
+static void test_out_clear_halt(uint8_t type, bool halted) {
+  reset(type);
+  unsigned const num = _dcd.ep[TUSB_DIR_OUT][EP_OUT];
+  assert(submit(EP_OUT, buf_old, 64));
+  if (halted) {
+    dcd_edpt_stall(0, EP_OUT);
+    assert(pid(num) == RUSB2_PIPE_CTR_PID_STALL);
+  }
+  dcd_edpt_clear_stall(0, EP_OUT);
+  assert(pid(num) == RUSB2_PIPE_CTR_PID_BUF);
+  receive(num, 64);
+  assert(filled(buf_old, 64, FIFO_BYTE));
+  expect_complete(EP_OUT, 64);
 }
 
 static void setup(uint8_t request_type, uint16_t length) {
@@ -116,7 +187,7 @@ static void data_traffic(void) {
 }
 
 static void test_status(uint8_t request_type, uint16_t length, uint8_t ep_status) {
-  reset();
+  reset(TUSB_XFER_BULK);
   setup(request_type, length);
   assert(submit(ep_status, NULL, 0));
   data_traffic();
@@ -125,7 +196,7 @@ static void test_status(uint8_t request_type, uint16_t length, uint8_t ep_status
 }
 
 static void test_control_data(void) {
-  reset();
+  reset(TUSB_XFER_BULK);
   setup(0x21, 7);
   assert(submit(EP0_OUT, buf_old, 7));
   data_traffic();
@@ -133,7 +204,7 @@ static void test_control_data(void) {
   assert(filled(buf_old, 7, FIFO_BYTE) && filled(buf_old + 7, 57, IDLE_BYTE));
   expect_complete(EP0_OUT, 7);
 
-  reset();
+  reset(TUSB_XFER_BULK);
   setup(0x80, 128);
   assert(submit(EP0_IN, buf_old, 128));
   data_traffic();
@@ -148,6 +219,13 @@ static void test_control_data(void) {
 
 int main(void) {
   rusb2_controller[0].reg_base = (uint32_t)(uintptr_t)&regs;
+  static uint8_t const types[] = { TUSB_XFER_BULK, TUSB_XFER_INTERRUPT };
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(types); i++) {
+    test_out_clear_halt(types[i], false);
+    test_out_clear_halt(types[i], true);
+    test_out_abort(types[i]);
+  }
+  test_in_abort();
   test_status(0x00, 0, EP0_IN);
   test_status(0x21, 7, EP0_IN);
   test_status(0x80, 18, EP0_OUT);
