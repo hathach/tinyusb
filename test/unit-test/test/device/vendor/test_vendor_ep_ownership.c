@@ -33,6 +33,10 @@ static void test_mutex_delete(void);
 #define osal_mutex_lock(_mutex_hdl, _ms) (test_lock(), true)
 #define osal_mutex_unlock(_mutex_hdl)    (test_unlock(), true)
 
+// the driver's weak callbacks are in this file too: as gnu_inline they give way to the ones below
+#undef TU_ATTR_WEAK
+#define TU_ATTR_WEAK extern inline __attribute__((gnu_inline))
+
 #include "class/vendor/vendor_device.c"
 
 TU_VERIFY_STATIC(!CFG_TUD_VENDOR_TXRX_BUFFERED && CFG_TUD_VENDOR_RX_MANUAL_XFER, "test configuration");
@@ -67,6 +71,7 @@ static void  (*after_claim)(void);   // one-shot: runs as another task right aft
 static uint8_t ep_state[EP_NUM_MAX][2];
 static bool    ep_armed[EP_NUM_MAX][2]; // in the controller
 static unsigned submit_count;
+static bool     refuse_xfer; // the controller refuses the next transfers
 
 static void run_other_task(void (**hook)(void)) {
   void (*task)(void) = *hook;
@@ -157,6 +162,10 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
   TEST_ASSERT_EQUAL_HEX8_MESSAGE(0, *state & TU_EDPT_STATE_BUSY, "transfer queued on a busy endpoint");
   TEST_ASSERT_EQUAL_UINT16(64, total_bytes);
   *state = (uint8_t) ((*state & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
+  if (refuse_xfer) {
+    *state &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+    return false;
+  }
   *armed_of(ep_addr) = true;
   submit_count++;
   return true;
@@ -176,6 +185,13 @@ void usbd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
   *state_of(ep_addr) &= (uint8_t) ~(TU_EDPT_STATE_STALLED | TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+}
+
+// The controller filled the buffer of an armed OUT endpoint: usbd's part before the class callback
+static void complete_out(uint8_t ep_addr) {
+  *armed_of(ep_addr) = false;
+  *state_of(ep_addr) = (uint8_t) ((*state_of(ep_addr) & ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED)) |
+                                  TU_EDPT_STATE_RX_PENDING);
 }
 
 static void set_alt(uint8_t alt) {
@@ -226,6 +242,60 @@ static const direct_ep_t direct_ep[] = {
   {BULK_IN, write_bulk},            {INT_IN, write_int},                 {ISO_IN, write_iso},
 };
 
+enum { DIRECT_OUT_COUNT = 3 }; // the first ones of direct_ep[]
+
+static unsigned rx_cb_count;
+static void   (*in_rx_cb)(uint8_t ep_addr); // what else happens during the callback
+static uint8_t  rx_cb_requests; // how often the endpoint is armed while its callback runs, by either task
+
+static void on_rx(const direct_ep_t* ep) {
+  TEST_ASSERT_FALSE_MESSAGE(locked, "callback called with the lock held");
+  rx_cb_count++;
+  for (uint8_t i = 0; i < rx_cb_requests; i++) {
+    TEST_ASSERT_TRUE(ep->start());
+  }
+  if (in_rx_cb) {
+    in_rx_cb(ep->ep_addr);
+  }
+  TEST_ASSERT_FALSE_MESSAGE(*armed_of(ep->ep_addr), "the callback's buffer is given to the controller");
+}
+
+void tud_vendor_rx_cb(uint8_t idx, const uint8_t* buffer, uint32_t bufsize) {
+  (void) idx;
+  (void) buffer;
+  (void) bufsize;
+  on_rx(&direct_ep[0]);
+}
+
+void tud_vendor_int_rx_cb(uint8_t idx, const uint8_t* buffer, uint32_t bufsize) {
+  (void) idx;
+  (void) buffer;
+  (void) bufsize;
+  on_rx(&direct_ep[1]);
+}
+
+void tud_vendor_iso_rx_cb(uint8_t idx, const uint8_t* buffer, uint32_t bufsize) {
+  (void) idx;
+  (void) buffer;
+  (void) bufsize;
+  on_rx(&direct_ep[2]);
+}
+
+void tud_vendor_tx_cb(uint8_t idx, uint32_t sent_bytes) {
+  (void) idx;
+  (void) sent_bytes;
+}
+
+void tud_vendor_int_tx_cb(uint8_t idx, uint32_t sent_bytes) {
+  (void) idx;
+  (void) sent_bytes;
+}
+
+void tud_vendor_iso_tx_cb(uint8_t idx, uint32_t sent_bytes) {
+  (void) idx;
+  (void) sent_bytes;
+}
+
 static void open_alt1(void) {
   bus_reset();
   TEST_ASSERT_EQUAL(sizeof(desc_vendor),
@@ -239,6 +309,10 @@ void setUp(void) {
   blocked_task = NULL;
   before_lock  = NULL;
   after_claim  = NULL;
+  rx_cb_count    = 0;
+  rx_cb_requests = 0;
+  in_rx_cb       = NULL;
+  refuse_xfer    = false;
   vendord_init();
   open_alt1();
 }
@@ -309,4 +383,81 @@ void test_armed_endpoint_takes_no_lock(void) {
     TEST_ASSERT_TRUE(direct_ep[i].start());
   }
   poll_without_lock();
+}
+
+//--------------------------------------------------------------------+
+// A receive buffer belongs to the callback until that returns
+//--------------------------------------------------------------------+
+
+// A polling task runs between the completion and its callback
+void test_poll_before_rx_callback_does_not_arm(void) {
+  for (size_t i = 0; i < DIRECT_OUT_COUNT; i++) {
+    const direct_ep_t* ep = &direct_ep[i];
+    TEST_ASSERT_TRUE(ep->start());
+    complete_out(ep->ep_addr);
+    TEST_ASSERT_FALSE(ep->start());
+    TEST_ASSERT_FALSE(*armed_of(ep->ep_addr));
+
+    TEST_ASSERT_TRUE(vendord_xfer_cb(0, ep->ep_addr, XFER_RESULT_SUCCESS, 64));
+    TEST_ASSERT_EQUAL(i + 1, rx_cb_count);
+    TEST_ASSERT_FALSE(*armed_of(ep->ep_addr)); // nobody asked since
+    TEST_ASSERT_TRUE(ep->start());
+    TEST_ASSERT_TRUE(*armed_of(ep->ep_addr));
+  }
+}
+
+// Asked by the callback, by another task meanwhile, or by both: armed once, when the callback has returned
+void test_rearm_during_rx_callback_waits_for_its_return(void) {
+  for (size_t i = 0; i < DIRECT_OUT_COUNT; i++) {
+    const direct_ep_t* ep = &direct_ep[i];
+    TEST_ASSERT_TRUE(ep->start());
+    for (rx_cb_requests = 1; rx_cb_requests <= 2; rx_cb_requests++) {
+      submit_count = 0;
+      complete_out(ep->ep_addr);
+      TEST_ASSERT_TRUE(vendord_xfer_cb(0, ep->ep_addr, XFER_RESULT_SUCCESS, 64));
+      TEST_ASSERT_TRUE(*armed_of(ep->ep_addr));
+      TEST_ASSERT_EQUAL(1, submit_count);
+      TEST_ASSERT_FALSE(ep->start()); // ongoing
+    }
+    // the request does not outlive its callback
+    rx_cb_requests = 0;
+    complete_out(ep->ep_addr);
+    TEST_ASSERT_TRUE(vendord_xfer_cb(0, ep->ep_addr, XFER_RESULT_SUCCESS, 64));
+    TEST_ASSERT_FALSE(*armed_of(ep->ep_addr));
+  }
+}
+
+static void refuse_from_now(uint8_t ep_addr) {
+  (void) ep_addr;
+  refuse_xfer = true;
+}
+
+// The re-arm accepted during the callback fails when it returns: the endpoint can be armed again later
+void test_refused_rearm_releases_endpoint(void) {
+  rx_cb_requests = 1;
+  in_rx_cb       = refuse_from_now;
+  for (size_t i = 0; i < DIRECT_OUT_COUNT; i++) {
+    const direct_ep_t* ep = &direct_ep[i];
+    TEST_ASSERT_TRUE(ep->start());
+    complete_out(ep->ep_addr);
+    TEST_ASSERT_TRUE(vendord_xfer_cb(0, ep->ep_addr, XFER_RESULT_SUCCESS, 64));
+    TEST_ASSERT_FALSE(*armed_of(ep->ep_addr));
+
+    refuse_xfer = false;
+    TEST_ASSERT_TRUE(ep->start());
+    TEST_ASSERT_TRUE(*armed_of(ep->ep_addr));
+  }
+}
+
+// SET_INTERFACE is served before a completion queued earlier: the endpoint can still be armed when selected again
+void test_completion_after_deselection_releases_endpoint(void) {
+  TEST_ASSERT_TRUE(tud_vendor_read_xfer());
+  set_alt(0);
+  complete_out(BULK_OUT);
+  TEST_ASSERT_FALSE(vendord_xfer_cb(0, BULK_OUT, XFER_RESULT_SUCCESS, 64));
+  TEST_ASSERT_EQUAL(0, rx_cb_count);
+
+  set_alt(1);
+  TEST_ASSERT_TRUE(tud_vendor_read_xfer());
+  TEST_ASSERT_TRUE(*armed_of(BULK_OUT));
 }

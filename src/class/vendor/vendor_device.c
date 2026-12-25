@@ -21,6 +21,9 @@ typedef struct {
   uint8_t rhport;
   uint8_t itf_num;
 
+  uint8_t rx_cb_ep; // direct OUT endpoint whose receive callback is running, else 0
+  bool    rx_rearm; // that endpoint is armed again when the callback returns
+
   #if CFG_TUD_VENDOR_EP_INT_OUT
   uint8_t  ep_int_out;
   uint16_t int_rx_xfer_len;
@@ -283,15 +286,40 @@ TU_ATTR_UNUSED static inline bool vendord_ep_read_xfer(vendord_interface_t *p_it
                                                        const uint16_t *p_xfer_len) {
   uint8_t ep = *p_ep;
   TU_VERIFY(ep > 0 && !usbd_edpt_busy(p_itf->rhport, ep));
-  bool armed = false;
+  bool accepted = false;
   vendord_lock();
   ep = *p_ep;
   if (ep > 0) {
-    usbd_edpt_rx_consume(p_itf->rhport, ep); // arming a new receive relinquishes the previous data
-    armed = usbd_edpt_claim(p_itf->rhport, ep) && usbd_edpt_xfer(p_itf->rhport, ep, epbuf, *p_xfer_len, false);
+    if (ep == p_itf->rx_cb_ep) {
+      // the callback still reads the buffer, whichever task asks: vendord_rx_deliver() arms it
+      p_itf->rx_rearm = true;
+      accepted        = true;
+    } else {
+      // not claimable from a completion until its callback has run (RX_PENDING)
+      accepted = usbd_edpt_claim(p_itf->rhport, ep) && usbd_edpt_xfer(p_itf->rhport, ep, epbuf, *p_xfer_len, false);
+    }
   }
   vendord_unlock();
-  return armed;
+  return accepted;
+}
+
+// Run the receive callback, then release the endpoint and arm it again if asked meanwhile
+TU_ATTR_UNUSED static void vendord_rx_deliver(uint8_t idx, uint8_t ep, uint8_t *epbuf, uint16_t xfer_len,
+                                              uint32_t received,
+                                              void (*rx_cb)(uint8_t idx, const uint8_t *buffer, uint32_t bufsize)) {
+  vendord_interface_t *p_itf = &_vendord_itf[idx];
+  p_itf->rx_cb_ep = ep; // without the lock: a task that still reads 0 cannot claim the endpoint (RX_PENDING)
+  rx_cb(idx, epbuf, received);
+
+  vendord_lock();
+  const bool rearm = p_itf->rx_rearm;
+  p_itf->rx_cb_ep  = 0;
+  p_itf->rx_rearm  = false;
+  usbd_edpt_rx_consume(p_itf->rhport, ep);
+  if (rearm) {
+    (void) usbd_edpt_xfer(p_itf->rhport, ep, epbuf, xfer_len, false);
+  }
+  vendord_unlock();
 }
 
   #if CFG_TUD_VENDOR_RX_MANUAL_XFER
@@ -999,13 +1027,18 @@ bool vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
   (void)rhport;
   (void)result;
   const uint8_t idx = find_vendor_itf(ep_addr);
-  TU_VERIFY(idx < CFG_TUD_VENDOR);
+  if (idx >= CFG_TUD_VENDOR) {
+    // no longer in the current altsetting: release it, or it could not be armed when it is selected again
+    usbd_edpt_rx_consume(rhport, ep_addr);
+    return false;
+  }
   vendord_interface_t *p_vendor = &_vendord_itf[idx];
 
 #if CFG_TUD_VENDOR_EP_INT_OUT
   if (ep_addr == p_vendor->ep_int_out) {
     // not re-armed automatically: application calls tud_vendor_n_int_read_xfer()
-    tud_vendor_int_rx_cb(idx, _vendord_int_epbuf[idx].int_out, xferred_bytes);
+    vendord_rx_deliver(idx, ep_addr, _vendord_int_epbuf[idx].int_out, p_vendor->int_rx_xfer_len, xferred_bytes,
+                       tud_vendor_int_rx_cb);
     return true;
   }
 #endif
@@ -1018,7 +1051,8 @@ bool vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
 #if CFG_TUD_VENDOR_EP_ISO_OUT
   if (ep_addr == p_vendor->ep_iso_out) {
     // not re-armed automatically: application calls tud_vendor_n_iso_read_xfer()
-    tud_vendor_iso_rx_cb(idx, _vendord_iso_epbuf[idx].iso_out, xferred_bytes);
+    vendord_rx_deliver(idx, ep_addr, _vendord_iso_epbuf[idx].iso_out, p_vendor->iso_rx_xfer_len, xferred_bytes,
+                       tud_vendor_iso_rx_cb);
     return true;
   }
 #endif
@@ -1050,8 +1084,10 @@ bool vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
   #else
   if (ep_addr == p_vendor->ep_out) {
     // Non-FIFO mode: invoke callback with buffer
+    #if CFG_TUD_VENDOR_RX_MANUAL_XFER
+    vendord_rx_deliver(idx, ep_addr, _vendord_epbuf[idx].epout, p_vendor->rx_xfer_len, xferred_bytes, tud_vendor_rx_cb);
+    #else
     tud_vendor_rx_cb(idx, _vendord_epbuf[idx].epout, xferred_bytes);
-    #if CFG_TUD_VENDOR_RX_MANUAL_XFER == 0
     usbd_edpt_xfer(rhport, p_vendor->ep_out, _vendord_epbuf[idx].epout, p_vendor->rx_xfer_len, false);
     #endif
   } else if (ep_addr == p_vendor->ep_in) {
