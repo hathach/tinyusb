@@ -79,6 +79,7 @@ static event_t  event;
 static unsigned step;
 static unsigned step_at;
 static unsigned tick_count; // expiries of a TICK event
+static bool     event_in_hold; // the event came under _fb_irq_hold
 
 static void run_ops(task_t task, const char* ops);
 
@@ -140,6 +141,7 @@ static void preemption_point(void) {
   }
   const event_t now = event;
   event             = NOTHING;
+  event_in_hold     = _fb_irq_hold;
   switch (now) {
     case TICK:
       for (unsigned i = 0; i < tick_count; i++) {
@@ -608,14 +610,24 @@ void test_late_unmask_with_the_link_enabled(void) {
   }
 }
 
-// a connect starved until its restarted training is exhausted (no terminations seen: 4 ticks) leaves USB3 down
+// a connect starved for a whole training window (no terminations seen: 4 ticks) still trains USB3 with a full window,
+// unless it is starved after the hold, with training under way
 void test_training_exhausted_while_connecting(void) {
+  unsigned taken_in_hold = 0;
   for (unsigned n = 1;; n++) {
     setUp();
     run_ops(TASK, "D");
     tick_count = 4;
     if (!run_at_step(n, "C", TICK)) {
       break;
+    }
+    if (event_in_hold) {
+      taken_in_hold += ticks_taken;
+      expect_usb3_on();
+      timer_ticks(3);
+      expect_usb3_on();
+      timer_ticks(1);
+      expect_usb3_off();
     }
     dcd_int_disable(RHPORT);
     dcd_int_enable(RHPORT);
@@ -625,6 +637,7 @@ void test_training_exhausted_while_connecting(void) {
     }
     expect_connected();
   }
+  TEST_ASSERT_GREATER_THAN(0, taken_in_hold);
 }
 
 void test_tick_at_each_unmask(void) {

@@ -95,8 +95,8 @@ enum { FB_USB3_TRAINING = 0, FB_USB3_OFF, FB_USB3_UP, FB_USB2_ACTIVE };
 static volatile uint8_t _fb_state;
 static uint8_t _fb_train_ticks;         // training timer expiries; a fresh detect cycle every 2nd tick
 static volatile bool _fb_saw_terms;     // far-end RX terminations seen: an SS-capable partner exists
-// From dcd_disconnect() until dcd_connect() is done: dcd_int_enable() unmasks no vector, unless it was preempted after
-// its check of this flag
+// From dcd_disconnect() until dcd_connect() is done: training ticks are not counted, and dcd_int_enable() unmasks no
+// vector, unless it was preempted after its check of this flag
 static volatile bool _fb_irq_hold;
 
 static void fallback_timer_stop(void) {
@@ -220,8 +220,9 @@ static void link_unlock(void) {
 #endif
 }
 
-// The training-exhausted tick ignores _hw_reinit_deferred and can take the port at any point here
-// (including usb30_hw_init()'s ~0.3 s BUSY poll): USB3 must not come back up under it
+// In the re-init task the training-exhausted tick ignores _hw_reinit_deferred and can take the port at any point here
+// (including usb30_hw_init()'s ~0.3 s BUSY poll): USB3 must not come back up under it. In a connect _fb_irq_hold keeps
+// the ticks out, and only a late-unmasked link interrupt can take it
 static void usb30_hw_init_from_task(void) {
   usb30_hw_init();
   if (fallback_owns_port()) {
@@ -762,6 +763,9 @@ void dcd_int_handler(uint8_t rhport) {
   // Fallback timer tick: SuperSpeed training has not succeeded yet
   if (R8_TMR0_INT_FLAG & RB_TMR_IF_CYC_END) {
     R8_TMR0_INT_FLAG = RB_TMR_IF_CYC_END;
+    if (_fb_irq_hold) {
+      return; // the link cannot train while a connect holds its vectors masked
+    }
     if (_fb_state == FB_USB3_TRAINING) {
       // Retry with a fresh detect cycle: some hubs (Renesas uPD720201) only train on a re-attempt. Seen
       // terminations mean an SS-capable partner: retry longer; none (USB2-only host): fall back quickly
@@ -960,7 +964,7 @@ static void link_connect(uint8_t rhport) {
   link_quiesce(); // connected already: the init latches LINK_IF_DISABLE, whose ISR would tear the link down under it
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   USB2_FORWARD(ch56x_usb2_connect(rhport));
-  _hw_reinit_deferred = true; // the init below serves it: a retry tick must not run its own under it
+  _hw_reinit_deferred = true; // the init below serves it: a late-unmasked vector must not serve an endpoint under it
   // restart the training/fallback ladder (unmasks TMR0) before a link interrupt can advance it
   fallback_enter(FB_USB3_TRAINING);
 #endif
