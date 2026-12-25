@@ -512,3 +512,57 @@ void test_resend_not_queued_resets_port(void) {
   TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
   TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
 }
+
+// Enumerate a device with three strings up to its configuration descriptor; the wLength of its string reads, in order
+static uint8_t read_strings(uint16_t vid, uint16_t pid, uint8_t *index, uint16_t *len, uint8_t max) {
+  tusb_desc_device_t desc = desc_device;
+  desc.idVendor      = vid;
+  desc.idProduct     = pid;
+  desc.iManufacturer = 1;
+  desc.iProduct      = 2;
+  desc.iSerialNumber = 3;
+  static const uint8_t string[] = {6, TUSB_DESC_STRING, 0x07, 0x04, 'x', 0}; // read as langid too: German
+
+  send_first_request();
+  request_succeeds(&desc, 8);
+  request_succeeds(NULL, 0); // SET_ADDRESS
+  fire_delay();
+  request_succeeds(&desc, sizeof(desc));
+
+  uint8_t count = 0;
+  while (tu_le16toh(_usbh_epbuf.request.wValue) >> 8 == TUSB_DESC_STRING) {
+    TEST_ASSERT_LESS_THAN(max, count);
+    index[count] = (uint8_t) tu_le16toh(_usbh_epbuf.request.wValue);
+    len[count]   = tu_le16toh(_usbh_epbuf.request.wLength);
+    TEST_ASSERT_EQUAL_HEX16(index[count] == 0 ? 0 : 0x0407, tu_le16toh(_usbh_epbuf.request.wIndex));
+    request_succeeds(string, tu_min16(len[count], sizeof(string)));
+    count++;
+  }
+  TEST_ASSERT_EQUAL_HEX16(TUSB_DESC_CONFIGURATION << 8, tu_le16toh(_usbh_epbuf.request.wValue));
+  return count;
+}
+
+void test_strings_are_read_length_first(void) {
+  uint8_t  index[8];
+  uint16_t len[8];
+  const uint8_t  expected_index[8] = {0, 0, 1, 1, 2, 2, 3, 3};
+  const uint16_t expected_len[8]   = {2, 6, 2, 6, 2, 6, 2, 6};
+  TEST_ASSERT_EQUAL(8, read_strings(0xCafe, 0x4000, index, len, 8));
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(expected_index, index, 8);
+  TEST_ASSERT_EQUAL_UINT16_ARRAY(expected_len, len, 8);
+}
+
+// #4346: the WCH touch controller 27C0:0859 withholds its multi-touch reports after a length-first read
+void test_strings_of_wch_touch_are_read_whole(void) {
+  uint8_t  index[8];
+  uint16_t len[8];
+  const uint8_t  expected_index[4] = {0, 1, 2, 3};
+  const uint16_t expected_len[4]   = {255, 255, 255, 255};
+  TEST_ASSERT_EQUAL(4, read_strings(0x27C0, 0x0859, index, len, 8));
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(expected_index, index, 4);
+  TEST_ASSERT_EQUAL_UINT16_ARRAY(expected_len, len, 4);
+
+  // the same product ID of another vendor is not the touch controller
+  setUp();
+  TEST_ASSERT_EQUAL(8, read_strings(0x27C1, 0x0859, index, len, 8));
+}
