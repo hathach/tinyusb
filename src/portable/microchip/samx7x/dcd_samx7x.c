@@ -46,6 +46,8 @@ static tusb_speed_t get_speed(void);
 static void         dcd_transmit_packet(xfer_ctl_t *xfer, uint8_t ep_ix);
 
 static xfer_ctl_t xfer_status[EP_MAX];
+static bool       dma_cancelled[EP_MAX]; // the channel can still be active from a cancelled transfer
+static bool       toggle_lost[EP_MAX];   // an abort left the data toggle in doubt: no transfer until it is reset
 
 static const tusb_desc_endpoint_t ep0_desc = {
   .bEndpointAddress = 0x00,
@@ -185,6 +187,11 @@ static tusb_speed_t get_speed(void) {
     case SR_SPEED_LOW_SPEED:
       return TUSB_SPEED_LOW;
   }
+}
+
+static void edpt_reset(uint8_t epnum) {
+  USB_REG->DEVEPT |= 1 << (DEVEPT_EPRST0_Pos + epnum);
+  USB_REG->DEVEPT &= ~(1 << (DEVEPT_EPRST0_Pos + epnum));
 }
 
 static void dcd_ep_handler(uint8_t ep_ix) {
@@ -334,8 +341,7 @@ void dcd_int_handler(uint8_t rhport) {
       ;
     // Reset all endpoints
     for (int ep_ix = 1; ep_ix < EP_MAX; ep_ix++) {
-      USB_REG->DEVEPT |= 1 << (DEVEPT_EPRST0_Pos + ep_ix);
-      USB_REG->DEVEPT &= ~(1 << (DEVEPT_EPRST0_Pos + ep_ix));
+      edpt_reset((uint8_t)ep_ix);
     }
     dcd_edpt_open(0, &ep0_desc);
     USB_REG->DEVICR = DEVICR_EORSTC;
@@ -424,8 +430,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *ep_desc) {
   }
   xfer_status[epnum].max_packet_size = epMaxPktSize;
 
-  USB_REG->DEVEPT |= 1 << (DEVEPT_EPRST0_Pos + epnum);
-  USB_REG->DEVEPT &= ~(1 << (DEVEPT_EPRST0_Pos + epnum));
+  edpt_reset(epnum);
 
   if (epnum == 0) {
     // Enable the control endpoint - Endpoint 0
@@ -465,6 +470,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *ep_desc) {
     USB_REG->DEVEPTCFG[epnum] |= DEVEPTCFG_ALLOC;
     USB_REG->DEVEPTIER[epnum] = DEVEPTIER_RSTDTS;
     USB_REG->DEVEPTIDR[epnum] = DEVEPTIDR_CTRL_STALLRQC;
+    toggle_lost[epnum]        = false;
     if (DEVEPTISR_CFGOK == (USB_REG->DEVEPTISR[epnum] & DEVEPTISR_CFGOK)) {
       USB_REG->DEVIER = ((0x01 << epnum) << DEVIER_PEP_0_Pos);
       return true;
@@ -522,12 +528,81 @@ static void dcd_transmit_packet(xfer_ctl_t *xfer, uint8_t ep_ix) {
   USB_REG->DEVEPTIER[ep_ix] = DEVEPTIER_TXINES;
 }
 
+// Whether a transfer is armed: its interrupt is enabled until it has completed
+static bool edpt_is_armed(uint8_t epnum) {
+  return (USB_REG->DEVEPTIMR[epnum] & (DEVEPTIMR_RXOUTE | DEVEPTIMR_TXINE)) ||
+         (EP_DMA_SUPPORT(epnum) && (USB_REG->DEVIMR & (DEVIMR_DMA_1 << (epnum - 1))));
+}
+
+// Leave the endpoint idle, with its data toggle kept: stop the DMA channel, kill the IN banks that are ready to be
+// sent, then empty the FIFO and mask the interrupts by a reset (DS60001527 38.6.2.4 and figure 38-13).
+// Return false if a bank could not be killed: the reset empties it too, but can cut a packet on the bus, which leaves
+// the toggle in doubt. The endpoint then takes no transfer until a clear stall or an open resets the toggle.
+bool dcd_edpt_abort_xfer(uint8_t rhport, uint8_t ep_addr) {
+  const uint8_t  epnum = tu_edpt_number(ep_addr);
+  const uint32_t ie    = NVIC_GetEnableIRQ((IRQn_Type)ID_USBHS);
+  dcd_int_disable(rhport);
+
+  // Registers are read-only while the clock is frozen in suspend
+  const uint32_t frozen = USB_REG->CTRL & CTRL_FRZCLK;
+  if (frozen) {
+    USB_REG->CTRL &= ~CTRL_FRZCLK;
+    while (!(USB_REG->SR & SR_CLKUSABLE))
+      ;
+  }
+
+  if (EP_DMA_SUPPORT(epnum)) {
+    if (USB_REG->DEVIMR & (DEVIMR_DMA_1 << (epnum - 1))) {
+      USB_REG->DEVDMA[epnum - 1].DEVDMACONTROL = 0;
+      while (USB_REG->DEVDMA[epnum - 1].DEVDMASTATUS & DEVDMASTATUS_CHANN_ENB)
+        ;
+      USB_REG->DEVIDR = DEVIDR_DMA_1 << (epnum - 1);
+    }
+    dma_cancelled[epnum] = true; // also after a completed buffer, which can leave the channel active
+  }
+
+  if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
+    // A kill is refused while the last bank is being sent: ask again until that packet is out. The manual gives no
+    // bound, this one is chosen to outlast a full-speed packet.
+    uint32_t spin = 10000;
+    while ((USB_REG->DEVEPTIMR[epnum] & DEVEPTIMR_KILLBK) || (USB_REG->DEVEPTISR[epnum] & DEVEPTISR_NBUSYBK)) {
+      if (--spin == 0) {
+        toggle_lost[epnum] = true;
+        break;
+      }
+      if (!(USB_REG->DEVEPTIMR[epnum] & DEVEPTIMR_KILLBK)) {
+        USB_REG->DEVEPTIER[epnum] = DEVEPTIER_KILLBKS;
+      }
+    }
+  }
+
+  const uint32_t cfg = USB_REG->DEVEPTCFG[epnum];
+  edpt_reset(epnum);
+  // 38.6.2.4 does not list AUTOSW and NBTRANS among the fields that survive the reset
+  if (USB_REG->DEVEPTCFG[epnum] != cfg) {
+    USB_REG->DEVEPTCFG[epnum] = cfg;
+  }
+
+  USB_REG->CTRL |= frozen;
+  if (ie) {
+    dcd_int_enable(rhport);
+  }
+  return !toggle_lost[epnum];
+}
+
 // Submit a transfer, When complete dcd_event_xfer_complete() is invoked to notify the stack
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
   (void)is_isr;
-  (void)rhport;
   const uint8_t epnum = tu_edpt_number(ep_addr);
   const uint8_t dir   = tu_edpt_dir(ep_addr);
+
+  // A stall keeps the transfer, and the stack can arm a new one after the clear
+  if (epnum != 0 && edpt_is_armed(epnum)) {
+    (void)dcd_edpt_abort_xfer(rhport, ep_addr);
+  }
+  if (toggle_lost[epnum]) {
+    return false;
+  }
 
   xfer_ctl_t *xfer = &xfer_status[epnum];
 
@@ -538,6 +613,19 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   xfer->fifo        = NULL;
 
   if (EP_DMA_SUPPORT(epnum) && total_bytes != 0) {
+    // After a cancel, the channel registers can only be written once both flags read 0 (DS60001527 38.7.29), and the
+    // manual does not say that the endpoint reset clears CHANN_ACT. A buffer that ends inside a packet can leave it set
+    // too (38.7.30), so a normal transfer is not checked.
+    if (dma_cancelled[epnum]) {
+      uint32_t spin = 1000;
+      while (USB_REG->DEVDMA[epnum - 1].DEVDMASTATUS & (DEVDMASTATUS_CHANN_ENB | DEVDMASTATUS_CHANN_ACT)) {
+        if (--spin == 0) {
+          return false;
+        }
+      }
+      dma_cancelled[epnum] = false;
+    }
+
     uint32_t udd_dma_ctrl = total_bytes << DEVDMACONTROL_BUFF_LENGTH_Pos;
     if (dir == TUSB_DIR_OUT) {
       udd_dma_ctrl |= DEVDMACONTROL_END_TR_IT | DEVDMACONTROL_END_TR_EN;
@@ -578,9 +666,15 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
 // into the USB buffer!
 bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t *ff, uint16_t total_bytes, bool is_isr) {
   (void)is_isr;
-  (void)rhport;
   const uint8_t epnum = tu_edpt_number(ep_addr);
   const uint8_t dir   = tu_edpt_dir(ep_addr);
+
+  if (epnum != 0 && edpt_is_armed(epnum)) {
+    (void)dcd_edpt_abort_xfer(rhport, ep_addr);
+  }
+  if (toggle_lost[epnum]) {
+    return false;
+  }
 
   xfer_ctl_t *xfer = &xfer_status[epnum];
 
@@ -615,5 +709,6 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   const uint8_t epnum       = tu_edpt_number(ep_addr);
   USB_REG->DEVEPTIDR[epnum] = DEVEPTIDR_CTRL_STALLRQC;
   USB_REG->DEVEPTIER[epnum] = DEVEPTIER_RSTDTS;
+  toggle_lost[epnum]        = false;
 }
 #endif
