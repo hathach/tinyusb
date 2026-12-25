@@ -95,6 +95,7 @@ enum { FB_USB3_TRAINING = 0, FB_USB3_OFF, FB_USB3_UP, FB_USB2_ACTIVE };
 static volatile uint8_t _fb_state;
 static uint8_t _fb_train_ticks;         // training timer expiries; a fresh detect cycle every 2nd tick
 static volatile bool _fb_saw_terms;     // far-end RX terminations seen: an SS-capable partner exists
+static volatile bool _hw_reinit_active; // usb30_hw_reinit_task() owns the link: only it unmasks the vectors
 
 static void fallback_timer_stop(void) {
   R8_TMR0_INTER_EN = 0;
@@ -114,7 +115,9 @@ static void fallback_timer_start(void) {
   R8_TMR0_INTER_EN = RB_TMR_IE_CYC_END;
   R8_TMR0_CTRL_MOD = RB_TMR_COUNT_EN;
   // fallback_timer_stop() masked the vector: behind it the ladder never advances
-  PFIC_EnableIRQ(TMR0_IRQn);
+  if (!_hw_reinit_active) {
+    PFIC_EnableIRQ(TMR0_IRQn);
+  }
 }
 
 // Sole writer of the fallback state, the training timer and its vector mask: they are one logical state
@@ -195,7 +198,7 @@ static void usb30_bus_reset(void) {
 }
 
 // Deferred half of a link teardown: the ~30 ms settle and re-init run in usbd task context, not the LINK ISR
-static volatile bool _hw_reinit_deferred; // a re-init is owed (cleared when it has run)
+static volatile bool _hw_reinit_deferred; // a re-init is owed (cleared when it starts)
 static volatile bool _disconnected;       // dcd_disconnect() until dcd_connect() or dcd_init()
 static void usb30_hw_reinit_task(void *param) {
   (void)param;
@@ -206,9 +209,13 @@ static void usb30_hw_reinit_task(void *param) {
   if (!_hw_reinit_deferred) {
     return; // cancelled during the settle: a disconnect or deinit may keep the vectors masked
   }
-  // Masked: a partner loss taken after usb30_hw_init() enables the link interrupts would have its own request cleared
-  // below, and a fallback tick could take the port under the init. Both stay pending until dcd_int_enable().
+  // Masked: a partner loss could tear the link down, or a fallback tick take the port, under the init. Both stay
+  // pending until dcd_int_enable().
+#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  _hw_reinit_active = true; // before the mask: a dcd_connect() in between must not unmask again
+#endif
   dcd_int_disable(0);
+  _hw_reinit_deferred = false; // the init below serves every request so far, a later one needs its own run
   // An application task can preempt this one to disconnect or connect: what resumes here must not undo it
   bool off;
   do {
@@ -219,7 +226,9 @@ static void usb30_hw_reinit_task(void *param) {
       usb30_hw_init();
     }
   } while (off != _disconnected);
-  _hw_reinit_deferred = false;
+#ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
+  _hw_reinit_active = false; // before the unmask: a dcd_connect() in between unmasks by itself
+#endif
   dcd_int_enable(0);
 }
 
@@ -836,8 +845,8 @@ void dcd_int_enable(uint8_t rhport) {
   (void)rhport;
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   PFIC_EnableIRQ(TMR0_IRQn);
-  if (_fb_state == FB_USB3_OFF) {
-    return; // USB3 deliberately torn down for the disconnect window: keep its vectors off
+  if (fallback_owns_port()) {
+    return; // USB3 is torn down for the disconnect window, or a tick just taken brought USB2 up: keep its vectors off
   }
 #endif
   PFIC_EnableIRQ(USBSS_IRQn);
@@ -938,14 +947,17 @@ void dcd_connect(uint8_t rhport) {
   _disconnected = false;
   _hw_reinit_deferred = false; // cancel a stale deferred re-init: this init supersedes it
   // With FALLBACK, init before unmasking: a LINK_IF_DISABLE taken mid-init would hand the port to USB2 under it.
-  // usb30_hw_init() drops flags latched before its clear; later events stay pending until the unmask below.
+  // usb30_hw_init() drops flags latched before its clear; later events stay pending until the unmask below,
+  // or that of the re-init task when this preempted it.
   usb30_hw_init(); // restore terminations and restart link detection
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   fallback_enter(FB_USB3_TRAINING); // restart the training/fallback ladder (unmasks TMR0)
   // The ladder masked both vectors when it gave up on SuperSpeed, and usbd does not call dcd_int_enable()
   // after tud_connect()
-  PFIC_EnableIRQ(USBSS_IRQn);
-  PFIC_EnableIRQ(LINK_IRQn);
+  if (!_hw_reinit_active) {
+    PFIC_EnableIRQ(USBSS_IRQn);
+    PFIC_EnableIRQ(LINK_IRQn);
+  }
 #endif
 }
 

@@ -32,8 +32,18 @@ static bool          irq_enabled[TMR0_IRQn + 1];
 static bool          tick_pending;
 static bool          tick_at_mask;  // raise a tick at the next PFIC_DisableIRQ()
 static bool          tick_at_usbss; // raise a tick at the next USBSS access
+static uint32_t      link_pending;  // LINK_INT_FLAG bits waiting for the link vector
 static unsigned      ticks_taken;
 static unsigned      usb2_inits;
+
+// what another task or the link does at the next USBSS access that fits
+static enum {
+  STEP_NONE,
+  RECONNECT_AT_END,    // at usb30_hw_init()'s last write; the link then trains and loses its partner
+  DISCONNECT_AT_INIT,  // once usb30_hw_init() has started, then the next step
+  CONNECT_AT_TEARDOWN, // at the last write of the teardown that repeats the disconnect, then the next step
+  DISABLE_AT_INIT      // usb30_hw_init() sets GO_DISABLED: LINK_IF_DISABLE latches
+} step;
 
 static osal_task_func_t reinit_func;
 static void*            reinit_param;
@@ -49,12 +59,54 @@ static void take_tick(void) {
   }
 }
 
+static void take_link(void) {
+  if ((link_pending & usbss.LINK_INT_CTRL) != 0 && irq_enabled[LINK_IRQn]) {
+    R8_TMR0_INT_FLAG    = 0; // write 1 to clear
+    usbss.USB_STATUS    = 0; // write 1 to clear
+    usbss.LINK_INT_FLAG = link_pending;
+    link_pending        = 0;
+    dcd_int_handler(RHPORT);
+    usbss.LINK_INT_FLAG = 0; // write 1 to clear
+  }
+}
+
+static void link_irq(uint32_t flag) {
+  link_pending |= flag;
+  take_link();
+}
+
+static void take_step(void) {
+  const uint32_t go_disabled = USBSS_LINK_CTRL_GO_DISABLED;
+  if (step == RECONNECT_AT_END && usbss.LINK_INT_CTRL != 0) {
+    step = STEP_NONE;
+    dcd_disconnect(RHPORT);
+    dcd_connect(RHPORT);
+    link_irq(USBSS_LINK_IF_TXEQ | USBSS_LINK_IF_RDY | USBSS_LINK_IF_TERM_PRESENT);
+  } else if (step == DISCONNECT_AT_INIT && usbss.LINK_CFG == USBSS_LINK_CFG_INIT) {
+    step = STEP_NONE;
+    dcd_disconnect(RHPORT);
+    step = CONNECT_AT_TEARDOWN;
+  } else if (step == CONNECT_AT_TEARDOWN && usbss.LINK_INT_CTRL == 0 && usbss.LINK_CTRL == (go_disabled | 3)) {
+    step = STEP_NONE;
+    dcd_connect(RHPORT);
+    step = DISABLE_AT_INIT;
+  } else if (step == DISABLE_AT_INIT && (usbss.LINK_CTRL & go_disabled)) {
+    step = STEP_NONE;
+    link_irq(USBSS_LINK_IF_DISABLE);
+  }
+}
+
 USBSS_TypeDef* test_usbss(void) {
+  if (usbss.LINK_INT_FLAG == 0xFFFFFFFFu) { // write 1 to clear
+    usbss.LINK_INT_FLAG = 0;
+    link_pending        = 0;
+  }
   if (tick_at_usbss) {
     tick_at_usbss = false;
     tick_pending  = true;
     take_tick();
   }
+  take_step();
   return &usbss;
 }
 
@@ -66,6 +118,7 @@ static void irq_enable(IRQn_Type irq, bool enabled) {
   }
   irq_enabled[irq] = enabled;
   take_tick();
+  take_link();
 }
 
 void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
@@ -198,7 +251,9 @@ static void timer_ticks(unsigned count) {
 
 static void run_reinit(void) {
   TEST_ASSERT_NOT_NULL(reinit_func);
-  reinit_func(reinit_param);
+  const osal_task_func_t func = reinit_func;
+  reinit_func = NULL; // dequeued: the callback may queue another
+  func(reinit_param);
 }
 
 static void expect_irqs(bool usb3, bool timer, bool usb2) {
@@ -206,6 +261,13 @@ static void expect_irqs(bool usb3, bool timer, bool usb2) {
   TEST_ASSERT_EQUAL(usb3, irq_enabled[LINK_IRQn]);
   TEST_ASSERT_EQUAL(timer, irq_enabled[TMR0_IRQn]);
   TEST_ASSERT_EQUAL(usb2, irq_enabled[USBHS_IRQn]);
+}
+
+static void expect_usb3_on(void) {
+  TEST_ASSERT_EQUAL_HEX32(USBSS_LINK_INT_EN_INIT, usbss.LINK_INT_CTRL);
+  TEST_ASSERT_BITS_HIGH(USBSS_LINK_CFG_RX_TERM_EN, usbss.LINK_CFG);
+  TEST_ASSERT_EQUAL(0, usb2_inits);
+  expect_irqs(true, true, false);
 }
 
 // USB3 is down for the disconnect window, its next tick brings USB2 up
@@ -228,16 +290,14 @@ void setUp(void) {
   tick_pending  = false;
   tick_at_mask  = false;
   tick_at_usbss = false;
+  link_pending  = 0;
+  step          = STEP_NONE;
   ticks_taken   = 0;
   usb2_inits    = 0;
   reinit_func   = NULL;
   TEST_ASSERT_TRUE(dcd_init(RHPORT, NULL));
-  R8_TMR0_INT_FLAG = 0; // write 1 to clear
   dcd_int_enable(RHPORT);
-
-  usbss.LINK_INT_FLAG = USBSS_LINK_IF_TERM_PRESENT;
-  dcd_int_handler(RHPORT);
-  usbss.LINK_INT_FLAG = 0; // write 1 to clear
+  link_irq(USBSS_LINK_IF_TERM_PRESENT);
 }
 
 void tearDown(void) {
@@ -246,9 +306,7 @@ void tearDown(void) {
 void test_reinit_while_training(void) {
   timer_ticks(TRAIN_TICKS - 1);
   run_reinit();
-  TEST_ASSERT_EQUAL_HEX32(USBSS_LINK_INT_EN_INIT, usbss.LINK_INT_CTRL);
-  TEST_ASSERT_EQUAL(0, usb2_inits);
-  expect_irqs(true, true, false);
+  expect_usb3_on();
 }
 
 // the settle touches no register: its end, just before the timer is masked, stands for all of it
@@ -280,5 +338,37 @@ void test_training_exhausted_while_reinitializing(void) {
   TEST_ASSERT_EQUAL_HEX32(2, usbss_at_tick.LINK_CTRL);
   expect_usb3_off();
   timer_ticks(1);
+  expect_usb2_active();
+}
+
+// another task reconnects during the init: the link is lost before the callback is done, and needs a run of its own
+void test_partner_loss_after_a_reconnect_while_reinitializing(void) {
+  step = RECONNECT_AT_END;
+  run_reinit();
+  TEST_ASSERT_EQUAL(STEP_NONE, step);
+  TEST_ASSERT_EQUAL(FB_USB3_UP, _fb_state);
+  TEST_ASSERT_EQUAL_HEX32(0, usbss.LINK_INT_CTRL);
+  run_reinit();
+  expect_usb3_on();
+}
+
+// the init that follows the connect latches LINK_IF_DISABLE: taken there, it would hand the port to USB2 under the init
+void test_connect_while_undoing_the_reinit(void) {
+  timer_ticks(1);
+  step = DISCONNECT_AT_INIT;
+  run_reinit();
+  TEST_ASSERT_EQUAL(STEP_NONE, step);
+  expect_usb3_on();
+  TEST_ASSERT_EQUAL(FB_USB3_TRAINING, _fb_state);
+  TEST_ASSERT_EQUAL(0, _fb_train_ticks);
+  TEST_ASSERT_EQUAL_HEX8(RB_TMR_COUNT_EN, R8_TMR0_CTRL_MOD);
+}
+
+void test_takeover_when_unmasked(void) {
+  timer_ticks(TRAIN_TICKS);
+  expect_usb3_off();
+  dcd_int_disable(RHPORT);
+  tick_pending = true;
+  dcd_int_enable(RHPORT);
   expect_usb2_active();
 }
