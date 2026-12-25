@@ -106,6 +106,31 @@ if (APPLE)
   return()
 endif ()
 
+# DMA addresses are 32-bit: keep simulated DMA memory below 4 GiB.
+function(use_low_addresses name)
+  target_compile_options(${name} PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
+  if (WIN32)
+    target_link_options(${name} PRIVATE -Wl,--image-base,0x400000,--disable-dynamicbase)
+  else ()
+    target_compile_options(${name} PRIVATE -fno-pie)
+    target_link_options(${name} PRIVATE -no-pie)
+  endif ()
+endfunction()
+
+# places the DMA registers at their real address (--section-start of an ELF linker)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_host_test(test_typec_stm32 ${CMAKE_CURRENT_LIST_DIR}/typec_stm32/test_typec.c)
+  target_sources(test_typec_stm32 PRIVATE
+    ${TINYUSB_ROOT}/src/typec/usbc.c
+    ${TINYUSB_ROOT}/src/portable/st/typec/typec_stm32.c
+    ${TINYUSB_ROOT}/src/common/tusb_fifo.c
+    )
+  # usbc_msg_send() copies no data object of a Soft_Reset, which GCC cannot see
+  target_compile_options(test_typec_stm32 PRIVATE -Wno-nonnull)
+  target_link_options(test_typec_stm32 PRIVATE -Wl,--section-start=.test_dma=0x40020000)
+  use_low_addresses(test_typec_stm32)
+endif ()
+
 foreach (variant IN ITEMS generic disabled enabled cached nohub)
   set(name test_ehci_iso_${variant})
   add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/ehci/test_iso.c)
@@ -125,12 +150,5 @@ foreach (variant IN ITEMS generic disabled enabled cached nohub)
   if (variant STREQUAL "generic")
     target_compile_definitions(${name} PRIVATE TEST_EHCI_GENERIC)
   endif ()
-  target_compile_options(${name} PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
-  # EHCI hardware links are 32-bit; keep simulated DMA memory below 4 GiB.
-  if (WIN32)
-    target_link_options(${name} PRIVATE -Wl,--image-base,0x400000,--disable-dynamicbase)
-  else ()
-    target_compile_options(${name} PRIVATE -fno-pie)
-    target_link_options(${name} PRIVATE -no-pie)
-  endif ()
+  use_low_addresses(${name})
 endforeach ()

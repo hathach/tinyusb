@@ -38,6 +38,10 @@ static bool _usbc_inited = false;
 static bool _port_inited[TUP_TYPEC_RHPORTS_NUM];
 static bool _port_attached[TUP_TYPEC_RHPORTS_NUM];
 
+// PD revision of our messages: not above that of the source's Source_Capabilities, kept until a detach or a Hard Reset
+// (USB PD 3.1 6.2.1.1.5). Written by the ISR, so that a full event queue cannot lose a reset.
+static volatile uint8_t _specs_rev[TUP_TYPEC_RHPORTS_NUM];
+
 // Max possible PD size is 262 bytes
 static uint8_t _rx_buf[64] TU_ATTR_ALIGNED(4);
 static uint8_t _tx_buf[64] TU_ATTR_ALIGNED(4);
@@ -119,6 +123,7 @@ bool tuc_init(uint8_t rhport, uint32_t port_type) {
   TU_LOG_USBC("USBC init on port %u\r\n", rhport);
   TU_LOG_INT(USBC_DEBUG, sizeof(tcd_event_t));
 
+  _specs_rev[rhport] = PD_REV_30;
   TU_ASSERT(tcd_init(rhport, port_type));
   tcd_int_enable(rhport);
 
@@ -202,7 +207,13 @@ bool usbc_msg_send(uint8_t rhport, pd_header_t const* header, void const* data) 
     memcpy(_tx_buf + sizeof(pd_header_t), data, n_data_obj * 4);
   }
 
-  return tcd_msg_send(rhport, _tx_buf, sizeof(pd_header_t) + n_data_obj * 4);
+  // The ISR may change the revision
+  usbc_int_set(false);
+  ((pd_header_t*) _tx_buf)->specs_rev = _specs_rev[rhport];
+  bool const sent = tcd_msg_send(rhport, _tx_buf, sizeof(pd_header_t) + n_data_obj * 4);
+  usbc_int_set(true);
+
+  return sent;
 }
 
 bool tuc_msg_request(uint8_t rhport, void const* rdo) {
@@ -211,7 +222,6 @@ bool tuc_msg_request(uint8_t rhport, void const* rdo) {
   pd_header_t const header = {
       .msg_type = PD_DATA_REQUEST,
       .data_role = PD_DATA_ROLE_UFP,
-      .specs_rev = PD_REV_30,
       .power_role = PD_POWER_ROLE_SINK,
       .msg_id = 0,
       .n_data_obj = 1,
@@ -227,7 +237,6 @@ bool tuc_msg_soft_reset(uint8_t rhport) {
   pd_header_t const header = {
       .msg_type = PD_CTRL_SOFT_RESET,
       .data_role = PD_DATA_ROLE_UFP,
-      .specs_rev = PD_REV_30,
       .power_role = PD_POWER_ROLE_SINK,
       .msg_id = 0,
       .n_data_obj = 0,
@@ -246,8 +255,22 @@ void tcd_event_handler(tcd_event_t const * event, bool in_isr) {
         tcd_msg_receive(event->rhport, _rx_buf, sizeof(_rx_buf));
       }else {
         // Detach
+        _specs_rev[event->rhport] = PD_REV_30;
       }
       break;
+
+    case TCD_EVENT_RX_COMPLETE: {
+      pd_header_t const* header = (pd_header_t const*) _rx_buf;
+      if (event->xfer_complete.result == XFER_RESULT_SUCCESS && header->n_data_obj > 0 && !header->extended &&
+          header->msg_type == PD_DATA_SOURCE_CAP) {
+        _specs_rev[event->rhport] = tu_min8(_specs_rev[event->rhport], header->specs_rev);
+      }
+      break;
+    }
+
+    case TCD_EVENT_HARD_RESET:
+      _specs_rev[event->rhport] = PD_REV_30;
+      return;
 
     default: break;
   }

@@ -453,6 +453,7 @@ void tcd_int_handler(uint8_t rhport) {
       tcd_msg_receive(rhport, _rx_buf, _rx_buf_len);
     }
     UCPD1->ICR = UCPD_ICR_RXHRSTDETCF;
+    tcd_event_hard_reset(rhport, true);
   }
 
   //------------- TX -------------//
