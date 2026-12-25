@@ -69,7 +69,10 @@ the report descriptor exactly.
        zero stalls the request.
    * - ``tud_hid_set_report_cb()``
      - Receives an output or feature report from either the control endpoint or
-       interrupt OUT endpoint.
+       interrupt OUT endpoint.  A control request passes its report ID and
+       leaves a leading byte with the same nonzero ID out of a buffer of more
+       than one byte.  The OUT endpoint passes report ID
+       0 and the bytes as sent, so with report IDs the first byte is the ID.
    * - ``tud_hid_set_protocol_cb()`` / ``tud_hid_set_idle_cb()``
      - Applies host boot/report protocol and idle-rate requests.  HID idle rate
        units are 4 ms.
