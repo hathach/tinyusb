@@ -225,6 +225,40 @@ static void test_set_address_with_no_transfer(void) {
   assert(_dcd.pipe0.state == PIPE0_STATE_IDLE && _dcd.pipe0.pending_addr == 0);
 }
 
+// An armed SET_ADDRESS that ends without its status stage leaves no address for a later request to latch
+static void arm_set_address(void) {
+  start();
+  receive_setup(REQ_SET_ADDR, 0);
+  serve_setup();
+  dcd_set_address(0, 5);
+}
+
+static void check_address_dropped(void) {
+  receive_setup(REQ_OUT_NODATA, 0);
+  serve_setup();
+  assert(dcd_edpt_xfer(0, TU_EP0_IN, NULL, 0, false));
+  ep0_irq(0);
+  assert(xfer_events == 1 && REGS->faddr == 0);
+}
+
+static void test_set_address_ended_by_bus_reset(void) {
+  arm_set_address();
+  process_bus_reset_isr(0);
+  check_address_dropped();
+}
+
+static void test_set_address_ended_early(void) {
+  arm_set_address();
+  ep0_irq(MUSB_CSRL0_SETEND);
+  check_address_dropped();
+}
+
+static void test_set_address_ended_by_stall(void) {
+  arm_set_address();
+  ep0_irq(MUSB_CSRL0_STALLED);
+  check_address_dropped();
+}
+
 int main(void) {
   test_stall_of_the_served_request();
   test_stall_after_newer_setup();
@@ -235,6 +269,9 @@ int main(void) {
   test_set_address();
   test_set_address_after_newer_setup();
   test_set_address_with_no_transfer();
+  test_set_address_ended_by_bus_reset();
+  test_set_address_ended_early();
+  test_set_address_ended_by_stall();
   printf("musb dcd superseded EP0: ok\n");
   return 0;
 }

@@ -114,6 +114,7 @@ static void pipe0_start_setup(uint8_t rhport, musb_ep_csr_t* ep_csr,
   tusb_control_request_t const* req = (tusb_control_request_t const*) setup;
   pipe0_state_t* pipe0 = &_dcd.pipe0;
   pipe0->remain_wlength = req->wLength;
+  pipe0->pending_addr = 0; // left by a SET_ADDRESS whose status stage never completed
 
   if (req->wLength == 0) {
     // Leave RXRDY set; edpt0_xfer(STATUS IN) acks it together with DATAEND.
