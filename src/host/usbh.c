@@ -2012,27 +2012,21 @@ bool tuh_interface_set(uint8_t daddr, uint8_t itf_num, uint8_t itf_alt,
 // Detaching
 //--------------------------------------------------------------------+
 
+// a failed hub child held at its address is not dev0: remove_device_tree() closes it, which ends its enumeration
+static bool enumerating_at_dev0(uint8_t rhport) {
+  return _usbh_data.enumerating_daddr == 0 && _usbh_data.enum_failed_child_daddr == 0 &&
+         rhport == _usbh_data.dev0_bus.rhport;
+}
+
 // process detach event from rhport:hub_addr:hub_port
 static void process_remove_event(hcd_event_t *event) {
   const tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
-  // a failed hub child held at its address is not dev0: remove_device_tree() closes it, which ends its enumeration
-  const bool dev0_enumerating = (_usbh_data.enumerating_daddr == 0) && (_usbh_data.enum_failed_child_daddr == 0) &&
-                                (event->rhport == dev0_bus->rhport);
-
-  if (dev0_enumerating &&
+  if (enumerating_at_dev0(event->rhport) &&
       event->connection.hub_addr == dev0_bus->hub_addr &&
       event->connection.hub_port == dev0_bus->hub_port) {
     // dev0 is unplugged while enumerating (not yet assigned an address)
     usbh_device_close(dev0_bus->rhport, 0);
     return;
-  }
-
-  // hub_addr = 0 is the whole roothub port: dev0 goes with it even if it sits behind a downstream
-  // hub. Without this, enumerating_daddr stays 0 forever and every later attach is deferred.
-  if (dev0_enumerating && event->connection.hub_addr == 0 && event->connection.hub_port == 0) {
-    // dev0's failed transfer callback must already see the port's devices as unplugged
-    mark_device_tree_removing(event->rhport, 0, 0);
-    usbh_device_close(dev0_bus->rhport, 0);
   }
 
   remove_device_tree(event->rhport, event->connection.hub_addr, event->connection.hub_port);
@@ -2079,6 +2073,13 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
   #endif
 
   mark_device_tree_removing(rhport, hub_addr, hub_port);
+
+  // dev0 goes with any hub upstream of it, else enumerating_daddr stays 0 and every later attach is deferred. After the
+  // marking: its failed transfer callback must already see the removed devices as unplugged
+  const usbh_device_t *dev0_hub = get_device(_usbh_data.dev0_bus.hub_addr);
+  if (enumerating_at_dev0(rhport) && dev0_hub != NULL && dev0_hub->removing) {
+    usbh_device_close(rhport, 0);
+  }
 
   do {
     for (uint8_t dev_id = 0; dev_id < TOTAL_DEVICES; dev_id++) {
@@ -2873,8 +2874,8 @@ static bool enum_hub_can_disable_port(void) {
 // address 0 together with the next child the hub resets, or at its own address together with the next device
 // enum_get_new_address() gives that address to. Its enumeration stays open, holding every attach, until the hub
 // disabled its port (USB 2.0 11.5, 11.24.2.2: a compliant hub accepts it, even for a port already disabled, as
-// corrected by the 2000-12 errata; no C_PORT_ENABLE follows, 11.24.2.7.2.2). Given up once the hub is gone or after
-// ENUM_XFER_ATTEMPT_MAX requests, failed or refused, ENUM_XFER_RETRY_DELAY_MS apart
+// corrected by the 2000-12 errata; no C_PORT_ENABLE follows, 11.24.2.7.2.2). Given up after
+// ENUM_XFER_ATTEMPT_MAX requests, failed or refused, ENUM_XFER_RETRY_DELAY_MS apart; the hub's removal ends it too
 static void enum_hub_port_disable_send(void) {
   const tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
   if (!tuh_connected(dev0_bus->hub_addr) || _usbh_data.enum_xfer_retry >= ENUM_XFER_ATTEMPT_MAX) {
@@ -2889,7 +2890,7 @@ static void enum_hub_port_disable_send(void) {
   }
 }
 
-// A failure, a removed hub's cancel included, only arms the retry timer: the next send gives up from the usbh task.
+// A failure only arms the retry timer: the next send gives up from the usbh task.
 // A held address is freed once the port is disabled, and kept when a timeout or abort ends the stage
 static void enum_hub_port_disabled(tuh_xfer_t *xfer) {
   if (_usbh_data.enumerating_daddr != 0 || enum_gen_is_stale(xfer)) {
