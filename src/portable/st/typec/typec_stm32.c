@@ -53,7 +53,8 @@ static uint8_t* _rx_buf;
 static uint16_t _rx_buf_len;
 static uint8_t const* _tx_pending_buf;
 static uint16_t _tx_pending_bytes;
-static uint16_t _tx_xferring_bytes;
+static uint16_t _tx_xferring_bytes; // of the stack's message, 0 while only a GoodCRC is sent
+static bool _tx_active;             // the UCPD is sending. The U5 DMA is disabled already after the last byte
 static bool _cc_enabled[TUP_TYPEC_RHPORTS_NUM];
 static uint32_t _rx_ordered_set;
 
@@ -181,10 +182,21 @@ TU_ATTR_ALWAYS_INLINE static inline void dma_tx_start(uint8_t rhport, void const
   UCPD1->TX_PAYSZ = len;
   dma_start(rhport, false, buf, len);
   UCPD1->CR |= UCPD_CR_TXSEND;
+  _tx_active = true;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void dma_tx_stop(uint8_t rhport) {
   dma_stop(rhport, false);
+  _tx_active = false;
+}
+
+// Drop the stack's message, both sending and pending
+static void tx_abort(uint8_t rhport) {
+  dma_tx_stop(rhport);
+
+  _tx_pending_buf = NULL;
+  _tx_pending_bytes = 0;
+  _tx_xferring_bytes = 0;
 }
 
 //--------------------------------------------------------------------+
@@ -290,15 +302,10 @@ void tcd_disconnect(uint8_t rhport) {
     dma_stop(rhport, true);
   }
 
-  if (dma_enabled(rhport, false)) {
-    dma_tx_stop(rhport);
-  }
+  tx_abort(rhport);
 
   _rx_buf = NULL;
   _rx_buf_len = 0;
-  _tx_pending_buf = NULL;
-  _tx_pending_bytes = 0;
-  _tx_xferring_bytes = 0;
 
   uint32_t cr = UCPD1->CR;
   cr &= ~(UCPD_CR_PHYRXEN | UCPD_CR_PHYCCSEL | UCPD_CR_CCENABLE);
@@ -317,14 +324,14 @@ bool tcd_msg_receive(uint8_t rhport, uint8_t* buffer, uint16_t total_bytes) {
 }
 
 bool tcd_msg_send(uint8_t rhport, uint8_t const* buffer, uint16_t total_bytes) {
-  (void) rhport;
+  TU_VERIFY(UCPD1->CR & UCPD_CR_PHYRXEN); // attached
 
-  if (dma_enabled(rhport, false)) {
-    // DMA is busy, probably sending GoodCRC, save as pending TX
+  if (_tx_active) {
+    // UCPD is busy, probably sending GoodCRC, save as pending TX
     _tx_pending_buf = buffer;
     _tx_pending_bytes = total_bytes;
   }else {
-    // DMA is free, start sending
+    // UCPD is free, start sending
     _tx_pending_buf = NULL;
     _tx_pending_bytes = 0;
 
@@ -374,6 +381,7 @@ void tcd_int_handler(uint8_t rhport) {
       // Detached
       UCPD1->CFG1 &= ~(UCPD_CFG1_RXDMAEN | UCPD_CFG1_TXDMAEN);
       UCPD1->IMR &= ~IMR_ATTACHED;
+      tx_abort(rhport);
     }
 
     // notify stack
@@ -383,6 +391,35 @@ void tcd_int_handler(uint8_t rhport) {
 
     // ack
     UCPD1->ICR = UCPD_ICR_TYPECEVT1CF | UCPD_ICR_TYPECEVT2CF;
+  }
+
+  //------------- TX -------------//
+  // All tx events: complete and error. Before RX, whose GoodCRC is a new transmission
+  if (sr & (UCPD_SR_TXMSGSENT | (UCPD_SR_TXMSGDISC | UCPD_SR_TXMSGABT | UCPD_SR_TXUND))) {
+    // force TX stop
+    dma_tx_stop(rhport);
+
+    uint16_t const total_bytes = _tx_xferring_bytes;
+    uint16_t const xferred_bytes = total_bytes - UCPD1->TX_PAYSZ;
+    uint8_t result;
+
+    if ( sr & UCPD_SR_TXMSGSENT ) {
+      TU_LOG3("TX MSG SENT\r\n");
+      result = XFER_RESULT_SUCCESS;
+      // ack
+      UCPD1->ICR = UCPD_ICR_TXMSGSENTCF;
+    }else {
+      TU_LOG3("TX Error\r\n");
+      result = XFER_RESULT_FAILED;
+      // ack
+      UCPD1->ICR = UCPD_SR_TXMSGDISC | UCPD_SR_TXMSGABT | UCPD_SR_TXUND;
+    }
+
+    // notify stack
+    if (total_bytes > 0) {
+      _tx_xferring_bytes = 0;
+      tcd_event_tx_complete(rhport, xferred_bytes, result, true);
+    }
   }
 
   //------------- RX -------------//
@@ -414,6 +451,7 @@ void tcd_int_handler(uint8_t rhport) {
 
           if (!is_good_crc) {
             _good_crc.msg_id = rx_header->msg_id;
+            dma_tx_stop(rhport); // our message may wait for an idle line still: the DMA must be off to be loaded
             dma_tx_start(rhport, &_good_crc, 2);
           }
         }
@@ -448,6 +486,7 @@ void tcd_int_handler(uint8_t rhport) {
   // flag will remain set and re-enter the ISR immediately
   if (sr & UCPD_SR_RXHRSTDET) {
     TU_LOG3("Hard Reset received\r\n");
+    tx_abort(rhport); // USB PD 3.1 6.12.2.4.1
     if (_rx_buf != NULL && _rx_buf_len > 0) {
       dma_stop(rhport, true);
       tcd_msg_receive(rhport, _rx_buf, _rx_buf_len);
@@ -456,39 +495,12 @@ void tcd_int_handler(uint8_t rhport) {
     tcd_event_hard_reset(rhport, true);
   }
 
-  //------------- TX -------------//
-  // All tx events: complete and error
-  if (sr & (UCPD_SR_TXMSGSENT | (UCPD_SR_TXMSGDISC | UCPD_SR_TXMSGABT | UCPD_SR_TXUND))) {
-    // force TX stop
-    dma_tx_stop(rhport);
-
-    uint16_t const xferred_bytes = _tx_xferring_bytes - UCPD1->TX_PAYSZ;
-    uint8_t result;
-
-    if ( sr & UCPD_SR_TXMSGSENT ) {
-      TU_LOG3("TX MSG SENT\r\n");
-      result = XFER_RESULT_SUCCESS;
-      // ack
-      UCPD1->ICR = UCPD_ICR_TXMSGSENTCF;
-    }else {
-      TU_LOG3("TX Error\r\n");
-      result = XFER_RESULT_FAILED;
-      // ack
-      UCPD1->ICR = UCPD_SR_TXMSGDISC | UCPD_SR_TXMSGABT | UCPD_SR_TXUND;
-    }
-
-    // start pending TX if any
-    if (_tx_pending_buf && _tx_pending_bytes ) {
-      // Start the pending TX
-      dma_tx_start(rhport, _tx_pending_buf, _tx_pending_bytes);
-
-      // clear pending
-      _tx_pending_buf = NULL;
-      _tx_pending_bytes = 0;
-    }
-
-    // notify stack
-    tcd_event_tx_complete(rhport, xferred_bytes, result, true);
+  // A pending message starts last: a GoodCRC goes first, a Hard Reset has dropped it
+  if (!_tx_active && _tx_pending_buf != NULL) {
+    _tx_xferring_bytes = _tx_pending_bytes;
+    dma_tx_start(rhport, _tx_pending_buf, _tx_pending_bytes);
+    _tx_pending_buf = NULL;
+    _tx_pending_bytes = 0;
   }
 }
 

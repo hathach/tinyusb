@@ -55,8 +55,8 @@ static void detach(void) {
   tuc_task_ext(0, false);
 }
 
-// The partner's message ends; the driver starts its GoodCRC
-static void receive_irq(uint8_t type, uint8_t n_data_obj, uint8_t specs_rev) {
+// The partner's message ends, in one interrupt with other flags; the driver starts its GoodCRC
+static void receive_irq(uint32_t flags, uint8_t type, uint8_t n_data_obj, uint8_t specs_rev) {
   const pd_header_t header = {
     .msg_type = type, .specs_rev = specs_rev, .n_data_obj = n_data_obj, .data_role = 1, .power_role = 1};
   assert(DMA1_Channel1->CCR & DMA_CCR_EN);
@@ -65,12 +65,16 @@ static void receive_irq(uint8_t type, uint8_t n_data_obj, uint8_t specs_rev) {
   memcpy(rx_buf, &header, sizeof(header));
   test_ucpd.RX_PAYSZ  = 2u + 4u * n_data_obj;
   test_ucpd.RX_ORDSET = 0;
-  irq(UCPD_SR_RXORDDET | UCPD_SR_RXMSGEND);
+  irq(UCPD_SR_RXORDDET | UCPD_SR_RXMSGEND | flags);
+}
+
+static void receive_with(uint32_t flags, uint8_t type, uint8_t n_data_obj, uint8_t specs_rev) {
+  tuc_task_ext(0, false); // arms the reception again after an earlier message
+  receive_irq(flags, type, n_data_obj, specs_rev);
 }
 
 static void receive(uint8_t type, uint8_t n_data_obj, uint8_t specs_rev) {
-  tuc_task_ext(0, false); // arms the reception again after an earlier message
-  receive_irq(type, n_data_obj, specs_rev);
+  receive_with(0, type, n_data_obj, specs_rev);
 }
 
 typedef struct {
@@ -178,7 +182,7 @@ static void test_hard_reset_is_not_lost_in_a_full_queue(void) {
 
 // Source_Capabilities arrive after the message is requested and before the interrupt is masked to send it
 static void source_caps_before_mask(void) {
-  receive_irq(PD_DATA_SOURCE_CAP, 1, PD_REV_20);
+  receive_irq(0, PD_DATA_SOURCE_CAP, 1, PD_REV_20);
 }
 
 static void test_revision_is_taken_when_the_message_is_sent(void) {
@@ -199,6 +203,152 @@ static void test_revision_is_not_above_ours(void) {
   detach();
 }
 
+//--------------------------------------------------------------------+
+// One message at a time
+//--------------------------------------------------------------------+
+static void test_second_message_is_refused_until_the_first_is_sent(void) {
+  attach();
+  assert(send_request(1));
+  assert(!send_request(2));
+  assert(!tuc_msg_soft_reset(0));
+  expect_request(1, PD_REV_30);
+  assert(tx_idle());
+
+  assert(tuc_msg_soft_reset(0));
+  expect_soft_reset(PD_REV_30);
+  detach();
+}
+
+// The end of the driver's GoodCRC is not the end of the message behind it. The STM32U5 DMA (dma_off) clears its enable
+// bit after the last byte, while the UCPD still sends the CRC
+static void check_message_behind_a_good_crc(bool dma_off) {
+  attach();
+  receive(PD_DATA_SOURCE_CAP, 1, PD_REV_30);
+  if (dma_off) {
+    DMA1_Channel2->CCR &= ~DMA_CCR_EN;
+  }
+  assert(send_request(1));
+  assert(!tuc_msg_soft_reset(0));
+  assert(test_ucpd.TX_PAYSZ == 2);
+  irq(UCPD_SR_TXMSGSENT);
+  assert(!send_request(2));
+  expect_request(1, PD_REV_30);
+
+  assert(send_request(2));
+  expect_request(2, PD_REV_30);
+  detach();
+}
+
+static void test_message_behind_a_good_crc_is_kept(void) {
+  check_message_behind_a_good_crc(false);
+  check_message_behind_a_good_crc(true);
+}
+
+// One interrupt reports the end of our transmission and a received message: the GoodCRC starts after the first is done
+static void test_transmission_and_reception_end_in_one_interrupt(void) {
+  const uint32_t flags[] = {UCPD_SR_TXMSGSENT, UCPD_SR_TXMSGDISC};
+  attach();
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(flags); i++) {
+    assert(send_request(1));
+    test_ucpd.CR &= ~UCPD_CR_TXSEND;
+    receive_with(flags[i], PD_DATA_SOURCE_CAP, 1, PD_REV_30);
+    assert(send_request(2)); // waits behind the GoodCRC
+    expect_good_crc();
+    expect_request(2, PD_REV_30);
+  }
+
+  // the same with a message pending behind an earlier GoodCRC: it stays behind the new one
+  receive(PD_DATA_SOURCE_CAP, 1, PD_REV_30);
+  assert(send_request(1));
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  receive_with(UCPD_SR_TXMSGSENT, PD_DATA_SOURCE_CAP, 1, PD_REV_30);
+  assert(!send_request(2));
+  expect_good_crc();
+  expect_request(1, PD_REV_30);
+  detach();
+}
+
+static void test_hard_reset_drops_the_message(void) {
+  attach();
+  assert(send_request(1)); // being sent
+  irq(UCPD_SR_RXHRSTDET);
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  assert(tx_idle());
+
+  receive(PD_DATA_SOURCE_CAP, 1, PD_REV_30);
+  assert(send_request(1)); // pending
+  irq(UCPD_SR_RXHRSTDET);
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  irq(UCPD_SR_TXUND); // raised by the abort
+  assert(tx_idle());
+
+  assert(send_request(2));
+  expect_request(2, PD_REV_30);
+  detach();
+}
+
+static void test_failed_transmission_frees_the_buffer(void) {
+  const uint32_t flags[] = {UCPD_SR_TXMSGDISC, UCPD_SR_TXMSGABT, UCPD_SR_TXUND};
+  attach();
+  for (unsigned i = 0; i < TU_ARRAY_SIZE(flags); i++) {
+    assert(send_request(1));
+    (void) tx_end(flags[i]);
+    assert(tx_idle());
+  }
+  assert(send_request(2));
+  expect_request(2, PD_REV_30);
+
+  // more ends than the event queue holds
+  for (unsigned i = 0; i < 2 * CFG_TUC_TASK_QUEUE_SZ; i++) {
+    assert(send_request(1));
+    expect_request(1, PD_REV_30);
+  }
+  detach();
+}
+
+// The partner's message overtakes ours, whose end the UCPD reports only once the line is idle
+static void test_received_message_during_a_send_frees_the_buffer(void) {
+  attach();
+  assert(send_request(1));
+  receive(PD_CTRL_PING, 0, PD_REV_30);
+  irq(UCPD_SR_TXMSGDISC);
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  assert(send_request(2));
+  expect_request(2, PD_REV_30);
+  detach();
+}
+
+static void test_detach_drops_the_message(void) {
+  attach();
+  assert(send_request(1));
+  detach();
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  assert(tx_idle());
+  assert(!send_request(1)); // nothing attached
+
+  attach();
+  receive(PD_DATA_SOURCE_CAP, 1, PD_REV_30);
+  assert(send_request(1)); // pending
+  detach();
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  attach();
+  irq(UCPD_SR_TXUND); // raised by the abort, masked until the attach
+  assert(tx_idle());
+  assert(send_request(2));
+  expect_request(2, PD_REV_30);
+
+  assert(send_request(1));
+  assert(tuc_disconnect(0));
+  tuc_task_ext(0, false);
+  test_ucpd.CR &= ~UCPD_CR_TXSEND;
+  assert(!send_request(1));
+  assert(tuc_connect(0));
+  attach();
+  assert(send_request(2));
+  expect_request(2, PD_REV_30);
+  detach();
+}
+
 int main(void) {
   assert((uintptr_t) test_dma == DMA1_BASE);
   assert(tuc_init(0, TUSB_TYPEC_PORT_SNK));
@@ -208,6 +358,13 @@ int main(void) {
   test_hard_reset_is_not_lost_in_a_full_queue();
   test_revision_is_taken_when_the_message_is_sent();
   test_revision_is_not_above_ours();
+  test_second_message_is_refused_until_the_first_is_sent();
+  test_message_behind_a_good_crc_is_kept();
+  test_transmission_and_reception_end_in_one_interrupt();
+  test_failed_transmission_frees_the_buffer();
+  test_received_message_during_a_send_frees_the_buffer();
+  test_hard_reset_drops_the_message();
+  test_detach_drops_the_message();
 
   assert(tx_idle());
   printf("typec_stm32: ok\n");

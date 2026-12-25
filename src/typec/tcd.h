@@ -74,6 +74,9 @@ void tcd_int_handler(uint8_t rhport);
 //--------------------------------------------------------------------+
 
 bool tcd_msg_receive(uint8_t rhport, uint8_t* buffer, uint16_t total_bytes);
+
+// Return false if nothing is attached. The buffer belongs to the driver until it reports TCD_EVENT_TX_COMPLETE, a
+// Hard Reset or the detach. The end of a GoodCRC that the driver sends by itself is not reported.
 bool tcd_msg_send(uint8_t rhport, uint8_t const* buffer, uint16_t total_bytes);
 
 //--------------------------------------------------------------------+

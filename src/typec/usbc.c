@@ -46,6 +46,9 @@ static volatile uint8_t _specs_rev[TUP_TYPEC_RHPORTS_NUM];
 static uint8_t _rx_buf[64] TU_ATTR_ALIGNED(4);
 static uint8_t _tx_buf[64] TU_ATTR_ALIGNED(4);
 
+// A message is in _tx_buf: set in task context, cleared by the ISR once the controller no longer reads it
+static volatile bool _tx_busy[TUP_TYPEC_RHPORTS_NUM];
+
 bool usbc_msg_send(uint8_t rhport, pd_header_t const* header, void const* data);
 bool parse_msg_data(uint8_t rhport, pd_header_t const* header, uint8_t const* dobj, uint8_t const* p_end);
 bool parse_msg_control(uint8_t rhport, pd_header_t const* header);
@@ -198,6 +201,8 @@ bool parse_msg_control(uint8_t rhport, pd_header_t const* header) {
 //--------------------------------------------------------------------+
 
 bool usbc_msg_send(uint8_t rhport, pd_header_t const* header, void const* data) {
+  TU_VERIFY(!_tx_busy[rhport]);
+
   // copy header
   memcpy(_tx_buf, header, sizeof(pd_header_t));
 
@@ -207,10 +212,11 @@ bool usbc_msg_send(uint8_t rhport, pd_header_t const* header, void const* data) 
     memcpy(_tx_buf + sizeof(pd_header_t), data, n_data_obj * 4);
   }
 
-  // The ISR may change the revision
+  // The ISR may change the revision, end a transmission or detach
   usbc_int_set(false);
   ((pd_header_t*) _tx_buf)->specs_rev = _specs_rev[rhport];
-  bool const sent = tcd_msg_send(rhport, _tx_buf, sizeof(pd_header_t) + n_data_obj * 4);
+  bool const sent  = tcd_msg_send(rhport, _tx_buf, sizeof(pd_header_t) + n_data_obj * 4);
+  _tx_busy[rhport] = sent;
   usbc_int_set(true);
 
   return sent;
@@ -256,6 +262,7 @@ void tcd_event_handler(tcd_event_t const * event, bool in_isr) {
       }else {
         // Detach
         _specs_rev[event->rhport] = PD_REV_30;
+        _tx_busy[event->rhport]   = false;
       }
       break;
 
@@ -268,8 +275,13 @@ void tcd_event_handler(tcd_event_t const * event, bool in_isr) {
       break;
     }
 
+    case TCD_EVENT_TX_COMPLETE:
+      _tx_busy[event->rhport] = false;
+      break;
+
     case TCD_EVENT_HARD_RESET:
       _specs_rev[event->rhport] = PD_REV_30;
+      _tx_busy[event->rhport]   = false;
       return;
 
     default: break;

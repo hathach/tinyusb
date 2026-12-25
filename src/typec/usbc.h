@@ -71,6 +71,10 @@ void tuc_attach_changed_cb(uint8_t rhport, bool attached);
 //
 //--------------------------------------------------------------------+
 
+// Send a message to the port partner. Return false, sending nothing, when the previous message has not left the port
+// yet or no partner is attached.
+// Call from the task that runs tuc_task(), for example from its callbacks: two tasks that send at the same time are
+// not kept apart.
 bool tuc_msg_request(uint8_t rhport, void const* rdo);
 bool tuc_msg_soft_reset(uint8_t rhport);
 
