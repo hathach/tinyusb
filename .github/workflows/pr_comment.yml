@@ -583,7 +583,7 @@ jobs:
               if [ -s "$d/hil_report.fork.md" ]; then cat "$d/hil_report.fork.md"; echo; fi
               if [ -e "$d/hil_report.unprepared" ]; then
                 # the leg could not prepare its report: never show Markdown it did not vouch for
-                echo "_HIL report unavailable: the latest attempt could not prepare it (see the job log)._"
+                echo "_HIL report unavailable: the attempt that ran this rig could not prepare it (see its job log)._"
               else
                 cat "$d/hil_report.md" 2>/dev/null || echo "_no report produced_"
               fi

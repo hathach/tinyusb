@@ -2299,7 +2299,7 @@ class TheCiLegsUploadAPreparedReport(unittest.TestCase):
                     self.run_step(root, self.script(combine), {'HIL_RUN_ATTEMPT': '2'})
                     posted = (root / 'hil_combined.md').read_text(encoding='utf-8')
                     self.assertNotIn('earlier attempt', posted, "the failure is this attempt's")
-                    self.assertIn('the latest attempt could not prepare it', posted)
+                    self.assertIn('the attempt that ran this rig could not prepare it', posted)
                     self.assertNotIn('✅', posted)
 
     @unittest.skipIf(os.name == 'nt', 'the shim is a POSIX shell script')

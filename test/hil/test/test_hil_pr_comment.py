@@ -156,11 +156,13 @@ class TestHilReportLayout(unittest.TestCase):
     def test_a_lone_flat_unprepared_artifact_says_so(self):
         self.reports.mkdir()
         (self.reports / 'hil_report.unprepared').touch()
+        (self.reports / 'hil_report.run_attempt').write_text('1\n')
         self.artifacts(['hil-report-hfp-iar'])
         _, posted = self.comment()
         self.assertTrue((self.reports / 'hil-report-hfp-iar' / 'hil_report.unprepared').exists())
-        self.assertIn('### hfp-iar\n', posted)
-        self.assertIn('the latest attempt could not prepare it', posted)
+        self.assertIn('### hfp-iar\n\n⚠️ _From an earlier attempt: ', posted)
+        self.assertIn('the attempt that ran this rig could not prepare it', posted)
+        self.assertNotIn('the latest attempt could not', posted)
 
     def test_nested_artifacts_are_left_alone(self):
         self.report(self.reports / 'hil-report-tinyusb.json', '| a | ✅ tinyusb |\n', attempt_md='| a | ❌ old |\n')
