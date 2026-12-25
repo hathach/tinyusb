@@ -82,7 +82,7 @@ typedef struct {
   uint8_t  phase;
   bool cmd_waiting; // the saved command waits for a data IN abandoned on Cancel to retire
   bool out_first;   // data OUT: the next packet starts with the container header
-  bool out_owed;    // data OUT callback running for a packet that does not end the phase
+  bool data_owed;   // data callback running for a packet that does not end the phase
 
   uint32_t total_len;
   uint32_t xferred_len;
@@ -275,6 +275,15 @@ static bool queue_zlp_in(mtpd_interface_t* p_mtp, uint8_t ep_addr) {
   return true;
 }
 
+// Deliver or ask for data; false if the application aborts, or answers before all data was transferred: a
+// device-initiated cancel. That response was not queued (tud_mtp_response_send), the halt alone ends the transaction.
+static bool data_xfer_cb(mtpd_interface_t* p_mtp, tud_mtp_cb_data_t* cb_data, bool is_complete) {
+  p_mtp->data_owed = !is_complete;
+  const int32_t ret = tud_mtp_data_xfer_cb(cb_data);
+  p_mtp->data_owed = false;
+  return ret >= 0 && (is_complete || p_mtp->phase != MTP_PHASE_RESPONSE);
+}
+
 // Always full-size, also for the terminating ZLP: a read left over from a transaction the host
 // abandoned (cancel/reset) can then still receive the next command block.
 static bool arm_out_read(mtpd_interface_t* p_mtp) {
@@ -340,8 +349,8 @@ bool tud_mtp_response_send(mtp_container_info_t* p_container) {
   const uint32_t len = p_container->header->len;
   TU_VERIFY(len >= sizeof(mtp_container_header_t) && len <= CFG_TUD_MTP_EP_BUFSIZE);
 
-  if (p_mtp->out_owed) {
-    // Answered while the host still owes data: device-initiated cancel, the bulk endpoints are
+  if (p_mtp->data_owed) {
+    // Answered while either side still owes data: device-initiated cancel, the bulk endpoints are
     // halted once the data callback returns. Queue nothing on ep_in: a DCD that kept a loaded IN
     // packet across the stall and clear-halt would hand this response to the next command.
     p_mtp->phase = MTP_PHASE_RESPONSE;
@@ -700,7 +709,7 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
         if (!is_complete) {
           // 2nd+ packet: payload only
           cb_data.io_container = headerless_packet;
-          if (tud_mtp_data_xfer_cb(&cb_data) < 0) {
+          if (!data_xfer_cb(p_mtp, &cb_data, false)) {
             p_mtp->phase = MTP_PHASE_ERROR;
           }
         }
@@ -715,19 +724,8 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
           cb_data.io_container = headerless_packet;
           cb_data.io_container.payload_bytes = xferred_bytes;
         }
-        if (xferred_bytes > 0) {
-          p_mtp->out_owed = !is_complete;
-          if (tud_mtp_data_xfer_cb(&cb_data) < 0) {
-            p_mtp->out_owed = false;
-            p_mtp->phase = MTP_PHASE_ERROR; // application aborts: stall rather than arm another read
-            break;
-          }
-          p_mtp->out_owed = false;
-        }
-        if (!is_complete && p_mtp->phase == MTP_PHASE_RESPONSE) {
-          // Answered before the host finished sending: device-initiated cancel. The response was
-          // not queued (tud_mtp_response_send), the halt alone ends the transaction.
-          p_mtp->phase = MTP_PHASE_ERROR;
+        if (xferred_bytes > 0 && !data_xfer_cb(p_mtp, &cb_data, is_complete)) {
+          p_mtp->phase = MTP_PHASE_ERROR; // stall rather than arm another read
           break;
         }
         if (need_zlp) {

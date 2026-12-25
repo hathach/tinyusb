@@ -1093,6 +1093,24 @@ void test_data_in_xfer_callback_negative_stalls(void) {
   recover_from_error(EP_IN, EP_OUT);
 }
 
+// the app answers while it still owes data: device-initiated cancel (Still Image CDD 1.0 7.2.1.1). The response must
+// not be queued on ep_in, where the host takes it for the rest of the data
+void test_early_response_mid_data_in_is_a_cancel(void) {
+  open_device(TUSB_SPEED_HIGH);
+  start_data_in(1000);
+  expect_call(DCD_XFER, EP_IN, BUFSIZE);
+  app.respond_at_xfer = 1;
+  app.resp_code = MTP_RESP_GENERAL_ERROR;
+  host_in_done(BUFSIZE);
+  TEST_ASSERT_EQUAL(0, app.complete_calls);
+  recover_from_error(EP_OUT, EP_IN);
+  app.data_mode = APP_NO_DATA;
+  app.respond_at_xfer = 0;
+  app.resp_code = MTP_RESP_OK;
+  expect_next_command_ok();
+  TEST_ASSERT_EQUAL(1, app.resp_complete_calls);
+}
+
 void test_data_in_complete_callback_negative_stalls(void) {
   open_device(TUSB_SPEED_HIGH);
   app.complete_ret = -1;
