@@ -98,6 +98,7 @@ typedef struct
   bool         dropped;     /* An earlier token decided for these tokens, their results do not matter */
   uint8_t      result;      /* What to report when the last token ends, XFER_RESULT_INVALID for nothing */
   bool         need_reset;  /* The device has not been reset after connection. */
+  uint32_t     in_packet[16]; /* Takes an IN packet that must not go to the caller's buffer, see packet_addr() */
 } hcd_data_t;
 
 //--------------------------------------------------------------------+
@@ -117,6 +118,14 @@ static int find_pipe(uint8_t dev_addr, uint8_t ep_addr)
       return num;
   }
   return -1;
+}
+
+/* The controller writes an IN packet in whole words (measured on frdm_k64f, not documented), which would overwrite up
+ * to 3 bytes after the caller's buffer. One spare buffer is enough, as only one IN token is queued at a time. */
+static uint8_t *packet_addr(const pipe_state_t *pipe, uint8_t *buffer, unsigned len)
+{
+  bool const spare = tu_edpt_dir(pipe->ep_addr) && (len & 3u) && len <= sizeof(_hcd.in_packet);
+  return spare ? (uint8_t *) _hcd.in_packet : buffer;
 }
 
 static int prepare_packets(int pipenum)
@@ -146,12 +155,12 @@ static int prepare_packets(int pipenum)
     /* When total_bytes is greater than the max packet size,
      * it prepares to the next transfer to avoid NAK in advance. */
     bd[odd ^ 1].bc   = rem >= 2 * mps ? mps: rem - mps;
-    bd[odd ^ 1].addr = pipe->buffer + mps;
+    bd[odd ^ 1].addr = packet_addr(pipe, pipe->buffer + mps, bd[odd ^ 1].bc);
     bd[odd ^ 1].own  = 1;
     if (dir_tx) ++num_tokens;
   }
   bd[odd].bc   = rem >= mps ? mps: rem;
-  bd[odd].addr = pipe->buffer;
+  bd[odd].addr = packet_addr(pipe, pipe->buffer, bd[odd].bc);
   __DSB();
   bd[odd].own  = 1; /* This bit must be set last */
   ++num_tokens;
@@ -184,6 +193,9 @@ static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
   unsigned const bc  = bd->bc;
   unsigned const rem = pipe->remaining - bc;
 
+  if ((uintptr_t) bd->addr == (uintptr_t) _hcd.in_packet) {
+    memcpy(pipe->buffer, _hcd.in_packet, tu_min32(bc, pipe->remaining));
+  }
   pipe->remaining = rem;
   pipe->buffer   += bc; /* where resume_transfer() goes on after a NAK */
   pipe->data     ^= 1;
@@ -191,8 +203,8 @@ static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
     int const next_rem = rem - pipe->max_packet_size;
     if (next_rem > 0) {
       /* Prepare to the after next transfer */
-      bd->addr += pipe->max_packet_size * 2;
       bd->bc    = next_rem > pipe->max_packet_size ? pipe->max_packet_size: next_rem;
+      bd->addr  = packet_addr(pipe, pipe->buffer + pipe->max_packet_size, bd->bc);
       __DSB();
       bd->own   = 1; /* This bit must be set last */
       queue_token(pipe);
@@ -577,8 +589,7 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
   return false; // TODO not implemented yet
 }
 
-/* The address of buffer must be aligned to 4 byte boundary. And it must be at least 4 bytes long.
- * DMA writes data in 4 byte unit */
+/* The address of buffer must be aligned to 4 byte boundary. */
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen)
 {
   (void)rhport;

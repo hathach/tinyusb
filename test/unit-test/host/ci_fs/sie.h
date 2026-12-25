@@ -22,6 +22,7 @@ static uint8_t buffer[2][3 * MPS];
 // The simulated SIE runs one token after the other, one turn per poll of the time. As measured on a K64:
 // - a NAKed token is retried until RETRYDIS is set in ENDPT0, whatever USBENSOFEN is. It ends `delay` turns later.
 // - another result ends the token after `delay` turns, also with RETRYDIS set.
+// - an IN packet is written in whole words.
 // - OWN and TOKENBUSY clear a little before TOKDNE is set. The banks alternate, STAT queues the results.
 // The driver must not change ADDR or ENDPT0 under a token, except to set RETRYDIS.
 typedef struct { unsigned dir, pid, delay; } token_t;
@@ -61,7 +62,7 @@ static inline void sie_turn(void) {
   }
   buffer_descriptor_t* bd = &_hcd.bdt[t->dir][odd];
   assert(bd->own);
-  if (t->dir == IN && t->pid != TOK_PID_NAK) { memset((void*)(uintptr_t)bd->addr, DMA_BYTE, bd->bc); }
+  if (t->dir == IN && t->pid != TOK_PID_NAK) { memset((void*)(uintptr_t)bd->addr, DMA_BYTE, (bd->bc + 3u) & ~3u); }
   bd->own = 0;
   bd->tok_pid = t->pid;
   sie.ended = true;
