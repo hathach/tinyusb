@@ -61,10 +61,14 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           limit=$((512 << 20))   # bytes; a full run's are about 270 MB
-          # of each name the latest, the one download-artifact takes
+          # download-artifact logs each name and digest on the rig, where the runner acts on a workflow command in one:
+          # take only what build_util.yml and upload-artifact can give. Of each name the latest, the one
+          # download-artifact takes
           if ! { list=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100") &&
-                 sized=$(jq -rs '[.[].artifacts[] | select(.name | startswith("binaries-"))] | group_by(.name)
-                   | map(max_by(.id)) | if length == 0 then empty
+                 sized=$(jq -rs '[.[].artifacts[] | select(.name | test("\\Abinaries-[-A-Za-z0-9_ .=+]+\\z"))]
+                   | group_by(.name)
+                   | map(max_by(.id) | select((.digest // "") | test("\\A(sha256:[0-9a-f]{64})?\\z")))
+                   | if length == 0 then empty
                      else "\(map(.size_in_bytes) | add) \(map(.id) | join(","))" end' <<< "$list"); }; then
             echo "refused=the sizes of its artifacts could not be read" >> "$GITHUB_OUTPUT"
             exit 0
@@ -280,7 +284,7 @@ jobs:
           ARTIFACTS: ${{ needs.pr_number.outputs.fork_artifacts }}
         run: |
           IFS=, read -ra ids <<< "$ARTIFACTS"
-          # one file per artifact, counted as an x each: its name may hold a line break
+          # one file per artifact, counted as an x each whatever its name
           got=$(find "$RUNNER_TEMP/fork-firmware" -type f -exec echo x \; | wc -l)
           if [ "$got" -lt "${#ids[@]}" ]; then
             echo "::error::Only $got of the ${#ids[@]} sized artifacts downloaded, a Build re-run superseded the others"
