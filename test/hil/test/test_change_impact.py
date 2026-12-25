@@ -3371,6 +3371,9 @@ class TestMcuTokensResolve(unittest.TestCase):
                         wanted[ns].add(name)
         have = {ns: set() for ns in wanted}
         have['mcu'].add('MAX3421')               # synthetic, from family_support.cmake:940
+        # synthetic, from espressif/family.cmake when RHPORT_DEVICE and RHPORT_HOST differ. The mirror does not read the
+        # ports: an only.txt with it also names, by board:, each board whose defaults differ
+        have['mcu'].add('ESP32P4_DUAL')
         for fam, board in self._every_board():
             fam_dir, board_dir = f'{REPO}/hw/bsp/{fam}', f'{REPO}/hw/bsp/{fam}/boards/{board}'
             have['family'].add(fam)
