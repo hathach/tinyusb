@@ -68,7 +68,7 @@ repos:
 
   - id: host-test
     name: host driver tests (CTest)
-    files: ^(src/|test/unit-test/|\.pre-commit-config\.yaml$)
+    files: ^(src/|lib/networking/|test/unit-test/|\.pre-commit-config\.yaml$)
     # -G Ninja, ninja from the hook's venv: CMake's Windows default generator is Visual Studio, whose MSVC the
     # fixtures refuse; Ninja takes the gcc on PATH (MinGW) as it does on Linux. A dir of its own: CMake refuses to
     # reconfigure build/host-test (the README's manual build) under another generator
