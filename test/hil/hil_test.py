@@ -1988,7 +1988,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
     if verbose:
         log_line(f'Firmware {fw_name}')
 
-    global _enum_timeout
+    global _enum_timeout, board_wedged
     start_s = time.time()
     flash_ok = True
     last_err = ''
@@ -2095,6 +2095,9 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                         time.sleep(0.5)
             else:
                 last_err = 'Flash failed'
+                if board['flasher']['name'].lower() == 'lm4flash' and ret.returncode == 124:
+                    # the ICDI probe stopped answering: every later flash would run out its bound too
+                    board_wedged = f'{board["name"]}: lm4flash timed out, its probe does not answer'
                 last_detail = compact_output(attempt_out.getvalue())
                 if pending := cleanup_pending(board):
                     log_line(f'{test_name}  not retrying: {pending}')
@@ -2470,7 +2473,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
             cells[hil_report.FINAL_CELL] = ','.join(final_tests)
         if board_wedged:
             log_line(f'{vname:40} SKIPPING the rest of this board: {board_wedged}; '
-                     f'flashing through the poisoned node would add a stray per test')
+                     f'another flash would block the same way')
             cells[hil_report.WEDGED_CELL] = 'fail'
         dur = f'{time.monotonic() - t_variant:.0f}s' if run_list and not partial else None
         rows.append((vname, cells, dur))

@@ -293,8 +293,8 @@ and a re-run's own caveat fails the sequence. `python3 test/hil/helper/hil_repor
 [--report-dir DIR]` prints that sequence verdict from every linked attempt (agentrc's `sequence_verdict`:
 `{current, sequence}`; every board an attempt selected decides whether the next is an eligible retry, and a board passes only with a passing test cell), with the same exits; a run that could not publish its report leaves a withdrawal
 record (`HIL report unavailable` notice) that blocks the sequence. Each row's `wedged`
-is the report's own verdict (a `board-wedged` cell: a confirmed hang, or one the battery could
-not rule out) and is copied with the row; the
+is the report's own verdict (a `board-wedged` cell: a confirmed hang, one the battery could
+not rule out, or an lm4flash timeout) and is copied with the row; the
 top-level `wedged` names requested boards, never a variant row name.
 A run refused with `board(s) not in <config>` (`hil_test.py`) or `not in the config: ...`
 (`hil_remote.py`) is re-run without the unknown names only while
@@ -387,7 +387,7 @@ The caller maps each requested board onto the `hil` verdicts from the copied out
 
 ## Recovery
 
-A board whose usbtest battery reported the device wedged (a HUNG case the in-run recovery could not clear, or a device it could no longer identify afterwards) gets a `board-wedged` cell and the rest of its examples are skipped for that run; that in-run recovery is a probe reset, or a reflash where the flasher has no reset. No admission marker blocks the next run. Before a board's first flash, a run without `--skip-flash` looks for a D-state `testusb` on that board's usbfs node, which a cancelled or killed run leaves behind, and resets the board through its convoy-safe recovery flasher (`flasher_recover`, else `flasher`); a board it cannot free is reported `board-wedged` without being flashed. The sweep is recovery inside the run's board task, after admission: a DUT-side process never refuses the board. A stray on a board outside the run is not swept. Interactively, follow `usb-kernel-recover` from its triage before running it again; a delegated run follows Results. `usb-kernel-recover` shows what a real wedge looks like and how to clear it; `usb-kernel-debug` explains WHY the kernel rejected a device (dmesg analysis).
+A board whose usbtest battery reported the device wedged (a HUNG case the in-run recovery could not clear, or a device it could no longer identify afterwards) gets a `board-wedged` cell and the rest of its examples are skipped for that run; that in-run recovery is a probe reset, or a reflash where the flasher has no reset. An lm4flash flash that times out (30 s) ends the board the same way: its ICDI probe stopped answering. No admission marker blocks the next run. Before a board's first flash, a run without `--skip-flash` looks for a D-state `testusb` on that board's usbfs node, which a cancelled or killed run leaves behind, and resets the board through its convoy-safe recovery flasher (`flasher_recover`, else `flasher`); a board it cannot free is reported `board-wedged` without being flashed. The sweep is recovery inside the run's board task, after admission: a DUT-side process never refuses the board. A stray on a board outside the run is not swept. Interactively, follow `usb-kernel-recover` from its triage before running it again; a delegated run follows Results. `usb-kernel-recover` shows what a real wedge looks like and how to clear it; `usb-kernel-debug` explains WHY the kernel rejected a device (dmesg analysis).
 
 A dispatched recovery action is its own operation, never part of a run: the prompt names one
 board, its busport, the rung ceiling, the budget and the reservation. Follow `usb-kernel-recover`

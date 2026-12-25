@@ -51,8 +51,8 @@ PROBE_BUSY_CELL = 'probe-busy'
 # the cells of a board refused admission, one per row
 _REFUSAL_CELLS = (LOCKED_CELL, LOCK_UNAVAILABLE_CELL, RECOVERY_BLOCKER_CELL, PROBE_BUSY_CELL)
 # 'fail' when the board's usbtest battery reported the device wedged (a HUNG case its
-# recovery could not clear, or a device it could no longer identify), so the rest of the
-# board was skipped
+# recovery could not clear, or a device it could no longer identify) or lm4flash timed out
+# on its probe, so the rest of the board was skipped
 WEDGED_CELL = 'board-wedged'
 # A pseudo-test column, not a real one: write_timeout_report marks the boards that were
 # still dispatched when the pool guard fired. accumulate_report clears it on a retry.
@@ -742,7 +742,7 @@ def _results(cfg: dict, boards: list, report: dict) -> list:
         if locked:
             detail = 'held by another holder; not flashed'
         elif board_wedged:
-            detail = 'wedged (usbtest reported the device wedged); ' + '; '.join(bad)
+            detail = 'wedged; ' + '; '.join(bad)
         elif bad:
             detail = '; '.join(bad) + (f'; skipped: {", ".join(skipped)}' if skipped else '')
         else:

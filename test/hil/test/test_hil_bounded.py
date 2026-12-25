@@ -1583,6 +1583,32 @@ class UnwrittenTest(unittest.TestCase):
         self.assertEqual(got, (0, 'skip', None))
 
 
+class HungIcdiProbe(unittest.TestCase):
+    def _flash(self, flasher, rc, retries=1):
+        """((err_count, status), board wedged, flash calls)"""
+        ret = subprocess.CompletedProcess(args='flash', returncode=rc, stdout='')
+        flash = mock.Mock(return_value=ret)
+        with mock.patch.object(hil_flash, 'find_firmware', return_value=Path('/nonexistent/fw.bin')), \
+                mock.patch.object(hil_flash, 'flash_primitive', return_value=flash), \
+                mock.patch.object(hil_flash, 'rescue_openocd', return_value=False), \
+                mock.patch.object(hil_test, 'reset_dut_tt', return_value=True), \
+                mock.patch.object(hil_test, 'skip_flash', False), \
+                mock.patch.object(hil_test, 'max_retry', retries, create=True), \
+                mock.patch.object(hil_test, 'board_wedged', ''), \
+                mock.patch.object(hil_test, 'log_line'):
+            got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': flasher}}, 'v', 'device/cdc_msc')
+            return got[:2], bool(hil_test.board_wedged), flash.call_count
+
+    def test_only_an_lm4flash_timeout_ends_the_board(self):
+        for flasher, rc, wedged in (('lm4flash', 124, True), ('lm4flash', 1, False), ('openocd', 124, False)):
+            with self.subTest(flasher=flasher, rc=rc):
+                self.assertEqual(self._flash(flasher, rc), ((1, 'fail'), wedged, 1))
+
+    def test_an_lm4flash_timeout_is_not_retried(self):
+        self.assertEqual(self._flash('lm4flash', 124, retries=3), ((1, 'fail'), True, 1))
+        self.assertEqual(self._flash('lm4flash', 1, retries=3), ((1, 'fail'), False, 3))
+
+
 class UsbtestOuterKillStaysRetryable(unittest.TestCase):
     """rc 124 is run_cmd's timer expiring, NOT proof the DUT is wedged -- a healthy
     battery can hit it under load. Suppressing the retry to save the budget also
