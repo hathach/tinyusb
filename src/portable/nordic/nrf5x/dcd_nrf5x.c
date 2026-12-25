@@ -1320,9 +1320,10 @@ void tusb_hal_nrf_power_event(uint32_t event) {
         // PS 6.35.4: let a running EasyDMA end before disabling USBD. This handler must not preempt the USBD
         // ISR (BSP: POWER/SoftDevice below USBD priority). A DMA whose END does not come in time is abandoned
         // with USBD: no END would ever release the channel, which bus reset keeps owned after the next plug.
+        // About 1 ms (9 to 12 us a scan at 64 MHz): an ISO DMA, the longest, must end before the next SOF (PS 6.35.11).
         bool dma_ended = true;
         if (_dcd.dma_running) {
-          for (uint32_t n = SystemCoreClock / 1000; n > 0 && !dma_end_latched(false); n--) {}
+          for (uint32_t n = SystemCoreClock / 500000; n > 0 && !dma_end_latched(false); n--) {}
           dma_ended = dma_end_latched(true);
           dma_release(dma_ended);
         }

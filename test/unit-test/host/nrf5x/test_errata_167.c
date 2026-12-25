@@ -12,6 +12,7 @@ uint32_t SystemCoreClock = 100000;
 
 enum { WAKE_STEPS = 13 }; // register accesses to leave Low Power: SystemCoreClock / 10000 polls are too few
 
+static unsigned access_count; // of the registers
 static unsigned dma_count;
 static uint32_t dma_bytes; // moved since power-on
 static bool dma_stuck;     // DMAs never end
@@ -26,6 +27,8 @@ void test_hw_step(void) {
   static bool enabled, low_power;
   static unsigned wake_steps;
   static uint32_t pullup;
+
+  access_count++;
 
   // USBPULLUP cannot be written in Low Power
   if (low_power) {
@@ -143,7 +146,11 @@ int main(void) {
   start();
   dma_stuck = true;
   send(13);
+  SystemCoreClock = 64000000;
+  access_count    = 0;
   unplug();
+  assert(access_count > 128 && access_count < 200); // 128 scans of the END events, about 1 ms
+  SystemCoreClock = 100000;
   assert(dma_count == 1);
   dma_stuck = false;
   plug();
