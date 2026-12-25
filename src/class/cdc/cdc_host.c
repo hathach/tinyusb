@@ -751,7 +751,7 @@ static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t
   return p_desc;
 }
 
-// Open the interrupt notification endpoint at p_desc; returns the descriptor after it, or NULL.
+// Open the interrupt notification endpoint at p_desc; returns the descriptor after it and those extending it, or NULL.
 static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
   TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
               TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
@@ -759,7 +759,7 @@ static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_de
   TU_ASSERT(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
   TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep), NULL);
   p_cdc->ep_notif = desc_ep->bEndpointAddress;
-  return tu_desc_next(p_desc);
+  return tu_desc_edpt_next(p_desc, desc_end);
 }
 
 static uint16_t open_itf(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {

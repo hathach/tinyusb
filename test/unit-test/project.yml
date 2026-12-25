@@ -298,6 +298,11 @@
       - CFG_TUD_PRINTER=2 # two interfaces, each needs its own slot
       - CFG_TUD_PRINTER_RX_BUFSIZE=64
       - CFG_TUD_PRINTER_TX_BUFSIZE=64
+    :test_usbtmc_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_USBTMC=1
+      - CFG_TUD_USBTMC_ENABLE_INT_EP=1
+      - CFG_TUD_USBTMC_ENABLE_488=0
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1

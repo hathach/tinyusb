@@ -7,6 +7,7 @@
 
 #include "unity.h"
 #include "cdc_host_test.h"
+#include "desc_edpt_next_stub.h"
 
 TEST_SOURCE_FILE("cdc_host.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
@@ -60,10 +61,7 @@ const uint8_t *tu_desc_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *des
     const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
     TU_ASSERT(*slot == NULL, NULL);
     *slot = desc_ep;
-    do {
-      p_desc = tu_desc_next(p_desc);
-    } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
-             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+    p_desc = tu_desc_edpt_next(p_desc, desc_end);
   }
   return p_desc;
 }

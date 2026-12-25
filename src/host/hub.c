@@ -207,10 +207,10 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
 
   // Descriptors longer than defined are valid and their extra bytes are skipped (USB 2.0 9.5): walk by bLength
   // within max_len. Alt setting 0 and its status endpoint
-  const uint8_t              *p_desc  = tu_desc_next(itf_desc);
+  const uint8_t              *p_desc  = tu_desc_edpt_next((const uint8_t *) itf_desc, desc_end);
   const tusb_desc_endpoint_t *desc_ep = get_status_ep_desc(p_desc, desc_end);
   TU_ASSERT(desc_ep != NULL, 0);
-  p_desc = tu_desc_next(p_desc);
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
 
   // Check device descriptor for MTT hub (bDeviceProtocol == 2)
   // MTT hub has 2 alt settings: alt 0 is STT (protocol 1), alt 1 is MTT (protocol 2)
@@ -223,10 +223,10 @@ uint16_t hub_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t 
     TU_ASSERT(desc_alt1->bDescriptorType == TUSB_DESC_INTERFACE && desc_alt1->bInterfaceClass == TUSB_CLASS_HUB &&
                 desc_alt1->bInterfaceProtocol == HUB_PROTOCOL_HIGH_SPEED_MTT,
               0);
-    p_desc  = tu_desc_next(p_desc);
+    p_desc  = tu_desc_edpt_next(p_desc, desc_end);
     desc_ep = get_status_ep_desc(p_desc, desc_end);
     TU_ASSERT(desc_ep != NULL, 0);
-    p_desc = tu_desc_next(p_desc);
+    p_desc = tu_desc_edpt_next(p_desc, desc_end);
     mtt    = true;
   }
 
