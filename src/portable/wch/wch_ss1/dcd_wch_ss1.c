@@ -148,12 +148,14 @@ static void link_set_power_mode(uint32_t pm) {
   USBSS->LINK_CTRL = (USBSS->LINK_CTRL & ~USBSS_LINK_CTRL_PM_MASK) | pm;
 }
 
+#ifndef link_delay_us // a unit test acts during the delay
 // Bounded busy wait, only used in rare link (re)configuration paths
 static void link_delay_us(uint32_t us) {
   // 120 MHz core, roughly 4 cycles per loop iteration
   volatile uint32_t n = us * (120 / 4);
   while (n--) {}
 }
+#endif
 
 static bool usb30_hw_init(void) {
   USBSS->LINK_CFG = USBSS_LINK_CFG_INIT;
@@ -194,6 +196,7 @@ static void usb30_bus_reset(void) {
 
 // Deferred half of a link teardown: the ~30 ms settle and re-init run in usbd task context, not the LINK ISR
 static volatile bool _hw_reinit_deferred; // a re-init is owed (cleared when it has run)
+static volatile bool _disconnected;       // dcd_disconnect() until dcd_connect() or dcd_init()
 static void usb30_hw_reinit_task(void *param) {
   (void)param;
   if (!_hw_reinit_deferred) {
@@ -206,9 +209,16 @@ static void usb30_hw_reinit_task(void *param) {
   // Masked: a partner loss taken after usb30_hw_init() enables the link interrupts would have its own request cleared
   // below, and a fallback tick could take the port under the init. Both stay pending until dcd_int_enable().
   dcd_int_disable(0);
-  if (!fallback_owns_port()) {
-    usb30_hw_init();
-  }
+  // An application task can preempt this one to disconnect or connect: what resumes here must not undo it
+  bool off;
+  do {
+    off = _disconnected;
+    if (off) {
+      usb30_hw_deinit();
+    } else if (!fallback_owns_port()) {
+      usb30_hw_init();
+    }
+  } while (off != _disconnected);
   _hw_reinit_deferred = false;
   dcd_int_enable(0);
 }
@@ -799,6 +809,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   xfer_status[0][TUSB_DIR_OUT].mps = EP0_MPS;
   xfer_status[0][TUSB_DIR_IN].mps = EP0_MPS;
 
+  _disconnected = false;
   _hw_reinit_deferred = false; // cancel any reinit queued before this re-init
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   TU_ASSERT(ch56x_usb2_deinit(rhport)); // keep the USB2 controller quiescent while SS trains
@@ -909,6 +920,7 @@ void dcd_disconnect(uint8_t rhport) {
   fallback_timer_stop();
 #endif
   (void)rhport;
+  _disconnected = true; // before the teardown: a re-init it preempts repeats the teardown
   // Mask link events before clearing the flag: dropping the terminations raises TERM_PRESENT, whose ISR would
   // defer a re-init that re-attaches. usb30_hw_init() restores LINK_INT_CTRL in dcd_connect.
   USBSS->LINK_INT_CTRL = 0;
@@ -923,6 +935,7 @@ void dcd_connect(uint8_t rhport) {
   USB2_FORWARD(ch56x_usb2_connect(rhport));
 #endif
   (void)rhport;
+  _disconnected = false;
   _hw_reinit_deferred = false; // cancel a stale deferred re-init: this init supersedes it
   // With FALLBACK, init before unmasking: a LINK_IF_DISABLE taken mid-init would hand the port to USB2 under it.
   // usb30_hw_init() drops flags latched before its clear; later events stay pending until the unmask below.
