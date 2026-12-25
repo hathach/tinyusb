@@ -5,7 +5,7 @@
 
 // Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c and test_dcd_wch_ss1_*.c.
 // Declares exactly the surface portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c and portable/wch/wch_ss1/dcd_wch_ss1.c
-// (without the USB2 fallback) reference, with the SDK's offsets and bit values: the USB2 and USB3 device registers, as
+// reference, with the SDK's offsets and bit values: the USB2 and USB3 device registers and the USB2 fallback's TMR0, as
 // RAM the test defines.
 #ifndef CH56XSFR_H
 #define CH56XSFR_H
@@ -87,6 +87,19 @@ extern uint32_t test_usb_regs[0x90 / 4];
 #define UIS_TOKEN_IN       0x20
 #define UIS_TOKEN_OUT      0x00
 #define UIS_TOKEN_SOF      0x10
+
+extern uint32_t test_tmr0_regs[0x10 / 4];
+#define TMR0_BASE_ADDR ((uintptr_t) test_tmr0_regs)
+
+#define R8_TMR0_CTRL_MOD (*(volatile uint8_t*) (TMR0_BASE_ADDR + 0x00))
+#define R8_TMR0_INTER_EN (*(volatile uint8_t*) (TMR0_BASE_ADDR + 0x02))
+#define R8_TMR0_INT_FLAG (*(volatile uint8_t*) (TMR0_BASE_ADDR + 0x06))
+#define R32_TMR0_CNT_END (*(volatile uint32_t*) (TMR0_BASE_ADDR + 0x0c))
+
+#define RB_TMR_ALL_CLEAR  0x02
+#define RB_TMR_COUNT_EN   0x04
+#define RB_TMR_IE_CYC_END 0x01
+#define RB_TMR_IF_CYC_END 0x01
 
 typedef struct {
   volatile uint32_t LINK_CFG, LINK_CTRL, LINK_INT_CTRL, LINK_INT_FLAG, LINK_STATUS, LINK_HP_BUF_CTRL, LINK_ERR_STATUS,
