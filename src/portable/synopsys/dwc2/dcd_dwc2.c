@@ -78,6 +78,7 @@ typedef struct {
   // while one is served) is accepted.
   volatile uint8_t setup_rcv_tagid;
   uint8_t          setup_served_tagid;
+  volatile bool    rx_data_pending; // Slave mode: the ISR popped the status of an OUT packet but not all its data yet
 } dcd_data_t;
 
 static dcd_data_t _dcd_data;
@@ -198,10 +199,9 @@ static bool ep0_superseded(const dwc2_regs_t* dwc2) {
     return (dwc2->epout[0].doepint & DOEPINT_SETUP) != 0;
   }
   // GRXSTSR shows the top of the RX FIFO without a pop. With an empty FIFO the manuals say it reads 0, but STM32F407
-  // was measured to show an old word, often an earlier SETUP: trust it only while RXFLVL is set. RXFLVL is masked while
-  // the ISR reads the FIFO: the top can then be the data of a packet.
-  const uint32_t gintmsk = dwc2->gintmsk;
-  if (!(dwc2->gintsts & gintmsk & GINTSTS_RXFLVL)) {
+  // was measured to show an old word, often an earlier SETUP: trust it only while RXFLVL is set. While the ISR reads a
+  // packet, the top is its data.
+  if (_dcd_data.rx_data_pending || !(dwc2->gintsts & GINTSTS_RXFLVL)) {
     return false;
   }
   const dwc2_grxstsp_t grxstsr = {.value = dwc2->grxstsr};
@@ -1210,9 +1210,16 @@ static void handle_rxflvl_irq(uint8_t rhport) {
   // and queues the IN status ZLP itself - the core does not auto-complete the control-write status.
   const bool quirk_v310a = (dwc2->gsnpsid == DWC2_CORE_REV_3_10a);
 
-  // Pop control word off FIFO
+  // Pop control word off FIFO. The pop hides a SETUP from ep0_superseded() on another core: bump the tag under one lock
+  usbd_spin_lock(true);
   const dwc2_grxstsp_t grxstsp = {.value = dwc2->grxstsp};
   const uint8_t packet_status = grxstsp.packet_status;
+  if (packet_status == GRXSTS_PKTSTS_SETUP_RX) {
+    _dcd_data.setup_rcv_tagid++;
+  } else if (packet_status == GRXSTS_PKTSTS_RX_DATA) {
+    _dcd_data.rx_data_pending = true;
+  }
+  usbd_spin_unlock(true);
   const uint8_t epnum = grxstsp.ep_ch_num;
 
   dwc2_dep_t* epout = &dwc2->epout[epnum];
@@ -1224,7 +1231,6 @@ static void handle_rxflvl_irq(uint8_t rhport) {
 
     case GRXSTS_PKTSTS_SETUP_RX: {
       // Setup packet received
-      ep0_supersede();
       uint32_t * setup = (uint32_t*)(uintptr_t) setup_buffer_data;
       // We can receive up to three setup packets in succession, but only the last one is valid.
       setup[0] = (*rx_fifo);
@@ -1269,6 +1275,9 @@ static void handle_rxflvl_irq(uint8_t rhport) {
           (void) *rx_fifo;
         }
       }
+      usbd_spin_lock(true);
+      _dcd_data.rx_data_pending = false;
+      usbd_spin_unlock(true);
 
       // short packet (including ZLP when byte_count == 0) ends the transfer: report what was stored, not
       // total_len - XFRSIZ, which wraps on a packet longer than the transfer has left. EP0 also never armed its pending

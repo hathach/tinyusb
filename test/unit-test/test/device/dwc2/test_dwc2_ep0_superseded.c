@@ -30,7 +30,19 @@ static dwc2_dep_t* const epout0 = &test_regs.epout[0];
 
 static uint8_t  setup_tagid; // of the last SETUP event
 static unsigned setup_events;
+static unsigned xfer_events;
 static unsigned lock_depth;
+static void (*other_core)(void); // runs where the ISR does not hold the lock
+static bool isr_reads_packet;
+
+static void run_other_core(void) {
+  void (*const run)(void) = other_core;
+  other_core              = NULL; // it takes the lock itself
+  if (run != NULL) {
+    run();
+    other_core = run;
+  }
+}
 
 static void fifo_top(uint32_t packet_status) {
   const dwc2_grxstsp_t sts = {.packet_status = packet_status};
@@ -45,9 +57,11 @@ void usbd_spin_lock(bool in_isr) {
 }
 
 void usbd_spin_unlock(bool in_isr) {
-  (void) in_isr;
   TEST_ASSERT_EQUAL(1, lock_depth);
   lock_depth--;
+  if (in_isr) {
+    run_other_core();
+  }
 }
 
 void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
@@ -55,7 +69,10 @@ void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   if (event->event_id == DCD_EVENT_SETUP_RECEIVED) {
     setup_events++;
     setup_tagid = event->setup_tagid;
+  } else if (event->event_id == DCD_EVENT_XFER_COMPLETE) {
+    xfer_events++;
   }
+  run_other_core();
 }
 
 bool dcd_dcache_clean(const void* addr, uint32_t data_size) {
@@ -82,6 +99,9 @@ void tu_hwfifo_read(const volatile void* fifo, uint8_t* dest, uint16_t len, cons
   (void) dest;
   (void) len;
   (void) access_mode;
+  isr_reads_packet = true;
+  run_other_core();
+  isr_reads_packet = false;
 }
 
 static void spin_watchdog(int sig) {
@@ -130,6 +150,13 @@ static void stall_ep0(void) {
   dcd_edpt_stall(RHPORT, 0x80);
 }
 
+static void latch_out_packet(uint32_t packet_status, uint16_t byte_count) {
+  const dwc2_grxstsp_t sts = {.ep_ch_num = 1, .byte_count = byte_count, .packet_status = packet_status};
+  test_regs.grxstsr        = sts.value;
+  test_regs.grxstsp        = sts.value;
+  test_regs.gintsts |= GINTSTS_RXFLVL;
+}
+
 static void expect_late_answers_dropped(void) {
   stall_ep0();
   TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, NULL, 0, false));
@@ -146,6 +173,8 @@ void setUp(void) {
   xfer_status[0][TUSB_DIR_IN].max_size  = CFG_TUD_ENDPOINT0_SIZE;
   test_regs.gintmsk                     = GINTMSK_RXFLVLM | GINTMSK_IEPINT | GINTMSK_OEPINT;
   lock_depth                            = 0;
+  xfer_events                           = 0;
+  other_core                            = NULL;
   test_watchdog_arm(spin_watchdog, 5);
 }
 
@@ -189,12 +218,57 @@ void test_answers_with_setup_on_top_of_fifo_are_dropped(void) {
   expect_late_answers_dropped();
 }
 
-// while the ISR reads the FIFO, its top can be data that looks like a SETUP status
-void test_fifo_data_is_not_taken_as_setup(void) {
+static void answer_until_setup_is_popped(void) {
+  expect_late_answers_dropped();
+  if (_dcd_data.setup_rcv_tagid != _dcd_data.setup_served_tagid) {
+    test_regs.gintsts &= ~GINTSTS_RXFLVL; // ends the ISR's loop
+  }
+}
+
+void test_answers_from_other_core_while_isr_pops_setup_are_dropped(void) {
   serve_setup();
   latch_setup();
-  test_regs.gintmsk &= ~GINTMSK_RXFLVLM;
-  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, 8, false));
+  other_core = answer_until_setup_is_popped;
+  dcd_int_handler(RHPORT);
+  TEST_ASSERT_NOT_EQUAL(_dcd_data.setup_served_tagid, _dcd_data.setup_rcv_tagid);
+}
+
+static void answer_with_setup_behind_popped_entry(void) {
+  if (xfer_events == 0) {
+    return;
+  }
+  if (_dcd_data.setup_rcv_tagid == _dcd_data.setup_served_tagid) {
+    latch_setup();
+  }
+  answer_until_setup_is_popped();
+}
+
+void test_answers_from_other_core_between_pops_are_dropped(void) {
+  serve_setup();
+  latch_out_packet(GRXSTS_PKTSTS_RX_COMPLETE, 0);
+  other_core = answer_with_setup_behind_popped_entry;
+  dcd_int_handler(RHPORT);
+  TEST_ASSERT_NOT_EQUAL(_dcd_data.setup_served_tagid, _dcd_data.setup_rcv_tagid);
+}
+
+static void arm_while_isr_reads_packet(void) {
+  if (isr_reads_packet) {
+    fifo_top(GRXSTS_PKTSTS_SETUP_RX);
+    TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, 8, false));
+    test_regs.gintsts &= ~GINTSTS_RXFLVL;
+  }
+}
+
+// while the ISR reads a packet, the top of the FIFO can be data that looks like a SETUP status
+void test_fifo_data_is_not_taken_as_setup(void) {
+  serve_setup();
+  xfer_ctl_t* const xfer = XFER_CTL_BASE(1, TUSB_DIR_OUT);
+  xfer->buffer           = buf;
+  xfer->max_size         = CFG_TUD_ENDPOINT0_SIZE;
+  xfer->rx_remaining     = CFG_TUD_ENDPOINT0_SIZE;
+  latch_out_packet(GRXSTS_PKTSTS_RX_DATA, CFG_TUD_ENDPOINT0_SIZE);
+  other_core = arm_while_isr_reads_packet;
+  dcd_int_handler(RHPORT);
   TEST_ASSERT_BITS_HIGH(EPCTL_EPENA, epin0->ctl);
 }
 
