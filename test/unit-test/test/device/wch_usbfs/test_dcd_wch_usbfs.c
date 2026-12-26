@@ -18,6 +18,7 @@ static uint8_t buf[MPS];
 static unsigned xfer_events;
 static unsigned suspend_events;
 static unsigned resume_events;
+static uint8_t setup_tagid; // of the last SETUP event
 
 void NVIC_EnableIRQ(IRQn_Type IRQn) {
   (void) IRQn;
@@ -35,6 +36,8 @@ void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
     suspend_events++;
   } else if (event->event_id == DCD_EVENT_RESUME) {
     resume_events++;
+  } else if (event->event_id == DCD_EVENT_SETUP_RECEIVED) {
+    setup_tagid = event->setup_tagid;
   }
 }
 
@@ -72,6 +75,8 @@ static void set_configuration_received(void) {
   const tusb_control_request_t request = {.bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2};
   memcpy(ep_out_buf(0), &request, sizeof(request));
   interrupt(USBFS_INT_FG_TRANSFER, PID_SETUP << 4, sizeof(request));
+  USBOTG_FS->INT_FG = 0; // write 1 to clear on the hardware
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
 }
 
 static void expect_out_not_armed(void) {
@@ -194,4 +199,80 @@ void test_suspend_then_resume(void) {
   interrupt(USBFS_INT_FG_SUSPEND, 0, 0);
   TEST_ASSERT_EQUAL(1, suspend_events);
   TEST_ASSERT_EQUAL(1, resume_events);
+}
+
+//--------------------------------------------------------------------+
+// EP0 arms and stalls of a control transfer that a newer SETUP superseded are dropped (#4065)
+//--------------------------------------------------------------------+
+static void receive_setup(uint8_t bmRequestType, uint16_t wLength) {
+  const tusb_control_request_t request = {.bmRequestType = bmRequestType, .bRequest = 1, .wLength = wLength};
+  memcpy(ep_out_buf(0), &request, sizeof(request));
+  interrupt(USBFS_INT_FG_TRANSFER, PID_SETUP << 4, 8);
+  USBOTG_FS->INT_FG = 0; // write 1 to clear on the hardware
+}
+
+static void expect_ep0_response(uint8_t rx, uint8_t tx) {
+  TEST_ASSERT_EQUAL_HEX8(rx, USBOTG_FS->UEP0_RX_CTRL & USBFS_EP_R_RES_MASK);
+  TEST_ASSERT_EQUAL_HEX8(tx, USBOTG_FS->UEP0_TX_CTRL & USBFS_EP_T_RES_MASK);
+}
+
+static void stall_ep0(void) {
+  dcd_edpt_stall(RHPORT, 0x00);
+  dcd_edpt_stall(RHPORT, 0x80);
+}
+
+void test_ep0_stall_of_served_setup(void) {
+  receive_setup(0xC0, 8);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  stall_ep0();
+  expect_ep0_response(USBFS_EP_R_RES_STALL, USBFS_EP_T_RES_STALL);
+}
+
+void test_ep0_stall_of_superseded_setup_is_dropped(void) {
+  receive_setup(0xC0, 8);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  receive_setup(0xC0, 8);
+  stall_ep0();
+  expect_ep0_response(USBFS_EP_R_RES_NAK, USBFS_EP_T_RES_NAK);
+
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, 8, false));
+  expect_ep0_response(USBFS_EP_R_RES_NAK, USBFS_EP_T_RES_ACK);
+}
+
+// the late status stage of a request without data must not go out as the data of the newer read
+void test_ep0_arm_of_superseded_setup_is_dropped(void) {
+  receive_setup(0x40, 0);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  receive_setup(0xC0, 8);
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, NULL, 0, false));
+  expect_ep0_response(USBFS_EP_R_RES_NAK, USBFS_EP_T_RES_NAK);
+}
+
+void test_ep0_stall_with_setup_pending_is_dropped(void) {
+  receive_setup(0xC0, 8);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  USBOTG_FS->INT_FG = USBFS_INT_FG_TRANSFER;
+  USBOTG_FS->INT_ST = PID_SETUP << 4;
+  stall_ep0();
+  expect_ep0_response(USBFS_EP_R_RES_NAK, USBFS_EP_T_RES_NAK);
+}
+
+void test_ep0_address_of_superseded_setup_is_not_taken(void) {
+  const tusb_control_request_t set_address = {.bRequest = TUSB_REQ_SET_ADDRESS, .wValue = 5};
+  receive_setup(0x00, 0);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  dcd_edpt0_status_complete(RHPORT, &set_address);
+  TEST_ASSERT_EQUAL(5, USBOTG_FS->DEV_ADDR);
+
+  interrupt(USBFS_INT_FG_BUS_RST, 0, 0);
+  TEST_ASSERT_EQUAL(0, USBOTG_FS->DEV_ADDR);
+  dcd_edpt0_status_complete(RHPORT, &set_address);
+  TEST_ASSERT_EQUAL(0, USBOTG_FS->DEV_ADDR);
+}
+
+void test_ep0_setup_before_bus_reset_is_not_served(void) {
+  receive_setup(0xC0, 8);
+  interrupt(USBFS_INT_FG_BUS_RST, 0, 0);
+  TEST_ASSERT_FALSE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
 }
