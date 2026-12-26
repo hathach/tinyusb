@@ -93,6 +93,13 @@ static void do_in_xfer(uint8_t *buf, uint16_t len) {
 
 void netd_report(uint8_t *buf, uint16_t len) {
   const uint8_t rhport = 0;
+
+  // No notification endpoint: nowhere to send the report. ep_notif is 0, which
+  // must not be claimed/queued as an EP0 transfer outside a control data stage.
+  if (0 == _netd_itf.ep_notif) {
+    return;
+  }
+
   len = tu_min16(len, sizeof(ecm_notify_t));
 
   if (!usbd_edpt_claim(rhport, _netd_itf.ep_notif)) {
