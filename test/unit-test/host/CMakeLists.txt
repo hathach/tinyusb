@@ -72,6 +72,9 @@ foreach (device_hs IN ITEMS 0 1)
   endforeach ()
 endforeach ()
 
+add_host_test(test_nrf5x_errata_167 ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_errata_167.c)
+target_compile_options(test_nrf5x_errata_167 PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+
 # CFG_TUD_SPEED_SUPER: the port's capability by default, off under a nonzero CFG_TUD_MAX_SPEED, an explicit value wins
 foreach (mode IN ITEMS default capped off override)
   set(name test_speed_super_${mode})

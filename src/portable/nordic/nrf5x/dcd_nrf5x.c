@@ -151,9 +151,22 @@ TU_ATTR_ALWAYS_INLINE static inline bool is_in_isr(void) {
 // nRF52840 revisions; absent on other nRF52 parts). Mirrors nrfx usbd_dma_pending_set/clear().
 #define NRF_USBD_ERRATA_199_REG (*((volatile uint32_t*) 0x40027C1CUL))
 
-// helper to start DMA
-static void dma_trigger_isr(volatile uint32_t* reg_startep) {
+// Errata 167 "SPU FLASHACCERR is generated after re-enabling USBD" (nRF5340): where the SPU blocks writes to flash
+// region 0, as for a non-secure image, USBD must not be disabled while its EasyDMA has moved an odd number of bytes.
+#ifndef NRF53_ERRATA_167_PRESENT
+  #define nrf53_errata_167() false // older MDK
+#endif
+
+// Both kept across bus_reset_isr()'s tu_varclr(&_dcd), and used with errata 167 only
+static uint32_t dma_moved_bytes;
+static volatile uint32_t const* dma_amount; // AMOUNT register of the last DMA started
+
+// helper to start DMA, reg_amount: where it reports the bytes moved
+static void dma_trigger_isr(volatile uint32_t* reg_startep, volatile uint32_t const* reg_amount) {
   _dcd.dma_running = true;
+  if (nrf53_errata_167()) {
+    dma_amount = reg_amount;
+  }
   if (nrf52_errata_199()) {
     NRF_USBD_ERRATA_199_REG = 0x00000082UL;
   }
@@ -254,8 +267,11 @@ static void dma_dispatch_isr(void) {
   }
 }
 
-// DMA is complete, dma_dispatch_isr() starts the next one
-static void dma_release(void) {
+// DMA is complete, dma_dispatch_isr() starts the next one. ended: its END was seen, else it is abandoned
+static void dma_release(bool ended) {
+  if (ended && dma_amount) {
+    dma_moved_bytes += *dma_amount;
+  }
   // Clear the ERRATA-199 "DMA in progress" latch set in dma_trigger_isr().
   if (nrf52_errata_199()) {
     NRF_USBD_ERRATA_199_REG = 0x00000000UL;
@@ -280,6 +296,38 @@ static bool dma_end_latched(bool consume) {
   return latched;
 }
 
+// Errata 167's dummy 1-byte EPIN0 DMA. Caller disabled the USBD interrupts and no DMA is running. The waits are
+// bounded, as neither event is documented to come with VBUS gone: the count then stays odd for the next disable.
+static void errata_167_before_disable(void) {
+  if (!nrf53_errata_167() || (dma_moved_bytes & 1u) == 0) {
+    return;
+  }
+
+  if (NRF_USBD->LOWPOWER) {
+    // unplugged while suspended: no DMA ends in Low Power. Leaving it took 5.04 ms when measured (the PS gives no
+    // time), this waits at least 8 ms: a poll took 32 cycles at 64 MHz and 40 at 128 MHz.
+    uint32_t n = SystemCoreClock / 4000;
+    NRF_USBD->EVENTCAUSE = USBD_EVENTCAUSE_USBWUALLOWED_Msk;
+    NRF_USBD->LOWPOWER = 0;
+    __ISB();
+    __DSB();
+    while (!(NRF_USBD->EVENTCAUSE & USBD_EVENTCAUSE_USBWUALLOWED_Msk)) {
+      if (n-- == 0) {
+        return;
+      }
+    }
+    NRF_USBD->USBPULLUP = 0; // Low Power ignored the caller's write
+  }
+
+  NRF_USBD->EVENTS_ENDEPIN[0] = 0;
+  NRF_USBD->EPIN[0].PTR = (uint32_t) &_dcd; // any byte in RAM: EasyDMA cannot read flash
+  NRF_USBD->EPIN[0].MAXCNT = 1;
+  dma_trigger_isr(&NRF_USBD->TASKS_STARTEPIN[0], &NRF_USBD->EPIN[0].AMOUNT);
+  for (uint32_t n = SystemCoreClock / 10000; n > 0 && !NRF_USBD->EVENTS_ENDEPIN[0]; n--) {}
+  dma_release(NRF_USBD->EVENTS_ENDEPIN[0] != 0);
+  NRF_USBD->EVENTS_ENDEPIN[0] = 0;
+}
+
 // Start DMA to move data from Endpoint -> RAM. Called by dma_dispatch_isr() with the channel free, as
 // SIZE.EPOUT or SIZE.ISOOUT can't be read while a DMA is active.
 static void dma_start_out_isr(uint8_t epnum) {
@@ -295,7 +343,7 @@ static void dma_start_out_isr(uint8_t epnum) {
       NRF_USBD->ISOOUT.PTR = (uint32_t) xfer->buffer;
       NRF_USBD->ISOOUT.MAXCNT = tu_min16((uint16_t) xact_len, xfer->total_len - xfer->actual_len);
 
-      dma_trigger_isr(&NRF_USBD->TASKS_STARTISOOUT);
+      dma_trigger_isr(&NRF_USBD->TASKS_STARTISOOUT, &NRF_USBD->ISOOUT.AMOUNT);
     }
   } else {
     // limit xact len to remaining length
@@ -305,7 +353,7 @@ static void dma_start_out_isr(uint8_t epnum) {
     NRF_USBD->EPOUT[epnum].PTR = (uint32_t) xfer->buffer;
     NRF_USBD->EPOUT[epnum].MAXCNT = xact_len;
 
-    dma_trigger_isr(&NRF_USBD->TASKS_STARTEPOUT[epnum]);
+    dma_trigger_isr(&NRF_USBD->TASKS_STARTEPOUT[epnum], &NRF_USBD->EPOUT[epnum].AMOUNT);
   }
 }
 
@@ -321,7 +369,7 @@ static void dma_start_in_isr(uint8_t epnum) {
   NRF_USBD->EPIN[epnum].PTR = (uint32_t) xfer->buffer;
   NRF_USBD->EPIN[epnum].MAXCNT = xact_len;
 
-  dma_trigger_isr(&NRF_USBD->TASKS_STARTEPIN[epnum]);
+  dma_trigger_isr(&NRF_USBD->TASKS_STARTEPIN[epnum], &NRF_USBD->EPIN[epnum].AMOUNT);
 }
 
 //--------------------------------------------------------------------+
@@ -963,7 +1011,7 @@ void dcd_int_handler(uint8_t rhport) {
 
   // DMA complete: release the channel before dma_dispatch_isr() starts the next request
   if (int_status & EDPT_END_ALL_MASK) {
-    dma_release();
+    dma_release(true);
   }
 
   // ISOIN: Data was moved to endpoint buffer, client will be notified in SOF
@@ -1272,10 +1320,15 @@ void tusb_hal_nrf_power_event(uint32_t event) {
         // PS 6.35.4: let a running EasyDMA end before disabling USBD. This handler must not preempt the USBD
         // ISR (BSP: POWER/SoftDevice below USBD priority). A DMA whose END does not come in time is abandoned
         // with USBD: no END would ever release the channel, which bus reset keeps owned after the next plug.
+        // About 1 ms (9 to 12 us a scan at 64 MHz): an ISO DMA, the longest, must end before the next SOF (PS 6.35.11).
+        bool dma_ended = true;
         if (_dcd.dma_running) {
-          for (uint32_t n = SystemCoreClock / 1000; n > 0 && !dma_end_latched(false); n--) {}
-          (void) dma_end_latched(true);
-          dma_release();
+          for (uint32_t n = SystemCoreClock / 500000; n > 0 && !dma_end_latched(false); n--) {}
+          dma_ended = dma_end_latched(true);
+          dma_release(dma_ended);
+        }
+        if (dma_ended) {
+          errata_167_before_disable();
         }
         _dcd.dma_pending = 0;
 
