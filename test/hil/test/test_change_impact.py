@@ -2666,7 +2666,7 @@ class TestCiSetMatrix(unittest.TestCase):
         self.assertIn('ci_set_matrix: UNSCOPED', r.stderr)
 
     def test_example_map_keys_variant_legs_by_their_matrix_arg(self):
-        # build_util.yml and config2.yml look the filter up by the leg's whole arg
+        # build_util.yml and .circleci/config.yml look the filter up by the leg's whole arg
         sys.path.insert(0, os.path.dirname(SET_MATRIX))
         import ci_set_matrix
         sel = mf(['ch569', 'ch32h417'])
