@@ -170,6 +170,10 @@
       - TUP_USBIP_DWC2
       - CFG_TUD_DWC2_SLAVE_ENABLE=1
       - CFG_TUD_DWC2_DMA_ENABLE=1
+      - CFG_TUD_EDPT_XFER_FIFO=1
+      # the test's own tu_hwfifo_read()/tu_hwfifo_write(), under the real tu_fifo
+      - CFG_TUSB_FIFO_HWFIFO_CUSTOM_READ
+      - CFG_TUSB_FIFO_HWFIFO_CUSTOM_WRITE
     :test_hcd_max3421:
       - CFG_TUSB_MCU=OPT_MCU_NONE
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST

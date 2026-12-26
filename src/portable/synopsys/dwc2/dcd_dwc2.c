@@ -1258,10 +1258,11 @@ static void handle_rxflvl_irq(uint8_t rhport) {
         // Read packet off RxFIFO. The core takes a full packet whatever the transfer has left: keep what fits, drain
         // the rest
         const uint16_t xact_len = tu_min16(byte_count, xfer->rx_remaining);
+        uint16_t       read_len = xact_len; // less if the software FIFO is short of space, still counted as received
         if (xact_len > 0) {
         #if CFG_TUD_EDPT_XFER_FIFO
           if (xfer->ff != NULL) {
-            tu_hwfifo_read_to_fifo(rx_fifo, xfer->ff, xact_len, NULL);
+            read_len = tu_hwfifo_read_to_fifo(rx_fifo, xfer->ff, xact_len, NULL);
           } else
         #endif
           {
@@ -1270,7 +1271,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
           }
           xfer->rx_remaining -= xact_len;
         }
-        for (uint16_t count = (uint16_t) tu_round_up(xact_len, sizeof(uint32_t)); count < byte_count;
+        for (uint16_t count = (uint16_t) tu_round_up(read_len, sizeof(uint32_t)); count < byte_count;
              count += sizeof(uint32_t)) {
           (void) *rx_fifo;
         }

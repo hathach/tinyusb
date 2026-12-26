@@ -16,6 +16,16 @@
 #include "device/usbd_pvt.h"
 #include "dcd_dwc2_test.h"
 
+TEST_SOURCE_FILE("tusb_fifo.c")
+
+// Pops of the driver's drain loop read plain RAM and cannot be counted: record where the loop starts
+static uint32_t drain_start;
+static uint32_t round_up_spy(uint32_t v, uint32_t f) {
+  drain_start = tu_round_up(v, f);
+  return drain_start;
+}
+#define tu_round_up round_up_spy
+
 // Compile the driver itself, against the registers above.
 #include "../../../../../src/portable/synopsys/dwc2/dcd_dwc2.c"
 
@@ -31,6 +41,8 @@ static dwc2_dep_t* const epout0 = &test_regs.epout[0];
 static uint8_t  setup_tagid; // of the last SETUP event
 static unsigned setup_events;
 static unsigned xfer_events;
+static uint32_t xfer_len; // of the last transfer event
+static unsigned words_read; // by tu_hwfifo_read()
 static unsigned lock_depth;
 static void (*other_core)(void); // runs where the ISR does not hold the lock
 static bool isr_reads_packet;
@@ -71,6 +83,7 @@ void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
     setup_tagid = event->setup_tagid;
   } else if (event->event_id == DCD_EVENT_XFER_COMPLETE) {
     xfer_events++;
+    xfer_len = event->xfer_complete.len;
   }
   run_other_core();
 }
@@ -97,8 +110,8 @@ void tu_hwfifo_write(volatile void* fifo, const uint8_t* src, uint16_t len, cons
 void tu_hwfifo_read(const volatile void* fifo, uint8_t* dest, uint16_t len, const tu_hwfifo_access_t* access_mode) {
   (void) fifo;
   (void) dest;
-  (void) len;
   (void) access_mode;
+  words_read += TU_DIV_CEIL(len, 4);
   isr_reads_packet = true;
   run_other_core();
   isr_reads_packet = false;
@@ -174,6 +187,7 @@ void setUp(void) {
   test_regs.gintmsk                     = GINTMSK_RXFLVLM | GINTMSK_IEPINT | GINTMSK_OEPINT;
   lock_depth                            = 0;
   xfer_events                           = 0;
+  words_read                            = 0;
   other_core                            = NULL;
   test_watchdog_arm(spin_watchdog, 5);
 }
@@ -270,6 +284,47 @@ void test_fifo_data_is_not_taken_as_setup(void) {
   other_core = arm_while_isr_reads_packet;
   dcd_int_handler(RHPORT);
   TEST_ASSERT_BITS_HIGH(EPCTL_EPENA, epin0->ctl);
+}
+
+// Receive a short packet into a software FIFO that already holds some bytes and takes only what it has free
+static void receive_to_fifo_holding(uint16_t held) {
+  enum { PACKET = CFG_TUD_ENDPOINT0_SIZE - 2 };
+  uint8_t   ff_buf[CFG_TUD_ENDPOINT0_SIZE];
+  tu_fifo_t ff;
+  TEST_ASSERT_TRUE(tu_fifo_config(&ff, ff_buf, sizeof(ff_buf), false));
+  tu_fifo_write_n(&ff, buf, 22); // the packet wraps around in the middle of a word
+  tu_fifo_read_n(&ff, buf, 22);
+  tu_fifo_write_n(&ff, buf, held);
+
+  XFER_CTL_BASE(1, TUSB_DIR_OUT)->max_size = CFG_TUD_ENDPOINT0_SIZE;
+  TEST_ASSERT_TRUE(dcd_edpt_xfer_fifo(RHPORT, 0x01, &ff, CFG_TUD_ENDPOINT0_SIZE, false));
+
+  words_read  = 0;
+  drain_start = UINT32_MAX;
+  latch_out_packet(GRXSTS_PKTSTS_RX_DATA, PACKET);
+  handle_rxflvl_irq(RHPORT);
+  TEST_ASSERT_EQUAL(tu_min16(held + PACKET, sizeof(ff_buf)), tu_fifo_count(&ff));
+  TEST_ASSERT_EQUAL_MESSAGE(4 * words_read, drain_start, "drain does not start behind the last word read");
+  TEST_ASSERT_FALSE(_dcd_data.rx_data_pending);
+
+  // the length is what the host sent, dropped bytes included
+  latch_out_packet(GRXSTS_PKTSTS_RX_COMPLETE, 0);
+  handle_rxflvl_irq(RHPORT);
+  TEST_ASSERT_EQUAL(1, xfer_events);
+  TEST_ASSERT_EQUAL(PACKET, xfer_len);
+}
+
+void test_packet_that_fits_software_fifo_is_not_drained(void) {
+  receive_to_fifo_holding(0);
+  TEST_ASSERT_EQUAL(CFG_TUD_ENDPOINT0_SIZE, drain_start);
+}
+
+void test_rest_of_packet_is_drained_when_software_fifo_is_short(void) {
+  receive_to_fifo_holding(11);
+}
+
+void test_whole_packet_is_drained_when_software_fifo_is_full(void) {
+  receive_to_fifo_holding(CFG_TUD_ENDPOINT0_SIZE);
 }
 
 void test_other_packet_on_top_of_fifo_is_not_taken_as_setup(void) {
