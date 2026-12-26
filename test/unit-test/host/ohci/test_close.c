@@ -1,8 +1,24 @@
 // SPDX-License-Identifier: MIT
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include "tusb_option.h"
 #include "common/tusb_common.h"
+#include "host/hcd.h"
+
+// Another task may run here
+static unsigned preempt_point(void);
+
+// The driver reads the tail of an ED's queue while it walks the queue's TDs
+#define td_tail td_tail_[1]
+#include "portable/ohci/ohci.h"
+#undef td_tail
+#define td_tail td_tail_[preempt_point()]
+
+// Record the completions the driver reports
+static void record_complete(uint8_t daddr, bool in_isr);
+#define hcd_event_xfer_complete(daddr, ep_addr, len, result, in_isr) \
+  ((void)(ep_addr), (void)(len), (void)(result), record_complete(daddr, in_isr))
 
 // Reads of the HCCA through this hook let the simulated time pass, as register accesses do
 #define hcd_dcache_uncached(x) _Generic((x), ohci_hcca_t*: (hc_access(), (x)), default: (x))
@@ -12,9 +28,9 @@
 // Simulated controller: a frame passes every FRAME_ACCESSES accesses. At its start the controller fetches one TD of
 // each enabled list, at its end it writes the TD's packet, as the last transaction of a frame does. A clear of
 // HcInterruptStatus takes CLEAR_DELAY accesses to show, as on LPC4088. TDs stay queued, unless `retire` is
-// set: then a TD is done after its packet. The done queue is handed over at the frame boundary if WDH is clear, and the
-// interrupt for it is taken from frame `irq_from` on.
-enum { FRAME_ACCESSES = 32, CLEAR_DELAY = 3, LIST_COUNT = 3, DMA_BYTE = 0xd5, CPU_BYTE = 0x55, MPS = 8 };
+// set: then a TD is done after its packet. The done queue is handed over at the frame boundary if WDH is clear. The
+// interrupt of an enabled event is taken from frame `irq_from` on.
+enum { FRAME_ACCESSES = 32, CLEAR_DELAY = 3, LIST_COUNT = 3, DMA_BYTE = 0xd5, CPU_BYTE = 0x55, MPS = 8, LOG_MAX = 8 };
 #define STATUS_MARK TU_BIT(29) // reserved bit no write to HcInterruptStatus has: tells a write from an untouched value
 
 static ohci_registers_t regs;
@@ -22,8 +38,11 @@ static uint32_t irq_status, irq_clear;
 static unsigned accesses, frames, clear_delay;
 static unsigned first_frame, irq_from;
 static uint32_t irq_enable;
-static bool frozen, retire, irq_pending;
+static bool frozen, retire, isr_running;
 static uint32_t retire_code; // ConditionCode a TD retires with: an error halts its ED
+static uint8_t reported[LOG_MAX]; // device of each completion the ISR reported, in order
+static unsigned report_count, task_reports;
+static bool task_waiting; // the other task runs once the first TD of the pool is free
 static ohci_gtd_t* in_flight[LIST_COUNT];
 static ohci_ed_t* in_flight_ed; // its HeadP may not change before the frame that starts after it is skipped
 static uint8_t buffer[8][MPS];
@@ -85,7 +104,6 @@ static void frame_boundary(void) {
     ohci_data.hcca.done_head = regs.done_head;
     regs.done_head = 0;
     irq_status |= OHCI_INT_WRITEBACK_DONEHEAD_MASK;
-    irq_pending = true;
   }
   in_flight[0] = fetch_async(OHCI_CONTROL_LIST_CONTROL_ENABLE_MASK, TU_BIT(1), regs.control_head_ed,
                              &regs.control_current_ed);
@@ -106,11 +124,33 @@ void* hc_access(void) {
   regs.interrupt_disable = 0;
   if (!frozen && ++accesses % FRAME_ACCESSES == 0) { frame_boundary(); }
   regs.interrupt_status = irq_status | STATUS_MARK;
-  if (irq_pending && frames >= irq_from) {
-    irq_pending = false;
+  uint32_t const irq = irq_status & irq_enable & ~(clear_delay > 0 ? irq_clear : 0u); // only the read value lags
+  if (irq != 0 && (irq_enable & OHCI_INT_MASTER_ENABLE_MASK) && frames >= irq_from && !isr_running) {
+    isr_running = true;
     hcd_int_handler(0, true);
+    isr_running = false;
   }
   return (void*)(uintptr_t)&regs;
+}
+
+static void record_complete(uint8_t daddr, bool in_isr) {
+  assert(in_isr == isr_running);
+  if (in_isr) {
+    assert(report_count < LOG_MAX);
+    reported[report_count++] = daddr;
+  } else {
+    task_reports++;
+    (void)preempt_point();
+  }
+}
+
+// The devices whose completions were reported since the last call, in order. The usbh task itself may not report any:
+// it would wait forever on a full event queue, which only that task empties.
+static void assert_reported(uint8_t const* daddrs, unsigned count) {
+  assert(report_count == count);
+  for (unsigned i = 0; i < count; i++) { assert(reported[i] == daddrs[i]); }
+  assert(task_reports == 0);
+  report_count = 0;
 }
 
 static void run_frames(unsigned count) {
@@ -127,11 +167,33 @@ static void reset(void) {
   memset(in_flight, 0, sizeof(in_flight));
   in_flight_ed = NULL;
   memset(buffer, CPU_BYTE, sizeof(buffer));
-  frozen = retire = irq_pending = false;
+  report_count = task_reports = 0;
+  frozen = retire = task_waiting = false;
   irq_enable = irq_from = retire_code = 0;
   irq_status = irq_clear = accesses = clear_delay = 0;
   frames = first_frame;
   assert(hcd_init(0, NULL));
+}
+
+// Another task of higher priority opens an endpoint of device 4 and starts a transfer as soon as a TD is free
+static unsigned preempt_point(void) {
+  if (task_waiting && !isr_running && !ohci_data.gtd_pool[0].used) {
+    task_waiting = false;
+    open_ep(4, 0x81, TUSB_XFER_INTERRUPT, MPS);
+    assert(ohci_data.gtd_pool[0].used);
+    assert(hcd_edpt_xfer(0, 4, 0x81, buffer[4], MPS));
+  }
+  return 0;
+}
+
+// An open endpoint holds the TD at its tail, and one for a transfer
+static void assert_tds_used(unsigned count) {
+  for (size_t i = 0; i < ED_MAX; i++) {
+    ohci_ed_t const* ed = &ohci_data.ed_pool[i];
+    assert(!ed->w0.used || ((ohci_gtd_t*)(uintptr_t)ed->td_tail)->used);
+  }
+  for (size_t i = 0; i < GTD_MAX; i++) { count -= ohci_data.gtd_pool[i].used; }
+  assert(count == 0);
 }
 
 static void assert_buffer(unsigned idx, uint8_t value) {
@@ -183,23 +245,122 @@ static void test_other_device_continues(void) {
   }
 }
 
-// The device's transfer completes during the close, while the interrupt for another device's transfer is held off. Its
-// TD has left the done queue on return: else the ISR may find its ED reused, or a new control transfer overwrites it.
-static void test_retired_td(uint8_t daddr, uint8_t ep_addr, uint8_t type) {
+// The device's transfer completes during the close. Its TD has left the done queue on return, unreported: else the ISR
+// may find its ED reused, or a new control transfer overwrites it. The interrupt is held off for `irq_delay` frames,
+// with `other_first` the one for another device's transfer that completed before.
+static void test_retired_td(uint8_t daddr, uint8_t ep_addr, uint8_t type, bool other_first, unsigned irq_delay) {
   reset();
   retire = true;
-  open_ep(2, 0x81, TUSB_XFER_BULK, MPS);
-  assert(hcd_edpt_xfer(0, 2, 0x81, buffer[1], MPS));
-  run_frames(1);
+  if (other_first) {
+    open_ep(2, 0x81, TUSB_XFER_BULK, MPS);
+    assert(hcd_edpt_xfer(0, 2, 0x81, buffer[1], MPS));
+    run_frames(1);
+  }
   open_ep(daddr, tu_edpt_number(ep_addr) ? ep_addr : 0, type, MPS);
   assert(hcd_edpt_xfer(0, daddr, ep_addr, buffer[0], MPS));
-  irq_from = frames + 2;
+  ohci_ed_t const* ed = ed_from_addr(daddr, ep_addr);
+  irq_from = frames + irq_delay;
   run_frames(1);
-  assert(irq_pending && in_flight[type == TUSB_XFER_CONTROL ? 0 : 2] != NULL);
+  assert((ohci_data.hcca.done_head != 0) == other_first && in_flight[type == TUSB_XFER_CONTROL ? 0 : 2] != NULL);
 
   hcd_device_close(0, daddr);
   assert_buffer(0, DMA_BYTE);
   assert(regs.done_head == 0 && ohci_data.hcca.done_head == 0);
+
+  // the ED now belongs to a new device with nothing queued: the interrupt, taken at last, reports nothing for it
+  uint8_t const new_daddr = (type == TUSB_XFER_CONTROL) ? daddr : 3;
+  open_ep(new_daddr, tu_edpt_number(ep_addr) ? ep_addr : 0, type, MPS);
+  assert(ed_from_addr(new_daddr, ep_addr) == ed);
+  irq_from = 0;
+  run_frames(4);
+  assert_reported((uint8_t[]) { 2 }, other_first);
+  assert(!(irq_enable & OHCI_INT_SOF_MASK)); // else there is an interrupt in every frame
+
+  // and its own transfer is reported
+  assert(hcd_edpt_xfer(0, new_daddr, ep_addr, buffer[0], MPS));
+  run_frames(4);
+  assert_reported(&new_daddr, 1);
+}
+
+// Transfers of devices 1 to 3 complete before and during the close of device 1, with the interrupt held off. Those of
+// the devices still open are reported once, in the order they completed, also after another close.
+static void test_others_reported(bool close_second) {
+  reset();
+  retire = true;
+  irq_from = UINT_MAX;
+  open_ep(3, 0x81, TUSB_XFER_INTERRUPT, MPS);
+  open_ep(2, 0x81, TUSB_XFER_BULK, MPS);
+  open_ep(1, 0x81, TUSB_XFER_BULK, MPS);
+  open_ep(1, 0, TUSB_XFER_CONTROL, MPS);
+  open_ep(2, 0, TUSB_XFER_CONTROL, MPS);
+  assert(hcd_edpt_xfer(0, 3, 0x81, buffer[0], MPS));
+  run_frames(2);
+  assert(ohci_data.hcca.done_head != 0);
+  assert(hcd_edpt_xfer(0, 2, 0x81, buffer[1], MPS));
+  run_frames(2);
+  assert(regs.done_head != 0);
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer[2], MPS));
+  assert(hcd_edpt_xfer(0, 1, 0x80, buffer[3], MPS));
+  run_frames(1);
+
+  hcd_device_close(0, 1);
+  assert(regs.done_head == 0 && ohci_data.hcca.done_head == 0);
+  assert_reported(NULL, 0);
+  assert(hcd_edpt_xfer(0, 2, 0x80, buffer[5], MPS));
+  run_frames(2); // device 2 is done again, behind what the first close kept
+  if (close_second) { hcd_device_close(0, 2); }
+  irq_from = 0;
+  run_frames(2);
+  if (close_second) {
+    assert_reported((uint8_t[]) { 3 }, 1);
+  } else {
+    assert_reported((uint8_t[]) { 3, 2, 2 }, 3);
+  }
+  assert_tds_used(close_second ? 1 : 2);
+  run_frames(4);
+  assert_reported(NULL, 0);
+}
+
+// Another task takes a TD the close just freed, with the transfer still queued or, with `is_retired`, on the done queue
+// ahead of another device's one
+static void test_td_reused_at_once(bool is_retired) {
+  reset();
+  retire = is_retired;
+  open_ep(1, 0x81, TUSB_XFER_BULK, MPS);
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer[0], MPS));
+  open_ep(2, 0x81, TUSB_XFER_INTERRUPT, MPS);
+  assert(hcd_edpt_xfer(0, 2, 0x81, buffer[1], MPS));
+  run_frames(1);
+  irq_from = is_retired ? UINT_MAX : 0;
+  task_waiting = true;
+  hcd_device_close(0, 1);
+  assert(!task_waiting);
+  assert_tds_used(4); // two of device 2 and of device 4 each, none of device 1
+
+  retire = true;
+  irq_from = 0;
+  run_frames(6);
+  assert_tds_used(2);
+  assert_reported((uint8_t[]) { 2, 4 }, 2);
+}
+
+// LPC546xx errata USB.5: the NextTD of a failed TD is not updated. Here it leads to a TD the close kept.
+static void test_broken_done_queue(void) {
+  reset();
+  retire = true;
+  irq_from = UINT_MAX;
+  open_ep(2, 0x81, TUSB_XFER_BULK, MPS);
+  open_ep(3, 0x81, TUSB_XFER_INTERRUPT, MPS);
+  assert(hcd_edpt_xfer(0, 2, 0x81, buffer[0], MPS));
+  run_frames(2);
+  hcd_device_close(0, 1);
+  assert(ohci_data.done_list != 0);
+  assert(hcd_edpt_xfer(0, 3, 0x81, buffer[1], MPS));
+  run_frames(2);
+  ((ohci_gtd_t*)(uintptr_t)ohci_data.hcca.done_head)->next = ohci_data.done_list;
+  irq_from = 0;
+  run_frames(2);
+  assert_reported((uint8_t[]) { 2, 3 }, 2);
 }
 
 // EDs and TDs are free again on return
@@ -274,9 +435,19 @@ int main(void) {
     test_buffer_released(1, 0x80, TUSB_XFER_CONTROL);
     test_buffer_released(0, 0x80, TUSB_XFER_CONTROL);
   }
-  test_retired_td(1, 0x82, TUSB_XFER_INTERRUPT);
-  test_retired_td(1, 0x80, TUSB_XFER_CONTROL);
-  test_retired_td(0, 0x80, TUSB_XFER_CONTROL);
+  static const struct { bool other_first; unsigned irq_delay; } held_off[] = {
+    { false, 1000 }, { true, 2 }, { true, 1000 }
+  };
+  for (size_t i = 0; i < TU_ARRAY_SIZE(held_off); i++) {
+    test_retired_td(1, 0x82, TUSB_XFER_INTERRUPT, held_off[i].other_first, held_off[i].irq_delay);
+    test_retired_td(1, 0x80, TUSB_XFER_CONTROL, held_off[i].other_first, held_off[i].irq_delay);
+    test_retired_td(0, 0x80, TUSB_XFER_CONTROL, held_off[i].other_first, held_off[i].irq_delay);
+  }
+  test_others_reported(false);
+  test_others_reported(true);
+  test_td_reused_at_once(false);
+  test_td_reused_at_once(true);
+  test_broken_done_queue();
   test_other_device_continues();
   test_no_leak();
   test_no_frames();
