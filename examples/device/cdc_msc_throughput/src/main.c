@@ -184,13 +184,17 @@ static void usb_device_task(void *param) {
 
   // Must be called after the scheduler starts: the USB IRQ handler uses RTOS queue APIs
   tusb_rhport_init_t dev_init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_AUTO};
-  tusb_init(BOARD_TUD_RHPORT, &dev_init);
+  if (!tusb_init(BOARD_TUD_RHPORT, &dev_init)) {
+    vTaskSuspend(NULL);
+  }
 
   board_init_after_tusb();
 
   // tud_task() blocks until an event: pump CDC after each event batch without waiting for a tick
   while (1) {
-    tud_task();
+    if (tud_task()) {
+      vTaskSuspend(NULL); // device stack is stopped or not initialized
+    }
     cdc_throughput_task();
   }
 }

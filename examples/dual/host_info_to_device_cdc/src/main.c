@@ -168,7 +168,9 @@ static void usb_device_task(void *param) {
   usb_device_init();
   while (1) {
     // put this thread to waiting state until there is new events
-    tud_task();
+    if (tud_task()) {
+      vTaskSuspend(NULL); // device stack is stopped or not initialized
+    }
   }
 }
 

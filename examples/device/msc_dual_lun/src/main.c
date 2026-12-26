@@ -77,7 +77,14 @@ static void usb_device_task(RTOS_PARAM param) {
   usb_device_init();
 
   while (1) {
-    tud_task();
+    if (tud_task()) {
+      // device stack is stopped or not initialized
+      #if CFG_TUSB_OS == OPT_OS_FREERTOS
+      vTaskSuspend(NULL);
+      #elif CFG_TUSB_OS == OPT_OS_THREADX
+      (void) tx_thread_suspend(tx_thread_identify());
+      #endif
+    }
   }
 }
 #endif

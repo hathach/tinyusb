@@ -413,14 +413,18 @@ void usb_device_task(void *param) {
     .role = TUSB_ROLE_DEVICE,
     .speed = TUSB_SPEED_AUTO
   };
-  tusb_init(BOARD_TUD_RHPORT, &dev_init);
+  if (!tusb_init(BOARD_TUD_RHPORT, &dev_init)) {
+    vTaskSuspend(NULL);
+  }
 
   board_init_after_tusb();
 
   // RTOS forever loop
   while (1) {
     // put this thread to waiting state until there is new events
-    tud_task();
+    if (tud_task()) {
+      vTaskSuspend(NULL); // device stack is stopped or not initialized
+    }
   }
 }
 
