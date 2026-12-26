@@ -359,6 +359,36 @@ void test_video_out_get_cur_is_refused(void) {
   TEST_ASSERT_EQUAL_UINT32(10000000, vs_get_cur(1, VIDEO_VS_CTL_COMMIT).dwFrameInterval);
 }
 
+// Requests a control of a Unit or Terminal and returns the error code the host reads after the protocol STALL.
+static uint8_t entity_request_error(uint8_t bmRequestType, uint8_t bRequest, uint8_t entity) {
+  tusb_control_request_t request = {.bmRequestType = bmRequestType,
+                                    .bRequest      = bRequest,
+                                    .wValue        = 0x0200,
+                                    .wIndex        = (uint16_t)(entity << 8),
+                                    .wLength       = 1};
+  control_buffer = NULL;
+  TEST_ASSERT_FALSE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  TEST_ASSERT_NULL(control_buffer);
+
+  request.bmRequestType = 0xA1;
+  request.bRequest      = VIDEO_REQUEST_GET_CUR;
+  request.wValue        = VIDEO_VC_CTL_REQUEST_ERROR_CODE << 8;
+  request.wIndex        = 0;
+  TEST_ASSERT_TRUE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  return control_in[0];
+}
+
+// #1996: no Unit or Terminal control is implemented. Accepting such a request without arming a data or status stage
+// leaves EP0 NAKing until the host times out; UVC 1.5 2.4.4 requires a protocol STALL.
+void test_video_entity_control_is_stalled(void) {
+  TEST_ASSERT_EQUAL_UINT8(VIDEO_ERROR_INVALID_CONTROL, entity_request_error(0xA1, VIDEO_REQUEST_GET_CUR, 1));
+  TEST_ASSERT_EQUAL_UINT8(VIDEO_ERROR_INVALID_CONTROL, entity_request_error(0x21, VIDEO_REQUEST_SET_CUR, 1));
+}
+
+void test_video_unknown_entity_is_stalled(void) {
+  TEST_ASSERT_EQUAL_UINT8(VIDEO_ERROR_INVALID_UNIT, entity_request_error(0xA1, VIDEO_REQUEST_GET_CUR, 9));
+}
+
 // #4434: a descriptor with bLength 0 ends the descriptor walks instead of spinning on it.
 void test_video_zero_length_descriptor_fails_open(void) {
   static video_fixture_t malformed;
