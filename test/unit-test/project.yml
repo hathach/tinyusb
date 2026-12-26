@@ -277,6 +277,11 @@
       - CFG_TUD_ENABLED=0
       - CFG_TUH_ENABLED=1
       - CFG_TUSB_DEBUG=0
+    :test_usbh_enum_bufsize:
+      - CFG_TUD_ENABLED=0
+      - CFG_TUH_ENABLED=1
+      - CFG_TUH_ENUMERATION_BUFSIZE=64 # shorter than a string descriptor can be
+      - CFG_TUSB_DEBUG=0
     :test_usbh_enum_xfer_retry:
       - CFG_TUD_ENABLED=0
       - CFG_TUH_ENABLED=1
