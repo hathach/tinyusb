@@ -491,9 +491,12 @@ static void ed_reclaim_by_addr(uint8_t dev_addr) {
 
 static ohci_gtd_t* gtd_find_free(void) {
   for (uint8_t i = 0; i < GTD_MAX; i++) {
-    if (!ohci_data.gtd_pool[i].used) {
-      ohci_data.gtd_pool[i].used = 1;
-      return &ohci_data.gtd_pool[i];
+    ohci_gtd_t* gtd = &ohci_data.gtd_pool[i];
+    if (!gtd->used) {
+      gtd->used = 1;
+      gtd->condition_code = OHCI_CCODE_NOT_ACCESSED; // not retired: see done_queue_fetch()
+      hcd_dcache_clean(gtd, sizeof(ohci_gtd_t));
+      return gtd;
     }
   }
   return NULL;
@@ -721,8 +724,10 @@ static void done_queue_fetch(void) {
     ohci_td_item_t* item = (ohci_td_item_t*)_virt_addr((void*)(uintptr_t)*p_next);
     hcd_dcache_invalidate(item, is_itd(item) ? sizeof(ohci_itd_t) : sizeof(ohci_gtd_t));
     ohci_gtd_t* gtd = (ohci_gtd_t*)item; // TODO: ITD once implemented
-    if (gtd->done) {
-      break; // LPC546xx errata USB.5: NextTD of a failed TD may lead to a TD already on the list, which would loop
+    // LPC546xx errata USB.5: NextTD of a failed TD is not updated. It may lead to the TD at the tail of its endpoint, not
+    // retired as its condition code shows (OHCI 1.0a 4.3.1.3.3), or to a TD already on the list, which would loop.
+    if (gtd->done || gtd->condition_code == OHCI_CCODE_NOT_ACCESSED) {
+      break;
     }
     gtd->done = 1;
     p_next = &gtd->next;

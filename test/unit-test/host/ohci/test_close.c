@@ -41,6 +41,7 @@ static uint32_t irq_enable;
 static bool frozen, retire, isr_running;
 static uint8_t reported[LOG_MAX]; // device of each completion the ISR reported, in order
 static unsigned report_count, task_reports;
+static uint8_t fail_daddr; // `retire` ends this device's transfers with an error
 static bool task_waiting; // the other task runs once the first TD of the pool is free
 static ohci_gtd_t* in_flight[LIST_COUNT];
 static ohci_ed_t* in_flight_ed; // its HeadP may not change before the frame that starts after it is skipped
@@ -77,9 +78,14 @@ static ohci_gtd_t* fetch_async(uint32_t enable, uint32_t filled, uint32_t head, 
 static void retire_td(ohci_gtd_t* td) {
   ohci_ed_t* ed = gtd_get_ed(td);
   ed->td_head.address = td->next | (ed->td_head.address & 0x0fu);
-  td->condition_code = OHCI_CCODE_NO_ERROR;
-  td->current_buffer_pointer = NULL;
-  td->next = regs.done_head;
+  if (ed->w0.dev_addr == fail_daddr) {
+    ed->td_head.halted = 1;
+    td->condition_code = OHCI_CCODE_STALL; // LPC546xx errata USB.5: NextTD is not updated
+  } else {
+    td->condition_code = OHCI_CCODE_NO_ERROR;
+    td->current_buffer_pointer = NULL;
+    td->next = regs.done_head;
+  }
   regs.done_head = (uint32_t)(uintptr_t)td;
 }
 
@@ -167,6 +173,7 @@ static void reset(void) {
   memset(buffer, CPU_BYTE, sizeof(buffer));
   report_count = task_reports = 0;
   frozen = retire = task_waiting = false;
+  fail_daddr = TUSB_INDEX_INVALID_8;
   irq_enable = irq_from = 0;
   irq_status = irq_clear = accesses = clear_delay = 0;
   frames = first_frame;
@@ -361,6 +368,37 @@ static void test_broken_done_queue(void) {
   assert_reported((uint8_t[]) { 2, 3 }, 2);
 }
 
+// LPC546xx errata USB.5: a failed TD on the done queue still leads to the unused TD at the tail of its endpoint, which
+// stays the endpoint's. During a close, another task takes the first TD freed.
+static void test_failed_td(bool is_closed) {
+  reset();
+  retire = true;
+  fail_daddr = 1;
+  open_ep(1, 0x81, TUSB_XFER_BULK, MPS);
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer[0], MPS));
+  if (is_closed) {
+    irq_from = UINT_MAX;
+    run_frames(1);
+    task_waiting = true;
+    hcd_device_close(0, 1);
+    assert(!task_waiting);
+    assert_tds_used(2); // of device 4
+    irq_from = 0;
+    run_frames(6);
+    assert_reported((uint8_t[]) { 4 }, 1);
+  } else {
+    run_frames(4);
+    assert_reported((uint8_t[]) { 1 }, 1);
+    assert_tds_used(1);
+    fail_daddr = TUSB_INDEX_INVALID_8;
+    assert(hcd_edpt_clear_stall(0, 1, 0x81));
+    assert(hcd_edpt_xfer(0, 1, 0x81, buffer[0], MPS));
+    run_frames(4);
+    assert_reported((uint8_t[]) { 1 }, 1);
+  }
+  assert_tds_used(1);
+}
+
 // EDs and TDs are free again on return
 static void test_no_leak(void) {
   reset();
@@ -427,6 +465,8 @@ int main(void) {
   test_td_reused_at_once(false);
   test_td_reused_at_once(true);
   test_broken_done_queue();
+  test_failed_td(false);
+  test_failed_td(true);
   test_other_device_continues();
   test_no_leak();
   test_no_frames();
