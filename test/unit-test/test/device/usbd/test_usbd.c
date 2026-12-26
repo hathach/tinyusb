@@ -274,6 +274,28 @@ void test_usbd_init_retries_after_dcd_init_failure(void) {
   tud_sof_cb_enable(false);
 }
 
+// A class driver may submit a transfer after a failed init, e.g. tud_hid_n_report(): there is no controller to reach
+void test_usbd_edpt_xfer_refused_after_dcd_init_failure(void) {
+  uint8_t const ep_in = 0x81;
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t report[8] = {0};
+
+  dcd_disconnect_Expect(rhport);
+  dcd_deinit_ExpectAndReturn(rhport, true);
+  TEST_ASSERT_TRUE(tud_deinit(rhport));
+
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, false);
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+  TEST_ASSERT_FALSE(usbd_edpt_xfer(rhport, ep_in, report, sizeof(report), false));
+
+  // the retry drops the refused transfer's claim
+  dcd_init_ExpectAndReturn(rhport, &dev_init, true);
+  TEST_ASSERT_TRUE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+  TEST_ASSERT_TRUE(usbd_edpt_release(rhport, ep_in));
+}
+
 // A bad class driver table fails every init before any class driver or the controller is started
 void test_usbd_init_fails_again_with_bad_driver_table(void) {
   dcd_disconnect_Expect(rhport);
@@ -302,6 +324,7 @@ void test_usbd_failed_init_releases_port_role(void) {
   mscd_init_Expect();
   dcd_init_ExpectAndReturn(rhport, &dev_init, false);
   TEST_ASSERT_FALSE(tusb_init(rhport, &dev_init));
+  TEST_ASSERT_FALSE(tusb_deinit(rhport)); // before another port starts: tud_deinit() would refuse this one after
 
   dcd_init_ExpectAndReturn(1, &dev_init, true);
   TEST_ASSERT_TRUE(tud_rhport_init(1, &dev_init));
