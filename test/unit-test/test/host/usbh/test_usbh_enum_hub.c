@@ -1005,6 +1005,58 @@ void test_enum_full_queue_with_request_of_ended_attempt(void) {
   TEST_ASSERT_EQUAL(enum_user_data(ENUM_HUB_RERSET), _usbh_data.ctrl_xfer_info.data.user_data);
 }
 
+// another task's EP0 abort for the hub, recorded for the usbh task's next pass; the port is replugged before that pass,
+// which drops the ended attempt's request
+static void hub_abort_recorded_then_replug(void) {
+  _usbh_data.ctrl_abort_daddr = HUB_ADDR; // no scheduler here: tuh_edpt_abort_xfer() would carry it out at once
+  port_removed(RHPORT, HUB_ADDR, HUB_PORT);
+  child_attached(HUB_PORT);
+  TEST_ASSERT_NULL(control_xfer_queue_find(offsetof(usbh_pending_ctrl_t, is_enum), true));
+}
+
+// the ended attempt's request was the hub's oldest, the recorded abort's target: the abort is dropped with it, and the
+// application's request behind it is still sent
+void test_enum_ended_attempt_request_takes_its_abort(void) {
+  app_submitted = app_completed = 0;
+  app_chains    = false;
+  app_result    = XFER_RESULT_SUCCESS;
+  enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+  TEST_ASSERT_TRUE(app_submit());
+
+  hub_abort_recorded_then_replug();
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+  control_xfer_process_abort();
+  TEST_ASSERT_EQUAL(0, app_completed);
+  control_xfer_start_next();
+  TEST_ASSERT_EQUAL(1, setup_count);
+  control_xfer_complete(XFER_RESULT_SUCCESS);
+  TEST_ASSERT_EQUAL(1, app_completed);
+}
+
+// an older request of the hub, queued or in the slot, is the recorded abort's target: the abort outlives the ended
+// attempt's request and ends that one only
+void test_enum_ended_attempt_request_leaves_older_abort(void) {
+  for (uint8_t in_slot = 0; in_slot < 2; in_slot++) {
+    setUp();
+    app_submitted = app_completed = 0;
+    app_chains    = false;
+    app_result    = XFER_RESULT_ABORTED;
+    TEST_ASSERT_TRUE(app_submit());
+    if (in_slot) {
+      control_xfer_start_next();
+    }
+    enum_delay_async(ENUM_AFTER_DEBOUNCING_DELAY);
+    TEST_ASSERT_TRUE(app_submit());
+
+    hub_abort_recorded_then_replug();
+    TEST_ASSERT_EQUAL(HUB_ADDR, _usbh_data.ctrl_abort_daddr);
+    control_xfer_process_abort();
+    TEST_ASSERT_EQUAL(1, app_completed);
+    TEST_ASSERT_EQUAL(1, control_xfer_pending_count());
+    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+  }
+}
+
 // the hub is unplugged with the queue full and enumeration's request in its place: each request ends once, and the
 // enumeration with them
 void test_enum_full_queue_hub_removed_cancels_once(void) {

@@ -538,7 +538,7 @@ void test_ftdi_set_config_queue_full_completes_failed(void) {
 
 void test_pl2303_set_config_queue_full_completes_failed(void) {
   static const uint8_t desc[] = {VENDOR_ITF, VENDOR_EP_NOTIF, VENDOR_EP_OUT, VENDOR_EP_IN};
-  check_set_config_queue_full(0x067b, 0x2303, 0x0400, desc, sizeof(desc), 11); // the startup sequence
+  check_set_config_queue_full(0x067b, 0x2303, 0x0400, desc, sizeof(desc), 13); // startup, then both pipe resets
 }
 
 // usbh fails the in-flight configuration request on unplug before closing the driver: configuration stops there and
