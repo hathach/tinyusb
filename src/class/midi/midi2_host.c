@@ -222,7 +222,21 @@ static uint32_t _tuh_tx_ump_write(midih2_interface_t* p_midi, const uint32_t* wo
 // Descriptor parsing
 //--------------------------------------------------------------------+
 
-static bool midih2_alt0_endpoint_open(uint8_t daddr, const tusb_desc_endpoint_t *p_ep) {
+// Whether another interface of the device opened ep_addr, for either setting: its streams have only setting 0's until
+// the device has switched
+static bool midih2_ep_addr_taken(const midih2_interface_t *p_midi, uint8_t ep_addr) {
+  const tusb_dir_t dir = tu_edpt_dir(ep_addr);
+  for (uint8_t idx = 0; idx < CFG_TUH_MIDI2; idx++) {
+    const midih2_interface_t *p_other = &_midi2_host[idx];
+    if (p_other != p_midi && p_other->daddr == p_midi->daddr &&
+        (ep_addr == p_other->alt0_ep[dir].bEndpointAddress || ep_addr == p_other->alt1_ep[dir].desc.bEndpointAddress)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool midih2_alt0_endpoint_open(const midih2_interface_t *p_midi, const tusb_desc_endpoint_t *p_ep) {
   // the parsing loop already bounds bLength within the descriptor's end
   TU_VERIFY(tu_desc_len(p_ep) >= sizeof(tusb_desc_endpoint_t));
 
@@ -231,7 +245,10 @@ static bool midih2_alt0_endpoint_open(uint8_t daddr, const tusb_desc_endpoint_t 
   TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK ||
             (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
              (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))));
-  TU_ASSERT(tuh_edpt_open(daddr, p_ep));
+  // not allowed by USB 2.0 9.6.3, but an HCD can report success (e.g. EHCI): giving up this setting 0 would then close
+  // the other interface's endpoint
+  TU_VERIFY(!midih2_ep_addr_taken(p_midi, p_ep->bEndpointAddress));
+  TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep));
   return true;
 }
 
@@ -268,7 +285,7 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
 
       case TUSB_DESC_ENDPOINT: {
         const tusb_desc_endpoint_t *p_ep = (const tusb_desc_endpoint_t *) p_desc;
-        if (!midih2_alt0_endpoint_open(p_midi->daddr, p_ep)) {
+        if (!midih2_alt0_endpoint_open(p_midi, p_ep)) {
           midih2_alt0_endpoints_close(p_midi->daddr, (const uint8_t *) desc_itf, p_desc);
           return NULL;
         }
