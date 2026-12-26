@@ -295,6 +295,47 @@ class BuildBoardContract(unittest.TestCase):
         self.assertIn('was configured with CFLAGS_CLI', printed)
         self.assertEqual(self.build(1, 'Traceback')[0], (1, False))
 
+    def test_an_interrupted_build_leaves_no_child(self):
+        """Ctrl-C or a SIGTERM as Popen returns, before build_board's cleanup is armed, or later as it waits. In a
+        process of its own: unhandled, the SIGTERM ends it."""
+        run = '''
+import os, pathlib, signal, subprocess, sys, threading
+sys.path[:0] = [sys.argv[1], os.path.dirname(sys.argv[1])]
+import usbtest_harness
+import hil_test
+d, sig, window = pathlib.Path(sys.argv[2]), signal.Signals[sys.argv[3]], sys.argv[4]
+popen = subprocess.Popen
+def started(*args, **kw):
+    p = popen(*args, **kw)
+    (d / 'pid').write_text(str(p.pid))
+    if window == 'fork':
+        signal.raise_signal(sig)
+    else:
+        threading.Timer(0.5, os.kill, (os.getpid(), sig)).start()
+    return p
+hil_test.CHECK_BUILD = d / 'build.py'
+hil_test.subprocess.Popen = started
+signal.signal(signal.SIGINT, signal.default_int_handler)
+hil_test.build_board({'name': 'b'}, d / 'rig.json')
+'''
+        for sig in ('SIGINT', 'SIGTERM'):
+            for window in ('fork', 'wait'):
+                with self.subTest(sig, window=window), TemporaryDirectory() as td:
+                    d = Path(td)
+                    (d / 'build.py').write_text('import time\ntime.sleep(60)\n')
+                    r = subprocess.run([sys.executable, '-c', run, TEST_DIR, td, sig, window],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=50)
+                    pid = int((d / 'pid').read_text())
+                    def ended():
+                        state = session_child.proc_state_start(f'/proc/{pid}/stat')
+                        return state is None or state[0] == 'Z'
+                    try:
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertTrue(usbtest_harness.wait_for(ended, 5), 'the build outlived its run')
+                    finally:
+                        if not ended():
+                            os.killpg(pid, signal.SIGKILL)
+
     def run_main(self, cfg, prior_rows, argv, refuse, results=(), interrupt=None, raises=SystemExit):
         """main() over a fake rig in a temp report dir: (exit code, or what main raised other than
         SystemExit, report dir, run_boards, hints)."""

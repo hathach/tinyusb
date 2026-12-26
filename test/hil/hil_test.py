@@ -2141,17 +2141,24 @@ def build_board(board: Board, config_file: Path) -> tuple[int, bool]:
     cmd = [sys.executable, str(CHECK_BUILD), '--board', name, '--shared', '--variants', str(config_file), '-v']
     if verbose:
         print(f'  + {" ".join(cmd)}')
-    proc = subprocess.Popen(cmd, cwd=hil_util.TINYUSB_ROOT, start_new_session=True,
-                            stdout=subprocess.PIPE, text=True)
-    try:
-        out, _ = proc.communicate()
-    except KeyboardInterrupt:
-        # start_new_session means the build never saw the terminal's SIGINT
+    with _sigterm_as_interrupt():   # the default action would leave the build running
+        hold = hil_util.provider().hil_process.InterruptHold()   # across the fork, into the try that kills the build
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        raise
+            proc = subprocess.Popen(cmd, cwd=hil_util.TINYUSB_ROOT, start_new_session=True,
+                                    stdout=subprocess.PIPE, text=True)
+        except BaseException:
+            hold.release()
+            raise
+        try:
+            hold.release()
+            out, _ = proc.communicate()
+        except KeyboardInterrupt:
+            # start_new_session means the build never saw the terminal's SIGINT
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            raise
     try:
         verdict = json.loads(out)
     except ValueError:
