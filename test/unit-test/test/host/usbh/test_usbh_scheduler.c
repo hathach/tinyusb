@@ -1516,3 +1516,56 @@ void test_task_invokes_due_delayed_func_with_its_arg(void) {
   TEST_ASSERT_EQUAL_PTR(taken_after, _usbh_data.call_after.func);
   TEST_ASSERT_EQUAL(2, _usbh_data.call_after.arg);
 }
+
+// Another task's port reset is left to the usbh task, which it wakes: the removal closes devices and class drivers
+void test_port_reset_from_app_task_runs_in_usbh_task(void) {
+  usbh_device_t *dev = get_device(DADDR);
+  dev->mounted = 1;
+
+  current_task = APP_TASK;
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  TEST_ASSERT_TRUE(tuh_connected(DADDR));
+  TEST_ASSERT_EQUAL(1, drain_wakes());
+  run_usbh_task_for(OSAL_TIMEOUT_WAIT_FOREVER);
+  TEST_ASSERT_FALSE(tuh_connected(DADDR));
+  TEST_ASSERT_LESS_OR_EQUAL(PORT_RESET_CLOSE_DELAY_MS + 1, receive_wait_ms); // up in time to assert it
+
+  _port_reset.at_ms = tusb_time_millis_api();
+  run_usbh_task_for(OSAL_TIMEOUT_WAIT_FOREVER);
+  TEST_ASSERT_EQUAL(PORT_RESET_ASSERTED, _port_reset.state);
+  TEST_ASSERT_EQUAL(OSAL_TIMEOUT_WAIT_FOREVER, receive_wait_ms); // until its end is requested
+  TEST_ASSERT_FALSE(tuh_task_event_ready());
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  TEST_ASSERT_EQUAL(1, drain_wakes());
+  run_usbh_task_for(OSAL_TIMEOUT_WAIT_FOREVER);
+  TEST_ASSERT_LESS_OR_EQUAL(ENUM_RESET_ROOT_DELAY_MS + 1, receive_wait_ms);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  _port_reset.at_ms = tusb_time_millis_api();
+  TEST_ASSERT_TRUE(tuh_task_event_ready());
+  run_usbh_task();
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+}
+
+static void request_port_reset_as_app_task(void) {
+  current_task = APP_TASK;
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  current_task = USBH_TASK;
+}
+
+// Another task requests a new reset right as the usbh task ends the last one: it is not taken for that one
+void test_port_reset_requested_as_the_last_one_ends(void) {
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  _port_reset.state = PORT_RESET_ASSERTED;
+  _port_reset.end   = true;
+  _port_reset.at_ms = tusb_time_millis_api();
+  lock_hook = request_port_reset_as_app_task;
+
+  current_task = USBH_TASK;
+  port_reset_get()->process();
+
+  TEST_ASSERT_NOT_NULL(port_reset_get());
+  TEST_ASSERT_EQUAL(PORT_RESET_REQUESTED, _port_reset.state);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+}

@@ -141,6 +141,11 @@ Core API and callbacks
        it is true while a newly attached device is being enumerated at the
        default address.  Do not start class I/O based only on
        ``tuh_connected()``.
+   * - ``tuh_rhport_reset_bus()``
+     - Requests a bus reset on a root port (``true``), then its end
+       (``false``); ``tuh_task()`` carries both out.  The port's devices are
+       removed first, with ``tuh_umount_cb()``, and the attached device is
+       enumerated again after the reset.
    * - ``tuh_vid_pid_get()`` / ``tuh_speed_get()`` / ``tuh_bus_info_get()``
      - Returns cached identity, speed, and hub/root-port location for an
        enumerated address.
