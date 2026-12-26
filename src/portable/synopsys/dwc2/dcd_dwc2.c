@@ -459,6 +459,17 @@ static void edpt_activate(uint8_t rhport, const tusb_desc_endpoint_t* p_endpoint
   usbd_spin_unlock(false);
 }
 
+// Must be called with the endpoint's NAK, or the global OUT NAK, in effect
+static void edpt_disable_in_nak(dwc2_dep_t* dep, uint32_t stall_mask) {
+  // The transfer can complete before the NAK takes effect, and EPDIS is only for an enabled endpoint (Databook v4.20a)
+  if (edpt_is_enabled(dep)) {
+    dep->ctl |= EPCTL_EPDIS | stall_mask;
+    while (edpt_is_enabled(dep)) {} // not EPINT.EPDISD, which the ISR can clear
+  } else {
+    dep->ctl |= stall_mask;
+  }
+}
+
 static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_isr) {
   (void) rhport;
 
@@ -473,15 +484,11 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
     if (!edpt_is_enabled(dep)) {
       dep->diepctl |= DIEPCTL_SNAK | stall_mask;
     } else {
-      // Stop transmitting packets and NAK IN xfers.
+      // Stop transmitting packets and NAK IN xfers. INEPNE need not come if the transfer completes first
       dep->diepctl |= DIEPCTL_SNAK;
-      while ((dep->diepint & DIEPINT_INEPNE) == 0) {}
+      while ((dep->diepint & DIEPINT_INEPNE) == 0 && edpt_is_enabled(dep)) {}
 
-      // Disable the endpoint.
-      dep->diepctl |= DIEPCTL_EPDIS | stall_mask;
-      while ((dep->diepint & DIEPINT_EPDISD_Msk) == 0) {}
-
-      dep->diepint = DIEPINT_EPDISD;
+      edpt_disable_in_nak(dep, stall_mask);
     }
 
     // Flush the FIFO, and wait until we have confirmed it cleared.
@@ -504,11 +511,12 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
       dwc2->dctl |= DCTL_SGONAK;
       while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {}
 
-      // Ditto here disable the endpoint.
-      dep->doepctl |= DOEPCTL_EPDIS | stall_mask;
-      while ((dep->doepint & DOEPINT_EPDISD_Msk) == 0) {}
-
-      dep->doepint = DOEPINT_EPDISD;
+      edpt_disable_in_nak(dep, stall_mask);
+      if (stall) {
+        // Without its NAK the core takes a packet once the stall is cleared. In DMA mode that one stays at the head of
+        // the RX FIFO, as the endpoint is not enabled, and blocks all others, SETUP included.
+        dep->doepctl |= DOEPCTL_SNAK;
+      }
 
       // Allow other OUT endpoints to keep receiving.
       dwc2->dctl |= DCTL_CGONAK;
@@ -1420,7 +1428,8 @@ static void handle_ep_irq(uint8_t rhport, uint8_t dir) {
       } intr;
       intr.value = epout->intr;
 
-      epout->intr = intr.value; // Clear interrupt //-V::2584::{otg_int}
+      // Clear interrupt, except INEPNE: this ISR can hit edpt_disable() between its SNAK and its poll of that bit
+      epout->intr = intr.value & ~(dir == TUSB_DIR_IN ? DIEPINT_INEPNE : 0u); //-V::2584::{otg_int}
 
       if (is_dma) {
         #if CFG_TUD_DWC2_DMA_ENABLE
