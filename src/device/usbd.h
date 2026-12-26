@@ -62,6 +62,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool tud_init (uint8_t rhport) {
 
 // Deinit device stack on roothub port
 // Must be called in the same task/context as tud_task() if RTOS is used
+// After a failed tud_rhport_init() it releases what that call set up, on any rhport and without touching the controller
 bool tud_deinit(uint8_t rhport);
 
 // Check if device stack is already initialized

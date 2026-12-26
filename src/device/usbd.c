@@ -719,19 +719,20 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 }
 
 bool tud_deinit(uint8_t rhport) {
-  if (!tud_inited()) {
-    return true; // skip if not initialized
+  if (_usbd_q == NULL) {
+    return true; // skip if nothing is set up
   }
-  TU_ASSERT(rhport == _usbd_rhport);
-
-  TU_LOG_USBD("USBD deinit on controller %u\r\n", rhport);
 
   const uint8_t cfg_num = _usbd_dev.cfg_num;
 
-  // Deinit device controller driver
-  dcd_int_disable(rhport);
-  dcd_disconnect(rhport);
-  TU_ASSERT(dcd_deinit(rhport));
+  // Deinit device controller driver, not running after a failed dcd_init()
+  if (tud_inited()) {
+    TU_ASSERT(rhport == _usbd_rhport);
+    TU_LOG_USBD("USBD deinit on controller %u\r\n", rhport);
+    dcd_int_disable(rhport);
+    dcd_disconnect(rhport);
+    TU_ASSERT(dcd_deinit(rhport));
+  }
 
   // Deinit class drivers
   for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
