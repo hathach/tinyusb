@@ -21,6 +21,17 @@
 #include "osal/osal.h"
 #include "host/hcd.h"
 
+static void (*chip_mutex_unlock_hook)(void); // an ISR or another task that runs as soon as the driver lets it
+
+static inline bool chip_mutex_unlock(osal_mutex_t mutex) {
+  const bool ret = osal_mutex_unlock(mutex);
+  if (chip_mutex_unlock_hook != NULL) {
+    chip_mutex_unlock_hook();
+  }
+  return ret;
+}
+#define osal_mutex_unlock chip_mutex_unlock
+
 #include "../../../../src/portable/analog/max3421/hcd_max3421.c"
 
 #define CHIP_PACKET_MAX  8
@@ -49,6 +60,9 @@ typedef struct {
   uint8_t  mode;
   uint8_t  jk; // JSTATUS and KSTATUS
   bool     bus_reset; // its end latches BUSEVENTIRQ, and CONDETIRQ: measured with a device, assumed without
+  uint32_t condet_lag_ns; // from BUSEVENTIRQ to CONDETIRQ, CHIP_NEVER: a reset without CONDETIRQ
+  bool     condet_due;
+  uint32_t condet_ns;
   uint32_t now_ns;
 
   chip_packet_t packet[CHIP_PACKET_MAX]; // script, in bus order
@@ -108,6 +122,20 @@ static void chip_update(void) {
   }
   if (chip.page < chip.sent && chip.packet[chip.page].rcvdav_lag_ns != CHIP_NEVER && chip.now_ns >= chip.page_ns) {
     chip.hirq |= HIRQ_RCVDAV_IRQ;
+  }
+  if (chip.condet_due && chip.now_ns >= chip.condet_ns) {
+    chip.condet_due = false;
+    chip.hirq |= HIRQ_CONDET_IRQ;
+  }
+}
+
+// By the CPU, or by the chip after 50 ms (Programming Guide p20)
+static void chip_end_bus_reset(void) {
+  if (chip.bus_reset) {
+    chip.bus_reset = false;
+    chip.hirq |= HIRQ_BUSEVENT_IRQ;
+    chip.condet_due = chip.condet_lag_ns != CHIP_NEVER;
+    chip.condet_ns = chip.now_ns + chip.condet_lag_ns;
   }
 }
 
@@ -226,10 +254,11 @@ static void chip_reg_write(uint8_t reg, uint8_t data) {
   } else if (reg == MODE_ADDR) {
     chip.mode = data;
   } else if (reg == HCTL_ADDR) {
-    if (chip.bus_reset && !(data & HCTL_BUSRST)) {
-      chip.hirq |= HIRQ_CONDET_IRQ | HIRQ_BUSEVENT_IRQ;
+    if (data & HCTL_BUSRST) {
+      chip.bus_reset = true;
+    } else {
+      chip_end_bus_reset();
     }
-    chip.bus_reset = (data & HCTL_BUSRST) != 0;
     if (data & (HCTL_RCVTOG0 | HCTL_RCVTOG1)) {
       chip.tog = (uint8_t) ((chip.tog & ~HRSL_RCVTOGRD) | ((data & HCTL_RCVTOG1) ? HRSL_RCVTOGRD : 0));
     }
@@ -317,6 +346,7 @@ static void chip_init_revision(uint8_t revision) {
   chip_complete_hook = NULL;
   chip_launch_hook = NULL;
   chip_hirq_read_hook = NULL;
+  chip_mutex_unlock_hook = NULL;
   chip_attach_count = 0;
   chip_remove_count = 0;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));

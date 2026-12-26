@@ -207,47 +207,87 @@ void test_condet_after_the_transfer_that_saw_busevent_is_no_attach(void) {
   assert_reset_kept_the_device();
 }
 
-static void port_reset_ends_without_condet(void) {
+static void port_reset(uint32_t condet_lag_ns) {
+  chip.condet_lag_ns = condet_lag_ns;
   hcd_port_reset(0);
   hcd_port_reset_end(0);
-  chip.hirq &= (uint8_t) ~HIRQ_CONDET_IRQ;
-  TEST_ASSERT_EQUAL_HEX8(HIRQ_BUSEVENT_IRQ, chip.hirq);
 }
 
-static void run_frames(unsigned count) {
-  for (unsigned i = 0; i < count; i++) {
-    chip_sof();
-    hcd_int_handler(0, true);
-  }
-}
-
-// The device leaves during the reset, whose end then has no J or K for a CONDET: the next one is of a new device
-void test_attach_after_a_reset_without_condet_is_reported(void) {
-  chip.jk = 0;
-  port_reset_ends_without_condet();
-
-  chip.fail_result = HRSL_TIMEOUT;
-  for (unsigned i = 0; i < 3; i++) {
-    chip.fail_mask |= TU_BIT(chip.launched);
-    TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x02, packet, sizeof(packet)));
-    run_frames(1);
-    assert_result(i, 0x02, XFER_RESULT_FAILED, 0);
-  }
-  TEST_ASSERT_TRUE(hcd_port_connect_status(0));
-
-  chip_attach_full_speed();
-  TEST_ASSERT_EQUAL_UINT(2, chip_attach_count); // the first is that of setUp()
-}
-
-// Frames counted before a reset say nothing about when it ended
-void test_reset_after_a_stale_busevent_is_no_attach(void) {
-  port_reset_ends_without_condet();
-  run_frames(2);
-  port_reset_ends_without_condet();
-  run_frames(2);
-
-  chip.hirq |= HIRQ_CONDET_IRQ;
-  hcd_int_handler(0, true);
+static void assert_next_attach_is_reported(void) {
+  TEST_ASSERT_TRUE(hcd_port_connect_status(0)); // no unplug seen
   TEST_ASSERT_EQUAL_UINT(1, chip_attach_count); // that of setUp()
+  chip_attach_full_speed();
+  TEST_ASSERT_EQUAL_UINT(2, chip_attach_count);
   TEST_ASSERT_EQUAL_HEX8(0, chip.hirq);
+}
+
+void test_attach_after_the_device_left_during_a_reset_is_reported(void) {
+  chip.jk = 0;
+  port_reset(CHIP_NEVER);
+  assert_next_attach_is_reported();
+}
+
+// The device outlives a reset without CONDET, then is replaced before the handler runs: J, never SE0
+void test_replug_after_a_reset_without_condet_is_reported(void) {
+  port_reset(CHIP_NEVER);
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x02, packet, sizeof(packet)));
+  hcd_int_handler(0, true);
+  assert_complete(0, 0x02, sizeof(packet));
+  assert_next_attach_is_reported();
+}
+
+void test_attach_after_a_reset_the_chip_ended_is_reported(void) {
+  chip.condet_lag_ns = CHIP_NEVER;
+  hcd_port_reset(0);
+  chip_end_bus_reset();
+  hcd_port_reset_end(0);
+  assert_next_attach_is_reported();
+}
+
+static bool handler_in_isr;
+
+static void handler_runs_if_int_is_active(void) {
+  chip_update();
+  if ((chip.hirq & _hcd_data.hien) && _handler_mutex->count > 0 && _spi_mutex->count > 0) {
+    chip_mutex_unlock_hook = NULL;
+    hcd_int_handler(0, handler_in_isr);
+    chip_mutex_unlock_hook = handler_runs_if_int_is_active;
+  }
+}
+
+static void condet_while_the_reset_ends(uint32_t condet_lag_ns, bool in_isr) {
+  handler_in_isr = in_isr;
+  chip_mutex_unlock_hook = handler_runs_if_int_is_active;
+  port_reset(condet_lag_ns);
+  chip.now_ns += condet_lag_ns; // a driver that does not wait gets its CONDET now
+  handler_runs_if_int_is_active();
+  chip_mutex_unlock_hook = NULL;
+  TEST_ASSERT_EQUAL_HEX8(0, chip.hirq);
+  TEST_ASSERT_EQUAL_UINT(0, chip_remove_count);
+  assert_next_attach_is_reported();
+}
+
+// 4.1 us is the longest measured on revision 0x13, 25 us what the Programming Guide p22 asks for
+void test_condet_4us_after_busevent_is_no_attach_in_isr(void) {
+  condet_while_the_reset_ends(4100, true);
+}
+
+void test_condet_4us_after_busevent_is_no_attach_in_task(void) {
+  condet_while_the_reset_ends(4100, false);
+}
+
+void test_condet_25us_after_busevent_is_no_attach_in_isr(void) {
+  condet_while_the_reset_ends(25000, true);
+}
+
+void test_condet_25us_after_busevent_is_no_attach_in_task(void) {
+  condet_while_the_reset_ends(25000, false);
+}
+
+void test_condet_latched_before_a_late_handler_keeps_its_busevent(void) {
+  port_reset(4100);
+  chip.now_ns += 4100;
+  hcd_int_handler(0, true);
+  TEST_ASSERT_EQUAL_UINT(0, chip_remove_count);
+  assert_next_attach_is_reported();
 }
