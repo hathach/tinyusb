@@ -182,6 +182,10 @@
       - CFG_TUSB_MCU=OPT_MCU_CH32V20X
       - CFG_TUD_WCH_USBIP_USBFS=1
       - CFG_TUSB_DEBUG=0
+    :test_wch_usbfs_open_mask:
+      - CFG_TUSB_MCU=OPT_MCU_CH32V307
+      - CFG_TUD_WCH_USBIP_USBFS=1
+      - CFG_TUSB_DEBUG=0
     :test_dcd_ch56x_usbhs:
       - CFG_TUSB_MCU=OPT_MCU_CH569
       - CFG_TUD_WCH_USBIP_USBHS=1
@@ -209,6 +213,10 @@
       - CFG_TUD_SPEED_SUPER=1
       # SuperSpeed bulk must be 1024 (tu_edpt_validate): the RX FIFO must hold one packet to arm it
       - CFG_TUD_CDC_RX_BUFSIZE=1024
+    # not named test_cdc_device_*, which the matcher above would also match
+    :test_cdc_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_CDC=2 # two interfaces, each needs its own slot
     :test_hid_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=1
@@ -280,6 +288,21 @@
     # keys match by substring: test_midi2_device above configures this one too, this adds the RAM endpoint buffer path
     :test_midi2_device_zlp:
       - CFG_TUD_EDPT_DEDICATED_HWFIFO=0
+      - CFG_TUD_MIDI2_TX_EPSIZE=32 # below the largest full-speed packet
+    # not named test_midi2_device_*, which the matcher above would also match
+    :test_midi2_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_MIDI2=2 # two interfaces, each needs its own slot
+    :test_printer_device:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_PRINTER=2 # two interfaces, each needs its own slot
+      - CFG_TUD_PRINTER_RX_BUFSIZE=64
+      - CFG_TUD_PRINTER_TX_BUFSIZE=64
+    :test_usbtmc_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_USBTMC=1
+      - CFG_TUD_USBTMC_ENABLE_INT_EP=1
+      - CFG_TUD_USBTMC_ENABLE_488=0
     :test_mtp_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_MTP=1

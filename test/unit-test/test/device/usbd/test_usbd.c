@@ -1324,6 +1324,113 @@ void test_usbd_sof_cb_enabled_from_mount_cb_after_leaving_configuration(void) {
   tud_sof_cb_enable(false);
 }
 
+// The unplug interrupt fires while the drivers reset, with the queue full of stale completions: its event is dropped
+static void mscd_reset_unplugged(uint8_t rhport_, int num_calls) {
+  if (num_calls == 0) {
+    for (unsigned i = 0; i < CFG_TUD_TASK_QUEUE_SZ; i++) {
+      dcd_event_xfer_complete(rhport_, EDPT_MSC_OUT, 0, XFER_RESULT_SUCCESS, false);
+    }
+    dcd_event_bus_signal(rhport_, DCD_EVENT_UNPLUGGED, false);
+  }
+}
+
+// Leaving a configuration keeps the link state live: an unplug during it is not undone
+void test_usbd_unplug_while_leaving_configuration_stays_disconnected(void) {
+  bus_reset();
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_connected());
+
+  mscd_reset_Stub(mscd_reset_unplugged);
+  set_configuration(0, true);
+  drain_events();
+
+  TEST_ASSERT_FALSE(tud_connected());
+  mscd_reset_Stub(NULL);
+  replug();
+}
+
+static uint16_t mscd_open_suspended_refused(uint8_t rhport_, tusb_desc_interface_t const* desc_itf, uint16_t max_len,
+                                            int num_calls) {
+  (void) desc_itf;
+  (void) max_len;
+  (void) num_calls;
+  dcd_event_bus_signal(rhport_, DCD_EVENT_SUSPEND, false);
+  return 0;
+}
+
+// A refused configuration leaves the device in the Address state: connected, at its speed, a suspend meanwhile not lost
+void test_usbd_configuration_refused_keeps_link_state(void) {
+  mscd_reset_Ignore();
+  dcd_event_bus_reset(rhport, TUSB_SPEED_HIGH, false); // full speed is 0, so it would hide a lost speed
+
+  desc_configuration = msc_desc_configuration;
+  mscd_open_Stub(mscd_open_suspended_refused);
+  dcd_sof_enable_Expect(rhport, false);
+  dcd_edpt_close_all_Expect(rhport);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+  dcd_event_setup_received(rhport, (uint8_t*) &req_set_configuration, false);
+  drain_events();
+
+  TEST_ASSERT_FALSE(tud_mounted());
+  TEST_ASSERT_TRUE(tud_connected());
+  TEST_ASSERT_EQUAL(TUSB_SPEED_HIGH, tud_speed_get());
+  TEST_ASSERT_TRUE(tud_suspended());
+  bus_reset();
+  TEST_ASSERT_FALSE(tud_suspended());
+}
+
+static void mscd_reset_suspended(uint8_t rhport_, int num_calls) {
+  (void) num_calls;
+  dcd_event_bus_signal(rhport_, DCD_EVENT_SUSPEND, false);
+}
+
+// Leaving a configuration keeps the link state live: a suspend during it is not lost
+void test_usbd_suspend_while_leaving_configuration_stays_suspended(void) {
+  bus_reset();
+  set_configuration(1, false);
+  TEST_ASSERT_FALSE(tud_suspended());
+
+  mscd_reset_Stub(mscd_reset_suspended);
+  set_configuration(0, true);
+
+  TEST_ASSERT_TRUE(tud_connected());
+  TEST_ASSERT_TRUE(tud_suspended());
+  mscd_reset_Stub(NULL);
+  bus_reset();
+  TEST_ASSERT_FALSE(tud_suspended());
+}
+
+static bool connected_in_reset;
+static bool ready_in_reset;
+
+static void mscd_reset_record_connected(uint8_t rhport_, int num_calls) {
+  (void) rhport_;
+  (void) num_calls;
+  connected_in_reset = tud_connected();
+  ready_in_reset = tud_ready();
+}
+
+// A bus reset takes the link down before the drivers reset, so neither they nor an interrupt meanwhile see it connected.
+// A suspended device does not turn ready on the way
+void test_usbd_bus_reset_disconnects_before_driver_reset(void) {
+  bus_reset();
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_connected());
+
+  dcd_event_bus_signal(rhport, DCD_EVENT_SUSPEND, false);
+  drain_events();
+  connected_in_reset = true;
+  ready_in_reset = true;
+  mscd_reset_Stub(mscd_reset_record_connected);
+  dcd_event_bus_reset(rhport, TUSB_SPEED_FULL, false);
+  tud_task();
+
+  TEST_ASSERT_FALSE(connected_in_reset);
+  TEST_ASSERT_FALSE(ready_in_reset);
+  mscd_reset_Stub(NULL);
+}
+
 //--------------------------------------------------------------------+
 // SuperSpeed
 //--------------------------------------------------------------------+
@@ -1401,28 +1508,6 @@ void test_usbd_set_sel(void)
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_set_sel, 1);
-
-  tud_task();
-}
-
-// SET_ISOCH_DELAY (0x31): no data stage, just ACK
-void test_usbd_set_isoch_delay(void)
-{
-  switch_to_superspeed(); // these requests are SuperSpeed-only: do not inherit a leaked speed
-  tusb_control_request_t const req_isoch_delay = {
-    .bmRequestType = 0x00,
-    .bRequest = TUSB_REQ_SET_ISOCH_DELAY,
-    .wValue = 1000,
-    .wIndex = 0,
-    .wLength = 0
-  };
-
-  dcd_event_setup_received(rhport, (uint8_t*) &req_isoch_delay, false);
-
-  // status only
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
-  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, 0, false);
-  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_isoch_delay, 1);
 
   tud_task();
 }

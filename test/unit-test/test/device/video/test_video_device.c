@@ -476,3 +476,52 @@ void test_video_commit_rejects_payload_no_larger_than_header(void) {
   TEST_ASSERT_FALSE(vs_set_cur(1, VIDEO_VS_CTL_COMMIT, 1000000));
   in_commit = false;
 }
+
+// The VideoControl notification endpoint follows the entity descriptors, with its class-specific descriptor after it
+typedef struct TU_ATTR_PACKED {
+  uint8_t              vc[offsetof(video_fixture_t, vs)];
+  tusb_desc_endpoint_t notif;
+  uint8_t              cs_notif[5];
+  uint8_t              vs[sizeof(video_fixture_t) - offsetof(video_fixture_t, vs)];
+} video_notif_fixture_t;
+
+static video_notif_fixture_t notif_descriptor;
+
+static uint16_t open_notif(uint8_t notif_len, uint8_t notif_type) {
+  video_notif_fixture_t *d = &notif_descriptor;
+  memcpy(d->vc, &descriptor, sizeof(d->vc));
+  ((tusb_desc_interface_t *)d->vc)->bNumEndpoints = 1;
+  d->notif = (tusb_desc_endpoint_t){.bLength          = notif_len,
+                                    .bDescriptorType  = notif_type,
+                                    .bEndpointAddress = 0x83,
+                                    .bmAttributes     = {.xfer = TUSB_XFER_INTERRUPT},
+                                    .wMaxPacketSize   = 16,
+                                    .bInterval        = 1};
+  const uint8_t cs_notif[] = {sizeof(d->cs_notif), TUSB_DESC_CS_ENDPOINT, VIDEO_CS_EP_INTERRUPT, U16_TO_U8S_LE(16)};
+  memcpy(d->cs_notif, cs_notif, sizeof(cs_notif));
+  memcpy(d->vs, (const uint8_t *)&descriptor + offsetof(video_fixture_t, vs), sizeof(d->vs));
+  videod_reset(0);
+  return videod_open(0, (const tusb_desc_interface_t *)d, sizeof(*d));
+}
+
+void test_video_notification_endpoint_opens_and_reopens(void) {
+  TEST_ASSERT_EQUAL(sizeof(notif_descriptor), open_notif(sizeof(tusb_desc_endpoint_t), TUSB_DESC_ENDPOINT));
+  opened_ep = closed_ep = 0;
+  set_interface_itf(0, 0);
+  TEST_ASSERT_EQUAL_HEX8(0x83, closed_ep);
+  TEST_ASSERT_EQUAL_HEX8(0x83, opened_ep);
+}
+
+// a declared notification endpoint that is missing is not taken from the streaming interface
+void test_video_missing_notification_endpoint_fails_open(void) {
+  opened_ep = 0;
+  TEST_ASSERT_EQUAL(0, open_notif(sizeof(tusb_desc_endpoint_t), TUSB_DESC_CS_ENDPOINT));
+  TEST_ASSERT_EQUAL_HEX8(0, opened_ep);
+}
+
+// shorter than an endpoint descriptor: its fields would be read from the next one
+void test_video_short_notification_endpoint_fails_open(void) {
+  opened_ep = 0;
+  TEST_ASSERT_EQUAL(0, open_notif(sizeof(tusb_desc_endpoint_t) - 1, TUSB_DESC_ENDPOINT));
+  TEST_ASSERT_EQUAL_HEX8(0, opened_ep);
+}
