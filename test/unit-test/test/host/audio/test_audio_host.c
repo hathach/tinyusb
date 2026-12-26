@@ -973,17 +973,26 @@ static void complete_control_xfer_with_u32(uint32_t value) {
   complete_control_xfer(XFER_RESULT_SUCCESS);
 }
 
-static void complete_uac2_clock_range(uint32_t rate0, uint32_t rate1) {
+// Each subrange is {MIN, MAX, RES}
+static void fill_uac2_clock_subranges(const uint32_t (*subranges)[3], uint16_t count) {
   TEST_ASSERT_NOT_NULL(control_xfer.buffer);
-  tu_unaligned_write16(control_xfer.buffer, tu_htole16(2));
-  tu_unaligned_write32(&control_xfer.buffer[2], tu_htole32(rate0));
-  tu_unaligned_write32(&control_xfer.buffer[6], tu_htole32(rate0));
-  tu_unaligned_write32(&control_xfer.buffer[10], 0);
-  tu_unaligned_write32(&control_xfer.buffer[14], tu_htole32(rate1));
-  tu_unaligned_write32(&control_xfer.buffer[18], tu_htole32(rate1));
-  tu_unaligned_write32(&control_xfer.buffer[22], 0);
-  control_xfer.actual_len = 26;
+  tu_unaligned_write16(control_xfer.buffer, tu_htole16(count));
+  for (uint16_t i = 0; i < count; i++) {
+    for (uint8_t j = 0; j < 3; j++) {
+      tu_unaligned_write32(&control_xfer.buffer[2 + 12 * i + 4 * j], tu_htole32(subranges[i][j]));
+    }
+  }
+  control_xfer.actual_len = 2 + 12 * count;
+}
+
+static void complete_uac2_clock_subranges(const uint32_t (*subranges)[3], uint16_t count) {
+  fill_uac2_clock_subranges(subranges, count);
   complete_control_xfer(XFER_RESULT_SUCCESS);
+}
+
+static void complete_uac2_clock_range(uint32_t rate0, uint32_t rate1) {
+  const uint32_t subranges[][3] = {{rate0, rate0, 0}, {rate1, rate1, 0}};
+  complete_uac2_clock_subranges(subranges, TU_ARRAY_SIZE(subranges));
 }
 
 static void complete_uac2_volume_range(int16_t min, int16_t max, uint16_t res) {
@@ -1451,6 +1460,146 @@ void test_audio_host_rejects_malformed_uac2_clock_range_and_releases_instance(vo
 
   TEST_ASSERT_FALSE(tuh_audio_mounted(0));
   TEST_ASSERT_EQUAL_UINT8(0, tuh_audio_get_dev_addr(0));
+}
+
+// Mount with the clock subranges and compare the listed rates
+static void check_uac2_rates_of(const uint8_t *desc, uint16_t desc_len, const uint32_t (*subranges)[3], uint16_t count,
+                                const uint32_t *rates, uint8_t rate_count) {
+  open_descriptors(desc, desc_len);
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  complete_uac2_clock_subranges(subranges, count);
+  complete_uac2_volume_range((int16_t)(-90 * 256), (int16_t)(6 * 256), 256);
+
+  TEST_ASSERT_EQUAL_UINT8(rate_count, tuh_audio_config_count(0, 0));
+  for (uint8_t i = 0; i < rate_count; i++) {
+    tuh_audio_stream_config_t config;
+    TEST_ASSERT_TRUE(tuh_audio_config_get(0, 0, i, &config));
+    TEST_ASSERT_EQUAL_UINT32(rates[i], config.sample_rate);
+  }
+}
+
+static void check_uac2_rates(const uint32_t (*subranges)[3], uint16_t count, const uint32_t *rates,
+                             uint8_t rate_count) {
+  check_uac2_rates_of(uac2_playback, sizeof(uac2_playback), subranges, count, rates, rate_count);
+}
+
+// #4523: listed 8000 to 8004. 96000 does not fit in the packet of this endpoint
+void test_audio_host_uac2_dense_clock_range_lists_the_usual_rates(void) {
+  const uint32_t subranges[][3] = {{8000, 96000, 1}};
+  const uint32_t rates[]        = {8000, 16000, 32000, 44100, 48000};
+  check_uac2_rates(subranges, TU_ARRAY_SIZE(subranges), rates, TU_ARRAY_SIZE(rates));
+
+  TEST_ASSERT_TRUE(tuh_audio_configure(0, 0, 3));
+  control_xfer_count = 0;
+  TEST_ASSERT_TRUE(tuh_audio_start(0, 0));
+  TEST_ASSERT_EQUAL_UINT8(1, control_xfer_count);
+  TEST_ASSERT_EQUAL_UINT8(AUDIO20_CS_REQ_CUR, control_request.bRequest);
+  TEST_ASSERT_EQUAL_UINT32(44100, tu_le32toh(tu_unaligned_read32(control_buffer)));
+}
+
+static uint8_t *find_desc(uint8_t *p_desc, uint8_t type) {
+  while (p_desc[1] != type) {
+    p_desc += p_desc[0];
+  }
+  return p_desc;
+}
+
+// Usual rates that the endpoint cannot carry take no room: 36 bytes hold 9 stereo frames
+void test_audio_host_uac2_dense_clock_range_lists_only_rates_the_endpoint_carries(void) {
+  static uint8_t small_ep[sizeof(uac2_playback)];
+  memcpy(small_ep, uac2_playback, sizeof(small_ep));
+  tu_unaligned_write16(&find_desc(small_ep, TUSB_DESC_ENDPOINT)[4], tu_htole16(36));
+
+  const uint32_t subranges[][3] = {{8000, 96000, 1}};
+  const uint32_t rates[]        = {8000, 8001, 8002, 8003, 8004};
+  check_uac2_rates_of(small_ep, sizeof(small_ep), subranges, TU_ARRAY_SIZE(subranges), rates, TU_ARRAY_SIZE(rates));
+}
+
+// One stream that carries the rate is enough: the capture endpoint holds 16 mono frames
+void test_audio_host_uac2_shared_clock_lists_rates_either_stream_carries(void) {
+  open_descriptors(uac2_duplex_capture_without_config, sizeof(uac2_duplex_capture_without_config));
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  const uint32_t subranges[][3] = {{8000, 96000, 1}};
+  complete_uac2_clock_subranges(subranges, TU_ARRAY_SIZE(subranges));
+
+  TEST_ASSERT_EQUAL_UINT8(5, tuh_audio_config_count(0, 0));
+  TEST_ASSERT_EQUAL_UINT8(2, tuh_audio_config_count(0, 1));
+  tuh_audio_stream_config_t config;
+  TEST_ASSERT_TRUE(tuh_audio_config_get(0, 1, 1, &config));
+  TEST_ASSERT_EQUAL_UINT32(16000, config.sample_rate);
+}
+
+// Mono playback in 200 bytes carries all usual rates, mono capture in 18 bytes only 8000: it must not be left out
+void test_audio_host_uac2_shared_clock_keeps_a_rate_for_every_stream(void) {
+  static uint8_t desc[sizeof(uac2_duplex_shared_clock)];
+  memcpy(desc, uac2_duplex_shared_clock, sizeof(desc));
+  uint8_t *as_general = desc;
+  while (!(as_general[1] == TUSB_DESC_CS_INTERFACE && as_general[2] == AUDIO20_CS_AS_INTERFACE_AS_GENERAL &&
+           as_general[0] == sizeof(audio20_desc_cs_as_interface_t))) {
+    as_general += as_general[0];
+  }
+  ((audio20_desc_cs_as_interface_t *)as_general)->bNrChannels = 1;
+  uint8_t *ep = find_desc(desc, TUSB_DESC_ENDPOINT);
+  tu_unaligned_write16(&ep[4], tu_htole16(200));
+  ep = find_desc(ep + ep[0], TUSB_DESC_ENDPOINT);
+  tu_unaligned_write16(&ep[4], tu_htole16(18));
+
+  open_descriptors(desc, sizeof(desc));
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  const uint32_t subranges[][3] = {{8000, 96000, 1}};
+  complete_uac2_clock_subranges(subranges, TU_ARRAY_SIZE(subranges));
+
+  TEST_ASSERT_EQUAL_UINT8(5, tuh_audio_config_count(0, 0));
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_config_count(0, 1));
+  tuh_audio_stream_config_t config;
+  TEST_ASSERT_TRUE(tuh_audio_config_get(0, 0, 4, &config));
+  TEST_ASSERT_EQUAL_UINT32(96000, config.sample_rate);
+  TEST_ASSERT_TRUE(tuh_audio_config_get(0, 1, 0, &config));
+  TEST_ASSERT_EQUAL_UINT32(8000, config.sample_rate);
+}
+
+// wNumSubRanges counts two subranges, the second one is cut off
+void test_audio_host_uac2_ignores_a_partial_clock_subrange(void) {
+  open_descriptors(uac2_playback, sizeof(uac2_playback));
+  TEST_ASSERT_TRUE(audioh_set_config(AUDIO_DEV_ADDR, AUDIO_AC_ITF));
+  const uint32_t subranges[][3] = {{32000, 32000, 0}, {48000, 48000, 0}};
+  fill_uac2_clock_subranges(subranges, TU_ARRAY_SIZE(subranges));
+  control_xfer.actual_len = 2 + 12 + 8;
+  complete_control_xfer(XFER_RESULT_SUCCESS);
+  complete_uac2_volume_range((int16_t)(-90 * 256), (int16_t)(6 * 256), 256);
+
+  TEST_ASSERT_EQUAL_UINT8(1, tuh_audio_config_count(0, 0));
+  tuh_audio_stream_config_t config;
+  TEST_ASSERT_TRUE(tuh_audio_config_get(0, 0, 0, &config));
+  TEST_ASSERT_EQUAL_UINT32(32000, config.sample_rate);
+}
+
+// The dense first subrange must not hide the usual rates of the second one
+void test_audio_host_uac2_usual_rates_come_from_all_clock_subranges(void) {
+  const uint32_t subranges[][3] = {{10000, 20000, 1}, {44100, 48000, 3900}};
+  const uint32_t rates[]        = {10000, 10001, 16000, 44100, 48000};
+  check_uac2_rates(subranges, TU_ARRAY_SIZE(subranges), rates, TU_ARRAY_SIZE(rates));
+}
+
+// 44100 and 48000 are in the range but not on its step
+void test_audio_host_uac2_lists_only_rates_on_the_step(void) {
+  const uint32_t subranges[][3] = {{8000, 48500, 1500}};
+  const uint32_t rates[]        = {8000, 9500, 11000, 12500, 32000};
+  check_uac2_rates(subranges, TU_ARRAY_SIZE(subranges), rates, TU_ARRAY_SIZE(rates));
+}
+
+void test_audio_host_uac2_clock_range_without_usual_rates_lists_the_first_ones(void) {
+  const uint32_t subranges[][3] = {{20000, 30000, 1}};
+  const uint32_t rates[]        = {20000, 20001, 20002, 20003, 20004};
+  check_uac2_rates(subranges, TU_ARRAY_SIZE(subranges), rates, TU_ARRAY_SIZE(rates));
+}
+
+// The specification wants the subranges in ascending order, the list has it in any case
+void test_audio_host_uac2_lists_single_clock_rates_in_ascending_order(void) {
+  const uint32_t subranges[][3] = {
+    {48000, 48000, 0}, {11025, 11025, 0}, {44100, 44100, 0}, {22050, 22050, 0}, {32000, 32000, 0}};
+  const uint32_t rates[] = {11025, 22050, 32000, 44100, 48000};
+  check_uac2_rates(subranges, TU_ARRAY_SIZE(subranges), rates, TU_ARRAY_SIZE(rates));
 }
 
 void test_audio_host_treats_implicit_feedback_as_audio_in_endpoint(void) {
