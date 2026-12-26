@@ -400,9 +400,14 @@ enum {
 
 static void process_new_status(tuh_xfer_t* xfer);
 
+// port 0 is the hub itself
+static bool read_changed_status(uint8_t daddr, uint8_t port) {
+  return hub_port_get_status(daddr, port, get_hub_epbuf(daddr)->ctrl_buf, process_new_status,
+                             port ? STATE_CLEAR_CHANGE : STATE_HUB_STATUS);
+}
+
 // callback as response of interrupt endpoint polling
 bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
-  (void) xferred_bytes;
   (void) ep_addr;
 
   // removing, delivered before hub_close(): usbh refuses its transfers, so there is nothing to read or re-arm
@@ -415,24 +420,15 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
 
   if (result == XFER_RESULT_SUCCESS) {
     p_hub->poll_failed_count = 0;
-    hub_epbuf_t *p_epbuf = get_hub_epbuf(daddr);
-    const uint8_t status_change = p_epbuf->status_change[0];
-    TU_LOG_DRV("  Hub Status Change = 0x%02X\r\n", status_change);
-
-    if (status_change == 0) {
-      // The status change event was neither for the hub, nor for any of its ports.
-      // This shouldn't happen, but it does with some devices. Re-Initiate the interrupt poll.
-      processed = false;
-    } else if (tu_bit_test(status_change, 0)) {
-      // Hub bit 0 is for the hub device events
-      processed = hub_get_status(daddr, p_epbuf->ctrl_buf, process_new_status, STATE_HUB_STATUS);
-    } else {
-      // Hub bits 1 to n are hub port events
-      for (uint8_t port=1; port <= p_hub->bNbrPorts; port++) {
-        if (tu_bit_test(status_change, port)) {
-          processed = hub_port_get_status(daddr, port, NULL, process_new_status, STATE_CLEAR_CHANGE);
-          break; // after completely processed one port, we will re-queue the status poll and handle next one
-        }
+    const uint8_t *status_change = get_hub_epbuf(daddr)->status_change;
+    // Bit 0 is the hub, bit N port N, rounded up to whole bytes (USB 2.0 11.12.4). With no bit set, which shouldn't
+    // happen but does with some devices, the poll is re-queued below.
+    const uint32_t bit_count = 8u * tu_min32(xferred_bytes, HUB_STATUS_CHANGE_BUFSIZE);
+    for (uint32_t port = 0; port < bit_count && port <= p_hub->bNbrPorts; port++) {
+      if (tu_bit_test(status_change[port / 8u], (uint8_t) (port % 8u))) {
+        TU_LOG_DRV("  Hub Status Change: port %u\r\n", (unsigned int) port);
+        processed = read_changed_status(daddr, (uint8_t) port);
+        break; // after completely processed one port, we will re-queue the status poll and handle next one
       }
     }
   } else if (result == XFER_RESULT_FAILED || result == XFER_RESULT_STALLED || result == XFER_RESULT_TIMEOUT) {
@@ -443,8 +439,7 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
       p_hub->poll_failed_count = 0;
       const uint8_t port = (p_hub->recover_port < p_hub->bNbrPorts) ? (uint8_t) (p_hub->recover_port + 1) : 0;
       TU_LOG_DRV("HUB status poll keeps failing, addr = %u: read port %u status\r\n", daddr, port);
-      processed = hub_port_get_status(daddr, port, get_hub_epbuf(daddr)->ctrl_buf, process_new_status,
-                                      port ? STATE_CLEAR_CHANGE : STATE_HUB_STATUS);
+      processed = read_changed_status(daddr, port);
       if (processed) {
         p_hub->recover_port = port;
       }
