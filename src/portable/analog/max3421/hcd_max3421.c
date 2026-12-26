@@ -923,6 +923,9 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
   switch(jk) {
     case 0x00:                          // SEO is disconnected
     case (HRSL_JSTATUS | HRSL_KSTATUS): // SE1 is illegal
+      if (!(_hcd_data.mode & MODE_SOFKAENAB)) {
+        break; // already removed: handle_int() would loop if the end of the bus reset below latches CONDET again
+      }
       mode_write(rhport, new_mode, in_isr);
 
       // port reset anyway, this will help to stable bus signal for next connection

@@ -48,6 +48,7 @@ typedef struct {
   uint8_t  hrsl;
   uint8_t  mode;
   uint8_t  jk; // JSTATUS and KSTATUS
+  bool     bus_reset; // its end latches BUSEVENTIRQ, and CONDETIRQ: measured with a device, assumed without
   uint32_t now_ns;
 
   chip_packet_t packet[CHIP_PACKET_MAX]; // script, in bus order
@@ -215,6 +216,10 @@ static void chip_reg_write(uint8_t reg, uint8_t data) {
   } else if (reg == MODE_ADDR) {
     chip.mode = data;
   } else if (reg == HCTL_ADDR) {
+    if (chip.bus_reset && !(data & HCTL_BUSRST)) {
+      chip.hirq |= HIRQ_CONDET_IRQ | HIRQ_BUSEVENT_IRQ;
+    }
+    chip.bus_reset = (data & HCTL_BUSRST) != 0;
     if (data & (HCTL_RCVTOG0 | HCTL_RCVTOG1)) {
       chip.tog = (uint8_t) ((chip.tog & ~HRSL_RCVTOGRD) | ((data & HCTL_RCVTOG1) ? HRSL_RCVTOGRD : 0));
     }
@@ -302,6 +307,7 @@ static void chip_init_revision(uint8_t revision) {
   chip_launch_hook = NULL;
   chip_remove_count = 0;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
+  chip.bus_reset = false; // that of hcd_init() is over
 }
 
 static void chip_init(void) {

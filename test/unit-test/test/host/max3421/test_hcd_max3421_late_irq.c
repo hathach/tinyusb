@@ -86,6 +86,19 @@ void test_unplug_in_the_handler_is_reported(void) {
   TEST_ASSERT_FALSE(hcd_port_connect_status(0));
 }
 
+// The end of the driver's bus reset after an unplug may latch CONDETIRQ on the empty port too
+void test_unplug_is_reported_once_and_the_next_device_attaches(void) {
+  device_unplugged();
+  hcd_int_handler(0, true);
+  TEST_ASSERT_EQUAL_UINT(1, chip_remove_count);
+  TEST_ASSERT_EQUAL_HEX8(HIRQ_BUSEVENT_IRQ, chip.hirq);
+  TEST_ASSERT_FALSE(hcd_port_connect_status(0));
+
+  chip_attach_full_speed();
+  TEST_ASSERT_TRUE(hcd_port_connect_status(0));
+  TEST_ASSERT_EQUAL_UINT(1, chip_remove_count);
+}
+
 static void unplugged_after_the_frame(void) {
   if (hcd_frame_number(0) > 0) {
     device_unplugged();
