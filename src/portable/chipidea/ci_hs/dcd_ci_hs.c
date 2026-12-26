@@ -726,6 +726,13 @@ static void process_edpt_complete_isr(uint8_t rhport, uint8_t epnum, uint8_t dir
   dcd_event_xfer_complete(rhport, tu_edpt_addr(epnum, dir), xferred_bytes, result, true);
 }
 
+static tusb_speed_t port_speed(const ci_hs_regs_t *dcd_reg) {
+  // the undefined encoding falls back to full speed
+  const uint32_t pspd = (dcd_reg->PORTSC1 & PORTSC1_PORT_SPEED) >> PORTSC1_PORT_SPEED_POS;
+  return (pspd == PORTSC1_PORT_SPEED_LOW) ? TUSB_SPEED_LOW :
+         (pspd == PORTSC1_PORT_SPEED_HIGH) ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL;
+}
+
 void dcd_int_handler(uint8_t rhport) {
   ci_hs_regs_t *dcd_reg = CI_HS_REG(rhport);
 
@@ -758,11 +765,7 @@ void dcd_int_handler(uint8_t rhport) {
     if (pci_reason == PORT_CHANGE_REASON_RESUME) {
       dcd_event_bus_signal(rhport, DCD_EVENT_RESUME, true);
     } else {
-      // the undefined encoding falls back to full speed
-      const uint32_t pspd = (dcd_reg->PORTSC1 & PORTSC1_PORT_SPEED) >> PORTSC1_PORT_SPEED_POS;
-      const tusb_speed_t speed = (pspd == PORTSC1_PORT_SPEED_LOW)    ? TUSB_SPEED_LOW :
-                                 (pspd == PORTSC1_PORT_SPEED_HIGH)   ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL;
-      dcd_event_bus_reset(rhport, speed, true);
+      dcd_event_bus_reset(rhport, port_speed(dcd_reg), true);
       // This reset is over, so the next port change is a resume. Leaving it at RESET instead would
       // dispatch every later resume as another end-of-reset, clearing the queue heads mid-session.
       _port_change_reason[rhport] = PORT_CHANGE_REASON_RESUME;
@@ -835,7 +838,11 @@ void dcd_int_handler(uint8_t rhport) {
   }
 
   if (int_status & INTR_SOF) {
-    const uint32_t frame = dcd_reg->FRINDEX;
+    // FRINDEX[13:3] is the frame number, [2:0] the microframe: always 0 at full speed (IMXRT1060RM 42.7.21)
+    uint32_t frame = dcd_reg->FRINDEX;
+    if (port_speed(dcd_reg) != TUSB_SPEED_HIGH) {
+      frame >>= 3;
+    }
     dcd_event_sof(rhport, frame, true);
   }
 }

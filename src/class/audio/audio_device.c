@@ -1165,101 +1165,97 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
       uint8_t const *p_desc_parse_for_params = p_desc;
 #endif
       // From this point forward follow the EP descriptors associated to the current alternate setting interface - Open EPs if necessary
-      uint8_t foundEPs = 0, nEps = ((tusb_desc_interface_t const *) p_desc)->bNumEndpoints;
-      // Condition modified from p_desc < p_desc_end to prevent gcc>=12 strict-overflow warning
-      while (foundEPs < nEps && (p_desc_end - p_desc > 0)) {
-        if (tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT) {
-          tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) p_desc;
+      uint8_t const nEps = ((tusb_desc_interface_t const *) p_desc)->bNumEndpoints;
+      for (uint8_t ep = 0; ep < nEps; ep++) {
+        p_desc = tu_desc_edpt_next(p_desc, p_desc_end);
+        TU_VERIFY(tu_desc_len_valid(p_desc, p_desc_end, sizeof(tusb_desc_endpoint_t)) &&
+                  tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT);
+        tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) p_desc;
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
-          TU_ASSERT(usbd_edpt_iso_activate(rhport, desc_ep));
+        TU_ASSERT(usbd_edpt_iso_activate(rhport, desc_ep));
 #else
-          TU_ASSERT(usbd_edpt_open(rhport, desc_ep));
+        TU_ASSERT(usbd_edpt_open(rhport, desc_ep));
 #endif
-          uint8_t const ep_addr = desc_ep->bEndpointAddress;
+        uint8_t const ep_addr = desc_ep->bEndpointAddress;
 
-          bool is_feedback_ep = false;
-          bool is_data_ep = false;
+        bool is_feedback_ep = false;
+        bool is_data_ep = false;
 
-          if (tud_audio_n_version(func_id) == 1) {
-            // UAC1: Use bRefresh field to distinguish endpoint types
-            audio10_desc_as_iso_data_ep_t const *desc_ep_uac1 = (audio10_desc_as_iso_data_ep_t const *) p_desc;
-            is_data_ep = (desc_ep_uac1->bmAttributes.sync != TUSB_ISO_EP_ATT_NO_SYNC);
-            is_feedback_ep = (desc_ep_uac1->bmAttributes.sync == TUSB_ISO_EP_ATT_NO_SYNC);
-          } else {
-            // UAC2: Use bmAttributes.usage to distinguish endpoint types
-            is_data_ep = (desc_ep->bmAttributes.usage == 0 || desc_ep->bmAttributes.usage == 2);
-            is_feedback_ep = (desc_ep->bmAttributes.usage == 1);
-          }
+        if (tud_audio_n_version(func_id) == 1) {
+          // UAC1: Use bRefresh field to distinguish endpoint types
+          audio10_desc_as_iso_data_ep_t const *desc_ep_uac1 = (audio10_desc_as_iso_data_ep_t const *) p_desc;
+          is_data_ep = (desc_ep_uac1->bmAttributes.sync != TUSB_ISO_EP_ATT_NO_SYNC);
+          is_feedback_ep = (desc_ep_uac1->bmAttributes.sync == TUSB_ISO_EP_ATT_NO_SYNC);
+        } else {
+          // UAC2: Use bmAttributes.usage to distinguish endpoint types
+          is_data_ep = (desc_ep->bmAttributes.usage == 0 || desc_ep->bmAttributes.usage == 2);
+          is_feedback_ep = (desc_ep->bmAttributes.usage == 1);
+        }
 
 #if CFG_TUD_AUDIO_ENABLE_EP_IN
-          // For data or data with implicit feedback IN EP
-          if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN && is_data_ep)
-          {
-            // Save address
-            audio->ep_in = ep_addr;
-            audio->ep_in_as_intf_num = itf;
-            audio->ep_in_alt = alt;
-            audio->ep_in_sz = tu_edpt_packet_size(desc_ep);
-            // Set the default EP IN FIFO threshold to half fifo depth.
-            audio->ep_in_fifo_threshold = audio->ep_in_ff.depth / 2;
+        // For data or data with implicit feedback IN EP
+        if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN && is_data_ep)
+        {
+          // Save address
+          audio->ep_in = ep_addr;
+          audio->ep_in_as_intf_num = itf;
+          audio->ep_in_alt = alt;
+          audio->ep_in_sz = tu_edpt_packet_size(desc_ep);
+          // Set the default EP IN FIFO threshold to half fifo depth.
+          audio->ep_in_fifo_threshold = audio->ep_in_ff.depth / 2;
 
-            // If flow control is enabled, parse for the corresponding parameters - doing this here means only AS interfaces with EPs get scanned for parameters
-  #if  CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL
-            audiod_parse_flow_control_params(audio, p_desc_parse_for_params);
-            audiod_tx_trim_to_threshold(audio);
-  #endif
-            // Schedule first transmit if alternate interface is not zero, as sample data is available a ZLP is loaded
-  #if !CFG_TUD_EDPT_DEDICATED_HWFIFO
-            TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_in, audio->lin_buf_in, 0, false));
-  #else
-            // Send everything in ISO EP FIFO
-            TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_in, &audio->ep_in_ff, 0, false));
-  #endif
-          }
+          // If flow control is enabled, parse for the corresponding parameters - doing this here means only AS
+          // interfaces with EPs get scanned for parameters
+#if  CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL
+          audiod_parse_flow_control_params(audio, p_desc_parse_for_params);
+          audiod_tx_trim_to_threshold(audio);
+#endif
+          // Schedule first transmit if alternate interface is not zero, as sample data is available a ZLP is loaded
+#if !CFG_TUD_EDPT_DEDICATED_HWFIFO
+          TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_in, audio->lin_buf_in, 0, false));
+#else
+          // Send everything in ISO EP FIFO
+          TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_in, &audio->ep_in_ff, 0, false));
+#endif
+        }
 #endif// CFG_TUD_AUDIO_ENABLE_EP_IN
 
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
-          // Checking usage not necessary
-          if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT && is_data_ep) {
-            // Save address
-            audio->ep_out = ep_addr;
-            audio->ep_out_as_intf_num = itf;
-            audio->ep_out_alt = alt;
-            audio->ep_out_sz = tu_edpt_packet_size(desc_ep);
+        // Checking usage not necessary
+        if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT && is_data_ep) {
+          // Save address
+          audio->ep_out = ep_addr;
+          audio->ep_out_as_intf_num = itf;
+          audio->ep_out_alt = alt;
+          audio->ep_out_sz = tu_edpt_packet_size(desc_ep);
 
-            // Prepare for incoming data
-  #if !CFG_TUD_EDPT_DEDICATED_HWFIFO
-            // Each transfer is one packet into the linear buffer, which must hold it: a smaller
-            // CFG_TUD_AUDIO_FUNC_n_EP_OUT_SZ_MAX than this setting's wMaxPacketSize would let a full packet write past
-            // it. Failing here stalls SET_INTERFACE, so the host cannot select this setting
-            TU_VERIFY(TUD_VALIDATE_BASIC(audio->ep_out_sz <= audiod_lin_buf_out_size(func_id)));
-            TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_out, audio->lin_buf_out, audio->ep_out_sz, false));
-  #else
-            TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_out, &audio->ep_out_ff, audio->ep_out_sz, false));
-  #endif
-          }
+          // Prepare for incoming data
+#if !CFG_TUD_EDPT_DEDICATED_HWFIFO
+          // Each transfer is one packet into the linear buffer, which must hold it: a smaller
+          // CFG_TUD_AUDIO_FUNC_n_EP_OUT_SZ_MAX than this setting's wMaxPacketSize would let a full packet write past
+          // it. Failing here stalls SET_INTERFACE, so the host cannot select this setting
+          TU_VERIFY(TUD_VALIDATE_BASIC(audio->ep_out_sz <= audiod_lin_buf_out_size(func_id)));
+          TU_VERIFY(usbd_edpt_xfer(rhport, audio->ep_out, audio->lin_buf_out, audio->ep_out_sz, false));
+#else
+          TU_VERIFY(usbd_edpt_xfer_fifo(rhport, audio->ep_out, &audio->ep_out_ff, audio->ep_out_sz, false));
+#endif
+        }
 
-  #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
-          // Check if usage is explicit data feedback
-          if (is_feedback_ep) {
-            audio->ep_fb = ep_addr;
-            audio->feedback.frame_shift = desc_ep->bInterval - 1;
-            // Schedule first feedback transmit
-            audiod_fb_send(func_id, false);
-          }
-  #else
-          (void) is_feedback_ep;
-  #endif
+#if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
+        // Check if usage is explicit data feedback
+        if (is_feedback_ep) {
+          audio->ep_fb = ep_addr;
+          audio->feedback.frame_shift = desc_ep->bInterval - 1;
+          // Schedule first feedback transmit
+          audiod_fb_send(func_id, false);
+        }
+#else
+        (void) is_feedback_ep;
+#endif
 #else
         (void) is_feedback_ep;
 #endif// CFG_TUD_AUDIO_ENABLE_EP_OUT
-
-          foundEPs += 1;
-        }
-        p_desc = tu_desc_next(p_desc);
       }
-
-      TU_VERIFY(foundEPs == nEps);
 
       // Invoke one callback for a final set interface
       TU_VERIFY(tud_audio_set_itf_cb(rhport, p_request));
