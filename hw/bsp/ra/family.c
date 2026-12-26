@@ -46,9 +46,6 @@
 #include "bsp/board_api.h"
 #include "board.h"
 
-/* Key code for writing PRCR register. */
-#define BSP_PRV_PRCR_KEY         (0xA500U)
-
 //--------------------------------------------------------------------+
 // Vector Data
 //--------------------------------------------------------------------+
@@ -90,6 +87,14 @@ const bsp_interrupt_event_t g_interrupt_event_link_select[BSP_ICU_VECTOR_MAX_ENT
 // Board porting API
 //--------------------------------------------------------------------+
 
+#if defined(TRACE_ETM) || defined(TRACE_SWO)
+// Without a debugger skip TRCKCR: RA4M2, RA4M3 and RA6M5 allow a write only while this bit is set (HUM TRCKCR). On the
+// EK boards a write in a standalone boot led to an un-attachable crash loop (recover: power-cycle + immediate erase)
+static bool debugger_connected(void) {
+  return (R_DEBUG->DBGSTR & R_DEBUG_DBGSTR_CDBGPWRUPREQ_Msk) != 0;
+}
+#endif
+
 void board_init(void) {
   // Enable global interrupts in CPSR register since board with bootloader such as Arduino Uno R4
   // can transfer CPU control with CPSR.I bit set to 0 (disable IRQ)
@@ -99,12 +104,8 @@ void board_init(void) {
   R_IOPORT_Open(&IOPORT_CFG_CTRL, &IOPORT_CFG_NAME);
 
 #ifdef TRACE_ETM
-  // TRCKCR is only writable while a debugger is connected (RA HUM) - a
-  // standalone boot must skip trace init or the write wedges the chip into
-  // an un-attachable crash loop (recover: power-cycle + immediate erase)
-  if (DCB->DHCSR & DCB_DHCSR_C_DEBUGEN_Msk) {
-    // TRCKCR is protected by PRCR bit0 register
-    R_SYSTEM->PRCR = (uint16_t) (BSP_PRV_PRCR_KEY | 0x01);
+  if (debugger_connected()) {
+    R_BSP_RegisterProtectDisable(BSP_REG_PROTECT_CGC);
 
     // TCLK pin = TRCLK/2; set the divider with TRCKEN=0 first (HUM procedure).
     // Values are the empirical per-board ceilings.
@@ -123,7 +124,7 @@ void board_init(void) {
     R_SYSTEM->TRCKCR = R_SYSTEM_TRCKCR_TRCKEN_Msk | 0x02;
 #endif
 
-    R_SYSTEM->PRCR = (uint16_t) BSP_PRV_PRCR_KEY;
+    R_BSP_RegisterProtectEnable(BSP_REG_PROTECT_CGC);
   }
 #endif
 
@@ -131,10 +132,9 @@ void board_init(void) {
 #ifndef BSP_MCU_GROUP_RA6M5
   #error "TRACE_SWO: only RA6M5 is covered"
 #endif
-  // SWO on P109 (TDO/SWO, its reset function) needs the trace clock: TRCKEN, with TRCK kept as found. TRCKCR is
-  // writable only while a debugger is connected (DBGSTR.CDBGPWRUPREQ, RA6M5 HUM TRCKCR) and sits behind PRCR.PRC0;
-  // without a debugger the clock stays stopped, and a later capture starts it itself
-  if (R_DEBUG->DBGSTR & R_DEBUG_DBGSTR_CDBGPWRUPREQ_Msk) {
+  // SWO on P109 (TDO/SWO, its reset function) needs the trace clock: TRCKEN, with TRCK kept as found. Without a
+  // debugger the clock stays stopped, and a later capture starts it itself
+  if (debugger_connected()) {
     R_BSP_RegisterProtectDisable(BSP_REG_PROTECT_CGC);
     R_SYSTEM->TRCKCR |= R_SYSTEM_TRCKCR_TRCKEN_Msk;
     R_BSP_RegisterProtectEnable(BSP_REG_PROTECT_CGC);
