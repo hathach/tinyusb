@@ -202,6 +202,7 @@ typedef struct {
   uint16_t xferred_bytes;  // bytes that accumulate transferred though USB bus for the whole hcd_edpt_xfer(), which can
                            // be composed of multiple channel_xfer_start() (retry with NAK/NYET)
   uint16_t fifo_bytes;     // bytes written/read from/to FIFO (may not be transferred on USB bus).
+  uint16_t pending_bytes;  // bytes at the end of the transfer left for the next channel_xfer_start()
   struct TU_ATTR_PACKED {
     uint8_t retry_disabled : 1; // disabled to throttle a split retry (NAK in / XactErr out); re-arm on its halt
     uint8_t csplit_next    : 3; // periodic split: earliest microframe of the next complete-split, after split_uframe
@@ -1301,15 +1302,26 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t cal_packet_count(uint16_t len, uint
   }
 }
 
-// Packets a channel is programmed with for the endpoint's remaining data. A split transaction carries one packet: a
-// split OUT sends one at a time, see channel_split_out_more() (isochronous OUT goes in 188-byte pieces).
-static uint16_t channel_packet_count(const hcd_endpoint_t* edpt, uint16_t ep_size) {
+// Bytes of the transfer's remaining len a channel is programmed with, the rest is pending: one packet for a split OUT,
+// as a split transaction carries one (isochronous OUT goes in 188-byte pieces), else what HCTSIZ can hold.
+static uint16_t channel_chunk_len(const dwc2_regs_t* dwc2, const hcd_endpoint_t* edpt, uint16_t len) {
+  const uint16_t mps = edpt->hcchar_bm.ep_size;
   if (HCD_SPLIT && edpt->hcsplt_bm.split_en && edpt->hcchar_bm.ep_type != HCCHAR_EPTYPE_ISOCHRONOUS &&
       edpt->hcchar_bm.ep_dir == TUSB_DIR_OUT) {
-    return 1;
+    return tu_min16(len, mps);
   }
-  return cal_packet_count(edpt->buflen, ep_size);
+  if (len > DWC2_PACKET_COUNT_ANY * mps) {
+    return (uint16_t) tu_min32(len, (uint32_t) dwc2_chunk_packets(dwc2) * mps);
+  }
+  return len;
 }
+
+#if CFG_TUH_DWC2_SLAVE_ENABLE
+// An IN channel received all the data it was programmed for and more follows. A short packet ends the transfer earlier.
+TU_ATTR_ALWAYS_INLINE static inline bool channel_xfer_in_more(const hcd_xfer_t* xfer, const hcd_endpoint_t* edpt) {
+  return xfer->pending_bytes > 0 && xfer->xferred_bytes == edpt->buflen - xfer->pending_bytes;
+}
+#endif
 
 TU_ATTR_ALWAYS_INLINE static inline uint8_t cal_next_pid(uint8_t pid, uint8_t packet_count) {
   if (packet_count & 0x01u) {
@@ -1820,7 +1832,7 @@ static void channel_xfer_out_wrapup(dwc2_regs_t* dwc2, uint8_t ch_id) {
    * transfer was halted before its normal completion.
    */
   const uint16_t remain_packets = hctsiz.packet_count;
-  const uint16_t total_packets = channel_packet_count(edpt, hcchar.ep_size);
+  const uint16_t total_packets = cal_packet_count((uint16_t) (edpt->buflen - xfer->pending_bytes), hcchar.ep_size);
   const uint16_t actual_bytes = (total_packets - remain_packets) * hcchar.ep_size;
 
   xfer->fifo_bytes = 0;
@@ -1869,20 +1881,21 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
   channel->hcchar = (edpt->hcchar & ~HCCHAR_CHENA);
 
   // hctsiz: zero length packet still count as 1
-  uint16_t packet_count = channel_packet_count(edpt, hcchar_bm->ep_size);
-  uint16_t xfer_len     = edpt->buflen;
-#if HCD_SPLIT && CFG_TUH_DWC2_SLAVE_ENABLE
-  // A slave split interrupt IN reads into buffer + xferred_bytes: resumed after the packets it already received (see
-  // channel_xfer_in_retry()), it is programmed for the rest of the buffer
-  if (!dma_host_enabled(dwc2) && edpt->hcsplt_bm.split_en && !split_iso && hcchar_bm->ep_dir == TUSB_DIR_IN) {
-    xfer_len     = (uint16_t) (edpt->buflen - xfer->xferred_bytes);
-    packet_count = cal_packet_count(xfer_len, hcchar_bm->ep_size);
+  uint16_t xfer_len = edpt->buflen;
+#if CFG_TUH_DWC2_SLAVE_ENABLE
+  // A slave IN reads into buffer + xferred_bytes: resumed after the packets it already received (more than HCTSIZ can
+  // hold, or a split interrupt IN, see channel_xfer_in_retry()), it is programmed for the rest of the buffer
+  if (!dma_host_enabled(dwc2) && hcchar_bm->ep_dir == TUSB_DIR_IN) {
+    xfer_len = (uint16_t) (edpt->buflen - xfer->xferred_bytes);
   }
 #endif
+  const uint16_t chunk_len    = channel_chunk_len(dwc2, edpt, xfer_len);
+  const uint16_t packet_count = cal_packet_count(chunk_len, hcchar_bm->ep_size);
+  xfer->pending_bytes         = (uint16_t) (xfer_len - chunk_len);
   dwc2_channel_tsize_t hctsiz = {.value = 0};
   hctsiz.pid = edpt->next_pid; // next PID is set in transfer complete interrupt
   hctsiz.packet_count = packet_count;
-  hctsiz.xfer_size = xfer_len;
+  hctsiz.xfer_size = chunk_len;
 #if HCD_SPLIT
   xfer->int_pid = edpt->next_pid;
 #endif
@@ -1913,8 +1926,6 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
   #endif
     }
     hcsplt = hcsplt_bm.value;
-  } else if (packet_count == 1) {
-    hctsiz.xfer_size = tu_min16(xfer_len, hcchar_bm->ep_size); // a split OUT sends one packet here
   }
 #endif
   channel->hctsiz = hctsiz.value;
@@ -1952,7 +1963,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
         return true; // accepted, SOF will start it
       }
 #endif
-      hcd_dcache_clean(edpt->buffer, edpt->buflen);
+      hcd_dcache_clean(edpt->buffer, chunk_len);
       periodic_frame = channel_enable(dwc2, channel, is_period, split_ss);
 #if DWC2_LS_ONE_XACT_PER_FRAME
       gint_restore(dwc2, gahbcfg);
@@ -2350,12 +2361,11 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
   return false;
 }
 
-// Restart an OUT transfer after a NAK or error, channel must be halted. A periodic one starts over in the next service
-// interval (in its slot there for a split), keeping the errors of its transfer, as a NAKed periodic IN does (Programming
-// Guide 4.2.3: re-initialize in the next b_interval). Restarting it at once would retry a NAKing interrupt OUT every
-// frame, and a low-speed one behind a full-speed hub would win every frame's preamble slot from the others
-// (ls_frame_claim()).
-static void channel_xfer_out_restart(dwc2_regs_t* dwc2, uint8_t ch_id) {
+// Restart an OUT transfer after a NAK or error, or start the pending bytes of either direction, channel must be halted.
+// A periodic one waits for the next service interval (its slot there for a split), keeping its errors, as a NAKed
+// periodic IN does (Programming Guide 4.2.3: re-initialize in the next b_interval): at once, a NAKing interrupt OUT
+// would retry every frame, and a low-speed one win every frame's preamble slot from the others (ls_frame_claim()).
+static void channel_xfer_restart(dwc2_regs_t* dwc2, uint8_t ch_id) {
   hcd_xfer_t*     xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
   if (channel_is_periodic(edpt->hcchar)) {
@@ -2374,29 +2384,25 @@ static void channel_xfer_out_restart(dwc2_regs_t* dwc2, uint8_t ch_id) {
   }
 }
 
-#if HCD_SPLIT
-// A packet of a split control, bulk or interrupt OUT transfer completed, channel halted. With more data to send, the
-// next packet follows (one packet per split transaction, see channel_packet_count()): an interrupt one in the
-// endpoint's slot of the next service interval, a control or bulk one now. Return true if the transfer continues.
-static bool channel_split_out_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
+// An OUT channel sent all the data it was programmed for, channel halted. Start the pending bytes: of an interrupt
+// transfer in the next service interval, of a control or bulk one now. Return true if the transfer continues.
+static bool channel_xfer_out_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
   hcd_xfer_t*     xfer = &_hcd_data.xfer[ch_id];
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
-  const uint16_t  mps  = edpt->hcchar_bm.ep_size;
-  if (!edpt->hcsplt_bm.split_en || edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS || edpt->buflen <= mps ||
-      xfer->closing || xfer->aborting) {
+  const uint16_t  sent = (uint16_t) (edpt->buflen - xfer->pending_bytes);
+  if (xfer->pending_bytes == 0 || xfer->closing || xfer->aborting) {
     return false; // complete, or torn down: the transfer ends here
   }
   const dwc2_channel_tsize_t hctsiz = {.value = dwc2->channel[ch_id].hctsiz};
   edpt->next_pid = hctsiz.pid; // toggled by the core; the rest of a control data stage does not restart at DATA1
-  xfer->xferred_bytes += mps;
+  xfer->xferred_bytes += sent;
   xfer->fifo_bytes = 0;
   xfer->err_count  = 0;
-  edpt->buffer += mps;
-  edpt->buflen -= mps;
-  channel_xfer_out_restart(dwc2, ch_id);
+  edpt->buffer += sent;
+  edpt->buflen -= sent;
+  channel_xfer_restart(dwc2, ch_id);
   return true;
 }
-#endif
 
 // A periodic split transaction missed its complete-split window. An isochronous IN packet fails; another transaction
 // is retried in the next service interval with the data toggle it had. A channel still enabled (slave mode) is
@@ -2420,7 +2426,7 @@ static bool channel_split_missed(dwc2_regs_t* dwc2, uint8_t ch_id) {
   if (hcchar.ep_dir == TUSB_DIR_IN) {
     return channel_xfer_in_retry(dwc2, ch_id, 0);
   }
-  channel_xfer_out_restart(dwc2, ch_id);
+  channel_xfer_restart(dwc2, ch_id);
   return false;
 }
 
@@ -2548,7 +2554,7 @@ static bool channel_iso_out_late(dwc2_regs_t* dwc2, uint8_t ch_id) {
 
 // Slave mode: an interrupt split OUT whose start-split packet is not yet written when its microframe has passed would
 // go out late, its complete-splits timed from that microframe. Disable it instead (nothing of it is queued); its halt
-// restarts the transfer in the next service interval, see channel_xfer_out_restart(). Return true when late.
+// restarts the transfer in the next service interval, see channel_xfer_restart(). Return true when late.
 static bool channel_split_out_late(dwc2_regs_t* dwc2, uint8_t ch_id) {
   const hcd_xfer_t*         xfer    = &_hcd_data.xfer[ch_id];
   dwc2_channel_t*           channel = &dwc2->channel[ch_id];
@@ -2623,11 +2629,12 @@ static bool channel_int_in_more(dwc2_regs_t* dwc2, uint8_t ch_id) {
   xfer->int_mdata_last          = false;
   xfer->fifo_bytes              = 0; // bytes of the next piece, the packet's are fifo_bytes + int_mdata
 
-  const uint16_t packet_left  = (uint16_t) (edpt->buflen - (xfer->xferred_bytes - xfer->int_mdata));
+  const uint16_t chunk_end    = (uint16_t) (edpt->buflen - xfer->pending_bytes);
+  const uint16_t packet_left  = (uint16_t) (chunk_end - (xfer->xferred_bytes - xfer->int_mdata));
   dwc2_channel_tsize_t hctsiz = {.value = 0};
   hctsiz.pid          = xfer->int_pid;
   hctsiz.packet_count = cal_packet_count(packet_left, edpt->hcchar_bm.ep_size);
-  hctsiz.xfer_size    = edpt->buflen - xfer->xferred_bytes;
+  hctsiz.xfer_size    = chunk_end - xfer->xferred_bytes;
   channel->hctsiz     = hctsiz.value;
   if (channel_csplit_arm(dwc2, ch_id)) {
     return true;
@@ -2733,12 +2740,10 @@ static bool channel_txfifo_write(dwc2_regs_t* dwc2, uint8_t ch_id, bool is_perio
   hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
   const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
   const uint16_t remain_packets = hctsiz.packet_count;
-  uint16_t buflen = edpt->buflen;
+  uint16_t buflen = edpt->buflen - xfer->pending_bytes;
 #if HCD_SPLIT
   if ((channel->hcsplt & HCSPLT_SPLITEN) && hcchar.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
     buflen = tu_min16(buflen, xfer->xferred_bytes + HCD_SPLIT_ISO_PAYLOAD); // only the piece of this start-split
-  } else if (channel->hcsplt & HCSPLT_SPLITEN) {
-    buflen = tu_min16(buflen, hcchar.ep_size); // only the packet of this start-split, see channel_packet_count()
   }
 #endif
 
@@ -2846,7 +2851,8 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
 #else
     const uint16_t packet_bytes = xfer->fifo_bytes;
 #endif
-    if (edpt->hcchar_bm.ep_num != 0 &&
+    const bool more = channel_xfer_in_more(xfer, edpt);
+    if ((edpt->hcchar_bm.ep_num != 0 || more) &&
         edpt->hcchar_bm.ep_type != HCCHAR_EPTYPE_ISOCHRONOUS) {
       edpt->next_pid = hctsiz.pid; // save pid (already toggled)
     }
@@ -2856,14 +2862,18 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
       // Split can only complete 1 transaction (up to 1 packet) at a time, schedule more
       hcsplt.split_compl = 0;
       channel->hcsplt = hcsplt.value;
-    } else {
+    } else if (!more) { // else the halt starts the pending bytes
       xfer->result = XFER_RESULT_SUCCESS;
     }
 
     if (channel_is_periodic(channel->hcchar) && remain_packets == 0) {
       // The core has already halted a completed periodic IN channel. Complete
       // it now so the next interval can be submitted without another halt IRQ.
-      is_done = true;
+      if (more && !xfer->closing) {
+        channel_xfer_restart(dwc2, ch_id);
+      } else {
+        is_done = true;
+      }
     } else {
       channel_disable(dwc2, channel);
     }
@@ -2946,6 +2956,8 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
       is_done      = true;
     } else if (xfer->closing == 1) {
       is_done = true;
+    } else if (channel_xfer_in_more(xfer, edpt)) {
+      channel_xfer_restart(dwc2, ch_id);
     } else {
       // got here due to NAK or NYET
 #if HCD_CHANNEL_PARK
@@ -2984,17 +2996,17 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
       xfer->fifo_bytes = 0; // channel_iso_out_next() counted the bytes
       return true;
     }
-    if (channel_split_out_more(dwc2, ch_id)) {
-      return false;
-    }
 #endif
-    is_done = true;
-    xfer->result = XFER_RESULT_SUCCESS;
-    channel->hcintmsk &= ~HCINT_ACK;
     if (hcint & HCINT_NYET) {
       // complete transfer with NYET, do ping next time
       edpt->next_do_ping = 1;
     }
+    if (channel_xfer_out_more(dwc2, ch_id)) {
+      return false;
+    }
+    is_done = true;
+    xfer->result = XFER_RESULT_SUCCESS;
+    channel->hcintmsk &= ~HCINT_ACK;
   } else if (hcint & HCINT_STALL) {
     xfer->result = XFER_RESULT_STALLED;
     channel_disable(dwc2, channel);
@@ -3069,7 +3081,7 @@ static bool handle_channel_out_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t 
       } else
 #endif
       {
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_restart(dwc2, ch_id);
       }
     }
   } else if (hcint & HCINT_ACK) {
@@ -3167,7 +3179,7 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
 
       const uint16_t remain_bytes = (uint16_t) hctsiz.xfer_size;
       const uint16_t remain_packets = hctsiz.packet_count;
-      const uint16_t actual_len = edpt->buflen - remain_bytes;
+      const uint16_t actual_len = edpt->buflen - xfer->pending_bytes - remain_bytes;
       xfer->xferred_bytes += actual_len;
 
       is_done = true;
@@ -3185,6 +3197,14 @@ static bool handle_channel_in_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
         hcsplt.split_compl = 0;
         channel->hcsplt = hcsplt.value;
         is_done = channel_xfer_in_retry(dwc2, ch_id, hcint);
+      } else if (xfer->pending_bytes > 0 && remain_bytes == 0) {
+        // received all HCTSIZ could hold, start the pending bytes
+        edpt->next_pid  = hctsiz.pid;
+        edpt->buffer += actual_len;
+        edpt->buflen -= actual_len;
+        xfer->err_count = 0;
+        channel_xfer_restart(dwc2, ch_id);
+        return false;
       } else {
         xfer->result = XFER_RESULT_SUCCESS;
       }
@@ -3280,10 +3300,10 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
       if ((hcint & HCINT_XFER_COMPLETE) && hcsplt.split_en && edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS) {
         return !channel_iso_out_next(dwc2, ch_id);
       }
-      if ((hcint & HCINT_XFER_COMPLETE) && channel_split_out_more(dwc2, ch_id)) {
+#endif
+      if ((hcint & HCINT_XFER_COMPLETE) && channel_xfer_out_more(dwc2, ch_id)) {
         return false;
       }
-#endif
       is_done = true;
       xfer->err_count = 0;
       if (hcint & HCINT_XFER_COMPLETE) {
@@ -3299,7 +3319,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
         xfer->err_count = 0;
         // clean up transfer so far and start again
         channel_xfer_out_wrapup(dwc2, ch_id);
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_restart(dwc2, ch_id);
       } else {
         xfer->err_count++;
         if (xfer->err_count >= HCD_XFER_ERROR_MAX) {
@@ -3315,7 +3335,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
             xfer->retry_disabled = 1;
             channel_disable(dwc2, channel);
           } else {
-            channel_xfer_out_restart(dwc2, ch_id);
+            channel_xfer_restart(dwc2, ch_id);
           }
         }
       }
@@ -3325,7 +3345,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
         xfer->result = XFER_RESULT_FAILED;
         is_done      = true;
       } else {
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_restart(dwc2, ch_id);
       }
     } else if (hcint & HCINT_NYET) {
       if (hcsplt.split_en && hcsplt.split_compl) {
@@ -3375,7 +3395,7 @@ static bool handle_channel_out_dma(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hc
       } else
 #endif
       {
-        channel_xfer_out_restart(dwc2, ch_id);
+        channel_xfer_restart(dwc2, ch_id);
       }
     }
   } else if (hcint & HCINT_ACK) {
