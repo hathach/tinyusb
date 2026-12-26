@@ -224,18 +224,20 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   USB_OTG_FS->BDT_PAGE_01 = (uint8_t)((uintptr_t)_dcd.bdt >> 8);
   USB_OTG_FS->BDT_PAGE_02 = (uint8_t)((uintptr_t)_dcd.bdt >> 16);
   USB_OTG_FS->BDT_PAGE_03 = (uint8_t)((uintptr_t)_dcd.bdt >> 24);
+  USB_OTG_FS->INT_ENB     = USB_INTEN_USBRSTEN_MASK | USB_INTEN_TOKDNEEN_MASK | USB_INTEN_SLEEPEN_MASK |
+                            USB_INTEN_ERROREN_MASK | USB_INTEN_STALLEN_MASK;
 
   dcd_connect(rhport);
   NVIC_ClearPendingIRQ(USB_FS_IRQn);
   return true;
 }
 #define USB_DEVICE_INTERRUPT_PRIORITY (3U)
+
+// Only the NVIC masks the interrupt: INT_ENB holds the suspend/resume source the ISR selected
 void dcd_int_enable(uint8_t rhport) {
   uint8_t irqNumber;
   irqNumber = USB_FS_IRQn;
   (void)rhport;
-  USB_OTG_FS->INT_ENB = USB_INTEN_USBRSTEN_MASK | USB_INTEN_TOKDNEEN_MASK | USB_INTEN_SLEEPEN_MASK |
-                        USB_INTEN_ERROREN_MASK | USB_INTEN_STALLEN_MASK;
   NVIC_SetPriority((IRQn_Type)irqNumber, USB_DEVICE_INTERRUPT_PRIORITY);
   NVIC_EnableIRQ(USB_FS_IRQn);
 }
@@ -243,7 +245,6 @@ void dcd_int_enable(uint8_t rhport) {
 void dcd_int_disable(uint8_t rhport) {
   (void)rhport;
   NVIC_DisableIRQ(USB_FS_IRQn);
-  USB_OTG_FS->INT_ENB = 0;
 }
 
 void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
