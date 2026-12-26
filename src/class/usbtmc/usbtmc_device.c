@@ -304,10 +304,6 @@ bool usbtmcd_deinit(void) {
 uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_t max_len) {
   (void) rhport;
 
-  uint16_t drv_len;
-  uint8_t const *p_desc;
-  uint8_t found_endpoints = 0;
-
   TU_VERIFY(itf_desc->bInterfaceClass == TUD_USBTMC_APP_CLASS, 0);
   TU_VERIFY(itf_desc->bInterfaceSubClass == TUD_USBTMC_APP_SUBCLASS, 0);
 
@@ -316,50 +312,40 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
 
   TU_ASSERT(usbtmc_state.state == STATE_CLOSED, 0);
 
-  // Interface
-  drv_len = 0u;
-  p_desc = (uint8_t const *) itf_desc;
-
   usbtmc_state.itf_id = itf_desc->bInterfaceNumber;
   usbtmc_state.rhport = rhport;
 
   const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
-  // tu_desc_in_bounds also rejects p_desc == desc_end, where bLength/bDescriptorType are out of bounds
-  while (found_endpoints < itf_desc->bNumEndpoints && tu_desc_in_bounds(p_desc, desc_end)) {
-    uint16_t desc_total = tu_desc_len(p_desc);
-    if (TUSB_DESC_ENDPOINT == p_desc[DESC_OFFSET_TYPE]) {
-      tusb_desc_endpoint_t const *ep_desc = (tusb_desc_endpoint_t const *) p_desc;
-      switch (ep_desc->bmAttributes.xfer) {
-        case TUSB_XFER_BULK:
-          // Ensure  buffer is an exact multiple of the maxPacketSize, and a packet holds a header with data
-          TU_ASSERT((USBTMCD_BUFFER_SIZE % tu_edpt_packet_size(ep_desc)) == 0, 0);
-          TU_ASSERT(tu_edpt_packet_size(ep_desc) >= 16u, 0);
-          if (tu_edpt_dir(ep_desc->bEndpointAddress) == TUSB_DIR_IN) {
-            usbtmc_state.ep_bulk_in = ep_desc->bEndpointAddress;
-            usbtmc_state.ep_bulk_in_mps = tu_edpt_packet_size(ep_desc);
-          } else {
-            usbtmc_state.ep_bulk_out = ep_desc->bEndpointAddress;
-            usbtmc_state.ep_bulk_out_mps = tu_edpt_packet_size(ep_desc);
-          }
+  const uint8_t *p_desc   = tu_desc_edpt_next((const uint8_t *) itf_desc, desc_end);
+  for (uint8_t i = 0; i < itf_desc->bNumEndpoints; i++) {
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
+    tusb_desc_endpoint_t const *ep_desc = (tusb_desc_endpoint_t const *) p_desc;
+    switch (ep_desc->bmAttributes.xfer) {
+      case TUSB_XFER_BULK:
+        // Ensure  buffer is an exact multiple of the maxPacketSize, and a packet holds a header with data
+        TU_ASSERT((USBTMCD_BUFFER_SIZE % tu_edpt_packet_size(ep_desc)) == 0, 0);
+        TU_ASSERT(tu_edpt_packet_size(ep_desc) >= 16u, 0);
+        if (tu_edpt_dir(ep_desc->bEndpointAddress) == TUSB_DIR_IN) {
+          usbtmc_state.ep_bulk_in = ep_desc->bEndpointAddress;
+          usbtmc_state.ep_bulk_in_mps = tu_edpt_packet_size(ep_desc);
+        } else {
+          usbtmc_state.ep_bulk_out = ep_desc->bEndpointAddress;
+          usbtmc_state.ep_bulk_out_mps = tu_edpt_packet_size(ep_desc);
+        }
 
-          break;
-        case TUSB_XFER_INTERRUPT:
-          TU_ASSERT(tu_edpt_dir(ep_desc->bEndpointAddress) == TUSB_DIR_IN, 0);
-          TU_ASSERT(usbtmc_state.ep_int_in == 0, 0);
-          usbtmc_state.ep_int_in = ep_desc->bEndpointAddress;
-          break;
-        default:
-          TU_ASSERT(false, 0);
-      }
-      TU_ASSERT(usbd_edpt_open(rhport, ep_desc), 0);
-      found_endpoints++;
-
-      // SuperSpeed: the endpoint's companion descriptor(s) follow it
-      desc_total = (uint16_t) (desc_total + usbd_ss_ep_companion_len(p_desc, desc_end, 1));
+        break;
+      case TUSB_XFER_INTERRUPT:
+        TU_ASSERT(tu_edpt_dir(ep_desc->bEndpointAddress) == TUSB_DIR_IN, 0);
+        TU_ASSERT(usbtmc_state.ep_int_in == 0, 0);
+        usbtmc_state.ep_int_in = ep_desc->bEndpointAddress;
+        break;
+      default:
+        TU_ASSERT(false, 0);
     }
+    TU_ASSERT(usbd_edpt_open(rhport, ep_desc), 0);
 
-    drv_len += desc_total;
-    p_desc += desc_total;
+    p_desc = tu_desc_edpt_next(p_desc, desc_end);
   }
 
   // bulk endpoints are required, but interrupt IN is optional
@@ -376,7 +362,7 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
   (void) change_state(STATE_CLOSED, STATE_NAK);
   tud_usbtmc_open_cb(itf_desc->bInterfaceNumber);
 
-  return drv_len;
+  return (uint16_t) (p_desc - (const uint8_t *) itf_desc);
 }
 // Tell USBTMC class to set its bulk-in EP to ACK so that it can
 // receive USBTMC commands.

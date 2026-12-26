@@ -46,10 +46,12 @@ static printer_interface_t _printer_itf[CFG_TUD_PRINTER];
 // INTERNAL HELPERS
 //--------------------------------------------------------------------+
 
+// ep_addr 0 finds a free slot: both directions closed, since Bulk IN is optional (Printer class 5.4)
 TU_ATTR_ALWAYS_INLINE static inline uint8_t _find_itf(uint8_t ep_addr) {
   for (uint8_t i = 0; i < CFG_TUD_PRINTER; i++) {
-    const printer_interface_t *p = &_printer_itf[i];
-    if (ep_addr == p->rx_stream.ep_addr || ep_addr == p->tx_stream.ep_addr) {
+    const uint8_t ep_rx = _printer_itf[i].rx_stream.ep_addr;
+    const uint8_t ep_tx = _printer_itf[i].tx_stream.ep_addr;
+    if ((ep_addr == 0) ? (ep_rx == 0 && ep_tx == 0) : (ep_addr == ep_rx || ep_addr == ep_tx)) {
       return i;
     }
   }
@@ -191,42 +193,34 @@ uint16_t printerd_open(uint8_t rhport, const tusb_desc_interface_t *itf_desc, ui
   p->itf_num = itf_desc->bInterfaceNumber;
 
   //------------- Endpoints -------------//
-  const uint8_t *p_desc   = (const uint8_t *)itf_desc;
-  const uint8_t *desc_end = p_desc + max_len;
-  uint16_t drv_len = sizeof(tusb_desc_interface_t);
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const tusb_desc_endpoint_t *desc_epout;
+  const tusb_desc_endpoint_t *desc_epin;
+  const uint8_t *p_desc = tu_desc_edpt_pair_parse(tu_desc_next(itf_desc), desc_end, itf_desc->bNumEndpoints,
+                                                  TUSB_XFER_BULK, &desc_epout, &desc_epin);
+  TU_VERIFY(p_desc, 0);             // the parser asserted
+  TU_ASSERT(desc_epout != NULL, 0); // mandatory
 
-  p_desc = tu_desc_next(itf_desc);
-  for (uint8_t e = 0; e < itf_desc->bNumEndpoints; e++) {
-    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
-    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_BULK == desc_ep->bmAttributes.xfer, 0);
+  tu_edpt_stream_t *stream_rx = &p->rx_stream;
+  // The rx stream arms one packet into its buffer, CFG_TUD_PRINTER_RX_EPSIZE, which must hold it (512 bytes at
+  // high speed): else a full packet writes past it. Failing here fails the open, so SET_CONFIGURATION stalls. A
+  // dedicated hw FIFO has no RAM buffer
+  TU_ASSERT(TUD_VALIDATE_BASIC(stream_rx->ep_buf == NULL ||
+                               tu_edpt_rx_buf_fits(desc_epout, CFG_TUD_PRINTER_RX_EPSIZE, false)),
+            0);
+  TU_ASSERT(usbd_edpt_open(rhport, desc_epout), 0);
+  tu_edpt_stream_open(stream_rx, rhport, desc_epout, tu_edpt_packet_size(desc_epout));
+  tu_edpt_stream_clear(stream_rx);
+  TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0);
 
-    TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
-
-    if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
-      tu_edpt_stream_t *stream_tx = &p->tx_stream;
-      tu_edpt_stream_open(stream_tx, rhport, desc_ep, CFG_TUD_PRINTER_TX_EPSIZE);
-      tu_edpt_stream_clear(stream_tx);
-    } else {
-      tu_edpt_stream_t *stream_rx = &p->rx_stream;
-      // The rx stream arms one packet into its buffer, CFG_TUD_PRINTER_RX_EPSIZE, which must hold it (512 bytes at
-      // high speed): else a full packet writes past it. Failing here fails the open, so SET_CONFIGURATION stalls. A
-      // dedicated hw FIFO has no RAM buffer
-      TU_ASSERT(TUD_VALIDATE_BASIC(stream_rx->ep_buf == NULL ||
-                                   tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_PRINTER_RX_EPSIZE, false)),
-                0);
-      tu_edpt_stream_open(stream_rx, rhport, desc_ep, tu_edpt_packet_size(desc_ep));
-      tu_edpt_stream_clear(stream_rx);
-      TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0);
-    }
-
-    // SuperSpeed: the endpoint's companion descriptor(s) follow it
-    const uint16_t comp_len = usbd_ss_ep_companion_len(p_desc, desc_end, 1);
-    drv_len += (uint16_t) (sizeof(tusb_desc_endpoint_t) + comp_len);
-    p_desc = tu_desc_next(p_desc) + comp_len;
+  if (desc_epin != NULL) {
+    tu_edpt_stream_t *stream_tx = &p->tx_stream;
+    TU_ASSERT(usbd_edpt_open(rhport, desc_epin), 0);
+    tu_edpt_stream_open(stream_tx, rhport, desc_epin, CFG_TUD_PRINTER_TX_EPSIZE);
+    tu_edpt_stream_clear(stream_tx);
   }
 
-  return drv_len;
+  return (uint16_t)(p_desc - (const uint8_t *)itf_desc);
 }
 
 bool printerd_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control_request_t *request) {
