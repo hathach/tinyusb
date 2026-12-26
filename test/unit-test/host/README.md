@@ -25,7 +25,9 @@ conflicting opens, separate hub ports, nested FS hubs, release on close, and
 maximum-packet reservations retained across short and zero-length transfers.
 
 The OHCI fixture closes devices with a transfer in flight under a simulated
-controller and checks that no packet reaches a buffer after the close.
+controller and checks that no packet reaches a buffer after the close, that the ISR
+reports the completions of the other devices once and in order, and that another
+task may take a TD as soon as the close frees it.
 It also checks that clearing a stall resets the data toggle of halted and idle endpoints.
 
 Assertions remain enabled in release builds; each test has a 10-second limit.
