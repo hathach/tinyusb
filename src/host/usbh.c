@@ -237,6 +237,10 @@ typedef struct {
 //   most one is queued, see enum_gen_next()
 TU_FIFO_DEF(_usbh_pending_ctrl_q, (CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 2) * sizeof(usbh_pending_ctrl_t), false);
 
+// TU_FIFO_DEF() skips tu_fifo_config()'s depth check: a deeper FIFO's 16-bit indices wrap and corrupt entries
+TU_VERIFY_STATIC((CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 2) * sizeof(usbh_pending_ctrl_t) <= 0x8000,
+                 "CFG_TUH_CONTROL_PENDING_QUEUE_SZ is too large");
+
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
   uint8_t enum_failed_child_daddr; // a failed hub child's address, kept taken until its port is disabled or it is
