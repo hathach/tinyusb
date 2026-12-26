@@ -728,13 +728,14 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
 
     // At this point, a transfer MAY be in progress. Based on USB spec, when clearing bulk EP HALT,
     // the EP transfer buffer needs to be cleared and DTOG needs to be reset, even if
-    // the EP is not halted. The only USBD API interface to do this is to stall and then un-stall the EP.
+    // the EP is not halted.
     if (ep_addr == usbtmc_state.ep_bulk_out) {
       // USBD core has placed the EP in NAK state. A Bulk-IN reply in progress keeps its state, bulk-OUT is
       // armed again once it completes, and so does a clear: its actions complete across a standard request
       // (USBTMC 1.0 Table 17).
       usbtmc_lock();
-      usbd_edpt_stall(rhport, (uint8_t) ep_addr);
+      // not with a stall: a DCD can keep a receive over a stall and clear-stall
+      usbd_edpt_abort(rhport, (uint8_t) ep_addr);
       usbd_edpt_clear_stall(rhport, (uint8_t) ep_addr);
       usbtmcd_state_enum const state = usbtmc_state.state;
       if ((state != STATE_TX_REQUESTED) && (state != STATE_TX_INITIATED) && (state != STATE_TX_SHORTED) &&

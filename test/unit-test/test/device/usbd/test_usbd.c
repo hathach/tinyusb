@@ -799,13 +799,13 @@ void test_usbd_edpt_abort_uses_dcd_abort(void) {
   TEST_ASSERT_TRUE(usbd_edpt_xfer(rhport, EDPT_MSC_OUT, msc_out_buf, sizeof(msc_out_buf), false));
 }
 
-// A stalled endpoint is still stalled and cleared, which clears the stall: the DCD abort is only for a transfer
+// The abort of a stalled endpoint clears the stall, once the DCD has dropped a transfer it kept over the stall
 void test_usbd_edpt_abort_clears_a_stall(void) {
   msc_out_armed();
   dcd_edpt_stall_Expect(rhport, EDPT_MSC_OUT);
   usbd_edpt_stall(rhport, EDPT_MSC_OUT);
 
-  dcd_edpt_stall_Expect(rhport, EDPT_MSC_OUT);
+  dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, true);
   dcd_edpt_clear_stall_Expect(rhport, EDPT_MSC_OUT);
   usbd_edpt_abort(rhport, EDPT_MSC_OUT);
 
