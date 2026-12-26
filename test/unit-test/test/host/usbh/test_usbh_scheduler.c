@@ -1351,7 +1351,7 @@ void test_ep0_abort_without_request_keeps_other_device_queued(void) {
 // the search sees every queued request, wherever the queue wraps, and leaves the queue as it is
 void test_ep0_abort_finds_queued_request_at_any_queue_offset(void) {
   connect_device(DADDR_2);
-  for (uint16_t i = 0; i <= CFG_TUH_CONTROL_PENDING_QUEUE_SZ; i++) {
+  for (uint16_t i = 0; i < CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 2; i++) {
     tu_fifo_clear(&_usbh_pending_ctrl_q);
     tu_fifo_advance_write_pointer(&_usbh_pending_ctrl_q, (uint16_t) (i * sizeof(usbh_pending_ctrl_t)));
     tu_fifo_advance_read_pointer(&_usbh_pending_ctrl_q, (uint16_t) (i * sizeof(usbh_pending_ctrl_t)));
