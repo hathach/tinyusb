@@ -154,6 +154,24 @@ target_compile_definitions(test_audio_host PRIVATE
   )
 
 add_ceedling_test(
+  test_dwc2_multicore
+  ${CEEDLING_WORKDIR}/test/host/dwc2/test_dwc2_multicore.c
+  ""
+  "${CEEDLING_BUILD_DIR}/test/mocks/test_dwc2_multicore/mock_dwc2_test.c"
+  )
+
+target_compile_definitions(test_dwc2_multicore PRIVATE
+  CFG_TUSB_MCU=OPT_MCU_NONE
+  CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+  CFG_TUD_ENABLED=0
+  CFG_TUSB_DEBUG=0
+  TUP_USBIP_DWC2
+  CFG_TUH_HUB=1
+  CFG_TUH_DWC2_SLAVE_ENABLE=0
+  CFG_TUH_DWC2_DMA_ENABLE=1
+  )
+
+add_ceedling_test(
   test_dwc2_split
   ${CEEDLING_WORKDIR}/test/host/dwc2/test_dwc2_split.c
   ""

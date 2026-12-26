@@ -164,6 +164,15 @@
       - CFG_TUH_HUB=1
       - CFG_TUH_DWC2_SLAVE_ENABLE=1
       - CFG_TUH_DWC2_DMA_ENABLE=1
+    :test_dwc2_multicore:
+      - CFG_TUSB_MCU=OPT_MCU_NONE
+      - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
+      - CFG_TUD_ENABLED=0
+      - CFG_TUSB_DEBUG=0
+      - TUP_USBIP_DWC2
+      - CFG_TUH_HUB=1
+      - CFG_TUH_DWC2_SLAVE_ENABLE=0
+      - CFG_TUH_DWC2_DMA_ENABLE=1
     :test_hcd_max3421:
       - CFG_TUSB_MCU=OPT_MCU_NONE
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
@@ -203,6 +212,11 @@
       - CFG_TUH_DEVICE_MAX=31
       - CFG_TUH_HUB=0
     :test_osal_none_queue_mc:
+      - TUP_MCU_MULTIPLE_CORE=1
+    :test_osal_rtx4_spin:
+      - CFG_TUSB_OS=OPT_OS_RTX4
+    :test_osal_rtthread_spin:
+      - CFG_TUSB_OS=OPT_OS_RTTHREAD
       - TUP_MCU_MULTIPLE_CORE=1
     :test_hid_device:
       - CFG_TUD_MSC=0
