@@ -761,15 +761,22 @@ void dcd_set_address(uint8_t rhport, uint8_t dev_addr)
 // Wake up host
 void dcd_remote_wakeup(uint8_t rhport) {
   musb_regs_t* musb_regs = MUSB_REGS(rhport);
+  unsigned const ie = musb_dcd_get_int_enable(rhport);
+
+  // the bus reset ISR also updates power and intr_usben: a stale write here would undo it
+  musb_dcd_int_disable(rhport);
   musb_regs->power |= MUSB_POWER_RESUME;
+  if (ie) musb_dcd_int_enable(rhport);
 
   unsigned cnt = SystemCoreClock / 1000;
   while (cnt--) __NOP();
 
+  musb_dcd_int_disable(rhport);
   musb_regs->power &= ~MUSB_POWER_RESUME;
 
   // a RESUME sent by the device raises no RESUME interrupt: the first SOF tells usbd that the bus is back
   musb_regs->intr_usben |= MUSB_IE_SOF;
+  if (ie) musb_dcd_int_enable(rhport);
 }
 
 #if defined(TUP_USBIP_MUSB_PY32)
