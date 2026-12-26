@@ -81,7 +81,9 @@ enum {
 };
 
 typedef struct {
-  uint8_t max_nak; // max NAK per endpoint per frame to save CPU/SPI bus usage (0=unlimited)
+  uint8_t max_nak; // max NAK per endpoint per frame to save CPU/SPI bus usage. 0 = no per-endpoint limit, but after
+                   // 32 NAKs in one interrupt handler call, counted over all endpoints, retries wait for the next
+                   // frame. The transfer stays pending either way.
   uint8_t cpuctl; // R16: CPU Control Register
   uint8_t pinctl; // R17: Pin Control Register. FDUPSPI bit is ignored
 } tuh_configure_max3421_t;

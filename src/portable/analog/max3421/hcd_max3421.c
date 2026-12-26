@@ -243,7 +243,7 @@ static OSAL_MUTEX_DEF(_spi_mutexdef);
 static osal_mutex_t _spi_mutex;
 #endif
 
-// max NAK before giving up in a frame. 0 means infinite NAKs
+// max NAK per endpoint before giving up in a frame. 0 means no per-endpoint limit, only HANDLER_NAK_MAX
 static tuh_configure_max3421_t _tuh_cfg = {
     .max_nak = MAX_NAK_DEFAULT,
     .cpuctl = 0, // default: INT pulse width = 10.6 us
