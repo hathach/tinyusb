@@ -60,7 +60,7 @@ static void max3421_init(void);
 #define LED_STATE_ON          (!(PICO_DEFAULT_LED_PIN_INVERTED))
 #endif
 
-// Set to 0 to leave a pin out of the binary info picotool shows, e.g. when the application labels it itself
+// Set to 0 to omit the board's own picotool binary info label, e.g. when the application labels the pin itself
 #ifndef CFG_BOARD_BI_DECL_LED
   #define CFG_BOARD_BI_DECL_LED   1
 #endif
