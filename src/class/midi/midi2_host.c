@@ -77,6 +77,7 @@ typedef struct {
   uint8_t tx_cable_count_alt1;
 
   tusb_desc_endpoint_t alt0_ep[2]; // setting 0's opened endpoints, indexed by tusb_dir_t (address 0: none)
+  uint16_t             alt0_ep_mask[2]; // all endpoint numbers setting 0 opened, alt0_ep has the last of each direction
   midih2_alt1_ep_t     alt1_ep[2]; // indexed by tusb_dir_t
   bool alt0_lost;                  // a setting 0 endpoint could not be restored: configured, not mounted
 
@@ -222,20 +223,6 @@ static uint32_t _tuh_tx_ump_write(midih2_interface_t* p_midi, const uint32_t* wo
 // Descriptor parsing
 //--------------------------------------------------------------------+
 
-// Whether another interface of the device opened ep_addr, for either setting: its streams have only setting 0's until
-// the device has switched
-static bool midih2_ep_addr_taken(const midih2_interface_t *p_midi, uint8_t ep_addr) {
-  const tusb_dir_t dir = tu_edpt_dir(ep_addr);
-  for (uint8_t idx = 0; idx < CFG_TUH_MIDI2; idx++) {
-    const midih2_interface_t *p_other = &_midi2_host[idx];
-    if (p_other != p_midi && p_other->daddr == p_midi->daddr &&
-        (ep_addr == p_other->alt0_ep[dir].bEndpointAddress || ep_addr == p_other->alt1_ep[dir].desc.bEndpointAddress)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 static bool midih2_alt0_endpoint_open(const midih2_interface_t *p_midi, const tusb_desc_endpoint_t *p_ep) {
   // the parsing loop already bounds bLength within the descriptor's end
   TU_VERIFY(tu_desc_len(p_ep) >= sizeof(tusb_desc_endpoint_t));
@@ -247,7 +234,7 @@ static bool midih2_alt0_endpoint_open(const midih2_interface_t *p_midi, const tu
              (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))));
   // not allowed by USB 2.0 9.6.3, but an HCD can report success (e.g. EHCI): giving up this setting 0 would then close
   // the other interface's endpoint
-  TU_VERIFY(!midih2_ep_addr_taken(p_midi, p_ep->bEndpointAddress));
+  TU_VERIFY(!usbh_edpt_bound(p_midi->daddr, p_ep->bEndpointAddress));
   TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep));
   return true;
 }
@@ -291,6 +278,8 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
         }
         // kept to restore it (midih2_alt0_reopen)
         p_midi->alt0_ep[tu_edpt_dir(p_ep->bEndpointAddress)] = *p_ep;
+        p_midi->alt0_ep_mask[tu_edpt_dir(p_ep->bEndpointAddress)] |=
+          (uint16_t) TU_BIT(tu_edpt_number(p_ep->bEndpointAddress));
         if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_IN) {
           tu_edpt_stream_open(&p_midi->ep_stream.rx, p_midi->daddr, p_ep, tu_edpt_packet_size(p_ep));
           tu_edpt_stream_clear(&p_midi->ep_stream.rx);
@@ -376,6 +365,9 @@ static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_de
     TU_VERIFY(midih2_alt1_reopen_desc_fit(p_midi->daddr, &alt1_ep->desc));
     alt1_ep->kind = MIDIH2_ALT1_EP_REOPEN;
   } else {
+    // another interface's endpoint, as in midih2_alt0_endpoint_open(): setting 0's own are bound by now too
+    TU_VERIFY(tu_bit_test(p_midi->alt0_ep_mask[dir], tu_edpt_number(ep_addr)) ||
+              !usbh_edpt_bound(p_midi->daddr, ep_addr));
     TU_ASSERT(tuh_edpt_open(p_midi->daddr, &alt1_ep->desc));
     // tuh_edpt_open() leaves this descriptor as it is: its size is the transfer length into _midi2_epbuf
     if (tu_edpt_packet_size(&alt1_ep->desc) > TUH_EPSIZE_BULK_MAX) {

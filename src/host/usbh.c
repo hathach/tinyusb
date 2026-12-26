@@ -1782,6 +1782,16 @@ bool usbh_edpt_busy(uint8_t dev_addr, uint8_t ep_addr) {
   return (dev->ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) != 0;
 }
 
+bool usbh_edpt_bound(uint8_t dev_addr, uint8_t ep_addr) {
+  const usbh_device_t* dev = get_device(dev_addr);
+  TU_VERIFY(dev);
+
+  const uint8_t epnum = tu_edpt_number(ep_addr);
+  TU_VERIFY(epnum < CFG_TUH_ENDPOINT_MAX);
+
+  return dev->ep2drv[epnum][tu_edpt_dir(ep_addr)] != TUSB_INDEX_INVALID_8;
+}
+
 bool usbh_edpt_clear_stall(uint8_t dev_addr, uint8_t ep_addr) {
   const usbh_device_t* dev = get_device(dev_addr);
   TU_VERIFY(dev && dev->connected);

@@ -254,6 +254,22 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return tu_edpt_packet_size(desc_ep) > 0;
 }
 
+// usbh binds the endpoints in what an open() returned, whatever the interface's class, only after it returned
+static uint16_t bound_ep[4][2]; // endpoint numbers per device address and tusb_dir_t
+
+static void bind_endpoints(uint8_t daddr, const uint8_t *desc, uint16_t len) {
+  for (const uint8_t *p = desc; p < desc + len; p = tu_desc_next(p)) {
+    if (tu_desc_type(p) == TUSB_DESC_ENDPOINT) {
+      const uint8_t ep_addr = ((const tusb_desc_endpoint_t *) p)->bEndpointAddress;
+      bound_ep[daddr][tu_edpt_dir(ep_addr)] |= (uint16_t) TU_BIT(tu_edpt_number(ep_addr));
+    }
+  }
+}
+
+bool usbh_edpt_bound(uint8_t dev_addr, uint8_t ep_addr) {
+  return tu_bit_test(bound_ep[dev_addr][tu_edpt_dir(ep_addr)], tu_edpt_number(ep_addr));
+}
+
 static bool device_connected; // false once usbh starts removing the device, ahead of its class close
 
 bool tuh_connected(uint8_t daddr) {
@@ -345,16 +361,18 @@ static void reset_records(void) {
   tu_memclr(&last_mount, sizeof(last_mount));
 }
 
-// What usbh does first: offer each unclaimed interface
+// What usbh does first: offer each unclaimed interface, and bind what the driver claimed
 static void open_interfaces(uint8_t daddr, const uint8_t *desc, uint16_t len) {
   const uint16_t alt0_len = midih2_open(0, daddr, (const tusb_desc_interface_t *) desc, len);
   TEST_ASSERT_TRUE(alt0_len > 0 && alt0_len < len);
+  bind_endpoints(daddr, desc, alt0_len);
 
   const uint8_t *alt1 = desc + alt0_len;
   const uint16_t alt1_len = (uint16_t) (len - alt0_len);
   TEST_ASSERT_EQUAL(TUSB_DESC_INTERFACE, alt1[1]);
   const uint16_t claimed = midih2_open(0, daddr, (const tusb_desc_interface_t *) alt1, alt1_len);
   TEST_ASSERT_TRUE(claimed == 0 || claimed == alt1_len);
+  bind_endpoints(daddr, alt1, claimed);
 }
 
 // Then configure each bound one
@@ -419,6 +437,7 @@ static void assert_ump_write_goes_to(uint8_t daddr, uint8_t ep_addr) {
 
 void setUp(void) {
   device_connected = true;
+  tu_memclr(bound_ep, sizeof(bound_ep));
   reset_records();
   close_supported = true;
   open_refused_ep = 0;
@@ -1098,6 +1117,51 @@ void test_alt0_repeating_other_interface_alt1_endpoint_does_not_close_it(void) {
   configure_interfaces(1);
   TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
   assert_ump_write_goes_to(1, 0x02);
+}
+
+// The endpoints of an interface of another class, bound ahead of the MIDI Streaming one
+static const uint8_t desc_hid_ep[] = {
+  7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 10,
+  7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 10
+};
+
+// The repeated address can belong to any class: setting 0 is refused without closing it
+void test_alt0_repeating_other_class_endpoint_does_not_close_it(void) {
+  bind_endpoints(1, desc_hid_ep, sizeof(desc_hid_ep));
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_ms2_repeats_alt1_out,
+                                   sizeof(desc_ms2_repeats_alt1_out)));
+  TEST_ASSERT_NULL(find_opened(0x02, 0));
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(0x03, closed[0]); // its own
+}
+
+// Setting 1 repeating it is not used: the device stays on setting 0, and the endpoint is neither opened nor closed
+void test_alt1_repeating_other_class_endpoint_stays_on_alt0(void) {
+  bind_endpoints(1, desc_hid_ep, sizeof(desc_hid_ep));
+  interface_set_result = XFER_RESULT_STALLED;
+  enumerate(1, desc_own_ep, sizeof(desc_own_ep));
+
+  TEST_ASSERT_EQUAL(2, opened_count); // setting 0's
+  TEST_ASSERT_EQUAL(0, closed_count);
+  TEST_ASSERT_EQUAL(0, interface_set_count);
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(0, last_mount.alt_setting_active);
+  assert_ump_write_goes_to(1, EP_OUT);
+}
+
+// Setting 0 with two OUT, setting 1 with the first of them: bound by then, but the interface's own
+static const uint8_t desc_alt1_uses_first_alt0_out[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT0_EP_DESC(0x02), ALT0_EP_DESC(EP_IN),
+  MS_ITF_DESC(1, 0x0200), ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0),
+  ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, EP_SIZE, 0)
+};
+
+void test_alt1_repeating_own_additional_alt0_endpoint_is_used(void) {
+  enumerate(1, desc_alt1_uses_first_alt0_out, sizeof(desc_alt1_uses_first_alt0_out));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
+  assert_ump_write_goes_to(1, EP_OUT);
 }
 
 // Another device's endpoints are its own: the same addresses are opened
