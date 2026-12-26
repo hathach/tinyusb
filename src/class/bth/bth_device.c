@@ -108,8 +108,6 @@ void btd_reset(uint8_t rhport) {
 }
 
 uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_t max_len) {
-  // Size of single alternative of ISO interface
-  const uint16_t iso_alt_itf_size = sizeof(tusb_desc_interface_t) + 2 * sizeof(tusb_desc_endpoint_t);
   const uint8_t *desc_end = (const uint8_t *) itf_desc + max_len;
 
   // Ensure this is BT Primary Controller (before walking descriptors this driver may not own)
@@ -130,8 +128,31 @@ uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_
   p_desc = tu_desc_edpt_next(p_desc, desc_end);
   p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &desc_epout, &desc_epin);
   TU_VERIFY(p_desc, 0); // the parser asserted
-  uint16_t drv_len = (uint16_t) (p_desc - (uint8_t const *) itf_desc);
-  TU_ASSERT(max_len >= iso_alt_itf_size + drv_len, 0); // the first ISO setting must follow
+
+  // Settings of the ISO interface, at least one is required
+  for (uint8_t i = 0; i < CFG_TUD_BTH_ISO_ALT_COUNT; ++i) {
+    tusb_desc_interface_t const *desc_iso = (tusb_desc_interface_t const *) p_desc;
+    if (!tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) ||
+        TUSB_DESC_INTERFACE != desc_iso->bDescriptorType ||
+        TUSB_CLASS_WIRELESS_CONTROLLER != desc_iso->bInterfaceClass ||
+        TUD_BT_APP_SUBCLASS != desc_iso->bInterfaceSubClass ||
+        TUD_BT_PROTOCOL_PRIMARY_CONTROLLER != desc_iso->bInterfaceProtocol) {
+      TU_ASSERT(i > 0, 0);
+      break;
+    }
+    TU_ASSERT(desc_iso->bNumEndpoints == 2 && desc_iso->bAlternateSetting < CFG_TUD_BTH_ISO_ALT_COUNT, 0);
+
+    tusb_desc_endpoint_t const *iso_ep[2]; // indexed by direction
+    p_desc = tu_desc_edpt_pair_parse(tu_desc_next(p_desc), desc_end, 2, TUSB_XFER_ISOCHRONOUS, &iso_ep[TUSB_DIR_OUT],
+                                     &iso_ep[TUSB_DIR_IN]);
+    TU_VERIFY(p_desc, 0); // the parser asserted
+    for (uint8_t dir = 0; dir < 2; ++dir) {
+      // every alternate uses the endpoints of the first one
+      TU_ASSERT(i == 0 || _btd_itf.ep_voice[dir] == iso_ep[dir]->bEndpointAddress, 0);
+      _btd_itf.ep_voice[dir] = iso_ep[dir]->bEndpointAddress;
+      _btd_itf.ep_voice_size[dir][desc_iso->bAlternateSetting] = (uint8_t) tu_edpt_packet_size(iso_ep[dir]);
+    }
+  }
 
   // The acl out transfer is the whole buffer, CFG_TUD_BTH_DATA_EPSIZE, which must be whole packets of the endpoint:
   // else a full last packet writes past the buffer on a controller that stores whole packets
@@ -148,70 +169,10 @@ uint16_t btd_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_
   _btd_itf.ep_acl_in = desc_epin->bEndpointAddress;
   _btd_itf.ep_acl_in_pkt_sz = tu_edpt_packet_size(desc_epin);
 
-  itf_desc = (tusb_desc_interface_t const *) p_desc;
-
   // Prepare for incoming data from host
   TU_ASSERT(usbd_edpt_xfer(rhport, _btd_itf.ep_acl_out, _btd_epbuf.epout_buf, CFG_TUD_BTH_DATA_EPSIZE, false), 0);
 
-  // Ensure this is still BT Primary Controller
-  TU_ASSERT(TUSB_CLASS_WIRELESS_CONTROLLER == itf_desc->bInterfaceClass &&
-                TUD_BT_APP_SUBCLASS == itf_desc->bInterfaceSubClass &&
-                TUD_BT_PROTOCOL_PRIMARY_CONTROLLER == itf_desc->bInterfaceProtocol,
-            0);
-  TU_ASSERT(itf_desc->bNumEndpoints == 2, 0);
-
-  uint8_t dir;
-
-  // NOTE: this ISO alternate-setting walk is not SuperSpeed-companion aware (no SS BTH
-  // template exists and no DCD supports SS isochronous yet); extend with
-  // tu_desc_edpt_next when SS ISO lands.
-  tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
-  TU_ASSERT(itf_desc->bAlternateSetting < CFG_TUD_BTH_ISO_ALT_COUNT, 0);
-  TU_ASSERT(desc_ep->bDescriptorType == TUSB_DESC_ENDPOINT, 0);
-  dir = tu_edpt_dir(desc_ep->bEndpointAddress);
-  _btd_itf.ep_voice[dir] = desc_ep->bEndpointAddress;
-  // Store endpoint size for alternative
-  _btd_itf.ep_voice_size[dir][itf_desc->bAlternateSetting] = (uint8_t) tu_edpt_packet_size(desc_ep);
-
-  desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep);
-  TU_ASSERT(desc_ep->bDescriptorType == TUSB_DESC_ENDPOINT, 0);
-  dir = tu_edpt_dir(desc_ep->bEndpointAddress);
-  _btd_itf.ep_voice[dir] = desc_ep->bEndpointAddress;
-  // Store endpoint size for alternative
-  _btd_itf.ep_voice_size[dir][itf_desc->bAlternateSetting] = (uint8_t) tu_edpt_packet_size(desc_ep);
-  drv_len += iso_alt_itf_size;
-
-  for (int i = 1; i < CFG_TUD_BTH_ISO_ALT_COUNT && drv_len + iso_alt_itf_size <= max_len; ++i) {
-    // Make sure rest of alternatives matches
-    itf_desc = (tusb_desc_interface_t const *) tu_desc_next(desc_ep);
-    if (itf_desc->bDescriptorType != TUSB_DESC_INTERFACE ||
-        TUSB_CLASS_WIRELESS_CONTROLLER != itf_desc->bInterfaceClass ||
-        TUD_BT_APP_SUBCLASS != itf_desc->bInterfaceSubClass ||
-        TUD_BT_PROTOCOL_PRIMARY_CONTROLLER != itf_desc->bInterfaceProtocol) {
-      // Not an Iso interface instance
-      break;
-    }
-    TU_ASSERT(itf_desc->bAlternateSetting < CFG_TUD_BTH_ISO_ALT_COUNT, 0);
-
-    desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
-    dir = tu_edpt_dir(desc_ep->bEndpointAddress);
-    // Verify that alternative endpoint are same as first ones
-    TU_ASSERT(desc_ep->bDescriptorType == TUSB_DESC_ENDPOINT &&
-                  _btd_itf.ep_voice[dir] == desc_ep->bEndpointAddress,
-              0);
-    _btd_itf.ep_voice_size[dir][itf_desc->bAlternateSetting] = (uint8_t) tu_edpt_packet_size(desc_ep);
-
-    desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(desc_ep);
-    dir = tu_edpt_dir(desc_ep->bEndpointAddress);
-    // Verify that alternative endpoint are same as first ones
-    TU_ASSERT(desc_ep->bDescriptorType == TUSB_DESC_ENDPOINT &&
-                  _btd_itf.ep_voice[dir] == desc_ep->bEndpointAddress,
-              0);
-    _btd_itf.ep_voice_size[dir][itf_desc->bAlternateSetting] = (uint8_t) tu_edpt_packet_size(desc_ep);
-    drv_len += iso_alt_itf_size;
-  }
-
-  return drv_len;
+  return (uint16_t) (p_desc - (uint8_t const *) itf_desc);
 }
 
 // Invoked when a control transfer occurred on an interface of this class

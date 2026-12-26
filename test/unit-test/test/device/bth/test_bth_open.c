@@ -25,7 +25,9 @@ enum { EP_EVENT = 0x81, EP_IN = 0x82, EP_OUT = 0x02, EP_IN2 = 0x83, EP_ISO_IN = 
 #define BT_ITF(_num, _alt, _eps) \
   ITF_DESC(_num, _alt, _eps, TUD_BT_APP_CLASS, TUD_BT_APP_SUBCLASS, TUD_BT_PROTOCOL_PRIMARY_CONTROLLER)
 #define ISO_EP(_ep, _size) 7, TUSB_DESC_ENDPOINT, _ep, TUSB_XFER_ISOCHRONOUS, U16_TO_U8S_LE(_size), 1
+#define ISO_EP9(_ep, _size) 9, TUSB_DESC_ENDPOINT, _ep, TUSB_XFER_ISOCHRONOUS, U16_TO_U8S_LE(_size), 1, 0, 0
 #define HCI_HEAD BT_ITF(0, 0, 3), INTERRUPT_EP(EP_EVENT, 16)
+#define ACL_PAIR BULK_EP(EP_IN, 64), BULK_EP(EP_OUT, 64)
 #define ISO_ITF BT_ITF(1, 0, 2), ISO_EP(EP_ISO_IN, 0), ISO_EP(EP_ISO_OUT, 0)
 
 EDPT_OPEN_TEST_CALLBACKS
@@ -64,6 +66,28 @@ void test_zlp_out_listed_first(void) {
 void test_open_takes_descriptors_that_extend_an_endpoint(void) {
   const uint8_t desc[] = { HCI_HEAD, BULK_EP(EP_IN, 64), CS_EP_DESC, BULK_EP(EP_OUT, 64), CS_EP_DESC, ISO_ITF };
   expect_open(desc, sizeof(desc));
+}
+
+void test_open_takes_long_iso_endpoints(void) {
+  const uint8_t desc[] = { HCI_HEAD, ACL_PAIR,
+                           BT_ITF(1, 0, 2), ISO_EP9(EP_ISO_IN, 0), ISO_EP9(EP_ISO_OUT, 0),
+                           BT_ITF(1, 1, 2), ISO_EP9(EP_ISO_IN, 9), ISO_EP9(EP_ISO_OUT, 9) };
+  expect_open(desc, sizeof(desc));
+}
+
+void test_open_takes_descriptors_that_extend_an_iso_endpoint(void) {
+  const uint8_t desc[] = { HCI_HEAD, ACL_PAIR,
+                           BT_ITF(1, 0, 2), ISO_EP(EP_ISO_IN, 0), CS_EP_DESC, ISO_EP(EP_ISO_OUT, 0), CS_EP_DESC,
+                           BT_ITF(1, 1, 2), ISO_EP(EP_ISO_IN, 9), CS_EP_DESC, ISO_EP(EP_ISO_OUT, 9), CS_EP_DESC };
+  expect_open(desc, sizeof(desc));
+}
+
+void test_refuse_bad_iso_setting(void) {
+  const uint8_t other_ep[] = { HCI_HEAD, ACL_PAIR, ISO_ITF, BT_ITF(1, 1, 2), ISO_EP(0x84, 9), ISO_EP(EP_ISO_OUT, 9) };
+  const uint8_t truncated[] = { HCI_HEAD, ACL_PAIR, ISO_ITF, BT_ITF(1, 1, 2), ISO_EP9(EP_ISO_IN, 9),
+                                ISO_EP9(EP_ISO_OUT, 9) };
+  expect_refused(other_ep, sizeof(other_ep));
+  expect_refused(truncated, sizeof(truncated) - 1);
 }
 
 void test_refuse_bad_bulk_pair(void) {
