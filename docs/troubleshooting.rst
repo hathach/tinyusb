@@ -241,6 +241,17 @@ ESP32 Issues
 - ESP32-S2/S3/P4 have different USB capabilities
 - DMA configuration varies between models
 
+**"chip revision check failed. Required <= v1.99" on Metro ESP32-P4**:
+
+One image cannot run on both chip v3.x and older chips. The default is for early boards (v0.1 to v1.99). For a board
+with chip v3.1 or later, build with ``ESP32P4_REV3=1`` in a new build directory, since an existing one keeps its chip
+revision. This requires ESP-IDF v5.5.3 or later.
+
+.. code-block:: bash
+
+   $ cd examples/device/cdc_msc_freertos
+   $ idf.py -B build-rev3 -DBOARD=adafruit_metro_esp32p4 -DESP32P4_REV3=1 build
+
 Advanced Debugging
 ==================
 
