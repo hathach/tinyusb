@@ -2,22 +2,23 @@
 
 libFuzzer harnesses for the device and host stacks, built with CMake on the host:
 
-| Harness     | Exercises                                                          |
-|-------------|--------------------------------------------------------------------|
-| `cdc`       | device stack + CDC, through the synthetic controller `dcd_fuzz.cc` |
-| `msc`       | device stack + MSC                                                 |
-| `net`       | device stack + CDC and ECM/RNDIS                                   |
-| `net_ncm`   | the NCM receive validator alone                                    |
-| `usbh_enum` | host configuration enumeration with synthetic control completions  |
-| `hid_parse` | host HID report descriptor parser and its carried Usage Page       |
+| Harness        | Exercises                                                          |
+|----------------|--------------------------------------------------------------------|
+| `cdc`          | device stack + CDC, through the synthetic controller `dcd_fuzz.cc` |
+| `msc`          | device stack + MSC                                                 |
+| `net`          | device stack + CDC and ECM/RNDIS                                   |
+| `net_ncm`      | the NCM receive validator alone                                    |
+| `net_dhcp_dns` | the DHCP and DNS servers of `lib/networking` over lwIP's pbufs     |
+| `usbh_enum`    | host configuration enumeration with synthetic control completions  |
+| `hid_parse`    | host HID report descriptor parser and its carried Usage Page       |
 
 The device synthetic controller never completes a transfer, so only bus events and SETUP packets reach the stack; see
 `.oss-scanner/threat_model.md` for the current limits.
 
 ## Build and run
 
-Needs clang with the libFuzzer runtime, lld and CMake >= 3.20 (>= 3.24 for the Make entry points). `net` needs
-`lib/lwip` headers: `python3 tools/get_deps.py lib/lwip`.
+Needs clang with the libFuzzer runtime, lld and CMake >= 3.20 (>= 3.24 for the Make entry points). `net` and
+`net_dhcp_dns` need `lib/lwip`: `python3 tools/get_deps.py lib/lwip`.
 
 ```sh
 CC=clang CXX=clang++ cmake -S test/fuzz -B test/fuzz/_build
