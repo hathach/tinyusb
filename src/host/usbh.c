@@ -2168,6 +2168,7 @@ enum {
   ENUM_ADDR0_DEVICE_DESC,
   ENUM_SET_ADDR,
   ENUM_GET_DEVICE_DESC,
+  // each string's *_LEN is followed by the state that reads it: enum_get_string_first() may skip that one
   ENUM_GET_STRING_LANGUAGE_ID_LEN,
   ENUM_GET_STRING_LANGUAGE_ID,
   ENUM_GET_STRING_MANUFACTURER_LEN,
@@ -2204,6 +2205,20 @@ TU_ATTR_ALWAYS_INLINE static inline uintptr_t enum_user_data(uintptr_t state) {
 // true if the request was sent by an earlier attempt, see enum_user_data()
 TU_ATTR_ALWAYS_INLINE static inline bool enum_gen_is_stale(const tuh_xfer_t *xfer) {
   return (uint8_t) (xfer->user_data >> 8) != _usbh_data.enum_gen;
+}
+
+// Read a string's length only, for read_state to read it whole: a longer first read overflows some devices' buffer.
+// The WCH touch controller 27C0:0859 is read whole at once, up to 255 bytes, and read_state is skipped: it withholds its
+// multi-touch reports from a host that reads the length first (#4346).
+static bool enum_get_string_first(uint8_t daddr, const usbh_device_t *dev, uint8_t index, uint16_t langid,
+                                  uint8_t read_state) {
+  uint16_t len = 2;
+  if (dev->desc_device.idVendor == tu_htole16(0x27C0) && dev->desc_device.idProduct == tu_htole16(0x0859)) {
+    len = tu_min16(255, CFG_TUH_ENUMERATION_BUFSIZE);
+    read_state++;
+  }
+  return tuh_descriptor_get_string(daddr, index, langid, _usbh_epbuf.ctrl, len, process_enumeration,
+                                   enum_user_data(read_state));
 }
 
 enum {
@@ -2512,8 +2527,6 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       break;
     }
 
-    // For string descriptor (langid, manufacturer, product, serila): always get the first 2 bytes
-    // to determine the length first. otherwise, some device may have buffer overflow.
     case ENUM_GET_STRING_LANGUAGE_ID_LEN: {
       // save the received device descriptor
       tusb_desc_device_t const *desc_device = (tusb_desc_device_t const *) _usbh_epbuf.ctrl;
@@ -2521,8 +2534,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       memcpy(&dev->desc_device, (const uint8_t*) desc_device + offsetof(tusb_desc_device_t, bcdUSB), sizeof(desc_device_noheader_t));
 
       tuh_enum_descriptor_device_cb(daddr, desc_device); // callback
-      is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, 2, process_enumeration,
-                                                         enum_user_data(ENUM_GET_STRING_LANGUAGE_ID));
+      is_enum_failed = !enum_get_string_first(daddr, dev, 0, 0, ENUM_GET_STRING_LANGUAGE_ID);
       break;
     }
 
@@ -2539,8 +2551,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         langid = tu_le16toh(desc_langid->utf16le[0]); // previous request is langid
       }
       if (dev->desc_device.iManufacturer != 0) {
-        is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iManufacturer, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_MANUFACTURER));
+        is_enum_failed = !enum_get_string_first(daddr, dev, dev->desc_device.iManufacturer, langid,
+                                                ENUM_GET_STRING_MANUFACTURER);
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2563,8 +2575,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         if (state == ENUM_GET_STRING_PRODUCT_LEN) {
           langid = tu_le16toh(xfer->setup->wIndex); // get langid from previous setup packet if not fall through
         }
-        is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iProduct, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_PRODUCT));
+        is_enum_failed = !enum_get_string_first(daddr, dev, dev->desc_device.iProduct, langid,
+                                                ENUM_GET_STRING_PRODUCT);
         break;
       }
       TU_ATTR_FALLTHROUGH;
@@ -2586,8 +2598,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
         if (state == ENUM_GET_STRING_SERIAL_LEN) {
           langid = tu_le16toh(xfer->setup->wIndex); // get langid from previous setup packet if not fall through
         }
-        is_enum_failed = !tuh_descriptor_get_string(daddr, dev->desc_device.iSerialNumber, langid, _usbh_epbuf.ctrl, 2,
-                                                    process_enumeration, enum_user_data(ENUM_GET_STRING_SERIAL));
+        is_enum_failed = !enum_get_string_first(daddr, dev, dev->desc_device.iSerialNumber, langid,
+                                                ENUM_GET_STRING_SERIAL);
         break;
       }
       TU_ATTR_FALLTHROUGH;
