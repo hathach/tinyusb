@@ -54,12 +54,13 @@ void hcd_device_close(uint8_t rhport, uint8_t daddr) {
   (void) daddr;
 }
 
-uint8_t hcd_edpt_open_count; // reset by the suites that read it
+uint8_t  hcd_edpt_open_count; // reset by the suites that read it
+uint16_t hcd_edpt_open_mps;   // wMaxPacketSize of the last open, as the HCD reads it
 
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, const tusb_desc_endpoint_t *ep_desc) {
   (void) rhport;
   (void) daddr;
-  (void) ep_desc;
+  hcd_edpt_open_mps = tu_le16toh(ep_desc->wMaxPacketSize);
   hcd_edpt_open_count++;
   return true;
 }

@@ -959,7 +959,7 @@ void test_alt1_reopen_oversized_bulk_stays_on_alt0(void) {
   TEST_ASSERT_EQUAL(EP_SIZE, last_xfer_len);
 }
 
-// A full-speed bulk size of 512 gets tuh_edpt_open()'s rewrite to 64 while parsing, and is used
+// A full-speed bulk size of 512 is fixed to 64 while parsing, as tuh_edpt_open() opens it, and is used
 void test_alt1_reopen_full_speed_bulk_512_is_used_as_64(void) {
   enumerate(1, desc_same_addr_bulk_512, sizeof(desc_same_addr_bulk_512));
 

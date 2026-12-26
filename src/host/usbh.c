@@ -1745,10 +1745,13 @@ bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
   // EP0 is usbh's, usbh keeps no state for an endpoint number from CFG_TUH_ENDPOINT_MAX up
   const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
   TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
-  // enumeration already fixed the configuration descriptor, this covers descriptors the application opens itself
-  edpt_fix_packet_size((tusb_desc_endpoint_t *)(uintptr_t)desc_ep, tuh_speed_get(dev_addr));
-  TU_ASSERT(tu_edpt_validate(desc_ep, tuh_speed_get(dev_addr)));
-  return hcd_edpt_open(usbh_get_rhport(dev_addr), dev_addr, desc_ep);
+  // enumeration already fixed the configuration descriptor, this covers descriptors the application opens itself: fixed
+  // in a copy, they can be read-only
+  const tusb_speed_t   speed    = tuh_speed_get(dev_addr);
+  tusb_desc_endpoint_t desc_fix = *desc_ep;
+  edpt_fix_packet_size(&desc_fix, speed);
+  TU_ASSERT(tu_edpt_validate(&desc_fix, speed));
+  return hcd_edpt_open(usbh_get_rhport(dev_addr), dev_addr, &desc_fix);
 }
 
 bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr) {

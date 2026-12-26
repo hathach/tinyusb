@@ -355,7 +355,9 @@ void test_clear_stall_rejects_invalid_target(void) {
   TEST_ASSERT_EQUAL(0, clear_stall_count);
 }
 
-extern uint8_t hcd_edpt_open_count; // usbh_test_hcd_stubs.c
+// usbh_test_hcd_stubs.c
+extern uint8_t  hcd_edpt_open_count;
+extern uint16_t hcd_edpt_open_mps;
 
 static bool open_bulk(uint8_t ep_addr) {
   tusb_desc_endpoint_t desc_ep = {
@@ -381,9 +383,10 @@ void test_edpt_open_rejects_invalid_target(void) {
   TEST_ASSERT_EQUAL(1, hcd_edpt_open_count);
 }
 
-// Open an endpoint of `speed` whose wMaxPacketSize is `mps`, and return what is left of it, 0 when it is refused
+// Open an endpoint of `speed` whose wMaxPacketSize is `mps`, and return the one the HCD gets, 0 when it is refused.
+// The caller's descriptor can be read-only: it is left as it was
 static uint16_t open_with_mps(tusb_speed_t speed, tusb_xfer_type_t type, uint16_t mps) {
-  tusb_desc_endpoint_t desc_ep = {
+  const tusb_desc_endpoint_t desc_ep = {
     .bLength          = sizeof(tusb_desc_endpoint_t),
     .bDescriptorType  = TUSB_DESC_ENDPOINT,
     .bEndpointAddress = EP_BULK_IN,
@@ -392,7 +395,9 @@ static uint16_t open_with_mps(tusb_speed_t speed, tusb_xfer_type_t type, uint16_
     .bInterval        = 1,
   };
   get_device(DADDR)->bus_info.speed = speed;
-  return tuh_edpt_open(DADDR, &desc_ep) ? tu_le16toh(desc_ep.wMaxPacketSize) : 0;
+  const bool opened = tuh_edpt_open(DADDR, &desc_ep);
+  TEST_ASSERT_EQUAL_HEX16(mps, tu_le16toh(desc_ep.wMaxPacketSize));
+  return opened ? hcd_edpt_open_mps : 0;
 }
 
 // USB 2.0 Table 9-13: bits 15..13 are reserved, 12..11 count additional transactions of a highspeed isochronous or

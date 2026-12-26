@@ -254,7 +254,7 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
                      (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))),
                   NULL);
         TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep), NULL);
-        // kept as opened, after tuh_edpt_open() which can rewrite a bulk size, to restore it (midih2_alt0_reopen)
+        // kept to restore it (midih2_alt0_reopen)
         p_midi->alt0_ep[tu_edpt_dir(p_ep->bEndpointAddress)] = *p_ep;
         if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_IN) {
           tu_edpt_stream_open(&p_midi->ep_stream.rx, p_midi->daddr, p_ep, tu_edpt_packet_size(p_ep));
@@ -295,11 +295,12 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
   return p_desc;
 }
 
-// Settle while parsing what tuh_edpt_open() would rewrite or refuse in an endpoint opened only when
-// setting 0's is swapped out (MIDIH2_ALT1_EP_REOPEN), so a descriptor it cannot use keeps setting 0
+// Check while parsing what tuh_edpt_open() would refuse in an endpoint opened only when setting 0's
+// is swapped out (MIDIH2_ALT1_EP_REOPEN), so a descriptor it cannot use keeps setting 0
 static bool midih2_alt1_reopen_desc_fit(uint8_t daddr, tusb_desc_endpoint_t *desc) {
   const tusb_speed_t speed = tuh_speed_get(daddr);
-  // tuh_edpt_open()'s rewrite of a bulk size some full-speed devices report as 512
+  // a bulk size some full-speed devices report as 512, normally fixed by enumeration: tuh_edpt_open() fixes only the
+  // HCD's copy, the stream takes its size from this one
   if (desc->bmAttributes.xfer == TUSB_XFER_BULK && tu_edpt_packet_size(desc) > 64 && speed == TUSB_SPEED_FULL) {
     desc->wMaxPacketSize = tu_htole16(64);
   }
@@ -329,7 +330,7 @@ static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_de
     return true;
   }
 
-  // a bulk size is bounded after the open, which can rewrite it. An Interrupt IN one must also be the power of 2 the
+  // a bulk size is bounded below, with its open or check. An Interrupt IN one must also be the power of 2 the
   // receive stream needs, else the device stays on setting 0; OUT sends whole UMPs of any size (_tuh_tx_start_xfer)
   TU_VERIFY(type == TUSB_XFER_BULK ||
             (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
@@ -341,7 +342,7 @@ static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_de
     alt1_ep->kind = MIDIH2_ALT1_EP_REOPEN;
   } else {
     TU_ASSERT(tuh_edpt_open(p_midi->daddr, &alt1_ep->desc));
-    // after tuh_edpt_open(), which can rewrite a bulk size: the transfer length follows it into _midi2_epbuf
+    // tuh_edpt_open() leaves this descriptor as it is: its size is the transfer length into _midi2_epbuf
     if (tu_edpt_packet_size(&alt1_ep->desc) > TUH_EPSIZE_BULK_MAX) {
       (void) tuh_edpt_close(p_midi->daddr, ep_addr);
       return false;
