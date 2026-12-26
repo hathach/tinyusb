@@ -232,6 +232,13 @@ static bool retry_complete(uint8_t daddr, const tuh_msc_complete_data_t *cb_data
   return true;
 }
 
+static uint8_t mount_count;
+
+void tuh_msc_mount_cb(uint8_t dev_addr) {
+  (void) dev_addr;
+  mount_count++;
+}
+
 void tuh_msc_umount_cb(uint8_t dev_addr) {
   (void) dev_addr;
 }
@@ -307,6 +314,7 @@ void setUp(void) {
   xfer_fail_index = UINT8_MAX;
   complete_count  = 0;
   set_config_count = 0;
+  mount_count     = 0;
   retry_submitted = false;
   ctrl_count      = 0;
   ctrl_fail_index = UINT8_MAX;
@@ -644,18 +652,6 @@ void test_msc_host_csw_residue_above_length_fails(void) {
   assert_bad_csw_fails(MSC_CSW_SIGNATURE, 0x1234, MSC_CSW_STATUS_FAILED, 1);
 }
 
-// A Phase Error's residue is not meaningful (6.3.2): it is reported as the device sent it
-void test_msc_host_csw_phase_error_any_residue_reported(void) {
-  enumerate();
-  start_no_data_cb(record_complete);
-  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = 0x1234, .data_residue = 7,
-                         .status = MSC_CSW_STATUS_PHASE_ERROR};
-  reply_csw_raw(&csw);
-  TEST_ASSERT_EQUAL(1, complete_count);
-  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
-  TEST_ASSERT_EQUAL(7, complete_csw.data_residue);
-}
-
 // A failed CBW transfer leaves nothing pending: the command must still complete
 void test_msc_host_cbw_failed_completes(void) {
   enumerate();
@@ -942,14 +938,18 @@ void test_msc_host_enum_read_capacity_phase_error(void) {
   assert_enum_fenced(5);
 }
 
-// Deferred to #3985, not correct BOT recovery: a device Phase Error after mount does not fence the interface yet.
-// Replace this when that issue lands.
-void test_msc_host_mounted_phase_error_not_fenced_yet(void) {
+// also once mounted, already in the completion callback, which gets the CSW as the device sent it: a Phase Error's
+// residue is not meaningful (6.3.2)
+void test_msc_host_mounted_phase_error_fences(void) {
   enumerate();
-  start_no_data_cb(record_complete);
-  reply_csw(MSC_CSW_STATUS_PHASE_ERROR);
+  start_no_data_cb(retry_complete);
+  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = 0x1234, .data_residue = 7,
+                         .status = MSC_CSW_STATUS_PHASE_ERROR};
+  reply_csw_raw(&csw);
   TEST_ASSERT_EQUAL(1, complete_count);
-  TEST_ASSERT_TRUE(tuh_msc_ready(DADDR));
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PHASE_ERROR, complete_csw.status);
+  TEST_ASSERT_EQUAL(7, complete_csw.data_residue);
+  assert_fenced(2, 1);
 }
 
 // a plain command failure is not a Phase Error: the device is in sync, so the interface is not fenced
@@ -1591,4 +1591,298 @@ void test_msc_host_command_preempts_reset_admission(void) {
   reply_csw_passed();
   TEST_ASSERT_EQUAL(1, complete_count);
   TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
+}
+
+//--------------------------------------------------------------------+
+// STALLed data and status stage (BOT 1.0 6.7.2, 6.7.3, Figure 2)
+//--------------------------------------------------------------------+
+enum {
+  STALL_LEN = 4096,
+};
+
+// a command whose data stage STALLs after `received` bytes: the last of 2 transfers
+static void start_data_stalled(uint8_t dir, uint32_t received, tuh_msc_complete_cb_t complete_cb) {
+  const msc_cbw_t cbw = {.signature = MSC_CBW_SIGNATURE, .tag = 0x1234, .total_bytes = STALL_LEN, .dir = dir};
+  TEST_ASSERT_TRUE(tuh_msc_scsi_command(DADDR, &cbw, data, complete_cb, 0));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, dir ? EP_IN : EP_OUT, XFER_RESULT_STALLED, received));
+}
+
+static void enumerate_for_stall(void) {
+  enumerate();
+  reset_counters();
+}
+
+static void csw_stalled(void) {
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_STALLED, 0));
+}
+
+// nothing but the Clear HALT is pending: no CSW read, no completion, no other command or recovery
+static void assert_clearing(uint8_t requests, uint8_t ep_addr, uint8_t submitted) {
+  TEST_ASSERT_EQUAL(requests, ctrl_count);
+  assert_request((uint8_t) (requests - 1), 0x02, TUSB_REQ_CLEAR_FEATURE, TUSB_REQ_FEATURE_EDPT_HALT, ep_addr);
+  TEST_ASSERT_EQUAL(requests - 1, clear_stall_count); // the host's toggle only once the device took the request
+  TEST_ASSERT_EQUAL(submitted, xfer_count);
+  TEST_ASSERT_EQUAL(0, complete_count);
+  TEST_ASSERT_FALSE(tuh_msc_ready(DADDR));
+  TEST_ASSERT_FALSE(tuh_msc_test_unit_ready(DADDR, 0, record_complete, 0));
+  TEST_ASSERT_FALSE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
+}
+
+// the halt is cleared on both sides and the CSW is read
+static void assert_cleared(uint8_t requests, uint8_t ep_addr, uint8_t submitted) {
+  TEST_ASSERT_EQUAL(requests, ctrl_count);
+  TEST_ASSERT_EQUAL(requests, clear_stall_count);
+  TEST_ASSERT_EQUAL_HEX8(ep_addr, clear_stall_ep[requests - 1]);
+  TEST_ASSERT_EQUAL(submitted, xfer_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, xfer_ep[submitted - 1]);
+  TEST_ASSERT_EQUAL(BULK_MPS, xfer_len[submitted - 1]);
+}
+
+static void check_data_stall(uint8_t dir, uint8_t ep_addr, uint8_t status) {
+  start_data_stalled(dir, 512, record_complete);
+  assert_clearing(1, ep_addr, 2);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  assert_cleared(1, ep_addr, 3);
+
+  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = 0x1234, .data_residue = STALL_LEN - 512,
+                         .status = status};
+  reply_csw_raw(&csw);
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(status, complete_csw.status);
+  TEST_ASSERT_EQUAL(STALL_LEN - 512, complete_csw.data_residue);
+  assert_unfenced();
+}
+
+void test_msc_host_data_in_stall_cleared_before_csw(void) {
+  enumerate_for_stall();
+  check_data_stall(TUSB_DIR_IN_MASK, EP_IN, MSC_CSW_STATUS_FAILED);
+}
+
+void test_msc_host_data_out_stall_cleared_before_csw(void) {
+  enumerate_for_stall();
+  check_data_stall(TUSB_DIR_OUT, EP_OUT, MSC_CSW_STATUS_PASSED); // a device may take less than offered
+}
+
+// the data received before the STALL counts, also of a tail received through the endpoint buffer
+void test_msc_host_data_stall_keeps_bounced_tail(void) {
+  enumerate_for_stall();
+  start_data_in_len(36);
+  memset(xfer_buf[1], 0x5A, 8);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_STALLED, 8));
+  TEST_ASSERT_EQUAL_HEX8(0x5A, data[7]);
+  TEST_ASSERT_EQUAL_HEX8(0xA5, data[8]);
+
+  complete_ctrl(XFER_RESULT_FAILED);
+  TEST_ASSERT_EQUAL(28, complete_csw.data_residue);
+}
+
+// a Passed CSW claiming no residue after a short data stage: the bytes that never arrived are reported
+static void assert_short_data_residue(uint32_t reported, uint32_t expected) {
+  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = 0x1234, .data_residue = reported,
+                         .status = MSC_CSW_STATUS_PASSED};
+  reply_csw_raw(&csw);
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PASSED, complete_csw.status);
+  TEST_ASSERT_EQUAL(expected, complete_csw.data_residue);
+  assert_unfenced();
+}
+
+void test_msc_host_short_data_passed_reports_missing_bytes(void) {
+  enumerate_for_stall();
+  start_data_in_len(STALL_LEN);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512));
+  assert_short_data_residue(0, STALL_LEN - 512);
+}
+
+void test_msc_host_stalled_data_passed_reports_missing_bytes(void) {
+  enumerate_for_stall();
+  start_data_stalled(TUSB_DIR_IN_MASK, 512, record_complete);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  assert_short_data_residue(0, STALL_LEN - 512);
+}
+
+// all bytes moved, but the device processed or padded fewer (BOT 1.0 5.2)
+void test_msc_host_larger_device_residue_kept(void) {
+  enumerate_for_stall();
+  start_data_in_len(STALL_LEN);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, STALL_LEN));
+  assert_short_data_residue(100, 100);
+}
+
+void test_msc_host_csw_stall_cleared_and_read_again(void) {
+  enumerate_for_stall();
+  start_no_data_cb(record_complete);
+  csw_stalled();
+  assert_clearing(1, EP_IN, 2);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  assert_cleared(1, EP_IN, 3);
+
+  reply_csw_passed();
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PASSED, complete_csw.status);
+  assert_unfenced();
+}
+
+// a STALLed data stage does not use up the CSW's second read (6.7.2 steps 3 and 5)
+void test_msc_host_data_and_csw_stall_then_csw(void) {
+  enumerate_for_stall();
+  start_data_stalled(TUSB_DIR_OUT, 0, record_complete);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  csw_stalled();
+  assert_clearing(2, EP_IN, 3);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  assert_cleared(2, EP_IN, 4);
+  reply_csw(MSC_CSW_STATUS_FAILED);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_FAILED, complete_csw.status);
+  assert_unfenced();
+}
+
+// the second read is the last one, and each command has its own
+void test_msc_host_csw_stalled_twice_fences(void) {
+  enumerate_for_stall();
+  start_no_data_cb(record_complete);
+  csw_stalled();
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  reply_csw_passed();
+  reset_counters();
+
+  start_no_data_cb(retry_complete);
+  csw_stalled();
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  csw_stalled();
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  assert_submit_fail_completed(3, 0);
+
+  // and Reset Recovery still brings the interface back
+  reset_counters();
+  TEST_ASSERT_TRUE(tuh_msc_reset(DADDR, record_reset, RESET_ARG));
+  complete_recovery();
+  TEST_ASSERT_TRUE(reset_success);
+  assert_unfenced();
+}
+
+// A Clear HALT that is not accepted or fails, or whose host toggle reset or CSW read is refused, completes the command
+// and fences the interface
+void test_msc_host_stall_not_cleared_fences(void) {
+  enum { DATA_IN, DATA_OUT, CSW };
+  const struct {
+    uint8_t       stalled;
+    uint8_t       ctrl_fail;   // ctrl_count value refused
+    xfer_result_t result;      // XFER_RESULT_INVALID: the request was refused
+    uint8_t       toggle_fail; // endpoint whose host toggle reset fails
+    uint8_t       xfer_fail;   // xfer_count value refused
+    uint8_t       submitted;
+  } cases[] = {
+    {CSW,      0,         XFER_RESULT_INVALID, 0,      UINT8_MAX, 2},
+    {DATA_IN,  UINT8_MAX, XFER_RESULT_FAILED,  0,      UINT8_MAX, 2},
+    {CSW,      UINT8_MAX, XFER_RESULT_ABORTED, 0,      UINT8_MAX, 2}, // the application aborted EP0
+    {DATA_OUT, UINT8_MAX, XFER_RESULT_SUCCESS, EP_OUT, UINT8_MAX, 2},
+    {DATA_IN,  UINT8_MAX, XFER_RESULT_SUCCESS, 0,      2,         3},
+  };
+  for (size_t i = 0; i < TU_ARRAY_SIZE(cases); i++) {
+    msch_close(DADDR);
+    set_config_count = 0;
+    mount_bot_interface();
+    enumerate_for_stall();
+    ctrl_fail_index     = cases[i].ctrl_fail;
+    clear_stall_fail_ep = cases[i].toggle_fail;
+    xfer_fail_index     = cases[i].xfer_fail;
+    if (cases[i].stalled == CSW) {
+      start_no_data_cb(retry_complete);
+      csw_stalled();
+    } else {
+      start_data_stalled(cases[i].stalled == DATA_IN ? TUSB_DIR_IN_MASK : TUSB_DIR_OUT, 512, retry_complete);
+    }
+    if (cases[i].result != XFER_RESULT_INVALID) {
+      complete_ctrl(cases[i].result);
+    }
+    ctrl_fail_index     = UINT8_MAX;
+    clear_stall_fail_ep = 0;
+    xfer_fail_index     = UINT8_MAX;
+    assert_submit_fail_completed(cases[i].submitted, cases[i].stalled == CSW ? 0 : STALL_LEN - 512);
+  }
+}
+
+// a transaction error is no STALL: whether the device sent its last packets is unknown, so no CSW is trusted
+void test_msc_host_data_stage_failed_fences(void) {
+  enumerate_for_stall();
+  start_data_in_cb(retry_complete);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_FAILED, 512));
+  TEST_ASSERT_EQUAL(0, ctrl_count);
+  assert_submit_fail_completed(2, sizeof(data) - 512);
+}
+
+// usbh fails the request before closing the driver; the command goes with the interface
+void test_msc_host_unplug_during_stall_clear(void) {
+  enumerate_for_stall();
+  start_data_stalled(TUSB_DIR_IN_MASK, 0, record_complete);
+  device_connected = false;
+  complete_ctrl(XFER_RESULT_FAILED);
+  unplug();
+  TEST_ASSERT_EQUAL(2, xfer_count);
+  TEST_ASSERT_EQUAL(0, clear_stall_count);
+  TEST_ASSERT_EQUAL(0, complete_count);
+}
+
+// Read Capacity STALLs its data and fails: the enumeration ends unmounted, not fenced
+void test_msc_host_enum_read_capacity_data_stall(void) {
+  get_max_lun_stalled();
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  reply_csw_passed();
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_STALLED, 0));
+  TEST_ASSERT_EQUAL(0, set_config_count);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  reply_csw(MSC_CSW_STATUS_FAILED);
+  assert_enum_ended_unmounted(5);
+}
+
+// Read Capacity's data ends short, STALLed or not, and yet the command passes: what the buffer held before is no
+// capacity, so the interface is left unmounted
+void test_msc_host_enum_read_capacity_short_data_not_mounted(void) {
+  const struct {
+    xfer_result_t result;
+    uint8_t       received;
+  } cases[] = {
+    {XFER_RESULT_STALLED, 0},
+    {XFER_RESULT_STALLED, 4},
+    {XFER_RESULT_SUCCESS, 0},
+    {XFER_RESULT_SUCCESS, 4},
+  };
+  for (size_t i = 0; i < TU_ARRAY_SIZE(cases); i++) {
+    xfer_count       = 0;
+    ctrl_count       = 0;
+    set_config_count = 0;
+    mount_count      = 0;
+    mount_bot_interface();
+    get_max_lun_stalled();
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+    reply_csw_passed();
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, cases[i].result, cases[i].received));
+    if (cases[i].result == XFER_RESULT_STALLED) {
+      complete_ctrl(XFER_RESULT_SUCCESS);
+    }
+    TEST_ASSERT_EQUAL(0, set_config_count);
+    reply_csw_passed();
+    assert_enum_ended_unmounted(5);
+    TEST_ASSERT_EQUAL(0, mount_count);
+  }
+}
+
+// Test Unit Ready's CSW STALLs once: the enumeration goes on and mounts
+void test_msc_host_enum_csw_stall_mounts(void) {
+  get_max_lun_stalled();
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  csw_stalled();
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  reply_csw_passed();
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, sizeof(scsi_read_capacity10_resp_t)));
+  reply_csw_passed();
+  TEST_ASSERT_TRUE(tuh_msc_mounted(DADDR));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  assert_config_completed();
 }

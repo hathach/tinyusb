@@ -28,7 +28,9 @@ enum {
   MSC_STAGE_IDLE = 0,
   MSC_STAGE_CMD,
   MSC_STAGE_DATA,
+  // reading the CSW, or first clearing the STALL of the stage before
   MSC_STAGE_STATUS,
+  MSC_STAGE_STATUS_RETRY, // the first read STALLed
   // Reset Recovery (BOT 1.0 §5.3.4): the control request in flight
   MSC_STAGE_RESET,
   MSC_STAGE_CLEAR_HALT_IN,
@@ -46,7 +48,7 @@ typedef struct {
 
   // SCSI command data
   uint8_t stage;
-  bool desync; // a stage failed to submit: the device is mid-command until Reset Recovery or re-enumeration
+  bool desync; // a stage or the device failed (Phase Error): mid-command until Reset Recovery or re-enumeration
   void* buffer;
   uint32_t data_xferred;
   uint16_t bounce_len; // != 0: the transfer in flight is a data tail received into the endpoint buffer
@@ -127,26 +129,81 @@ static bool data_stage_xfer(uint8_t daddr, msch_interface_t* p_msc, const msc_cb
   return usbh_edpt_xfer(daddr, ep_data, (uint8_t*) p_msc->buffer + p_msc->data_xferred, len);
 }
 
-static bool status_stage_xfer(uint8_t daddr, msch_interface_t* p_msc) {
-  p_msc->stage = MSC_STAGE_STATUS;
+static bool status_stage_xfer(uint8_t daddr, const msch_interface_t* p_msc) {
   // the CSW into the endpoint buffer, where msch_xfer_cb() reads it: in whole packets (one packet, or 2 of 8 bytes)
   // with MSCH_BOUNCE
   const uint16_t len = MSCH_BOUNCE ? tu_max16(p_msc->ep_in_mps, 16) : (uint16_t) sizeof(msc_csw_t);
   return usbh_edpt_xfer(daddr, p_msc->ep_in, get_epbuf(daddr)->u.buf, len);
 }
 
-static void scsi_command_complete(uint8_t daddr, msch_interface_t* p_msc, const msc_cbw_t* cbw, const msc_csw_t* csw) {
+static void scsi_command_complete(uint8_t daddr, msch_interface_t* p_msc) {
   p_msc->stage = MSC_STAGE_IDLE;
   if (p_msc->complete_cb != NULL) {
     // the callback may submit the next command, whose CBW goes into the endpoint buffer holding this CSW
-    const msc_csw_t csw_copy = *csw;
+    const msc_csw_t csw_copy = get_epbuf(daddr)->u.csw;
     tuh_msc_complete_data_t const cb_data = {
-        .cbw = cbw,
+        .cbw = &p_msc->cbw,
         .csw = &csw_copy,
         .scsi_data = p_msc->buffer,
         .user_arg = p_msc->complete_arg
     };
     (void) p_msc->complete_cb(daddr, &cb_data);
+  }
+}
+
+// Nothing is pending to finish the command: complete it with a CSW the device never sent, and fence the interface
+static void scsi_command_fail(uint8_t daddr, msch_interface_t* p_msc) {
+  TU_LOG_DRV("  MSCh stage %u failed\r\n", p_msc->stage);
+  const msc_cbw_t* cbw = &p_msc->cbw;
+  msc_csw_t*       csw = &get_epbuf(daddr)->u.csw;
+  csw->signature    = MSC_CSW_SIGNATURE;
+  csw->tag          = cbw->tag;
+  csw->data_residue = cbw->total_bytes - p_msc->data_xferred;
+  csw->status       = MSC_CSW_STATUS_PHASE_ERROR;
+  p_msc->desync     = true;
+  scsi_command_complete(daddr, p_msc);
+}
+
+//--------------------------------------------------------------------+
+// Recovery requests
+//--------------------------------------------------------------------+
+static bool recovery_request(uint8_t daddr, uint8_t request_type, uint8_t request_code, uint8_t index,
+                             tuh_xfer_cb_t complete_cb) {
+  const tusb_control_request_t request = {
+      .bmRequestType = request_type,
+      .bRequest      = request_code,
+      .wValue        = 0, // for Clear HALT: TUSB_REQ_FEATURE_EDPT_HALT
+      .wIndex        = index,
+      .wLength       = 0
+  };
+  tuh_xfer_t xfer = {
+      .daddr       = daddr,
+      .ep_addr     = 0,
+      .setup       = &request,
+      .buffer      = NULL,
+      .complete_cb = complete_cb
+  };
+  return tuh_control_xfer(&xfer);
+}
+
+static bool clear_halt(uint8_t daddr, uint8_t ep_addr, tuh_xfer_cb_t complete_cb) {
+  return recovery_request(daddr, 0x02 /* standard, endpoint */, TUSB_REQ_CLEAR_FEATURE, ep_addr, complete_cb);
+}
+
+// Clear HALT resets the device's data toggle to DATA0 (USB 2.0 §9.4.5): reset the host's to match
+static bool clear_halt_complete(const tuh_xfer_t* xfer) {
+  return xfer->result == XFER_RESULT_SUCCESS && usbh_edpt_clear_stall(xfer->daddr, (uint8_t) xfer->setup->wIndex);
+}
+
+// The STALL of a data or status stage is cleared: read the CSW (BOT 1.0 §6.7.2, §6.7.3). Not in
+// reset_recovery_complete(), which an application without tuh_msc_reset() does not link
+static void stage_clear_halt_complete(tuh_xfer_t* xfer) {
+  const uint8_t daddr = xfer->daddr;
+  msch_interface_t* p_msc = get_itf(daddr);
+  TU_VERIFY(p_msc->configured && tuh_connected(daddr),); // unplugged: see reset_recovery_complete()
+
+  if (!clear_halt_complete(xfer) || !status_stage_xfer(daddr, p_msc)) {
+    scsi_command_fail(daddr, p_msc);
   }
 }
 
@@ -358,44 +415,6 @@ bool tuh_msc_write10(uint8_t dev_addr, uint8_t lun, void const* buffer, uint32_t
 //--------------------------------------------------------------------+
 // PUBLIC API: Reset Recovery
 //--------------------------------------------------------------------+
-static void reset_recovery_complete(tuh_xfer_t* xfer);
-
-// Submit the request of the current recovery stage: Bulk-Only Mass Storage Reset, then CLEAR_FEATURE(ENDPOINT_HALT)
-// to Bulk-In and Bulk-Out
-static bool reset_recovery_submit(uint8_t daddr, const msch_interface_t* p_msc) {
-  const tusb_control_request_t bomsr = {
-      .bmRequestType_bit = {
-          .recipient = TUSB_REQ_RCPT_INTERFACE,
-          .type      = TUSB_REQ_TYPE_CLASS,
-          .direction = TUSB_DIR_OUT
-      },
-      .bRequest = MSC_REQ_RESET,
-      .wValue   = 0,
-      .wIndex   = p_msc->itf_num,
-      .wLength  = 0
-  };
-  const tusb_control_request_t clear_halt = {
-      .bmRequestType_bit = {
-          .recipient = TUSB_REQ_RCPT_ENDPOINT,
-          .type      = TUSB_REQ_TYPE_STANDARD,
-          .direction = TUSB_DIR_OUT
-      },
-      .bRequest = TUSB_REQ_CLEAR_FEATURE,
-      .wValue   = TUSB_REQ_FEATURE_EDPT_HALT,
-      .wIndex   = (p_msc->stage == MSC_STAGE_CLEAR_HALT_IN) ? p_msc->ep_in : p_msc->ep_out,
-      .wLength  = 0
-  };
-
-  tuh_xfer_t xfer = {
-      .daddr       = daddr,
-      .ep_addr     = 0,
-      .setup       = (p_msc->stage == MSC_STAGE_RESET) ? &bomsr : &clear_halt,
-      .buffer      = NULL,
-      .complete_cb = reset_recovery_complete
-  };
-  return tuh_control_xfer(&xfer);
-}
-
 // State is settled before the callback, which may start a command or another recovery
 static void reset_recovery_end(uint8_t daddr, msch_interface_t* p_msc, bool success) {
   const tuh_msc_reset_cb_t cb  = p_msc->reset_cb;
@@ -416,27 +435,27 @@ static void reset_recovery_complete(tuh_xfer_t* xfer) {
   // interface; the application learns of it from tuh_msc_umount_cb()
   TU_VERIFY(p_msc->configured && tuh_connected(daddr),);
 
-  bool ok = (xfer->result == XFER_RESULT_SUCCESS);
+  bool ok = (p_msc->stage == MSC_STAGE_RESET) ? (xfer->result == XFER_RESULT_SUCCESS) : clear_halt_complete(xfer);
   switch (p_msc->stage) {
     case MSC_STAGE_RESET:
       p_msc->stage = MSC_STAGE_CLEAR_HALT_IN;
+      ok           = ok && clear_halt(daddr, p_msc->ep_in, reset_recovery_complete);
       break;
 
-    // Clear HALT resets the device's data toggle to DATA0 (USB 2.0 §9.4.5): reset the host's to match
     case MSC_STAGE_CLEAR_HALT_IN:
-      ok = ok && usbh_edpt_clear_stall(daddr, p_msc->ep_in);
       p_msc->stage = MSC_STAGE_CLEAR_HALT_OUT;
+      ok           = ok && clear_halt(daddr, p_msc->ep_out, reset_recovery_complete);
       break;
 
     case MSC_STAGE_CLEAR_HALT_OUT:
-      reset_recovery_end(daddr, p_msc, ok && usbh_edpt_clear_stall(daddr, p_msc->ep_out));
+      reset_recovery_end(daddr, p_msc, ok);
       return;
 
     default:
       return;
   }
 
-  if (!ok || !reset_recovery_submit(daddr, p_msc)) {
+  if (!ok) {
     reset_recovery_end(daddr, p_msc, false);
   }
 }
@@ -459,7 +478,7 @@ bool tuh_msc_reset(uint8_t daddr, tuh_msc_reset_cb_t complete_cb, uintptr_t arg)
   p_msc->reset_cb     = complete_cb;
   p_msc->complete_arg = arg;
 
-  if (!reset_recovery_submit(daddr, p_msc)) {
+  if (!recovery_request(daddr, 0x21 /* class, interface */, MSC_REQ_RESET, p_msc->itf_num, reset_recovery_complete)) {
     p_msc->desync = was_desync;
     p_msc->stage  = MSC_STAGE_IDLE;
     (void) usbh_edpt_release(daddr, p_msc->ep_out);
@@ -518,7 +537,8 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
         p_msc->stage = MSC_STAGE_DATA;
         submitted = data_stage_xfer(dev_addr, p_msc, cbw);
       } else {
-        submitted = status_stage_xfer(dev_addr, p_msc);
+        p_msc->stage = MSC_STAGE_STATUS;
+        submitted    = status_stage_xfer(dev_addr, p_msc);
       }
       break;
 
@@ -530,15 +550,27 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
         memcpy((uint8_t*) p_msc->buffer + p_msc->data_xferred, epbuf->u.buf, xferred_bytes);
       }
       p_msc->data_xferred += xferred_bytes;
-      if (event == XFER_RESULT_SUCCESS && xferred_bytes == armed && p_msc->data_xferred < cbw->total_bytes) {
+      if (event == XFER_RESULT_STALLED) {
+        p_msc->stage = MSC_STAGE_STATUS;
+        submitted    = clear_halt(dev_addr, ep_addr, stage_clear_halt_complete);
+      } else if (event != XFER_RESULT_SUCCESS) {
+        submitted = false; // whether all data arrived is uncertain, and a Passed CSW would hide that
+      } else if (xferred_bytes == armed && p_msc->data_xferred < cbw->total_bytes) {
         submitted = data_stage_xfer(dev_addr, p_msc, cbw);
       } else {
-        submitted = status_stage_xfer(dev_addr, p_msc);
+        p_msc->stage = MSC_STAGE_STATUS;
+        submitted    = status_stage_xfer(dev_addr, p_msc);
       }
       break;
     }
 
     case MSC_STAGE_STATUS:
+    case MSC_STAGE_STATUS_RETRY:
+      if (event == XFER_RESULT_STALLED && p_msc->stage == MSC_STAGE_STATUS) {
+        p_msc->stage = MSC_STAGE_STATUS_RETRY;
+        submitted    = clear_halt(dev_addr, p_msc->ep_in, stage_clear_halt_complete);
+        break;
+      }
       // a failed or short CSW transfer leaves the endpoint buffer stale: fail the command instead of reporting it
       if (event != XFER_RESULT_SUCCESS || xferred_bytes != sizeof(msc_csw_t)) {
         submitted = false;
@@ -551,12 +583,14 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
         submitted = false;
         break;
       }
-      // BOT 1.0 §5.3.3.1: a Phase Error needs Reset Recovery, which an unmounted interface cannot run.
-      // Once mounted, a device Phase Error is #3985.
-      if (csw->status == MSC_CSW_STATUS_PHASE_ERROR && !p_msc->mounted) {
+      // BOT 1.0 §5.3.3.1: a Phase Error needs Reset Recovery
+      if (csw->status == MSC_CSW_STATUS_PHASE_ERROR) {
         p_msc->desync = true;
+      } else {
+        // a device may pass a short data stage with residue 0: report at least the bytes that were not transferred
+        csw->data_residue = tu_max32(csw->data_residue, cbw->total_bytes - p_msc->data_xferred);
       }
-      scsi_command_complete(dev_addr, p_msc, cbw, csw);
+      scsi_command_complete(dev_addr, p_msc);
       break;
 
     default:
@@ -565,14 +599,7 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
   }
 
   if (!submitted) {
-    // nothing is pending to finish the command: complete it now with a CSW the device never sent
-    TU_LOG_DRV("  MSCh stage %u failed\r\n", p_msc->stage);
-    csw->signature    = MSC_CSW_SIGNATURE;
-    csw->tag          = cbw->tag;
-    csw->data_residue = cbw->total_bytes - p_msc->data_xferred;
-    csw->status       = MSC_CSW_STATUS_PHASE_ERROR;
-    p_msc->desync     = true;
-    scsi_command_complete(dev_addr, p_msc, cbw, csw);
+    scsi_command_fail(dev_addr, p_msc);
   }
 
   return true;
@@ -758,11 +785,12 @@ static bool config_request_sense_complete(uint8_t dev_addr, tuh_msc_complete_dat
 static bool config_read_capacity_complete(uint8_t dev_addr, tuh_msc_complete_data_t const* cb_data) {
   msc_cbw_t const* cbw = cb_data->cbw;
   msc_csw_t const* csw = cb_data->csw;
-  if (csw->status != 0) {
+  msch_interface_t* p_msc = get_itf(dev_addr);
+  // a short data stage may still pass (BOT 1.0 §6.7.2), leaving earlier bytes in the buffer
+  if (csw->status != 0 || p_msc->data_xferred != sizeof(scsi_read_capacity10_resp_t)) {
     config_abort(dev_addr);
     return true;
   }
-  msch_interface_t* p_msc = get_itf(dev_addr);
   uint8_t* enum_buf = usbh_get_enum_buf();
 
   // Capacity response field: Block size and Last LBA are both Big-Endian
