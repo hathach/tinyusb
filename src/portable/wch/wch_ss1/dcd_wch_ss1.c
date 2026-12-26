@@ -923,6 +923,10 @@ void dcd_disconnect(uint8_t rhport) {
 }
 
 void dcd_connect(uint8_t rhport) {
+  // Set while USB3 is attached, zero once torn down or handed to USB2: re-running the init would drop a live link
+  if (USBSS->LINK_INT_CTRL != 0) {
+    return;
+  }
 #ifdef TUP_USBIP_WCH_USBHS_CH56X_FALLBACK
   // as dcd_disconnect(): a takeover after the state test would leave USB3 re-initialised under USB2
   fallback_irq_mask();

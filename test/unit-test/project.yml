@@ -190,6 +190,10 @@
       - CFG_TUSB_MCU=OPT_MCU_CH569
       - CFG_TUD_WCH_USBIP_USBHS=1
       - CFG_TUSB_DEBUG=0
+    :test_dcd_wch_ss1:
+      - CFG_TUSB_MCU=OPT_MCU_CH569
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     :test_dcd_wch_ss2:
       - CFG_TUSB_MCU=OPT_MCU_CH32H417
       - CFG_TUD_SPEED_SUPER=1
