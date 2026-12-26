@@ -1171,18 +1171,23 @@ class NoBoardsExitRespectsFreshness(unittest.TestCase):
         self.assertEqual([r['board'] for r in json.loads(
             (rd / hil_report.REPORT_JSON).read_text(encoding='utf-8'))['rows']], ['a'])
 
-    def test_it_does_not_overwrite_an_abort_notice(self):
-        td = TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        rd = Path(td.name)
-        hil_report.accumulate_report([('a', 0, 0, [('a', {'t': 'OK'}, '1s')], 0)],
-                                     rd, True, '', '')
-        begin(rd)
-        hil_report.write_timeout_report(rd, [], CAVEAT)
-        begin(rd)
-        hil_report.mark_report_no_boards(rd, 'filters emptied', fresh=False)
-        self.assertIn('aborted',
-                      json.loads((rd / hil_report.REPORT_JSON).read_text(encoding='utf-8'))['caveat'])
+    def test_it_does_not_overwrite_a_cut_short_runs_notice(self):
+        rows = [('a', 0, 0, [('a', {'t': 'OK'}, '1s')], 0)]
+        for termination, caveat, write in (
+                ('timeout', CAVEAT, lambda rd: hil_report.write_timeout_report(rd, [], CAVEAT)),
+                ('aborted', '**HIL run aborted: config error.**\n',
+                 lambda rd: hil_report.mark_report_aborted(rd, 'config error', fresh=False)),
+                ('aborted', '**HIL run interrupted by SIGTERM.**\n', lambda rd: hil_report.accumulate_report(
+                    rows, rd, False, '', caveat='**HIL run interrupted by SIGTERM.**\n', termination='aborted'))):
+            with self.subTest(caveat), TemporaryDirectory() as td:
+                rd = Path(td)
+                hil_report.accumulate_report(rows, rd, True, '', '')
+                begin(rd)
+                write(rd)
+                begin(rd)
+                hil_report.mark_report_no_boards(rd, 'filters emptied', fresh=False)
+                doc = json.loads((rd / hil_report.REPORT_JSON).read_text(encoding='utf-8'))
+                self.assertEqual((doc['caveat'], doc['_hil']['termination']), (caveat, termination))
 
 
 @DRIVES_HIL_TEST

@@ -310,7 +310,7 @@ class BuildBoardContract(unittest.TestCase):
         (d / 'rig.json').write_text(json.dumps(cfg))
         hil_report.write_report(d, {'rows': prior_rows, 'scope': '', 'caveat': ''})
         (d / 'rig.json.failed').write_text('--accumulate -b stale')
-        def run_boards(boards, deadline, out, seed):
+        def run_boards(boards, deadline, out, seed, interrupts):
             out.extend(results)
             if interrupt is not None:
                 raise interrupt
@@ -363,8 +363,32 @@ class BuildBoardContract(unittest.TestCase):
                 doc = json.loads((d / hil_report.REPORT_JSON).read_text())
                 self.assertEqual([r['board'] for r in doc['rows']], ['done'])
                 self.assertEqual(doc['_hil']['termination'], 'aborted')
-                self.assertIn(f'interrupted by {"SIGTERM" if rc == 143 else "SIGINT"}', doc['caveat'])
-                self.assertIn('cut', doc['caveat'])
+                self.assertEqual(doc['caveat'], f'**HIL run interrupted by {"SIGTERM" if rc == 143 else "SIGINT"}.** '
+                                 "1 board(s) below finished and are this run's; 1 never reported and are NOT in the "
+                                 'table: cut. The re-run spec covers those.\n')
+                self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b cut')
+
+    def test_an_interrupt_during_a_failed_runs_stop_reports_both(self):
+        from helper import hil_report
+        cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'p'}}
+                          for i, n in enumerate(('done', 'cut'))]}
+        done = ('done', 0, [], [('done', {'device/cdc_msc': 'pass'}, '1s')], None)
+        for cause, why, termination in (
+                (hil_test.PoolGuardExpired(), f'worker pool timed out after {hil_test.POOL_TIMEOUT}s', 'timeout'),
+                (ValueError('worker failed'), 'a worker raised ValueError: worker failed', 'aborted')):
+            interrupt = hil_test.RunInterrupted(signal.SIGTERM)
+            interrupt.__cause__ = cause
+            r, w = os.pipe()
+            os.close(r)   # a stderr whose reader is gone must not change the exit
+            with self.subTest(cause=type(cause).__name__), open(w, 'w', buffering=1) as gone, redirect_stderr(gone):
+                code, d, _, _ = self.run_main(cfg, [], [], set(), [done], interrupt=interrupt)
+                self.assertEqual(code, 143)
+                doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+                self.assertEqual([r['board'] for r in doc['rows']], ['done'])
+                self.assertEqual(doc['_hil']['termination'], termination)
+                self.assertTrue(doc['caveat'].startswith(
+                    f'**HIL run aborted: {why}.** **HIL run interrupted by SIGTERM.** 1 board(s) below finished'),
+                    doc['caveat'])
                 self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b cut')
 
     def test_a_sigterm_as_a_timed_out_or_failed_run_reports_still_writes_it_and_exits_bounded(self):
@@ -830,7 +854,7 @@ class DeviceMtp(_MtpFakeRig, unittest.TestCase):
         exc = self._timed_out_session(lambda pidfile: 'pid 4242')
         self.assertIn('MTP session pid 4242 outlived SIGKILL', str(exc))
         self.assertEqual(hil_test.board_wedged, 'fakeboard: MTP session pid 4242 outlived SIGKILL and holds the device')
-        self.assertFalse(hil_test._should_park(self.board, False), 'no park through the held node')
+        self.assertIn('the board is wedged', hil_test._park_refusal(self.board), 'no park through the held node')
 
 
 
@@ -1671,16 +1695,18 @@ class WedgedBoardCosts(unittest.TestCase):
         and skipped every test for exactly that reason."""
         board = {'name': 'b', 'uid': 'U', 'flasher': {'name': 'openocd'}}
         hil_test.board_wedged = ''
-        self.assertTrue(hil_test._should_park(board, False), 'a healthy board must still park')
+        self.assertEqual(hil_test._park_refusal(board), '', 'a healthy board must still park')
+        usbtest_harness.patch(self, hil_test, 'skip_flash', True)
+        self.assertEqual(hil_test._park_refusal(board), '--skip-flash')
+        usbtest_harness.patch(self, hil_test, 'skip_flash', False)
         hil_test.board_wedged = 'usbtest HUNG'
-        self.assertFalse(hil_test._should_park(board, False),
+        self.assertEqual(hil_test._park_refusal(board), 'the board is wedged: usbtest HUNG',
                          'the teardown park would flash through the poisoned node')
-        self.assertFalse(hil_test._should_park(board, True), '--skip-flash must still suppress it')
 
 
 class CleanupPendingAtTheVariantBoundary(unittest.TestCase):
     """A one-test, two-variant board repeats its PID across the boundary, whose park
-    _should_park refuses beside a pending openocd_esp cleanup: that is no missing binary."""
+    _park_refusal refuses beside a pending openocd_esp cleanup: that is no missing binary."""
 
     def test_the_next_variant_reports_cleanup_pending_not_a_boundary_failure(self):
         from unittest import mock

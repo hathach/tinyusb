@@ -165,7 +165,8 @@ PR_SET_PDEATHSIG = 1   # <linux/prctl.h>
 
 
 class RunInterrupted(KeyboardInterrupt):
-    """The run's SIGTERM, unwinding as a Ctrl-C does; `signum` is the signal."""
+    """The run's SIGTERM or SIGINT, unwinding as a Ctrl-C does; `signum` is the signal, `__cause__` the
+    failure that was already ending the run, if any."""
 
     def __init__(self, signum: int):
         super().__init__(signal.Signals(signum).name)
@@ -201,25 +202,9 @@ def _die_with_parent() -> None:
 
 
 @contextmanager
-def _sigterm_as_interrupt():
-    """The run's own SIGTERM unwinds like a Ctrl-C: run_boards then stops its board processes,
-    whose SIGTERM runs each board task's interrupt path, and main reports what finished. The
-    default action would end this process alone and leave its boards running; a second SIGTERM
-    is ignored so it cannot cut that unwinding short."""
-    def terminated(sig, frame):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise RunInterrupted(sig)
-    previous = signal.signal(signal.SIGTERM, terminated)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
-@contextmanager
 def _interrupts_blocked():
-    """A board process forking: the run's signal waits until the process is in run_boards' `live`,
-    so its stop reaches it, and the child gets it once its handlers are in (_board_process)."""
+    """A board process forking: a signal it gets before its own handlers are in waits for them
+    (_board_process); the inherited one would only record it."""
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
     try:
         yield
@@ -228,14 +213,23 @@ def _interrupts_blocked():
 
 
 @contextmanager
-def _interrupts_ignored():
-    """Stopping the boards and writing what they left: a repeated Ctrl-C or SIGTERM must not cut it short."""
-    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in _INTERRUPTS}
+def _interrupts_deferred():
+    """The run's SIGINT and SIGTERM, only recorded, in the list this yields, so that none cuts the boards'
+    dispatch, their stop or the report short: run_boards ends the run on one. One recorded later is sent
+    again on a normal exit, its own handler back. An ignored one stays ignored (a background run's
+    SIGINT). A hung run needs SIGKILL."""
+    got = []
+    previous = {sig: signal.getsignal(sig) for sig in _INTERRUPTS}
+    for sig, handler in previous.items():
+        if handler is not signal.SIG_IGN:
+            signal.signal(sig, lambda signum, frame: got.append(signum))
     try:
-        yield
+        yield got
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+    if got:
+        signal.raise_signal(got[0])
 
 
 def log_line(msg: str) -> None:
@@ -2412,15 +2406,15 @@ def _board_battery(board: Board, parked: list) -> tuple:
             # -bt run has nothing to swap with). Park on board_test first: it disables
             # the board's USB, so the next flash must re-enumerate to be seen.
             park_ec, park_status, _ = (
-                test_example(board, vname, 'device/board_test') if _should_park(board, skip_flash)
-                else (0, 'skip', None))
+                (0, 'skip', None) if board_wedged
+                else test_example(board, vname, 'device/board_test'))
             if park_ec or park_status == 'skip':
                 # Boundary not cleared: the previous variant may still be enumerated
                 # under the same PID, so this variant's tests could pass against ITS
                 # firmware. Skip them and record the boundary as the failure, so the
                 # report matches the exit code instead of rendering all-green.
                 # A 'skip' here has two very different causes: no board_test build, or
-                # _should_park refusing to flash a WEDGED board. Reporting the latter as
+                # the refusal to flash a WEDGED board. Reporting the latter as
                 # a missing binary sends the operator hunting a build that exists.
                 wedge_skip = park_status == 'skip' and bool(board_wedged)
                 why = ('the board is wedged' if wedge_skip else
@@ -2489,7 +2483,8 @@ def _board_battery(board: Board, parked: list) -> tuple:
         # park: flash board_test last to disable the board's usb, after the capture too and when
         # it is interrupted; teardown, not a test, so it is not recorded in the report.
         park_error = None
-        if _should_park(board, skip_flash):
+        refusal = _park_refusal(board)
+        if not refusal:
             park_ec, park_status, _ = test_example(board, variants[0]['name'], 'device/board_test')
             if park_ec == 0 and park_status == 'pass':
                 parked.append(True)
@@ -2497,7 +2492,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
                           'no park (device/board_test) firmware' if park_status == 'skip' else None)
         elif sv_capture and sv_capture[2]:
             # the capture left the board wedged or a provider cleanup pending
-            park_error = f'not parked: {_park_refusal(board)}'
+            park_error = f'not parked: {refusal}'
     if sv_capture:
         capture, error, flashed = sv_capture
         try:
@@ -2515,7 +2510,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
     elif skip_flash and not park_error:
         unrestored = ''     # nothing flashed: no park owed
     else:
-        unrestored = park_error or f'not parked: {_park_refusal(board)}'
+        unrestored = park_error or f'not parked: {refusal}'
     return err_count, failed_tests, board_wide_fail, rows, unrestored
 
 
@@ -2572,6 +2567,7 @@ class PoolGuardExpired(Exception):
     """The run's deadline passed with boards unfinished; what finished is in run_boards' `out`."""
 
 
+INTERRUPT_POLL_S = 0.25   # how late run_boards may notice a recorded interrupt
 # seconds a stopped board process gets for its interrupt path before the run reports without it; CI sets
 # it inside the runner's SIGINT window so the report is written before the step is killed
 STOP_GRACE_S = hil_util.pos_int_env('HIL_STOP_GRACE_S', 60)
@@ -2597,7 +2593,8 @@ def _board_process(board: Board, rfd: int, wfd: int, lock, seed) -> None:
         result = (False, e)
     try:
         payload = pickle.dumps(result)
-    except Exception as e:  # noqa: BLE001 - an exception that does not pickle
+        pickle.loads(payload)
+    except Exception as e:  # noqa: BLE001 - an exception that does not pickle, or not back
         unpicklable = f'{type(result[1]).__name__}: {result[1]} ({type(e).__name__}: {e})'
         payload = pickle.dumps((False, RuntimeError(unpicklable)))
     frame = memoryview(_RESULT_HEADER.pack(len(payload)) + payload)
@@ -2629,9 +2626,16 @@ def _aborted_row(board: Board, cell: str) -> tuple:
                                    for v in hil_report.board_variants(board)], None)
 
 
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:   # a real-time signal between SIGRTMIN and SIGRTMAX has no name
+        return f'signal {signum}'
+
+
 def _died_row(board: Board, exitcode) -> tuple:
     """The failed row of a board whose process ended without sending one."""
-    how = f'killed by {signal.Signals(-exitcode).name}' if exitcode and exitcode < 0 else f'exit code {exitcode}'
+    how = f'killed by {_signal_name(-exitcode)}' if exitcode and exitcode < 0 else f'exit code {exitcode}'
     cell = f'{hil_report.REPORT_CELL["fail"]} board process died ({how})'
     log_line(f'{board["name"]:25} {cell}')
     return _aborted_row(board, cell)
@@ -2657,8 +2661,7 @@ class _BoardProcess:
         return [self.proc.sentinel] + ([self.fd] if self.fd is not None else [])
 
     def ended(self, ready) -> bool:
-        """Reads what the pipe holds now; True once the process ended, its result taken. Safe to
-        call again after an interrupt anywhere in it."""
+        """Reads what the pipe holds now; True once the process ended, its result taken."""
         if self.fd is not None and (self.fd in ready or self.proc.sentinel in ready):
             eof = False
             try:
@@ -2667,73 +2670,77 @@ class _BoardProcess:
                 eof = True
             except BlockingIOError:
                 pass
-            finally:
-                if eof or self.proc.sentinel in ready:   # ended: what it left in the pipe is all there is
-                    fd, self.fd = self.fd, None
-                    os.close(fd)
-                    self.result = _frame_result(self.frame)
+            if eof or self.proc.sentinel in ready:   # ended: what it left in the pipe is all there is
+                os.close(self.fd)
+                self.fd, self.result = None, _frame_result(self.frame)
         if self.fd is not None or self.proc.sentinel not in ready:
             return False
         self.proc.join()
         return True
 
 
-def run_boards(boards: list, deadline: float, out: list, seed: str) -> None:
+def run_boards(boards: list, deadline: float, out: list, seed: str, interrupts: list) -> None:
     """Each board in a fresh process forked from this (main) thread, at most os.cpu_count() at
     once, started in `boards` order; their rows are appended to `out` as their processes end. A
     board process that ends without a row is a failed row naming its exit at once.
 
     Raises PoolGuardExpired when `deadline` passes with boards unfinished, and re-raises a board's
     exception; on any way out, the boards still running are stopped first (_stop_boards), so
-    `out` also holds a row sent while they stopped.
+    `out` also holds a row sent while they stopped. A signal in `interrupts` (_interrupts_deferred)
+    starts no further board and ends the run the same way, as RunInterrupted from either, if raised.
 
     A fresh process per board makes cross-board contamination structural rather than dependent
     on every module global being reset by hand (board_wedged, _current_fw, hil_flash's warn-once
     sets); the extra fork is noise against a flash+test cycle."""
     lock, queued, live = _mp.Lock(), list(boards), []
     try:
-        while queued or live:
+        while (queued or live) and not interrupts:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise PoolGuardExpired()
             while queued and len(live) < (os.cpu_count() or 1):
                 with _interrupts_blocked():
+                    if interrupts:
+                        break
                     live.append(_BoardProcess(queued.pop(0), lock, seed))
-            ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()], timeout=left)
-            with _interrupts_blocked():   # a signal lands once `live` and `out` agree on what ended
-                for b in [b for b in live if b.ended(ready)]:
-                    live.remove(b)
-                    if b.result is None:
-                        out.append(_died_row(b.board, b.proc.exitcode))
-                    elif not b.result[0]:
-                        raise b.result[1]
-                    else:
-                        out.append(b.result[1])
+            ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()],
+                                                    timeout=min(left, INTERRUPT_POLL_S))
+            if interrupts:   # a terminal's reached the boards too: the stop takes what they left, no "died" row
+                break
+            for b in [b for b in live if b.ended(ready)]:
+                live.remove(b)
+                if b.result is None:
+                    out.append(_died_row(b.board, b.proc.exitcode))
+                elif not b.result[0]:
+                    raise b.result[1]
+                else:
+                    out.append(b.result[1])
     finally:
         _stop_boards(live, out)
+        if interrupts:
+            raise RunInterrupted(interrupts[0]) from sys.exc_info()[1]
 
 
 def _stop_boards(live: list, out: list) -> None:
     """SIGTERM each board process still running and wait up to STOP_GRACE_S for them; a row one
     sends meanwhile is kept. A process outliving the grace is named and left in _left_running to
     end on its own: never killed in its cleanup."""
-    with _interrupts_ignored():
-        try:
-            for b in live:
-                if b.proc.exitcode is None:
-                    b.proc.terminate()
-            deadline = time.monotonic() + STOP_GRACE_S
-            while live and (left := deadline - time.monotonic()) > 0:
-                ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()], timeout=left)
-                for b in [b for b in live if b.ended(ready)]:
-                    live.remove(b)
-                    if b.result and b.result[0]:
-                        out.append(b.result[1])
-        finally:
-            for b in live:
-                print(f'warning: {b.board["name"]} board process {b.proc.pid} still running '
-                      f'{STOP_GRACE_S}s after SIGTERM; left to end on its own', flush=True)
-            _left_running.extend(live)
+    try:
+        for b in live:
+            if b.proc.exitcode is None:
+                b.proc.terminate()
+        deadline = time.monotonic() + STOP_GRACE_S
+        while live and (left := deadline - time.monotonic()) > 0:
+            ready = multiprocessing.connection.wait([w for b in live for w in b.waitables()], timeout=left)
+            for b in [b for b in live if b.ended(ready)]:
+                live.remove(b)
+                if b.result and b.result[0]:
+                    out.append(b.result[1])
+    finally:
+        _left_running.extend(live)   # first: a print to a closed pipe raises
+        for b in live:
+            print(f'warning: {b.board["name"]} board process {b.proc.pid} still running '
+                  f'{STOP_GRACE_S}s after SIGTERM; left to end on its own', flush=True)
 
 
 def _exit_past_left_boards(code: int, why: str = '') -> None:
@@ -2751,7 +2758,9 @@ def _exit_past_left_boards(code: int, why: str = '') -> None:
 
 
 def _park_refusal(board: Board) -> str:
-    """Why _should_park() refuses, for a caller that reports it."""
+    """Why not to flash the teardown park (device/board_test, to switch the DUT's USB off), or '' to park. A flash
+    through a wedged board's held node blocks and survives SIGKILL, and test_example's guard stops only retries.
+    A pending cleanup can end between two calls: decide and report on one answer."""
     return ('--skip-flash' if skip_flash else f'the board is wedged: {board_wedged}' if board_wedged else
             cleanup_pending(board))
 
@@ -2797,16 +2806,14 @@ def _sysview_entry_problem(sv) -> str | None:
 
 def _sysview_capture(board: Board, park_variant: str) -> tuple:
     """(capture, error, flashed): capture_result's capture and error for this board's roster SystemView capture, run under the board lock;
-    test_board parks after it. Refused, without flashing, where the park would be (_should_park), with no park image
+    test_board parks after it. Refused, without flashing, where the park would be (_park_refusal), with no park image
     to restore the board with, or when the capture and park may not finish before the pool guard, whose abort would
     void the whole run's report."""
     name = board['name']
-    why = None
-    if not _should_park(board, skip_flash):
-        why = _park_refusal(board)
-    elif not hil_flash.find_firmware(park_variant, 'device/board_test', board['flasher']['name']):
+    why = _park_refusal(board)
+    if not why and not hil_flash.find_firmware(park_variant, 'device/board_test', board['flasher']['name']):
         why = 'no park (device/board_test) firmware to restore the board with'
-    else:
+    if not why:
         need = sysview_ci.capture_bound_s(board) + park_bound_s() + SYSVIEW_MARGIN_S
         if pool_deadline is not None and pool_deadline - time.monotonic() < need:
             why = f'less than the {need:.0f} s the capture and park may take is left before the pool guard'
@@ -2820,18 +2827,6 @@ def _sysview_capture(board: Board, park_variant: str) -> tuple:
     capture, err = sysview_ci.capture_one(board, fw, manifest, sysview_out)
     log_line(f'{name:25} SystemView capture: {err or "captured"}')
     return capture, err, True
-
-
-def _should_park(board: Board, skip_flash: bool) -> bool:
-    """Flash the teardown park (device/board_test, to switch the DUT's USB off)?
-
-    Not on a wedged board. The latch has just skipped every remaining test precisely
-    because flashing through a D-state-held node blocks, survives SIGKILL and leaves a
-    stray -- and the park is a flash like any other. test_example's own guard does not stop
-    it either: that one only suppresses RETRIES, and the park is always attempt 0. Nor beside
-    what an openocd_esp operation left not proven ended (cleanup_pending).
-    """
-    return not skip_flash and not board_wedged and not cleanup_pending(board)
 
 
 def _read_controller_cache() -> dict:
@@ -3167,36 +3162,36 @@ def main() -> None:
         failed_fname.unlink(missing_ok=True)
     pool_deadline = time.monotonic() + POOL_TIMEOUT
     mret = list(refused_rows)
-    with _sigterm_as_interrupt():
+    with _interrupts_deferred() as interrupts:
         try:
-            run_boards(config_boards, pool_deadline, mret, seed)
-            # a fresh run unlinked the previous spec and report: a signal from here waits for their replacements
-            unblocked = signal.pthread_sigmask(signal.SIG_BLOCK, _INTERRUPTS)
+            run_boards(config_boards, pool_deadline, mret, seed, interrupts)
         except PoolGuardExpired:
-            # a signal raised here would escape this clause past the report and the bounded exit
-            with _interrupts_ignored():
-                _abort_report(f'aborted: worker pool timed out after {POOL_TIMEOUT}s',
-                              mret, config_boards, failed_fname, report_dir, fresh,
-                              cell=hil_report.POOL_TIMEOUT_CELL)
-                _exit_past_left_boards(1, f'HIL worker pool timed out after {POOL_TIMEOUT}s')
+            _abort_report(f'aborted: worker pool timed out after {POOL_TIMEOUT}s',
+                          mret, config_boards, failed_fname, report_dir, fresh,
+                          cell=hil_report.POOL_TIMEOUT_CELL)
+            _exit_past_left_boards(1, f'HIL worker pool timed out after {POOL_TIMEOUT}s')
             raise RuntimeError(f'HIL worker pool timed out after {POOL_TIMEOUT}s')
         except Exception as e:
             # A board RAISED something no per-test handler guards: `mret` already holds every
             # board that finished, so keep those rows and name only the ones still in flight.
-            with _interrupts_ignored():
-                _abort_report(f'aborted: a worker raised {type(e).__name__}: {e}',
-                              mret, config_boards, failed_fname, report_dir, fresh)
-                _exit_past_left_boards(1, f'{type(e).__name__}: {e}')
+            _abort_report(f'aborted: a worker raised {type(e).__name__}: {e}',
+                          mret, config_boards, failed_fname, report_dir, fresh)
+            _exit_past_left_boards(1, f'{type(e).__name__}: {e}')
             raise
         except KeyboardInterrupt as e:
             sig = signal.Signals(getattr(e, 'signum', signal.SIGINT))
-            with _interrupts_ignored():
-                _abort_report(f'interrupted by {sig.name}', mret, config_boards, failed_fname,
-                              report_dir, fresh)
+            reason, failure, cell = f'interrupted by {sig.name}', '', hil_report.RUN_ABORTED_CELL
+            if isinstance(e.__cause__, PoolGuardExpired):
+                failure, cell = f'worker pool timed out after {POOL_TIMEOUT}s', hil_report.POOL_TIMEOUT_CELL
+            elif e.__cause__ is not None:
+                failure = f'a worker raised {type(e.__cause__).__name__}: {e.__cause__}'
+            # both notices whole, the abort first: report readers match either by its prefix
+            _abort_report(f'aborted: {failure}.** **HIL run {reason}' if failure else reason,
+                          mret, config_boards, failed_fname, report_dir, fresh, cell=cell)
             _exit_past_left_boards(128 + sig)
             sys.exit(128 + sig)
 
-    try:
+        # a fresh run unlinked the previous spec and report: a signal waits for their replacements
         err_count = build_err + sum(e[1] for e in mret)
         _write_failed_spec(failed_fname, report_dir, mret)
 
@@ -3225,8 +3220,6 @@ def main() -> None:
         except Exception as e:
             hil_report.withdraw(report_dir, e)
             raise
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, unblocked)   # a signal sent meanwhile lands here
     print()
     print(report)
     print(f'\nReport written to {(report_dir / hil_report.REPORT_MD).resolve()}')
