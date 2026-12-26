@@ -24,9 +24,33 @@ MIDI2_TEST_CALLBACKS
 TU_VERIFY_STATIC(CFG_TUD_EDPT_DEDICATED_HWFIFO, "the stubs below move UMP through the endpoint FIFOs");
 
 enum {
-  STREAM_CONFIG_REQUEST = 0x005,
-  STREAM_CONFIG_NOTIFY  = 0x006,
+  STREAM_ENDPOINT_DISCOVERY = 0x000,
+  STREAM_ENDPOINT_INFO      = 0x001,
+  STREAM_CONFIG_REQUEST     = 0x005,
+  STREAM_CONFIG_NOTIFY      = 0x006,
+  STREAM_FB_DISCOVERY       = 0x010,
+  STREAM_FB_INFO            = 0x011,
 };
+
+#define GTB_BLOCKS_MAX 300
+static uint8_t  gtb_desc[TUD_MIDI2_GTB_DESC_LEN(GTB_BLOCKS_MAX)];
+static uint16_t gtb_blocks; // block entries the application describes
+
+const uint8_t* tud_midi2_gtb_desc_cb(uint8_t itf, uint16_t* len) {
+  (void) itf;
+  *len = (uint16_t) TUD_MIDI2_GTB_DESC_LEN(gtb_blocks);
+  return gtb_desc;
+}
+
+static void set_gtb_blocks(uint16_t blocks) {
+  const uint8_t header[] = {TUD_MIDI2_GTB_HEADER(blocks)};
+  gtb_blocks = blocks;
+  memcpy(gtb_desc, header, sizeof(header));
+  for (uint16_t i = 0; i < blocks; i++) {
+    const uint8_t block[] = {TUD_MIDI2_GTB_BLOCK((uint8_t) (i + 1), MIDI2_GTB_BIDIRECTIONAL, 0, 1, 0)};
+    memcpy(gtb_desc + TUD_MIDI2_GTB_DESC_LEN(i), block, sizeof(block));
+  }
+}
 
 static tu_fifo_t* rx_ff;  // where the host's OUT data lands
 static tu_fifo_t* tx_ff;  // where the queued IN transfer reads from
@@ -70,24 +94,31 @@ static void host_send_ump(const uint32_t words[4]) {
   tud_task();
 }
 
-// The host takes the queued IN transfer; returns whether it held a Stream Configuration Notify for `protocol`
-static bool host_receive_config_notify(uint8_t protocol) {
+// The host takes the queued IN transfer; returns its word count
+static uint16_t host_receive(uint32_t words[TUD_EPSIZE_BULK_MAX / 4]) {
   TEST_ASSERT_NOT_EQUAL(0, tx_len);
-  uint32_t words[TUD_EPSIZE_BULK_MAX / 4];
   const uint16_t len = tx_len;
   TEST_ASSERT_EQUAL(len, tu_fifo_read_n(tx_ff, words, len));
-  bool found = false;
-  for (uint16_t i = 0; i < len / 4; i++) {
-    found |= (words[i] >> 28) == 0xF && ((words[i] >> 16) & 0x3FF) == STREAM_CONFIG_NOTIFY &&
-             ((words[i] >> 8) & 0xFF) == protocol;
-  }
   tx_len = 0;
   dcd_event_xfer_complete(rhport, EDPT_MIDI2_IN, len, XFER_RESULT_SUCCESS, false);
   tud_task();
+  return len / 4;
+}
+
+// The host takes the queued IN transfer; returns whether it held a Stream Configuration Notify for `protocol`
+static bool host_receive_config_notify(uint8_t protocol) {
+  uint32_t words[TUD_EPSIZE_BULK_MAX / 4];
+  const uint16_t count = host_receive(words);
+  bool found = false;
+  for (uint16_t i = 0; i < count; i++) {
+    found |= (words[i] >> 28) == 0xF && ((words[i] >> 16) & 0x3FF) == STREAM_CONFIG_NOTIFY &&
+             ((words[i] >> 8) & 0xFF) == protocol;
+  }
   return found;
 }
 
 void setUp(void) {
+  set_gtb_blocks(1);
   midi2_test_init();
   dcd_edpt_xfer_IgnoreAndReturn(true);
   dcd_edpt_open_IgnoreAndReturn(true);
@@ -118,4 +149,44 @@ void test_config_notify_waits_for_full_tx_fifo(void) {
     notified = host_receive_config_notify(MIDI_PROTOCOL_MIDI1);
   }
   TEST_ASSERT_TRUE(notified);
+}
+
+// The number of Function Blocks the Endpoint Info advertises is the number discovery reports, each under its own index
+static void check_function_blocks(uint16_t blocks, uint8_t expected) {
+  midi2_test_init();
+  set_gtb_blocks(blocks);
+  select_alt1();
+  uint32_t words[TUD_EPSIZE_BULK_MAX / 4];
+
+  const uint32_t ep_discovery[4] = {(0xFu << 28) | (STREAM_ENDPOINT_DISCOVERY << 16) | 0x0101, 0x01, 0, 0};
+  host_send_ump(ep_discovery);
+  TEST_ASSERT_EQUAL(4, host_receive(words));
+  TEST_ASSERT_EQUAL_HEX16(STREAM_ENDPOINT_INFO, (words[0] >> 16) & 0x3FF);
+  TEST_ASSERT_EQUAL(expected, (words[1] >> 24) & 0x7F);
+
+  const uint32_t fb_discovery[4] = {(0xFu << 28) | (STREAM_FB_DISCOVERY << 16) | 0xFF01, 0, 0, 0};
+  host_send_ump(fb_discovery);
+  uint16_t found = 0;
+  while (tx_len != 0) {
+    const uint16_t count = host_receive(words);
+    for (uint16_t i = 0; i < count; i += 4) {
+      TEST_ASSERT_EQUAL_HEX16(STREAM_FB_INFO, (words[i] >> 16) & 0x3FF);
+      TEST_ASSERT_EQUAL(found, (words[i] >> 8) & 0x7F);
+      found++;
+    }
+  }
+  TEST_ASSERT_EQUAL(expected, found);
+}
+
+void test_function_block_count_matches_discovery(void) {
+  check_function_blocks(1, 1);
+  check_function_blocks(2, 2);
+  check_function_blocks(127, 127);
+}
+
+// #4524: the count was sent modulo 128 and counted modulo 256
+void test_function_block_count_is_bounded(void) {
+  check_function_blocks(128, 127);
+  check_function_blocks(256, 127);
+  check_function_blocks(GTB_BLOCKS_MAX, 127);
 }
