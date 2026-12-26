@@ -31,56 +31,97 @@
 #include <rtdbg.h>
 #include <tusb.h>
 
+#define TUSB_THREAD_COUNT ((CFG_TUD_ENABLED ? 1 : 0) + (CFG_TUH_ENABLED ? 1 : 0))
+
 #ifndef RT_USING_HEAP
 /* if there is not enable heap, we should use static thread and stack. */
-static rt_uint8_t tusb_stack[PKG_TINYUSB_STACK_SIZE];
-static struct rt_thread tusb_thread;
+static rt_uint8_t tusb_stack[TUSB_THREAD_COUNT][PKG_TINYUSB_STACK_SIZE];
+static struct rt_thread tusb_thread[TUSB_THREAD_COUNT];
 #endif /* RT_USING_HEAP */
 
 extern int tusb_board_init(void);
 
-static void tusb_thread_entry(void *parameter)
+/* One thread per role: each task waits for an event of its own role only, so in a shared thread an idle role would
+ * block the other. A task returns true at once while its role is not initialized: sleep then instead of spinning. */
+#if CFG_TUD_ENABLED
+static void tud_thread_entry(void *parameter)
 {
     (void) parameter;
     while (1)
     {
-#if CFG_TUH_ENABLED
-        tuh_task();
-#endif
-#if CFG_TUD_ENABLED
-        tud_task();
-#endif
+        if (tud_task())
+        {
+            rt_thread_mdelay(1);
+        }
     }
 }
+#endif
 
-static int init_tinyusb(void)
+#if CFG_TUH_ENABLED
+static void tuh_thread_entry(void *parameter)
+{
+    (void) parameter;
+    while (1)
+    {
+        if (tuh_task())
+        {
+            rt_thread_mdelay(1);
+        }
+    }
+}
+#endif
+
+static bool start_thread(unsigned index, const char *name, void (*entry)(void *parameter))
 {
     rt_thread_t tid;
 
-    tusb_board_init();
-    tusb_init();
-
 #ifdef RT_USING_HEAP
-    tid = rt_thread_create("tusb", tusb_thread_entry, RT_NULL,
+    (void) index;
+    tid = rt_thread_create(name, entry, RT_NULL,
                            PKG_TINYUSB_STACK_SIZE,
                            PKG_TINYUSB_THREAD_PRIORITY, 10);
     if (tid == RT_NULL)
 #else
     rt_err_t result;
 
-    tid = &tusb_thread;
-    result = rt_thread_init(tid, "tusb", tusb_thread_entry, RT_NULL,
-                            tusb_stack, sizeof(tusb_stack), 4, 10);
+    tid = &tusb_thread[index];
+    result = rt_thread_init(tid, name, entry, RT_NULL,
+                            tusb_stack[index], sizeof(tusb_stack[index]), 4, 10);
     if (result != RT_EOK)
 #endif /* RT_USING_HEAP */
     {
-        LOG_E("Fail to create TinyUSB thread");
-        return -1;
+        LOG_E("Fail to create TinyUSB thread %s", name);
+        return false;
     }
 
     rt_thread_startup(tid);
+    return true;
+}
 
-    return 0;
+static int init_tinyusb(void)
+{
+    tusb_board_init();
+    bool ok = tusb_init();
+    if (!ok)
+    {
+        LOG_E("Fail to init TinyUSB stack");
+    }
+
+    /* with both roles enabled, device can be running although host failed: it still needs its thread */
+#if CFG_TUD_ENABLED
+    if (tud_inited())
+    {
+        ok = start_thread(0, "tusb", tud_thread_entry) && ok;
+    }
+#endif
+#if CFG_TUH_ENABLED
+    if (tuh_inited())
+    {
+        ok = start_thread(CFG_TUD_ENABLED ? 1 : 0, CFG_TUD_ENABLED ? "tusbh" : "tusb", tuh_thread_entry) && ok;
+    }
+#endif
+
+    return ok ? 0 : -1;
 }
 INIT_APP_EXPORT(init_tinyusb);
 #endif /*__RTTHREAD__*/
