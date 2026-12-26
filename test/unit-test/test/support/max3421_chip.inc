@@ -98,6 +98,8 @@ static chip_complete_t chip_complete[CHIP_PACKET_MAX];
 static unsigned chip_complete_count;
 static void (*chip_complete_hook)(void); // a task that runs as soon as a transfer completes
 static void (*chip_launch_hook)(void);   // what else happens on the bus during a transaction
+static void (*chip_hirq_read_hook)(void); // what else happens on the bus right after the CPU samples HIRQ
+static unsigned chip_attach_count;
 static unsigned chip_remove_count;
 
 static void chip_update(void) {
@@ -113,7 +115,15 @@ static uint8_t chip_reg_read(uint8_t reg) {
   switch (reg) {
     case REVISION_ADDR: return chip_revision;
     case USBIRQ_ADDR:   return USBIRQ_OSCOK_IRQ;
-    case HIRQ_ADDR:     return chip.hirq;
+
+    case HIRQ_ADDR: {
+      const uint8_t hirq = chip.hirq;
+      if (chip_hirq_read_hook != NULL) {
+        chip_hirq_read_hook();
+      }
+      return hirq;
+    }
+
     case HRSL_ADDR:     return chip.hrsl | chip.jk;
     case RCVBC_ADDR:    return (chip.page < chip.sent) ? chip.packet[chip.page].len : 0;
 
@@ -282,6 +292,7 @@ uint32_t tusb_time_millis_api(void) {
 void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
   (void) in_isr;
   if (event->event_id == HCD_EVENT_DEVICE_ATTACH) {
+    chip_attach_count++;
     return;
   }
   if (event->event_id == HCD_EVENT_DEVICE_REMOVE) {
@@ -305,6 +316,8 @@ static void chip_init_revision(uint8_t revision) {
   chip_complete_count = 0;
   chip_complete_hook = NULL;
   chip_launch_hook = NULL;
+  chip_hirq_read_hook = NULL;
+  chip_attach_count = 0;
   chip_remove_count = 0;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
   chip.bus_reset = false; // that of hcd_init() is over

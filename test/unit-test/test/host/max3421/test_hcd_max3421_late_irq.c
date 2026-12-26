@@ -41,6 +41,18 @@ static void device_unplugged(void) {
   chip_launch_hook = NULL;
 }
 
+static void reset_ends_after_hxfrdn_is_read(void) {
+  if (chip.hirq & HIRQ_HXFRDN_IRQ) {
+    chip.hirq |= HIRQ_BUSEVENT_IRQ | HIRQ_CONDET_IRQ;
+    chip_hirq_read_hook = NULL;
+  }
+}
+
+static void condet_of_a_reset(void) {
+  chip.hirq |= HIRQ_CONDET_IRQ;
+  chip_launch_hook = NULL;
+}
+
 static void queue_until_naked(void) {
   TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf, sizeof(buf)));
   hcd_int_handler(0, true); // out of NAKs, waits for a frame
@@ -91,7 +103,7 @@ void test_unplug_is_reported_once_and_the_next_device_attaches(void) {
   device_unplugged();
   hcd_int_handler(0, true);
   TEST_ASSERT_EQUAL_UINT(1, chip_remove_count);
-  TEST_ASSERT_EQUAL_HEX8(HIRQ_BUSEVENT_IRQ, chip.hirq);
+  TEST_ASSERT_EQUAL_HEX8(0, chip.hirq);
   TEST_ASSERT_FALSE(hcd_port_connect_status(0));
 
   chip_attach_full_speed();
@@ -161,8 +173,36 @@ void test_frame_leaves_busevent_pending(void) {
   TEST_ASSERT_EQUAL_HEX8(HIRQ_BUSEVENT_IRQ, chip.hirq);
 }
 
-void test_transfer_clears_busevent(void) {
+void test_transfer_keeps_busevent_until_its_condet(void) {
   chip.hirq |= HIRQ_BUSEVENT_IRQ;
   two_transfers(NULL);
+  TEST_ASSERT_EQUAL_HEX8(HIRQ_BUSEVENT_IRQ, chip.hirq);
+
+  chip.hirq |= HIRQ_CONDET_IRQ;
+  hcd_int_handler(0, true);
   TEST_ASSERT_EQUAL_HEX8(0, chip.hirq);
+  TEST_ASSERT_EQUAL_UINT(1, chip_attach_count); // that of setUp()
+
+  chip_attach_full_speed(); // not of a reset: no BUSEVENT left to hide it
+  TEST_ASSERT_EQUAL_UINT(2, chip_attach_count);
+}
+
+static void assert_reset_kept_the_device(void) {
+  assert_complete(1, 0x03, sizeof(packet));
+  TEST_ASSERT_EQUAL_UINT(1, chip_attach_count); // that of setUp()
+  TEST_ASSERT_EQUAL_UINT(0, chip_remove_count);
+  TEST_ASSERT_EQUAL_HEX8(0, chip.hirq);
+}
+
+void test_reset_that_ends_before_the_transfer_is_acknowledged_is_no_attach(void) {
+  chip_hirq_read_hook = reset_ends_after_hxfrdn_is_read;
+  two_transfers(NULL);
+  assert_reset_kept_the_device();
+}
+
+// CONDETIRQ takes 25 us of J or K after the reset (Programming Guide p22), BUSEVENTIRQ comes at its end
+void test_condet_after_the_transfer_that_saw_busevent_is_no_attach(void) {
+  chip.hirq |= HIRQ_BUSEVENT_IRQ;
+  two_transfers(condet_of_a_reset);
+  assert_reset_kept_the_device();
 }

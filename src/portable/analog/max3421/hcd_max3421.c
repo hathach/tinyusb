@@ -917,6 +917,12 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
   uint8_t const hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
   uint8_t const jk = hrsl & (HRSL_JSTATUS | HRSL_KSTATUS);
 
+  // BUSEVENT marks the CONDET of a bus reset: consume it here only, a stale one would hide a later attach
+  const bool bus_event = (_hcd_data.hirq & HIRQ_BUSEVENT_IRQ) != 0;
+  if (bus_event) {
+    hirq_write(rhport, HIRQ_BUSEVENT_IRQ, in_isr);
+  }
+
   uint8_t new_mode = MODE_DPPULLDN | MODE_DMPULLDN | MODE_HOST;
   TU_LOG2_HEX(jk);
 
@@ -940,7 +946,7 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
 
     default: {
       // Bus Reset also cause CONDET IRQ, skip if we are already connected and doing bus reset
-      if ((_hcd_data.hirq & HIRQ_BUSEVENT_IRQ) && (_hcd_data.mode & MODE_SOFKAENAB)) {
+      if (bus_event && (_hcd_data.mode & MODE_SOFKAENAB)) {
         break;
       }
 
@@ -1205,8 +1211,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
 
     if (hirq & HIRQ_HXFRDN_IRQ) {
-      // with those not enabled: not on a frame, BUSEVENT tells handle_connect_irq() that a CONDET is of a port reset
-      hirq_write(rhport, (uint8_t) ~(HIRQ_SNDBAV_IRQ | (DEFAULT_HIEN & ~HIRQ_HXFRDN_IRQ)), in_isr);
+      hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
       _hcd_data.hxfrdn_pending = false;
       handle_xfer_done(rhport, in_isr);
       if (!_hcd_data.inited) {
