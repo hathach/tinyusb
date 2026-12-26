@@ -1316,10 +1316,12 @@ static uint16_t channel_chunk_len(const dwc2_regs_t* dwc2, const hcd_endpoint_t*
   return len;
 }
 
+#if CFG_TUH_DWC2_SLAVE_ENABLE
 // An IN channel received all the data it was programmed for and more follows. A short packet ends the transfer earlier.
 TU_ATTR_ALWAYS_INLINE static inline bool channel_xfer_in_more(const hcd_xfer_t* xfer, const hcd_endpoint_t* edpt) {
   return xfer->pending_bytes > 0 && xfer->xferred_bytes == edpt->buflen - xfer->pending_bytes;
 }
+#endif
 
 TU_ATTR_ALWAYS_INLINE static inline uint8_t cal_next_pid(uint8_t pid, uint8_t packet_count) {
   if (packet_count & 0x01u) {
