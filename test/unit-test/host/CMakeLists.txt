@@ -39,6 +39,9 @@ endforeach ()
 add_host_test(test_wch_usbhs_v1_device31 ${CMAKE_CURRENT_LIST_DIR}/wch_usbhs_v1/test_hcd.c)
 target_compile_definitions(test_wch_usbhs_v1_device31 PRIVATE CFG_TUH_HUB=0 CFG_TUH_DEVICE_MAX=31)
 
+add_host_test(test_nrf5x_halt ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_halt.c)
+target_compile_options(test_nrf5x_halt PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+
 # Speed selection must work without BSP-provided BOARD_TUx_MAX_SPEED defaults.
 foreach (device_hs IN ITEMS 0 1)
   math(EXPR host_hs "1 - ${device_hs}")

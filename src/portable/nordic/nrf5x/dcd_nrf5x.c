@@ -90,6 +90,7 @@ typedef struct {
   // nRF will auto accept OUT packet after DMA is done, indicate packet is already ACK
   volatile bool data_received;
   volatile bool started;
+  volatile bool halted; // bulk/interrupt OUT: an EPDATA handled meanwhile is for a packet ACKed before the stall
 
   // Bumped at every arm and retire (stall, SETUP), wrapping at 256: an END carrying another id belongs
   // to a retired transfer, whatever the td holds by then; a cleared td (!started) drops it too.
@@ -197,6 +198,19 @@ static inline void retire_xfer(uint8_t epnum, uint8_t dir) {
   xfer->started = false;
   xfer->xferid++;
   _dcd.dma_pending &= ~(epnum == 0 ? DMA_REQ_EP0 : dma_req_bit(epnum, dir));
+}
+
+// Writing any value to SIZE.EPOUT releases the endpoint buffer for nRF to ACK the next packet, dropping one it already
+// ACKed: forget that one too, or the next transfer DMAs it in. Its EPDATA may still be latched, a new one comes only
+// after the release.
+static void release_out_buffer(uint8_t epnum) {
+  xfer_td_t* xfer = get_td(epnum, TUSB_DIR_OUT);
+  usbd_spin_lock(false);
+  xfer->data_received = false;
+  xfer->halted = false;
+  NRF_USBD->EPDATASTATUS = TU_BIT(16u + epnum); // write 1 to clear
+  NRF_USBD->SIZE.EPOUT[epnum] = 0;
+  usbd_spin_unlock(false);
 }
 
 static void dma_start_out_isr(uint8_t epnum);
@@ -413,9 +427,7 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_edpt) {
   if (desc_edpt->bmAttributes.xfer != TUSB_XFER_ISOCHRONOUS) {
     if (dir == TUSB_DIR_OUT) {
       NRF_USBD->EPOUTEN |= TU_BIT(epnum);
-
-      // Write any value to SIZE register will allow nRF to ACK/accept data
-      NRF_USBD->SIZE.EPOUT[epnum] = 0;
+      release_out_buffer(epnum);
     } else {
       NRF_USBD->EPINEN |= TU_BIT(epnum);
     }
@@ -601,6 +613,19 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
   return true;
 }
 
+// Only drops the packet nRF may have ACKed on an idle bulk/interrupt OUT endpoint: an armed one, or IN, takes a stall.
+// The ISR only ends transfers, so an endpoint found idle stays idle until the release.
+bool dcd_edpt_abort_xfer(uint8_t rhport, uint8_t ep_addr) {
+  (void) rhport;
+  uint8_t const epnum = tu_edpt_number(ep_addr);
+
+  if (tu_edpt_dir(ep_addr) != TUSB_DIR_OUT || epnum == EP_ISO_NUM || get_td(epnum, TUSB_DIR_OUT)->started) {
+    return false;
+  }
+  release_out_buffer(epnum);
+  return true;
+}
+
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
   uint8_t const epnum = tu_edpt_number(ep_addr);
@@ -625,8 +650,9 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 
     if (dir == TUSB_DIR_OUT) {
       // a transfer re-armed while stalled (a completion queued before the stall frees the endpoint in usbd)
-      // must not DMA a packet nRF ACKed before the stall
+      // must not DMA a packet nRF ACKed before the stall, its EPDATA handled already or still to come
       xfer->data_received = false;
+      xfer->halted = true;
     } else {
       // EPSTALL does not discard a packet already loaded into the IN buffer: it would go out
       // as soon as the halt clears. Disarm it through the undocumented test register nrfx 3.14's
@@ -658,15 +684,10 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     NRF_USBD->DTOGGLE = ep_addr;
     NRF_USBD->DTOGGLE = (USBD_DTOGGLE_VALUE_Data0 << USBD_DTOGGLE_VALUE_Pos) | ep_addr;
 
-    // Writing any value to SIZE.EPOUT releases the buffer for nRF to ACK the next packet, dropping one it
-    // ACKed before the stall. That packet's EPDATA may be handled after dcd_edpt_stall() and set data_received:
-    // clear it with the write so the next transfer does not DMA the dropped packet in. Done before clearing the stall
-    // so a packet ACKed after it is flagged, not released.
-    if (dir == TUSB_DIR_OUT) {
-      usbd_spin_lock(false);
-      get_td(epnum, dir)->data_received = false;
-      NRF_USBD->SIZE.EPOUT[epnum] = 0;
-      usbd_spin_unlock(false);
+    // Before clearing the stall, so a packet ACKed after it is flagged, not released. The host may also clear an
+    // endpoint that is not halted, to reset the data toggle: a packet waiting there is still good.
+    if (dir == TUSB_DIR_OUT && get_td(epnum, dir)->halted) {
+      release_out_buffer(epnum);
     }
 
     // clear stall
@@ -881,6 +902,9 @@ static void handle_epdata_isr(uint32_t int_status) {
   for (uint8_t epnum = 0; epnum < EP_CBI_COUNT; epnum++) {
     if (tu_bit_test(data_status, 16 + epnum) || (epnum == 0 && is_control_out)) {
       xfer_td_t* xfer = get_td(epnum, TUSB_DIR_OUT);
+      if (xfer->halted) {
+        continue;
+      }
 
       // an armed zero-length read still needs the 0-byte DMA to complete
       if (xfer->started && (xfer->total_len == 0 || xfer->actual_len < xfer->total_len)) {
