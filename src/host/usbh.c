@@ -950,7 +950,7 @@ static bool usbh_task_loop(uint32_t timeout_ms, bool in_isr, bool stoppable) {
 
 #if CFG_TUSB_OS_HAS_SCHEDULER
   // Save task handle on 1st run
-  if (_usbh_data.task_hdl == NULL) {
+  if (!_usbh_data.task_hdl) { // not compared with NULL: an RTX4 handle is an integer
     _usbh_data.task_hdl = osal_task_get_current_handle();
   }
 #endif
