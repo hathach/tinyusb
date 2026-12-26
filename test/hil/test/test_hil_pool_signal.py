@@ -551,7 +551,7 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
 
     def test_a_survivor_is_accounted_for(self):
         with self.surviving_board():
-            self.stop_with_a_signal('during', grace=0.1)
+            self.stop_with_a_signal('before', grace=0.1)
             (left,) = hil_test._left_running
             self.assertEqual(left.board['name'], 'slow')
 
