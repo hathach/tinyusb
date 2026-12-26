@@ -85,6 +85,14 @@ static const uint8_t desc_same_addr_int[] = {
   MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0), ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, EP_INT_SIZE, 1))
 };
 
+// both settings have an Interrupt IN 0x81, setting 1's with one additional transaction per highspeed microframe
+static const uint8_t desc_same_addr_mult[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, EP_INT_SIZE, 1),
+  MS_ITF_DESC(1, 0x0200), ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0),
+  ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, 0x0800 | EP_INT_SIZE, 1)
+};
+
 // a setting 1 IN larger than the endpoint buffer
 static const uint8_t desc_oversized[] = {
   MIDI2_DESC(ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0),
@@ -246,6 +254,22 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return tu_edpt_packet_size(desc_ep) > 0;
 }
 
+// usbh binds the endpoints in what an open() returned, whatever the interface's class, only after it returned
+static uint16_t bound_ep[4][2]; // endpoint numbers per device address and tusb_dir_t
+
+static void bind_endpoints(uint8_t daddr, const uint8_t *desc, uint16_t len) {
+  for (const uint8_t *p = desc; p < desc + len; p = tu_desc_next(p)) {
+    if (tu_desc_type(p) == TUSB_DESC_ENDPOINT) {
+      const uint8_t ep_addr = ((const tusb_desc_endpoint_t *) p)->bEndpointAddress;
+      bound_ep[daddr][tu_edpt_dir(ep_addr)] |= (uint16_t) TU_BIT(tu_edpt_number(ep_addr));
+    }
+  }
+}
+
+bool usbh_edpt_bound(uint8_t dev_addr, uint8_t ep_addr) {
+  return tu_bit_test(bound_ep[dev_addr][tu_edpt_dir(ep_addr)], tu_edpt_number(ep_addr));
+}
+
 static bool device_connected; // false once usbh starts removing the device, ahead of its class close
 
 bool tuh_connected(uint8_t daddr) {
@@ -337,17 +361,22 @@ static void reset_records(void) {
   tu_memclr(&last_mount, sizeof(last_mount));
 }
 
-// What usbh does: offer each unclaimed interface, then configure each bound one
-static void enumerate(uint8_t daddr, const uint8_t *desc, uint16_t len) {
+// What usbh does first: offer each unclaimed interface, and bind what the driver claimed
+static void open_interfaces(uint8_t daddr, const uint8_t *desc, uint16_t len) {
   const uint16_t alt0_len = midih2_open(0, daddr, (const tusb_desc_interface_t *) desc, len);
   TEST_ASSERT_TRUE(alt0_len > 0 && alt0_len < len);
+  bind_endpoints(daddr, desc, alt0_len);
 
   const uint8_t *alt1 = desc + alt0_len;
   const uint16_t alt1_len = (uint16_t) (len - alt0_len);
   TEST_ASSERT_EQUAL(TUSB_DESC_INTERFACE, alt1[1]);
   const uint16_t claimed = midih2_open(0, daddr, (const tusb_desc_interface_t *) alt1, alt1_len);
   TEST_ASSERT_TRUE(claimed == 0 || claimed == alt1_len);
+  bind_endpoints(daddr, alt1, claimed);
+}
 
+// Then configure each bound one
+static void configure_interfaces(uint8_t daddr) {
   TEST_ASSERT_TRUE(midih2_set_config(daddr, ITF_AC));
   TEST_ASSERT_TRUE(midih2_set_config(daddr, ITF_MS));
 
@@ -371,6 +400,11 @@ static void enumerate(uint8_t daddr, const uint8_t *desc, uint16_t len) {
     interface_set_cb = NULL;
     cb(&xfer);
   }
+}
+
+static void enumerate(uint8_t daddr, const uint8_t *desc, uint16_t len) {
+  open_interfaces(daddr, desc, len);
+  configure_interfaces(daddr);
 }
 
 static const opened_ep_t *find_opened(uint8_t ep_addr, uint8_t nth) {
@@ -403,6 +437,7 @@ static void assert_ump_write_goes_to(uint8_t daddr, uint8_t ep_addr) {
 
 void setUp(void) {
   device_connected = true;
+  tu_memclr(bound_ep, sizeof(bound_ep));
   reset_records();
   close_supported = true;
   open_refused_ep = 0;
@@ -542,7 +577,7 @@ void test_non_midi_audio_interface_does_not_keep_a_slot(void) {
   TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) as_itf,
                                    (uint16_t) (sizeof(desc_audio_only) - 18)));
 
-  // the only slot is still free for a MIDI device on another port
+  // the first slot is still free for a MIDI device on another port
   enumerate(2, desc_shared, sizeof(desc_shared));
   TEST_ASSERT_EQUAL(1, mount_count);
   TEST_ASSERT_EQUAL(2, last_mount.daddr);
@@ -560,6 +595,7 @@ void test_alt1_without_alt0_slot_is_not_claimed(void) {
                                    (uint16_t) (sizeof(desc_shared) - (alt1 - desc_shared))));
   enumerate(2, desc_shared, sizeof(desc_shared));
   TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_TRUE(tuh_midi2_mounted(0)); // in the first slot: none was taken
 }
 
 // SET_INTERFACE not submitted: no callback would continue, so the configuration completes on alt 0
@@ -620,6 +656,15 @@ void test_alt1_same_address_other_type_is_reopened(void) {
   TEST_ASSERT_EQUAL_HEX8(EP_IN, last_xfer_ep);
   TEST_ASSERT_EQUAL(EP_INT_SIZE, last_xfer_len);
   assert_ump_write_goes_to(1, EP_OUT);
+}
+
+// Not the same endpoint: opened with setting 1's descriptor, so that tuh_edpt_open() checks it (#4738)
+void test_alt1_same_address_other_additional_transactions_is_reopened(void) {
+  test_speed = TUSB_SPEED_HIGH;
+  enumerate(1, desc_same_addr_mult, sizeof(desc_same_addr_mult));
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, closed[0]);
+  TEST_ASSERT_NOT_NULL(find_opened(EP_IN, 1));
 }
 
 // An HCD that cannot close an endpoint cannot reopen it with setting 1's type and size: the device is
@@ -942,7 +987,7 @@ void test_alt1_reopen_oversized_bulk_stays_on_alt0(void) {
   TEST_ASSERT_EQUAL(EP_SIZE, last_xfer_len);
 }
 
-// A full-speed bulk size of 512 gets tuh_edpt_open()'s rewrite to 64 while parsing, and is used
+// A full-speed bulk size of 512 is fixed to 64 while parsing, as tuh_edpt_open() opens it, and is used
 void test_alt1_reopen_full_speed_bulk_512_is_used_as_64(void) {
   enumerate(1, desc_same_addr_bulk_512, sizeof(desc_same_addr_bulk_512));
 
@@ -995,6 +1040,137 @@ static const uint8_t desc_alt0_short_ep[] = {
 void test_alt0_short_endpoint_is_rejected(void) {
   TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_short_ep, sizeof(desc_alt0_short_ep)));
   TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+// Setting 0 with two bulk OUT, then a highspeed Interrupt IN with the reserved transaction count 11b
+static const uint8_t desc_alt0_refused_in[] = {
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT0_EP_DESC(0x02),
+  ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, 0x1800 | EP_INT_SIZE, 1)
+};
+
+// usbh calls no close for an interface it did not bind: the endpoints opened ahead of the refused one are closed
+void test_alt0_refused_endpoint_closes_those_opened(void) {
+  test_speed = TUSB_SPEED_HIGH;
+  open_refused_ep = EP_IN; // as tu_edpt_validate() does
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_refused_in,
+                                   sizeof(desc_alt0_refused_in)));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL(2, closed_count);
+  TEST_ASSERT_TRUE(was_closed(EP_OUT));
+  TEST_ASSERT_TRUE(was_closed(0x02));
+
+  // the first slot is free again
+  open_refused_ep = 0;
+  enumerate(2, desc_shared, sizeof(desc_shared));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_TRUE(tuh_midi2_mounted(0));
+}
+
+// An endpoint the driver itself rejects, here for its size, closes those opened ahead of it too
+static const uint8_t desc_alt0_oversized_in[] = {
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, TUH_EPSIZE_BULK_MAX * 2, 1)
+};
+
+void test_alt0_oversized_endpoint_closes_those_opened(void) {
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_oversized_in,
+                                   sizeof(desc_alt0_oversized_in)));
+  TEST_ASSERT_EQUAL(1, opened_count);
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed[0]);
+}
+
+// A second MIDI Streaming interface: an OUT of its own, one at an address the first interface may have, then an
+// Interrupt IN too large for the endpoint buffer
+#define MS2_REPEATED_EP_DESC(_repeated) \
+  9, TUSB_DESC_INTERFACE, ITF_MS + 1, 0, 3, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_MIDI_STREAMING, 0, 0, \
+  7, TUSB_DESC_CS_INTERFACE, MIDI_CS_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(7), \
+  ALT0_EP_DESC(0x03), ALT0_EP_DESC(_repeated), \
+  ALT1_EP_DESC(0x83, TUSB_XFER_INTERRUPT, TUH_EPSIZE_BULK_MAX * 2, 1)
+
+static const uint8_t desc_ms2_repeats_alt0_out[] = { MS2_REPEATED_EP_DESC(EP_OUT) };
+static const uint8_t desc_ms2_repeats_alt1_out[] = { MS2_REPEATED_EP_DESC(0x02) };
+
+// Not compliant, and an HCD can report success for an endpoint already open (e.g. EHCI): the second interface is
+// refused without closing the endpoint the first one uses
+void test_alt0_repeating_other_interface_endpoint_does_not_close_it(void) {
+  open_interfaces(1, desc_shared, sizeof(desc_shared));
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_ms2_repeats_alt0_out,
+                                   sizeof(desc_ms2_repeats_alt0_out)));
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(0x03, closed[0]); // its own
+  TEST_ASSERT_NULL(find_opened(EP_OUT, 1));
+
+  configure_interfaces(1);
+  TEST_ASSERT_EQUAL(1, mount_count);
+  assert_ump_write_goes_to(1, EP_OUT);
+}
+
+// The same for an endpoint opened for the first interface's setting 1, not in use until the device has switched
+void test_alt0_repeating_other_interface_alt1_endpoint_does_not_close_it(void) {
+  open_interfaces(1, desc_own_ep, sizeof(desc_own_ep));
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_ms2_repeats_alt1_out,
+                                   sizeof(desc_ms2_repeats_alt1_out)));
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(0x03, closed[0]); // its own
+  TEST_ASSERT_NULL(find_opened(0x02, 1));
+
+  configure_interfaces(1);
+  TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
+  assert_ump_write_goes_to(1, 0x02);
+}
+
+// The endpoints of an interface of another class, bound ahead of the MIDI Streaming one
+static const uint8_t desc_hid_ep[] = {
+  7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 10,
+  7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 10
+};
+
+// The repeated address can belong to any class: setting 0 is refused without closing it
+void test_alt0_repeating_other_class_endpoint_does_not_close_it(void) {
+  bind_endpoints(1, desc_hid_ep, sizeof(desc_hid_ep));
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_ms2_repeats_alt1_out,
+                                   sizeof(desc_ms2_repeats_alt1_out)));
+  TEST_ASSERT_NULL(find_opened(0x02, 0));
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(0x03, closed[0]); // its own
+}
+
+// Setting 1 repeating it is not used: the device stays on setting 0, and the endpoint is neither opened nor closed
+void test_alt1_repeating_other_class_endpoint_stays_on_alt0(void) {
+  bind_endpoints(1, desc_hid_ep, sizeof(desc_hid_ep));
+  interface_set_result = XFER_RESULT_STALLED;
+  enumerate(1, desc_own_ep, sizeof(desc_own_ep));
+
+  TEST_ASSERT_EQUAL(2, opened_count); // setting 0's
+  TEST_ASSERT_EQUAL(0, closed_count);
+  TEST_ASSERT_EQUAL(0, interface_set_count);
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(0, last_mount.alt_setting_active);
+  assert_ump_write_goes_to(1, EP_OUT);
+}
+
+// Setting 0 with two OUT, setting 1 with the first of them: bound by then, but the interface's own
+static const uint8_t desc_alt1_uses_first_alt0_out[] = {
+  AC_ITF_DESC,
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT0_EP_DESC(0x02), ALT0_EP_DESC(EP_IN),
+  MS_ITF_DESC(1, 0x0200), ALT1_EP_DESC(EP_OUT, TUSB_XFER_BULK, EP_SIZE, 0),
+  ALT1_EP_DESC(EP_IN, TUSB_XFER_BULK, EP_SIZE, 0)
+};
+
+void test_alt1_repeating_own_additional_alt0_endpoint_is_used(void) {
+  enumerate(1, desc_alt1_uses_first_alt0_out, sizeof(desc_alt1_uses_first_alt0_out));
+  TEST_ASSERT_EQUAL(1, mount_count);
+  TEST_ASSERT_EQUAL(1, last_mount.alt_setting_active);
+  assert_ump_write_goes_to(1, EP_OUT);
+}
+
+// Another device's endpoints are its own: the same addresses are opened
+void test_alt0_same_addresses_on_two_devices(void) {
+  enumerate(1, desc_shared, sizeof(desc_shared));
+  enumerate(2, desc_shared, sizeof(desc_shared));
+  TEST_ASSERT_EQUAL(2, mount_count);
+  TEST_ASSERT_EQUAL(4, opened_count);
+  TEST_ASSERT_EQUAL(0, closed_count);
 }
 
 // Setting 1 endpoints without CS Endpoint descriptors: the IN after the OUT is parsed, not skipped

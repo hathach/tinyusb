@@ -239,7 +239,7 @@
       - CFG_TUSB_DEBUG=0
     :test_midi2_host:
       - CFG_TUH_ENABLED=1
-      - CFG_TUH_MIDI2=1
+      - CFG_TUH_MIDI2=2 # a second MIDI Streaming interface
       - CFG_TUSB_DEBUG=0
     :test_hid_host_epin:
       - CFG_TUH_ENABLED=1
