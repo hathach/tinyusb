@@ -7,6 +7,7 @@
 
 #include "unity.h"
 #include "cdc_host_test.h"
+#include "desc_edpt_next_stub.h"
 
 TEST_SOURCE_FILE("cdc_host.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
@@ -46,9 +47,10 @@ bool tuh_descriptor_get_device_local(uint8_t daddr, tusb_desc_device_t *desc) {
   return true;
 }
 
-// tusb.c's parser (tested in test_tu_edpt_pair_parse): linking tusb.c would clash with the stream stubs below
-const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
-                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+// tusb.c's parser (tested in test_tu_desc_edpt_pair_parse): linking tusb.c would clash with the stream stubs below
+const uint8_t *tu_desc_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                                       uint8_t xfer_type, const tusb_desc_endpoint_t **ep_out,
+                                       const tusb_desc_endpoint_t **ep_in) {
   TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
   *ep_out = NULL;
   *ep_in  = NULL;
@@ -59,10 +61,7 @@ const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end
     const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
     TU_ASSERT(*slot == NULL, NULL);
     *slot = desc_ep;
-    do {
-      p_desc = tu_desc_next(p_desc);
-    } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
-             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+    p_desc = tu_desc_edpt_next(p_desc, desc_end);
   }
   return p_desc;
 }
