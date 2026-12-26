@@ -278,10 +278,10 @@ static void dcd_ep_handler(uint8_t ep_ix) {
       USB_REG->DEVEPTICR[ep_ix] = DEVEPTICR_RXOUTIC;
       if ((count < xfer->max_packet_size) || (xfer->queued_len == xfer->total_len)) {
         // RX COMPLETE
-        dcd_event_xfer_complete(0, ep_ix, xfer->queued_len, XFER_RESULT_SUCCESS, true);
-        // Disable the interrupt
+        // Disable the interrupt before the event, which can arm the next transfer
         USB_REG->DEVEPTIDR[ep_ix] = DEVEPTIDR_RXOUTEC;
         // Though the host could still send, we don't know.
+        dcd_event_xfer_complete(0, ep_ix, xfer->queued_len, XFER_RESULT_SUCCESS, true);
       }
     }
     if (int_status & DEVEPTISR_TXINI) {
@@ -296,9 +296,9 @@ static void dcd_ep_handler(uint8_t ep_ix) {
         dcd_transmit_packet(xfer, ep_ix);
       } else {
         // TX complete
-        dcd_event_xfer_complete(0, 0x80 + ep_ix, xfer->total_len, XFER_RESULT_SUCCESS, true);
-        // Disable the interrupt
+        // Disable the interrupt before the event, which can arm the next transfer
         USB_REG->DEVEPTIDR[ep_ix] = DEVEPTIDR_TXINEC;
+        dcd_event_xfer_complete(0, 0x80 + ep_ix, xfer->total_len, XFER_RESULT_SUCCESS, true);
       }
     }
   }
