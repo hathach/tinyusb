@@ -1014,6 +1014,42 @@ void test_alt0_short_endpoint_is_rejected(void) {
   TEST_ASSERT_EQUAL(0, opened_count);
 }
 
+// Setting 0 with two bulk OUT, then a highspeed Interrupt IN with the reserved transaction count 11b
+static const uint8_t desc_alt0_refused_in[] = {
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT0_EP_DESC(0x02),
+  ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, 0x1800 | EP_INT_SIZE, 1)
+};
+
+// usbh calls no close for an interface it did not bind: the endpoints opened ahead of the refused one are closed
+void test_alt0_refused_endpoint_closes_those_opened(void) {
+  test_speed = TUSB_SPEED_HIGH;
+  open_refused_ep = EP_IN; // as tu_edpt_validate() does
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_refused_in,
+                                   sizeof(desc_alt0_refused_in)));
+  TEST_ASSERT_EQUAL(2, opened_count);
+  TEST_ASSERT_EQUAL(2, closed_count);
+  TEST_ASSERT_TRUE(was_closed(EP_OUT));
+  TEST_ASSERT_TRUE(was_closed(0x02));
+
+  // the only slot is free again
+  open_refused_ep = 0;
+  enumerate(2, desc_shared, sizeof(desc_shared));
+  TEST_ASSERT_EQUAL(1, mount_count);
+}
+
+// An endpoint the driver itself rejects, here for its size, closes those opened ahead of it too
+static const uint8_t desc_alt0_oversized_in[] = {
+  MS_ITF_DESC(0, 0x0100), ALT0_EP_DESC(EP_OUT), ALT1_EP_DESC(EP_IN, TUSB_XFER_INTERRUPT, TUH_EPSIZE_BULK_MAX * 2, 1)
+};
+
+void test_alt0_oversized_endpoint_closes_those_opened(void) {
+  TEST_ASSERT_EQUAL(0, midih2_open(0, 1, (const tusb_desc_interface_t *) desc_alt0_oversized_in,
+                                   sizeof(desc_alt0_oversized_in)));
+  TEST_ASSERT_EQUAL(1, opened_count);
+  TEST_ASSERT_EQUAL(1, closed_count);
+  TEST_ASSERT_EQUAL_HEX8(EP_OUT, closed[0]);
+}
+
 // Setting 1 endpoints without CS Endpoint descriptors: the IN after the OUT is parsed, not skipped
 static const uint8_t desc_alt1_no_cs_ep[] = {
   AC_ITF_DESC,

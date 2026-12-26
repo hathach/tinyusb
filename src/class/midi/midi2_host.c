@@ -222,7 +222,31 @@ static uint32_t _tuh_tx_ump_write(midih2_interface_t* p_midi, const uint32_t* wo
 // Descriptor parsing
 //--------------------------------------------------------------------+
 
-// Parse Alt Setting 0 (MIDI 1.0) descriptors. Returns pointer past last consumed descriptor.
+static bool midih2_alt0_endpoint_open(uint8_t daddr, const tusb_desc_endpoint_t *p_ep) {
+  // the parsing loop already bounds bLength within the descriptor's end
+  TU_VERIFY(tu_desc_len(p_ep) >= sizeof(tusb_desc_endpoint_t));
+
+  // tuh_edpt_open() bounds bulk to TUH_EPSIZE_BULK_MAX, interrupt and isochronous can still exceed _midi2_epbuf,
+  // or, for IN, not be the power of 2 the receive stream needs
+  TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK ||
+            (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
+             (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))));
+  TU_ASSERT(tuh_edpt_open(daddr, p_ep));
+  return true;
+}
+
+// Setting 0 is given up at desc_refused: close every endpoint opened ahead of it. alt0_ep keeps only the last one of
+// each direction, so they are taken from the descriptors
+static void midih2_alt0_endpoints_close(uint8_t daddr, const uint8_t *p_desc, const uint8_t *desc_refused) {
+  for (; p_desc < desc_refused; p_desc = tu_desc_next(p_desc)) {
+    if (tu_desc_type(p_desc) == TUSB_DESC_ENDPOINT) {
+      (void) tuh_edpt_close(daddr, ((const tusb_desc_endpoint_t *) p_desc)->bEndpointAddress);
+    }
+  }
+}
+
+// Parse Alt Setting 0 (MIDI 1.0) descriptors. Returns pointer past last consumed descriptor, or NULL after closing the
+// endpoints it opened.
 static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
     const tusb_desc_interface_t *desc_itf, const uint8_t *desc_end) {
   TU_VERIFY(AUDIO_SUBCLASS_MIDI_STREAMING == desc_itf->bInterfaceSubClass, NULL);
@@ -244,16 +268,10 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
 
       case TUSB_DESC_ENDPOINT: {
         const tusb_desc_endpoint_t *p_ep = (const tusb_desc_endpoint_t *) p_desc;
-        // the loop condition already bounds bLength within desc_end
-        TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), NULL);
-
-        // tuh_edpt_open() bounds bulk to TUH_EPSIZE_BULK_MAX, interrupt and isochronous can still exceed _midi2_epbuf,
-        // or, for IN, not be the power of 2 the receive stream needs
-        TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK ||
-                    (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
-                     (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT || tu_is_power_of_two(tu_edpt_packet_size(p_ep)))),
-                  NULL);
-        TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep), NULL);
+        if (!midih2_alt0_endpoint_open(p_midi->daddr, p_ep)) {
+          midih2_alt0_endpoints_close(p_midi->daddr, (const uint8_t *) desc_itf, p_desc);
+          return NULL;
+        }
         // kept to restore it (midih2_alt0_reopen)
         p_midi->alt0_ep[tu_edpt_dir(p_ep->bEndpointAddress)] = *p_ep;
         if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_IN) {
@@ -649,7 +667,7 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
   // Only once the interface is confirmed MIDI Streaming does it take a slot: Alt Setting 0
   // takes a free one, Alt Setting 1 extends the slot its Alt Setting 0 took. The parsers open
   // endpoints on daddr. usbh calls no close for an interface it did not bind: a failed Alt
-  // Setting 0 releases the slot it took.
+  // Setting 0 closes the endpoints it opened and releases the slot it took.
   const uint8_t *p_end = NULL;
   if (desc_itf->bAlternateSetting == 0) {
     const uint8_t idx = find_new_midi2_index();
