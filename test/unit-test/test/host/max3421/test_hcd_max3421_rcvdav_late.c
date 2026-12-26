@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-// MAX3421 IN transfers whose HXFRDNIRQ is seen before RCVDAVIRQ: the received packet must be read before the next launch,
-// and a CONDETIRQ latched meanwhile must still be handled.
+// MAX3421 IN transfers whose HXFRDNIRQ is seen before RCVDAVIRQ: the received packet must be read before the next launch.
 
 #include "unity.h"
 #include "test_watchdog.h"
@@ -134,66 +133,4 @@ void test_missing_rcvdav_does_not_hang_the_handler(void) {
   TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf[0], 64));
   hcd_int_handler(0, true);
   TEST_ASSERT_EQUAL_UINT(0, chip_complete_count);
-}
-
-// An aborted IN of a connected device, whose handler is in the late RCVDAV poll from 2 us on
-static void start_aborted_in(void) {
-  memset(buf, 0, sizeof(buf));
-  chip_init();
-  chip_connect();
-  open_bulk_in(1, 0x81);
-  chip_script("dropped", 7, 17700);
-  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf[0], 64));
-  TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, 0x81));
-}
-
-static void assert_port_events(unsigned attach, unsigned remove) {
-  TEST_ASSERT_EQUAL_UINT(attach, chip_attach_count);
-  TEST_ASSERT_EQUAL_UINT(remove, chip_remove_count);
-  TEST_ASSERT_EQUAL_HEX8(0, chip.hirq & HIRQ_CONDET_IRQ);
-}
-
-void test_disconnect_in_the_rcvdav_poll_is_reported_once(void) {
-  start_aborted_in();
-  chip_bus_change(0, HIRQ_CONDET_IRQ, 5000);
-  hcd_int_handler(0, true);
-  assert_port_events(0, 1);
-  TEST_ASSERT_FALSE(hcd_port_connect_status(0));
-  TEST_ASSERT_EQUAL_UINT(0, chip_complete_count);
-  hcd_int_handler(0, true);
-  assert_port_events(0, 1);
-}
-
-// Its own BUSRST must not make the handler report the disconnect again, or loop on it
-void test_disconnect_whose_bus_reset_latches_condet_is_reported_once(void) {
-  start_aborted_in();
-  chip.busrst_condet = true;
-  chip_bus_change(0, HIRQ_CONDET_IRQ, 5000);
-  hcd_int_handler(0, true);
-  assert_port_events(0, 1);
-
-  chip_bus_change(HRSL_JSTATUS, HIRQ_CONDET_IRQ, 0);
-  hcd_int_handler(0, true);
-  assert_port_events(1, 1);
-}
-
-// The end of a port reset latches BUSEVENTIRQ and CONDETIRQ with the device still there
-void test_port_reset_end_in_the_rcvdav_poll_is_not_an_attach(void) {
-  start_aborted_in();
-  chip_bus_change(HRSL_JSTATUS, HIRQ_CONDET_IRQ | HIRQ_BUSEVENT_IRQ, 5000);
-  hcd_int_handler(0, true);
-  assert_port_events(0, 0);
-  TEST_ASSERT_TRUE(hcd_port_connect_status(0));
-}
-
-// Reconnected between the disconnect's status read and the handler's exit
-void test_reconnect_while_a_disconnect_is_handled_is_reported(void) {
-  chip_init();
-  chip_connect();
-  chip_bus_change(0, HIRQ_CONDET_IRQ, 0);
-  chip_update();
-  chip_bus_change(HRSL_JSTATUS, HIRQ_CONDET_IRQ, 10 * CHIP_NS_PER_BYTE);
-  hcd_int_handler(0, true);
-  assert_port_events(1, 1);
-  TEST_ASSERT_TRUE(hcd_port_connect_status(0));
 }

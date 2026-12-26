@@ -920,9 +920,6 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
 //--------------------------------------------------------------------+
 
 static void handle_connect_irq(uint8_t rhport, bool in_isr) {
-  // ack before sampling the bus: a change from here on latches CONDET again
-  hirq_write(rhport, HIRQ_CONDET_IRQ, in_isr);
-
   uint8_t const hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
   uint8_t const jk = hrsl & (HRSL_JSTATUS | HRSL_KSTATUS);
 
@@ -932,9 +929,6 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
   switch(jk) {
     case 0x00:                          // SEO is disconnected
     case (HRSL_JSTATUS | HRSL_KSTATUS): // SE1 is illegal
-      if (!(_hcd_data.mode & MODE_SOFKAENAB)) {
-        break; // already reported: the bus reset below can latch CONDET itself, handle_int() must not loop on it
-      }
       mode_write(rhport, new_mode, in_isr);
 
       // port reset anyway, this will help to stable bus signal for next connection
@@ -1171,20 +1165,17 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     }
   }
 
+  if (hirq & HIRQ_CONDET_IRQ) {
+    handle_connect_irq(rhport, in_isr);
+    if (!_hcd_data.inited) {
+      return; // hcd_deinit() ran while it posted an event unlocked
+    }
+  }
+
   // queue more transfer in handle_xfer_done() can cause hirq to be set again while external IRQ may not catch and/or
   // not call this handler again. So we need to loop until all IRQ are cleared
   uint8_t rcvdav_polls = RCVDAV_POLL_MAX; // left for the RCVDAV of the transaction in flight, 0 once RCVFIFO is read
-  while (hirq & (HIRQ_CONDET_IRQ | HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
-    if (hirq & HIRQ_CONDET_IRQ) {
-      handle_connect_irq(rhport, in_isr);
-      if (!_hcd_data.inited) {
-        return; // hcd_deinit() ran while it posted an event unlocked
-      }
-      // BUSEVENT, not enabled, stays latched: it tells handle_connect_irq() a CONDET came from a port reset
-      hirq = reg_read(rhport, HIRQ_ADDR, in_isr) & _hcd_data.hien;
-      continue;
-    }
-
+  while (hirq & (HIRQ_RCVDAV_IRQ | HIRQ_HXFRDN_IRQ)) {
     if (hirq & HIRQ_RCVDAV_IRQ) {
       // an aborted transaction's buffer may be released: handle_xfer_done() drops its result
       max3421_ep_t* ep = _hcd_data.xact_aborted ? NULL : _hcd_data.xact_ep;
@@ -1233,7 +1224,7 @@ static void handle_int(uint8_t rhport, bool in_isr) {
     hirq = reg_read(rhport, HIRQ_ADDR, in_isr);
   }
 
-  // clear all interrupt except SNDBAV_IRQ (never clear by us). CONDET_IRQ, RCVDAV_IRQ, HXFRDN_IRQ are already clear
+  // clear all interrupt except SNDBAV_IRQ (never clear by us). Note RCVDAV_IRQ, HXFRDN_IRQ already clear while processing
   hirq &= (uint8_t) ~HIRQ_SNDBAV_IRQ;
   if (hirq) {
     hirq_write(rhport, hirq, in_isr);

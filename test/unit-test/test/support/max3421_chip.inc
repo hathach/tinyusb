@@ -6,8 +6,7 @@
 // Not a .h, which Ceedling would also include in the generated runner.
 // Compiles the MAX3421 HCD against a chip model that answers IN transactions from a script: an IN completes at once with
 // HXFRDNIRQ, its RCVFIFO page and RCVDAVIRQ follow rcvdav_lag_ns later, and past the script the device NAKs. Time only
-// advances with SPI traffic. MAX3421E Programming Guide p13 (BULK-IN), p47-49 (RCVBC, RCVDAVIRQ, RCVFIFO). A test latches
-// CONDETIRQ with the J/K status it samples (p22, p52).
+// advances with SPI traffic. MAX3421E Programming Guide p13 (BULK-IN), p47-49 (RCVBC, RCVDAVIRQ, RCVFIFO).
 
 #include <string.h>
 #include "unity.h"
@@ -36,12 +35,6 @@ typedef struct {
   uint8_t  hrsl;
   uint32_t now_ns;
 
-  uint8_t  jk;            // HRSL_JSTATUS, HRSL_KSTATUS as the last CONDETIRQ sampled them
-  uint8_t  bus_jk;        // sampled by the bus change at bus_ns
-  uint8_t  bus_hirq;      // latched by it, 0 if none is scheduled
-  uint32_t bus_ns;
-  bool     busrst_condet; // BUSRST latches CONDETIRQ with SE0, as over a device that bounced back
-
   chip_packet_t packet[CHIP_PACKET_MAX]; // script, in bus order
   uint8_t  packet_count;
   uint8_t  sent;    // packets answered to an IN token
@@ -66,22 +59,8 @@ typedef struct {
 
 static chip_complete_t chip_complete[CHIP_PACKET_MAX];
 static unsigned chip_complete_count;
-static unsigned chip_attach_count;
-static unsigned chip_remove_count;
-
-// The bus settles at jk in lag_ns, latching hirq
-static void chip_bus_change(uint8_t jk, uint8_t hirq, uint32_t lag_ns) {
-  chip.bus_jk = jk;
-  chip.bus_hirq = hirq;
-  chip.bus_ns = chip.now_ns + lag_ns;
-}
 
 static void chip_update(void) {
-  if (chip.bus_hirq != 0 && chip.now_ns >= chip.bus_ns) {
-    chip.jk = chip.bus_jk;
-    chip.hirq |= chip.bus_hirq;
-    chip.bus_hirq = 0;
-  }
   if (chip.page < chip.sent && chip.packet[chip.page].rcvdav_lag_ns != CHIP_NEVER && chip.now_ns >= chip.page_ns) {
     chip.hirq |= HIRQ_RCVDAV_IRQ;
   }
@@ -92,7 +71,7 @@ static uint8_t chip_reg_read(uint8_t reg) {
     case REVISION_ADDR: return 0x13;
     case USBIRQ_ADDR:   return USBIRQ_OSCOK_IRQ;
     case HIRQ_ADDR:     return chip.hirq;
-    case HRSL_ADDR:     return chip.hrsl | chip.jk;
+    case HRSL_ADDR:     return chip.hrsl;
     case RCVBC_ADDR:    return (chip.page < chip.sent) ? chip.packet[chip.page].len : 0;
 
     case RCVVFIFO_ADDR:
@@ -114,10 +93,6 @@ static void chip_reg_write(uint8_t reg, uint8_t data) {
       chip.page_rd = 0;
     }
     chip.hirq &= (uint8_t) ~data;
-  } else if (reg == HCTL_ADDR) {
-    if ((data & HCTL_BUSRST) && chip.busrst_condet) {
-      chip_bus_change(0, HIRQ_CONDET_IRQ, 0);
-    }
   } else if (reg == HXFR_ADDR) {
     chip.launched++;
     if (chip.page < chip.sent) {
@@ -177,14 +152,6 @@ uint32_t tusb_time_millis_api(void) {
 
 void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
   (void) in_isr;
-  if (event->event_id == HCD_EVENT_DEVICE_ATTACH) {
-    chip_attach_count++;
-    return;
-  }
-  if (event->event_id == HCD_EVENT_DEVICE_REMOVE) {
-    chip_remove_count++;
-    return;
-  }
   TEST_ASSERT_EQUAL(HCD_EVENT_XFER_COMPLETE, event->event_id);
   TEST_ASSERT_LESS_THAN_UINT(CHIP_PACKET_MAX, chip_complete_count);
   chip_complete[chip_complete_count++] = (chip_complete_t) {
@@ -195,17 +162,8 @@ void hcd_event_handler(hcd_event_t const* event, bool in_isr) {
 static void chip_init(void) {
   const tusb_rhport_init_t rh_init = {.role = TUSB_ROLE_HOST, .speed = TUSB_SPEED_AUTO};
   memset(&chip, 0, sizeof(chip));
-  chip_complete_count = chip_attach_count = chip_remove_count = 0;
+  chip_complete_count = 0;
   TEST_ASSERT_TRUE(hcd_init(0, &rh_init));
-}
-
-// Attach a full-speed device
-static void chip_connect(void) {
-  chip_bus_change(HRSL_JSTATUS, HIRQ_CONDET_IRQ, 0);
-  hcd_int_handler(0, true);
-  TEST_ASSERT_EQUAL_UINT(1, chip_attach_count);
-  TEST_ASSERT_TRUE(hcd_port_connect_status(0));
-  chip_attach_count = 0;
 }
 
 static void chip_script(void const* data, uint8_t len, uint32_t rcvdav_lag_ns) {
