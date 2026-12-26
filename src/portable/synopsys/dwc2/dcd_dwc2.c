@@ -700,7 +700,7 @@ static void dma_setup_recover(void* param) {
   const uint8_t rhport = (uint8_t) (uintptr_t) param;
   const tusb_rhport_init_t rh_init = _dcd_data.rh_init;
 
-  // Queued from task context so the ISR needs a single event slot (this deferred call) to start recovery
+  // The queue is empty: the event fits, and no event of the old session is left to run on the new one
   dcd_event_bus_signal(rhport, DCD_EVENT_UNPLUGGED, false);
   tud_dwc2_setup_dma_error_cb(rhport);
 
@@ -728,7 +728,8 @@ static void dma_setup_error(uint8_t rhport) {
   dwc2->gahbcfg &= ~GAHBCFG_GINT;
   dcd_int_disable(rhport);
   dcd_disconnect(rhport);
-  usbd_defer_func(dma_setup_recover, (void*) (uintptr_t) rhport, true);
+  usbd_defer_func_after_queue(dma_setup_recover, (void*) (uintptr_t) rhport, true);
+  usbd_defer_func(NULL, NULL, true); // only wakes the task, which a full queue keeps awake
 }
 
 // DOEPDMA0 inside the guard can only come from a rewind: the guard is never programmed as a DMA target. An address

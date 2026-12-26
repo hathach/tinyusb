@@ -146,6 +146,14 @@
       - CFG_TUH_CDC_PL2303=1
       - CFG_TUSB_DEBUG=0
       - CFG_TUSB_DEBUG_BREAKPOINT=cdc_breakpoint_hook
+    :test_dwc2_setup_recovery:
+      - CFG_TUSB_MCU=OPT_MCU_NONE
+      - CFG_TUSB_DEBUG=0
+      - TUP_USBIP_DWC2
+      - CFG_TUD_DWC2_DMA_ENABLE=1
+      - CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE=32
+      - TUP_DCD_ENDPOINT_MAX=8
+      - CFG_TUD_MSC=0
     :test_audio_host:
       - CFG_TUH_ENABLED=1
       - CFG_TUH_AUDIO=2
