@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # dual/host_info_to_device_cdc's 'ID vid:pid SN serial' parsing when tuh_mount_cb's notice lands
-# mid-line (#4374), and the host examples' device-info and MSC capacity records. The console is a fake:
-# no port opens.
+# mid-line (#4374), the host examples' device-info and MSC capacity records, and which boot printed them.
+# The console is a fake: no port opens.
 # Run directly:
 #   python3 test/hil/test/test_hil_dual_parse.py
 import os
 import sys
 import unittest
-from types import SimpleNamespace
+from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HIL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.path.dirname(os.path.dirname(HIL))
+sys.path.insert(0, HIL)
 
 if sys.platform == 'win32':
     raise unittest.SkipTest("hil_test imports agentrc's rig harness (fcntl locks, process groups): POSIX only")
@@ -130,7 +132,7 @@ class SlowSerial(FakeSerial):
 class SerialWaits(unittest.TestCase):
     """The enumeration waits are deadlines on the monotonic clock: a slow read spends the budget, it does not
     stretch it, and an exceptional read still closes the port."""
-    BOARD = {'uid': 'U', 'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': 'S'}]}
+    BOARD = {'uid': 'U', 'flasher': {'name': 'jlink'}, 'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': 'S'}]}
 
     def setUp(self):
         usbtest_harness.patch(self, hil_test, 'enum_timeout', lambda: 3)
@@ -174,8 +176,9 @@ class SerialWaits(unittest.TestCase):
 
 
 class CellVerdict(unittest.TestCase):
-    BOARD = {'uid': 'U', 'dev_attached': [{'vid_pid': CDC[0].replace('_', ':'), 'serial': CDC[1]},
-                                          {'vid_pid': MSC[0].replace('_', ':'), 'serial': MSC[1]}]}
+    BOARD = {'uid': 'U', 'flasher': {'name': 'jlink'},
+             'dev_attached': [{'vid_pid': CDC[0].replace('_', ':'), 'serial': CDC[1]},
+                              {'vid_pid': MSC[0].replace('_', ':'), 'serial': MSC[1]}]}
 
     def run_cell(self, text, size):
         data = text.encode()
@@ -203,36 +206,96 @@ class CellVerdict(unittest.TestCase):
             self.run_cell(record(1, '1a86_55d4', '52D2999999') + record(2, *MSC), 16)
 
 
-class HostDeviceInfo(unittest.TestCase):
-    """host/device_info completes on, and compares, terminated records only."""
+def host_console(test, chunks, timeout=1, reset=True):
+    """A host test's console handing out `chunks`, on simulated time. What a test types ends it with StopIteration:
+    its console was accepted."""
+    ser = FakeSerial(chunks)
+    ser.reset_input_buffer = mock.Mock(side_effect=StopIteration)
+    usbtest_harness.patch(test, hil_test, 'open_console_reset', lambda b: ser)
+    usbtest_harness.patch(test, hil_test, 'enum_timeout', lambda: timeout)
+    usbtest_harness.patch(test, hil_test.hil_flash, 'reset_primitive', lambda name: object() if reset else None)
+    usbtest_harness.patch(test, sys, 'stdout', usbtest_harness.Out())
+    fake_clock(test)
 
-    def run_cell(self, board, text, size):
-        data = text.encode()
+
+class ConsoleBanner(unittest.TestCase):
+    def test_every_banner_is_the_examples_own(self):
+        """The banner each host test waits for is printed by the examples it runs on."""
+        board = {'flasher': {'name': 'jlink'}, 'dev_attached': [{'vid_pid': '1:2', 'is_cdc': True, 'is_msc': True}]}
+        host_console(self, [])
+        reader = mock.Mock(side_effect=StopIteration)
+        usbtest_harness.patch(self, hil_test, 'read_console_boot', reader)
+        for name in ('device_info', 'cdc_msc_hid', 'cdc_msc_hid_freertos', 'msc_file_explorer',
+                     'msc_file_explorer_freertos'):
+            with self.subTest(name):
+                with self.assertRaises(StopIteration):
+                    getattr(hil_test, f'test_host_{name}')(board)
+                banner = reader.call_args[0][2].decode()
+                with open(os.path.join(REPO, 'examples', 'host', name, 'src', 'main.c'), encoding='utf-8') as f:
+                    self.assertRegex(f.read(), rf'printf\("[^"]*{banner}[^"]*\\r\\n"\);')
+
+
+class HostDeviceInfo(unittest.TestCase):
+    """host/device_info completes on, and compares, terminated records of the current boot only."""
+    BANNER = 'TinyUSB Device Info Example\r\n'
+
+    def run_cell(self, board, text, size, earlier=''):
+        data = (earlier + self.BANNER + text).encode()
         chunks = [data[i:i + size] for i in range(0, len(data), size)]
-        usbtest_harness.patch(self, hil_test, 'open_console_reset', lambda b: FakeSerial(chunks))
-        usbtest_harness.patch(self, hil_test, 'enum_timeout', lambda: len(chunks) + 1)
-        fake_clock(self)
-        usbtest_harness.patch(self, sys, 'stdout', usbtest_harness.Out())
+        host_console(self, chunks, timeout=len(chunks) + 1)
         return hil_test.test_host_device_info(board)
 
     def test_issue_transcript_passes_in_any_chunking(self):
         for size in (1, 7, 43, len(ISSUE)):
             self.assertEqual(self.run_cell(CellVerdict.BOARD, ISSUE, size), 0, size)
 
+    def test_the_previous_boots_records_do_not_pass(self):
+        only_cdc = record(1, *CDC)
+        for size in (7, len(ISSUE)):
+            with self.subTest(size), self.assertRaisesRegex(AssertionError, r"Enumerated \['1a86_55d4_52D2003414'\]"):
+                self.run_cell(CellVerdict.BOARD, only_cdc, size, earlier=CLEAN)
+
+    def test_a_boot_that_ran_on_while_the_flasher_attached_does_not_pass(self):
+        old = (self.BANNER + CLEAN).encode()
+        host_console(self, [b'', old, self.BANNER.encode()], timeout=2)
+        with self.assertRaisesRegex(AssertionError, r'Enumerated \[\]'):
+            hil_test.test_host_device_info(CellVerdict.BOARD)
+        host_console(self, [b'', old, old], timeout=2)
+        self.assertEqual(hil_test.test_host_device_info(CellVerdict.BOARD), 0)
+
+    def test_each_boot_settles_for_itself(self):
+        old, new = (self.BANNER + CLEAN).encode(), self.BANNER.encode()
+        # one read every 0.1 s: a second whole boot at 0.4 s, the reset's banner at 0.7 s
+        host_console(self, [old, b'', b'', b'', old, b'', b'', new], timeout=2)
+        with self.assertRaisesRegex(AssertionError, r'Enumerated \[\]'):
+            hil_test.test_host_device_info(CellVerdict.BOARD)
+
+    def test_a_match_settles_past_the_enumeration_time(self):
+        old, new = (self.BANNER + CLEAN).encode(), self.BANNER.encode()
+        late = [b''] * 9 + [old]                    # whole at 0.9 s of 1
+        host_console(self, late)
+        self.assertEqual(hil_test.test_host_device_info(CellVerdict.BOARD), 0)
+        host_console(self, late + [b'', b'', new])
+        with self.assertRaisesRegex(AssertionError, r'Enumerated \[\]'):
+            hil_test.test_host_device_info(CellVerdict.BOARD)
+        host_console(self, late + [b'', b'', old])  # settles once more, but gets no more time
+        with self.assertRaisesRegex(AssertionError, 'another boot began as the enumeration time ended'):
+            hil_test.test_host_device_info(CellVerdict.BOARD)
+
     def test_a_declared_prefix_of_the_serial_fails(self):
         # the read that ends at '52D20' must not complete a board that declares 52D20
-        board = {'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': '52D20'}]}
+        board = {'flasher': {'name': 'jlink'}, 'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': '52D20'}]}
         text = 'Device 1: ID 1a86:55d4 SN 52D20' + '03414\r\nDevice Descriptor:\r\n'
         with self.assertRaisesRegex(AssertionError, r"Enumerated \['1a86_55d4_52D2003414'\]"):
-            self.run_cell(board, text, len('Device 1: ID 1a86:55d4 SN 52D20'))
+            self.run_cell(board, text, len(self.BANNER + 'Device 1: ID 1a86:55d4 SN 52D20'))
 
     def test_a_declared_serial_that_prefixes_the_punctuated_one_fails(self):
-        board = {'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': 'AB'}]}
+        board = {'flasher': {'name': 'jlink'}, 'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': 'AB'}]}
         with self.assertRaisesRegex(AssertionError, r"Enumerated \['1a86_55d4_AB-1'\]"):
             self.run_cell(board, record(1, '1a86_55d4', 'AB-1'), 7)
 
     def test_a_declared_punctuated_serial_passes(self):
-        board = {'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': 'AB-1'}]}
+        board = {'flasher': {'name': 'jlink'}, 'dev_attached': [{'vid_pid': '1a86:55d4', 'serial': 'AB-1'}]}
         self.assertEqual(self.run_cell(board, record(1, '1a86_55d4', 'AB-1'), 7), 0)
 
 
@@ -281,16 +344,8 @@ class MscCapacity(unittest.TestCase):
         """The text test_host_msc_file_explorer hands check_msc_info, its console reading `chunks`."""
         seen = []
 
-        class Console(FakeSerial):
-            def reset_input_buffer(self):
-                raise StopIteration   # the capacity check is done: stop before the shell commands
-
-        usbtest_harness.patch(self, hil_test, 'open_console_reset', lambda b: Console(chunks))
-        usbtest_harness.patch(self, hil_test, 'enum_timeout', lambda: 1)
-        usbtest_harness.patch(self, hil_test.hil_flash, 'reset_primitive', lambda name: reset)
-        fake_clock(self)
+        host_console(self, chunks, reset=reset)
         usbtest_harness.patch(self, hil_test, 'check_msc_info', lambda text, devs: seen.append(text))
-        usbtest_harness.patch(self, sys, 'stdout', usbtest_harness.Out())
         with self.assertRaises(StopIteration):
             hil_test.test_host_msc_file_explorer({'flasher': {'name': 'jlink'}, 'dev_attached': [self.LEXAR]})
         return seen
@@ -300,16 +355,35 @@ class MscCapacity(unittest.TestCase):
         head = 'MassStorage device is mounted\r\nDisk Size: 606'
         text = head + '20800 512-byte blocks: 29600 MB\r\n'
         chunks = [head.encode(), text[len(head):].encode()]
-        self.assertEqual(self.explore(chunks, None), [text])   # no reset: this boot is all of it
+        self.assertEqual(self.explore(chunks, False), [text])   # no reset: this boot is all of it
 
     def test_after_a_reset_the_explorer_waits_for_this_boots_record(self):
         # the flash boot's complete record must neither end the wait nor reach the check
         earlier = 'MassStorage device is mounted\r\n' + self.disk(1)
-        head = 'MassStorage Explorer Example\r\nMassStorage device is mounted\r\nDisk Size: 606'
+        head = ' Example\r\nMassStorage device is mounted\r\nDisk Size: 606'
         text = head + '20800 512-byte blocks: 29600 MB\r\n'
-        chunks = [earlier.encode(), b'TinyUSB Host ' + head.encode(), text[len(head):].encode()]
-        reset = lambda board: SimpleNamespace(returncode=0)   # noqa: E731 - the probe reset ran
-        self.assertEqual(self.explore(chunks, reset), [text])   # from the banner on
+        chunks = [earlier.encode(), b'TinyUSB Host MassStorage Explorer' + head.encode(), text[len(head):].encode()]
+        self.assertEqual(self.explore(chunks, True), [text])   # from the banner on
+
+
+class HostCdcMscHid(unittest.TestCase):
+    """host/cdc_msc_hid: the mounts that end the wait are the current boot's."""
+    BANNER = b'TinyUSB Host CDC MSC HID with FreeRTOS Example\r\n'
+    MOUNTS = b'CDC Interface is mounted: address = 1\r\nA MassStorage device is mounted\r\n' \
+             b'Disk Size: 60620800 512-byte blocks: 29600 MB\r\n'
+
+    def run_cell(self, chunks):
+        host_console(self, chunks)
+        hil_test.test_host_cdc_msc_hid({'flasher': {'name': 'jlink'}, 'dev_attached': [
+            {'vid_pid': '1a86:55d4', 'is_cdc': True}, dict(MscCapacity.LEXAR)]})
+
+    def test_the_previous_boots_mounts_do_not_pass(self):
+        with self.assertRaisesRegex(AssertionError, 'CDC device not mounted'):
+            self.run_cell([self.MOUNTS, self.BANNER])
+
+    def test_this_boots_mounts_pass(self):
+        with self.assertRaises(StopIteration):
+            self.run_cell([self.MOUNTS, self.BANNER, self.MOUNTS])
 
 
 if __name__ == '__main__':
