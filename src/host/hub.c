@@ -423,10 +423,10 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
     // Bit 0 is the hub, bit N port N, rounded up to whole bytes (USB 2.0 11.12.4). With no bit set, which shouldn't
     // happen but does with some devices, the poll is re-queued below.
     const uint32_t bit_count = 8u * tu_min32(xferred_bytes, HUB_STATUS_CHANGE_BUFSIZE);
-    for (uint8_t port = 0; port < bit_count && port <= p_hub->bNbrPorts; port++) {
-      if (tu_bit_test(status_change[port / 8u], port % 8u)) {
-        TU_LOG_DRV("  Hub Status Change: port %u\r\n", port);
-        processed = read_changed_status(daddr, port);
+    for (uint32_t port = 0; port < bit_count && port <= p_hub->bNbrPorts; port++) {
+      if (tu_bit_test(status_change[port / 8u], (uint8_t) (port % 8u))) {
+        TU_LOG_DRV("  Hub Status Change: port %u\r\n", (unsigned int) port);
+        processed = read_changed_status(daddr, (uint8_t) port);
         break; // after completely processed one port, we will re-queue the status poll and handle next one
       }
     }
