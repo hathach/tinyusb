@@ -79,6 +79,37 @@ void tud_video_frame_xfer_abort_cb(uint_fast8_t ctl_idx, uint_fast8_t stm_idx);
  * @return video_error_code_t */
 int tud_video_power_mode_cb(uint_fast8_t ctl_idx, uint8_t power_mod);
 
+/** Invoked in each stage of a class request to a Unit or Terminal in the descriptor (camera terminal, processing unit,
+ *  extension unit...). The entity ID is the high byte of wIndex, the control selector the high byte of wValue.
+ *
+ *  - CONTROL_STAGE_SETUP: check the request, for a SET_CUR also wLength. Then start the data stage with
+ *    tud_control_xfer(): a GET passes the answer, a SET_CUR the buffer to receive into. Return an error if that fails,
+ *    but never its bool: true would be an error code, false success. Returning VIDEO_ERROR_NONE without calling
+ *    tud_control_xfer() hangs the request. A request with wLength 0 has no CONTROL_STAGE_DATA: the call starts its
+ *    status stage.
+ *  - CONTROL_STAGE_DATA: the data stage is done. Check and apply the data of a SET_CUR. Do not start a transfer here,
+ *    the stack sends the status stage.
+ *  - CONTROL_STAGE_ACK: the request has completed, the return value is ignored.
+ *
+ *  The buffer must stay valid until the transfer ends. A refusal, a newer request and a bus reset end it without
+ *  CONTROL_STAGE_ACK, so do not rely on that stage to clean up.
+ *
+ *  An error in the first two stages stalls the request, and the host reads it from the Request Error Code control:
+ *  - VIDEO_ERROR_INVALID_CONTROL: unsupported selector, the answer to every request without this callback
+ *  - VIDEO_ERROR_INVALID_REQUEST: the control does not support this request
+ *  - VIDEO_ERROR_OUT_OF_RANGE: value outside MIN and MAX, or not a multiple of RES
+ *  - VIDEO_ERROR_INVALID_VALUE_WITHIN_RANGE: unsupported value inside the range
+ *
+ *  GET_INFO returns 1 byte, GET_LEN of an extension unit 2 bytes.
+ *
+ * @param[in] rhport     Root hub port, for tud_control_xfer()
+ * @param[in] stage      CONTROL_STAGE_SETUP, CONTROL_STAGE_DATA or CONTROL_STAGE_ACK
+ * @param[in] ctl_idx    Destination control interface index
+ * @param[in] request    The request
+ * @return video_error_code_t */
+int tud_video_entity_control_xfer_cb(uint8_t rhport, uint8_t stage, uint_fast8_t ctl_idx,
+                                     tusb_control_request_t const *request);
+
 /** Invoked when VS_COMMIT_CONTROL(SET_CUR) request received
  *
  * @param[in] ctl_idx     Destination control interface index

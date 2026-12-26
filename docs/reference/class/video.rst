@@ -88,6 +88,9 @@ Frame flow
    * - ``tud_video_power_mode_cb()``
      - Applies a host power-mode control request or returns an appropriate UVC
        error.
+   * - ``tud_video_entity_control_xfer_cb()``
+     - Answers the control requests of camera terminals, processing units and
+       extension units, see `Unit and Terminal controls`_.
    * - ``tud_video_prepare_payload_cb()``
      - Fills payload bytes on demand when the frame was queued with a null data
        pointer; honor the requested offset and maximum length.  The first call
@@ -134,6 +137,73 @@ avoid lengthy work in the callback.
 Isochronous endpoints reserve periodic bandwidth and tolerate a missed packet;
 bulk endpoints retry errors but provide no bandwidth guarantee.  Check that the
 advertised maximum packet size is feasible for the controller and bus speed.
+
+Unit and Terminal controls
+==========================
+
+The driver implements no control of a Unit or Terminal itself.  Without
+``tud_video_entity_control_xfer_cb()`` it stalls every such request.  The
+application owns the data buffer and handles the request in stages, for example
+for a 16-byte control 1 of an extension unit with the ID ``ENTITY_XU``:
+
+.. code-block:: c
+
+   int tud_video_entity_control_xfer_cb(uint8_t rhport, uint8_t stage, uint_fast8_t ctl_idx,
+                                        tusb_control_request_t const *request) {
+     static uint8_t value[16];
+     static uint8_t buf[16];
+     (void) ctl_idx;
+
+     if (tu_u16_high(request->wIndex) != ENTITY_XU || tu_u16_high(request->wValue) != 1) {
+       return VIDEO_ERROR_INVALID_CONTROL;
+     }
+     if (stage == CONTROL_STAGE_DATA && request->bRequest == VIDEO_REQUEST_SET_CUR) {
+       memcpy(value, buf, sizeof(value));  // received: check it, then apply it
+     }
+     if (stage != CONTROL_STAGE_SETUP) {
+       return VIDEO_ERROR_NONE;
+     }
+
+     uint16_t len = sizeof(value);
+     switch (request->bRequest) {
+       case VIDEO_REQUEST_GET_CUR:
+         memcpy(buf, value, sizeof(value));
+         break;
+       case VIDEO_REQUEST_SET_CUR:
+         if (request->wLength != sizeof(value)) {
+           return VIDEO_ERROR_UNKNOWN;
+         }
+         break;
+       case VIDEO_REQUEST_GET_MIN:
+       case VIDEO_REQUEST_GET_DEF:
+         memset(buf, 0, sizeof(value));
+         break;
+       case VIDEO_REQUEST_GET_MAX:
+         memset(buf, 0xFF, sizeof(value));
+         break;
+       case VIDEO_REQUEST_GET_RES:
+         memset(buf, 1, sizeof(value));
+         break;
+       case VIDEO_REQUEST_GET_LEN:
+         buf[0] = sizeof(value);
+         buf[1] = 0;
+         len    = 2;
+         break;
+       case VIDEO_REQUEST_GET_INFO:
+         buf[0] = 0x03;  // supports GET and SET
+         len    = 1;
+         break;
+       default:
+         return VIDEO_ERROR_INVALID_REQUEST;
+     }
+     return tud_control_xfer(rhport, request, buf, len) ? VIDEO_ERROR_NONE : VIDEO_ERROR_UNKNOWN;
+   }
+
+A control of an extension unit must support all of these requests except
+SET_CUR (UVC 1.5 section 4.2.2.5).
+
+The callback runs in ``tud_task()``: a slow answer also holds up the video
+stream.
 
 Specification used: *USB Device Class Definition for Video Devices*, Revision
 1.5.
