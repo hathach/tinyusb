@@ -200,7 +200,8 @@ static bool ep0_superseded(const dwc2_regs_t* dwc2) {
   // GRXSTSR shows the top of the RX FIFO without a pop. With an empty FIFO the manuals say it reads 0, but STM32F407
   // was measured to show an old word, often an earlier SETUP: trust it only while RXFLVL is set. RXFLVL is masked while
   // the ISR reads the FIFO: the top can then be the data of a packet.
-  if (!(dwc2->gintsts & dwc2->gintmsk & GINTSTS_RXFLVL)) {
+  const uint32_t gintmsk = dwc2->gintmsk;
+  if (!(dwc2->gintsts & gintmsk & GINTSTS_RXFLVL)) {
     return false;
   }
   const dwc2_grxstsp_t grxstsr = {.value = dwc2->grxstsr};
