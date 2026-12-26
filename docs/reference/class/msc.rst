@@ -116,8 +116,12 @@ reader slot) is not retried.  Either way the interface is left unmounted:
 ``tuh_msc_mount_cb()`` is not called.
 
 ``tuh_msc_read10()`` and ``tuh_msc_write10()`` are asynchronous.  Keep the
-buffer valid, correctly aligned, cache coherent, and accessible to the USB
-controller until the ``tuh_msc_complete_cb_t`` callback runs.  Check
+buffer valid and accessible to the USB controller until the
+``tuh_msc_complete_cb_t`` callback runs.  With a data cache it must start on a
+cache line and be a multiple of one.  Without a data cache it needs no
+alignment, but one that does not meet the controller's ``TUP_HCD_MEM_ALIGN`` is
+slower: its data is copied through a buffer of one maximum-size bulk packet.
+Check
 ``tuh_msc_ready()`` before starting another command and check
 ``cb_data->csw->status`` in the completion callback.  The callback has no
 separate USB transfer result: a failed CBW or CSW transfer is reported through

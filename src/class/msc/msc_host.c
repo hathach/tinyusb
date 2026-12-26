@@ -49,9 +49,10 @@ typedef struct {
   bool desync; // a stage failed to submit: the device is mid-command until Reset Recovery or re-enumeration
   void* buffer;
   uint32_t data_xferred;
-  uint16_t bounce_len; // != 0: the transfer in flight is a data tail received into the endpoint buffer
+  uint16_t xfer_len; // data bytes the data stage transfer in flight is for
   uint16_t ep_in_mps;
   msc_cbw_t cbw; // the command in flight, kept from the endpoint buffer once sent: the CSW and a tail reuse it
+  bool staged; // the data stage transfer in flight goes through the endpoint buffer
   union { // a command and a recovery never run together
     tuh_msc_complete_cb_t complete_cb;
     tuh_msc_reset_cb_t reset_cb;
@@ -74,12 +75,27 @@ TU_VERIFY_STATIC(CFG_TUH_MSC_MAXLUN <= 255, "CFG_TUH_MSC_MAXLUN must fit in a ui
 // longer packet to the transfer
 #define MSCH_BOUNCE TUP_HCD_EDPT_IN_WHOLE_PACKET
 
-// Each device's endpoint buffer: the CBW is sent from it, then the CSW (and with MSCH_BOUNCE a data tail) is received
-// into it. One stage runs at a time, so they share it
+// A host controller that needs aligned transfer buffers: the data of a caller's buffer that is not goes through the
+// endpoint buffer
+#if TUP_HCD_MEM_ALIGN > 1
+  #define MSCH_STAGE_UNALIGNED 1
+#else
+  #define MSCH_STAGE_UNALIGNED 0
+#endif
+
+// data may go through the endpoint buffer; a plain 0 or 1, or clang takes the code behind it for unreachable
+#if MSCH_BOUNCE || MSCH_STAGE_UNALIGNED
+  #define MSCH_STAGED 1
+#else
+  #define MSCH_STAGED 0
+#endif
+
+// Each device's endpoint buffer: the CBW is sent from it, then the CSW (and with MSCH_BOUNCE a data tail, with
+// MSCH_STAGE_UNALIGNED the data of an unaligned buffer) goes through it. One stage runs at a time, so they share it
 typedef union {
   msc_cbw_t cbw;
   msc_csw_t csw;
-  uint8_t   buf[MSCH_BOUNCE ? TUH_EPSIZE_BULK_MAX : sizeof(msc_cbw_t)];
+  uint8_t   buf[MSCH_STAGED ? TUH_EPSIZE_BULK_MAX : sizeof(msc_cbw_t)];
 } msch_epbuf_data_t;
 
 typedef struct {
@@ -102,29 +118,30 @@ TU_ATTR_ALWAYS_INLINE static inline msch_epbuf_t* get_epbuf(uint8_t daddr) {
 // a multiple of every bulk max packet size so that only the last one can end short
 #define MSCH_DATA_XFER_MAX 0xFC00u
 
-// data bytes the next data stage transfer is for: whole IN packets go to the caller's buffer, a shorter IN tail
-// through the endpoint buffer
-static uint16_t data_xfer_len(const msch_interface_t* p_msc, const msc_cbw_t* cbw) {
-  const uint16_t len = (uint16_t) tu_min32(cbw->total_bytes - p_msc->data_xferred, MSCH_DATA_XFER_MAX);
-  const uint16_t mps = p_msc->ep_in_mps;
-  if (!MSCH_BOUNCE || (cbw->dir & TUSB_DIR_IN_MASK) == 0 || len < mps) {
-    return len;
-  }
-  return (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (tu_edpt_validate())
-}
-
+// Submit the next data stage transfer: whole IN packets go to the caller's buffer, a shorter IN tail and all data of an
+// unaligned buffer through the endpoint buffer
 static bool data_stage_xfer(uint8_t daddr, msch_interface_t* p_msc, const msc_cbw_t* cbw) {
-  const bool is_in   = (cbw->dir & TUSB_DIR_IN_MASK) != 0;
-  const uint8_t ep_data = is_in ? p_msc->ep_in : p_msc->ep_out;
-  const uint16_t len = data_xfer_len(p_msc, cbw);
-
-  p_msc->bounce_len = 0;
-  if (MSCH_BOUNCE && is_in && len < p_msc->ep_in_mps) {
-    // a tail shorter than a packet: one whole packet into the endpoint buffer
-    p_msc->bounce_len = len;
-    return usbh_edpt_xfer(daddr, ep_data, get_epbuf(daddr)->u.buf, p_msc->ep_in_mps);
+  const bool     is_in     = (cbw->dir & TUSB_DIR_IN_MASK) != 0;
+  const uint16_t mps       = p_msc->ep_in_mps;
+  const bool     unaligned = MSCH_STAGE_UNALIGNED && ((uintptr_t) p_msc->buffer & (TUP_HCD_MEM_ALIGN - 1u)) != 0;
+  uint8_t*       buf       = (uint8_t*) p_msc->buffer + p_msc->data_xferred;
+  uint16_t       len       = (uint16_t) tu_min32(cbw->total_bytes - p_msc->data_xferred,
+                                                 unaligned ? TUH_EPSIZE_BULK_MAX : MSCH_DATA_XFER_MAX);
+  const bool     tail      = MSCH_BOUNCE && is_in && len < mps;
+  if (MSCH_BOUNCE && is_in && !tail) {
+    len = (uint16_t) (len & ~(mps - 1u)); // whole packets, mps a power of 2 (tu_edpt_validate())
   }
-  return usbh_edpt_xfer(daddr, ep_data, (uint8_t*) p_msc->buffer + p_msc->data_xferred, len);
+
+  p_msc->xfer_len = len;
+  p_msc->staged   = tail || unaligned;
+  if (MSCH_STAGED && p_msc->staged) {
+    uint8_t* const epbuf = get_epbuf(daddr)->u.buf;
+    if (!is_in) {
+      memcpy(epbuf, buf, len);
+    }
+    buf = epbuf;
+  }
+  return usbh_edpt_xfer(daddr, is_in ? p_msc->ep_in : p_msc->ep_out, buf, tail ? mps : len); // a tail as a whole packet
 }
 
 static bool status_stage_xfer(uint8_t daddr, msch_interface_t* p_msc) {
@@ -523,14 +540,13 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
       break;
 
     case MSC_STAGE_DATA: {
-      const uint16_t armed = data_xfer_len(p_msc, cbw); // the data bytes this transfer was for
-      if (p_msc->bounce_len != 0) {
+      if (MSCH_STAGED && p_msc->staged && ep_addr == p_msc->ep_in) {
         // keep what was asked, bytes past the tail are not data
-        xferred_bytes = tu_min32(xferred_bytes, p_msc->bounce_len);
+        xferred_bytes = tu_min32(xferred_bytes, p_msc->xfer_len);
         memcpy((uint8_t*) p_msc->buffer + p_msc->data_xferred, epbuf->u.buf, xferred_bytes);
       }
       p_msc->data_xferred += xferred_bytes;
-      if (event == XFER_RESULT_SUCCESS && xferred_bytes == armed && p_msc->data_xferred < cbw->total_bytes) {
+      if (event == XFER_RESULT_SUCCESS && xferred_bytes == p_msc->xfer_len && p_msc->data_xferred < cbw->total_bytes) {
         submitted = data_stage_xfer(dev_addr, p_msc, cbw);
       } else {
         submitted = status_stage_xfer(dev_addr, p_msc);
@@ -614,10 +630,11 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     tu_edpt_pair_parse(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
   TU_VERIFY(p_desc, 0);
 
-  // With MSCH_BOUNCE a Bulk-In packet lands in a TUH_EPSIZE_BULK_MAX buffer; checked before either endpoint opens
+  // The endpoint buffer's TUH_EPSIZE_BULK_MAX holds whole packets of either direction; checked before either opens
   const uint16_t ep_in_mps = tu_edpt_packet_size(ep_in);
   TU_ASSERT(ep_in_mps > 0, 0);
   TU_ASSERT(TUH_VALIDATE_BASIC(ep_in_mps <= TUH_EPSIZE_BULK_MAX), 0);
+  TU_ASSERT(!MSCH_STAGE_UNALIGNED || TUH_VALIDATE_BASIC(tu_edpt_packet_size(ep_out) <= TUH_EPSIZE_BULK_MAX), 0);
 
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_out), 0);
   TU_ASSERT(tuh_edpt_open(dev_addr, ep_in), 0);
