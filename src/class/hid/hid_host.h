@@ -148,7 +148,9 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
 // a CLEAR_FEATURE(ENDPOINT_HALT), nor after XFER_RESULT_ABORTED. Override it to change that.
 void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t idx, xfer_result_t result);
 
-// Invoked when sent report to device successfully via interrupt endpoint
+// Invoked when the transfer of a report queued by tuh_hid_send_report() is complete
+// len = 0 indicate there is error in the transfer e.g stalled endpoint, which a zero-length report cannot be told from.
+// A stalled endpoint stays halted until a CLEAR_FEATURE(ENDPOINT_HALT): clear it before sending again.
 void tuh_hid_report_sent_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report, uint16_t len);
 
 // Invoked when Get Report to device via either control endpoint
