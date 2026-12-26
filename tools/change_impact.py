@@ -135,7 +135,7 @@ _META_RE = re.compile(
     r'workflows/(cifuzz|claude|claude-code-review|labeler|membrowse-comment|'
     r'pr_comment|pre-commit|static_analysis|trigger)\.yml$)|'
     # tools/ scripts no build invokes (tools/build*.py and local tooling are handled separately)
-    r'tools/(check_example_pids|file2carray|iar_gen|mksunxi|pcapng_to_corpus)\.py$|'
+    r'tools/(check_example_pids|check_isr_context|file2carray|iar_gen|mksunxi|pcapng_to_corpus)\.py$|'
     r'tools/iar_template\.ipcf$'
     r')')
 # Local-only coverage tooling: no CI build and no rig board runs it (the

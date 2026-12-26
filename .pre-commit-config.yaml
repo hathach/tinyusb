@@ -131,6 +131,13 @@ repos:
     entry: python test/hil/test/test_hook_steps.py
     pass_filenames: false
     language: python
+  # the check itself needs an ARM build: static_analysis.yml runs it
+  - id: isr-context-test
+    name: isr-context-test
+    files: ^(tools/check_isr_context\.py|test/hil/test/test_check_isr_context\.py)$
+    entry: python test/hil/test/test_check_isr_context.py
+    pass_filenames: false
+    language: python
   - id: setup-toolchain-test
     name: setup-toolchain-test
     files: ^(\.github/actions/setup_toolchain/|test/hil/test/test_setup_toolchain\.py$)
