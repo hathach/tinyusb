@@ -80,7 +80,9 @@ def family_boards(family):
 
 def is_make_only(family):
     """In the tree without the family.cmake that family_support.cmake needs: pic32mz."""
-    return bool(family_boards(family)) and not (ROOT / 'hw' / 'bsp' / family / 'family.cmake').is_file()
+    d = ROOT / 'hw' / 'bsp' / family
+    # no listing: the scope can name a family whose boards/ is unreadable
+    return os.path.isdir(d / 'boards') and not os.path.isfile(d / 'family.cmake')
 
 
 def expand_scope(scope):
