@@ -32,6 +32,11 @@ if (NOT DEFINED RHPORT_HOST)
   endif ()
 endif()
 
+# P4 with a native controller for each role, whichever board or override gave the ports: for only.txt
+if (IDF_TARGET STREQUAL "esp32p4" AND NOT RHPORT_DEVICE EQUAL RHPORT_HOST)
+  list(APPEND FAMILY_MCUS ESP32P4_DUAL)
+endif ()
+
 if (NOT DEFINED RHPORT_DEVICE_SPEED)
   if (IDF_TARGET STREQUAL "esp32s31")
     set(RHPORT_DEVICE_SPEED OPT_MODE_HIGH_SPEED)
