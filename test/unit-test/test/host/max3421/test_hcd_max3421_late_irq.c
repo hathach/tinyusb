@@ -206,3 +206,48 @@ void test_condet_after_the_transfer_that_saw_busevent_is_no_attach(void) {
   two_transfers(condet_of_a_reset);
   assert_reset_kept_the_device();
 }
+
+static void port_reset_ends_without_condet(void) {
+  hcd_port_reset(0);
+  hcd_port_reset_end(0);
+  chip.hirq &= (uint8_t) ~HIRQ_CONDET_IRQ;
+  TEST_ASSERT_EQUAL_HEX8(HIRQ_BUSEVENT_IRQ, chip.hirq);
+}
+
+static void run_frames(unsigned count) {
+  for (unsigned i = 0; i < count; i++) {
+    chip_sof();
+    hcd_int_handler(0, true);
+  }
+}
+
+// The device leaves during the reset, whose end then has no J or K for a CONDET: the next one is of a new device
+void test_attach_after_a_reset_without_condet_is_reported(void) {
+  chip.jk = 0;
+  port_reset_ends_without_condet();
+
+  chip.fail_result = HRSL_TIMEOUT;
+  for (unsigned i = 0; i < 3; i++) {
+    chip.fail_mask |= TU_BIT(chip.launched);
+    TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x02, packet, sizeof(packet)));
+    run_frames(1);
+    assert_result(i, 0x02, XFER_RESULT_FAILED, 0);
+  }
+  TEST_ASSERT_TRUE(hcd_port_connect_status(0));
+
+  chip_attach_full_speed();
+  TEST_ASSERT_EQUAL_UINT(2, chip_attach_count); // the first is that of setUp()
+}
+
+// Frames counted before a reset say nothing about when it ended
+void test_reset_after_a_stale_busevent_is_no_attach(void) {
+  port_reset_ends_without_condet();
+  run_frames(2);
+  port_reset_ends_without_condet();
+  run_frames(2);
+
+  chip.hirq |= HIRQ_CONDET_IRQ;
+  hcd_int_handler(0, true);
+  TEST_ASSERT_EQUAL_UINT(1, chip_attach_count); // that of setUp()
+  TEST_ASSERT_EQUAL_HEX8(0, chip.hirq);
+}

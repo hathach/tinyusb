@@ -220,6 +220,7 @@ typedef struct {
   bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
+  uint8_t bus_event_frames; // frames handled with BUSEVENT pending and no CONDET, see expire_bus_event()
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
   max3421_ep_t ep[CFG_TUH_MAX3421_ENDPOINT_TOTAL]; // [0] is reserved for addr0
@@ -661,6 +662,7 @@ bool hcd_port_connect_status(uint8_t rhport) {
 // Reset USB bus on the port. Return immediately, bus reset sequence may not be complete.
 // Some port would require hcd_port_reset_end() to be invoked after 10ms to complete the reset sequence.
 void hcd_port_reset(uint8_t rhport) {
+  _hcd_data.bus_event_frames = 0; // frames before this reset do not age its BUSEVENT
   reg_write(rhport, HCTL_ADDR, HCTL_BUSRST, false);
 }
 
@@ -917,7 +919,7 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
   uint8_t const hrsl = reg_read(rhport, HRSL_ADDR, in_isr);
   uint8_t const jk = hrsl & (HRSL_JSTATUS | HRSL_KSTATUS);
 
-  // BUSEVENT marks the CONDET of a bus reset: consume it here only, a stale one would hide a later attach
+  // BUSEVENT marks the CONDET of a bus reset: consume it here, expire_bus_event() drops one that gets no CONDET
   const bool bus_event = (_hcd_data.hirq & HIRQ_BUSEVENT_IRQ) != 0;
   if (bus_event) {
     hirq_write(rhport, HIRQ_BUSEVENT_IRQ, in_isr);
@@ -1156,6 +1158,18 @@ static void restart_naked_ep(uint8_t rhport, bool in_isr) {
   }
 }
 
+// The CONDET of a bus reset follows its BUSEVENT within 25 us of J or K (Programming Guide p22). Without one the device
+// left during the reset, and a stale BUSEVENT would hide the next attach. The first two frames handled can be back to
+// back in a late handler: only the third is a full frame after the BUSEVENT.
+static void expire_bus_event(uint8_t rhport, uint8_t hirq, bool in_isr) {
+  if ((hirq & (HIRQ_BUSEVENT_IRQ | HIRQ_CONDET_IRQ)) != HIRQ_BUSEVENT_IRQ) {
+    _hcd_data.bus_event_frames = 0;
+  } else if (++_hcd_data.bus_event_frames >= 3) {
+    _hcd_data.bus_event_frames = 0;
+    hirq_write(rhport, HIRQ_BUSEVENT_IRQ, in_isr);
+  }
+}
+
 static void handle_int(uint8_t rhport, bool in_isr) {
   bool restarted = false;
   uint8_t hirq;
@@ -1163,12 +1177,14 @@ static void handle_int(uint8_t rhport, bool in_isr) {
   // queue more transfer in handle_xfer_done() can cause hirq to be set again while external IRQ may not catch and/or
   // not call this handler again. So we need to loop until all IRQ are cleared
   do {
-    hirq = reg_read(rhport, HIRQ_ADDR, in_isr) & _hcd_data.hien;
+    const uint8_t hirq_all = reg_read(rhport, HIRQ_ADDR, in_isr);
+    hirq = hirq_all & _hcd_data.hien;
     //  print_hirq(hirq);
 
     if (hirq & HIRQ_FRAME_IRQ) {
       hirq_write(rhport, HIRQ_FRAME_IRQ, in_isr);
       _hcd_data.frame_count++;
+      expire_bus_event(rhport, hirq_all, in_isr);
       if (restarted) {
         hirq &= (uint8_t) ~HIRQ_FRAME_IRQ; // only counted: a slow handler must not go on from frame to frame
       } else {
