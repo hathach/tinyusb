@@ -138,3 +138,27 @@ foreach (variant IN ITEMS generic disabled enabled cached nohub)
     target_link_options(${name} PRIVATE -no-pie)
   endif ()
 endforeach ()
+
+# The buffer descriptor's address is 32-bit in hardware: the ci_fs fixtures hold it as an integer, so the table keeps its
+# layout with 64-bit pointers. Static simulated addresses must fit in 32 bits here too.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TINYUSB_ROOT}/src/portable/chipidea/ci_fs/ci_fs_type.h)
+file(READ ${TINYUSB_ROOT}/src/portable/chipidea/ci_fs/ci_fs_type.h ci_fs_type)
+string(REPLACE "uint8_t *addr;" "uint32_t addr;" ci_fs_type_32 "${ci_fs_type}")
+if (ci_fs_type_32 STREQUAL ci_fs_type)
+  message(FATAL_ERROR "ci_fs_type.h: the buffer descriptor's address field was not found")
+endif ()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/ci_fs/ci_fs_type_32.h "${ci_fs_type_32}")
+
+foreach (fixture IN ITEMS pipe_select overlap close)
+  set(name test_ci_fs_${fixture})
+  add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/ci_fs/test_${fixture}.c)
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/ci_fs)
+  target_compile_options(${name} PRIVATE -fno-strict-aliasing -Wno-int-conversion -Wno-pointer-to-int-cast
+    -Wno-int-to-pointer-cast)
+  if (WIN32)
+    target_link_options(${name} PRIVATE -Wl,--image-base,0x400000,--disable-dynamicbase)
+  else ()
+    target_compile_options(${name} PRIVATE -fno-pie)
+    target_link_options(${name} PRIVATE -no-pie)
+  endif ()
+endforeach ()
