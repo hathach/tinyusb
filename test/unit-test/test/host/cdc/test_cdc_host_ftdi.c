@@ -181,6 +181,12 @@ static void complete_request(void) {
   xfer.setup = &setup;
   xfer.result = XFER_RESULT_SUCCESS;
   xfer.actual_len = 0;
+  if (device_desc.idVendor == 0x1a86 && setup.bRequest == 0x5f) {
+    // CH34x READ_VERSION: configuration goes on only from version 0x30
+    TEST_ASSERT_EQUAL(2, setup.wLength);
+    xfer.buffer[0]  = 0x31;
+    xfer.actual_len = 2;
+  }
   pending = false;
   xfer.complete_cb(&xfer);
 }
@@ -539,6 +545,18 @@ void test_ftdi_set_config_queue_full_completes_failed(void) {
 void test_pl2303_set_config_queue_full_completes_failed(void) {
   static const uint8_t desc[] = {VENDOR_ITF, VENDOR_EP_NOTIF, VENDOR_EP_OUT, VENDOR_EP_IN};
   check_set_config_queue_full(0x067b, 0x2303, 0x0400, desc, sizeof(desc), 13); // startup, then both pipe resets
+}
+
+void test_ch34x_set_config_queue_full_completes_failed(void) {
+  static const uint8_t desc[] = {VENDOR_ITF, VENDOR_EP_OUT, VENDOR_EP_IN, VENDOR_EP_NOTIF};
+  check_set_config_queue_full(0x1a86, 0x7523, 0x0263, desc, sizeof(desc), 4);
+}
+
+void test_cp210x_set_config_queue_full_completes_failed(void) {
+  static const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0, VENDOR_EP_OUT, VENDOR_EP_IN
+  };
+  check_set_config_queue_full(0x10c4, 0xea60, 0x0100, desc, sizeof(desc), 1);
 }
 
 // usbh fails the in-flight configuration request on unplug before closing the driver: configuration stops there and
