@@ -93,6 +93,7 @@ foreach (mode IN ITEMS default capped off override)
   endif ()
 endforeach ()
 
+add_host_test(test_stm32_fsdev_iso_out ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_iso_out.c)
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
 add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)

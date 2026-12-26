@@ -359,11 +359,12 @@ static void handle_ctr_rx(uint32_t ep_id) {
     // For ch32v203: reset rx bufsize to mps to prevent race condition to cause PMAOVR (occurs with msc write10)
     btable_set_rx_bufsize(ep_id, BTABLE_BUF_RX, xfer->max_packet_size);
 
-    dcd_event_xfer_complete(0, ep_num, xfer->queued_len, XFER_RESULT_SUCCESS, true);
-
     // ch32 seems to unconditionally accept ZLP on EP0 OUT, which can incorrectly use queued_len of previous
-    // transfer. So reset total_len and queued_len to 0.
+    // transfer. So reset total_len and queued_len to 0, before the event: its xfer_isr() can arm the next transfer.
+    const uint16_t xferred_len = xfer->queued_len;
     xfer->total_len = xfer->queued_len = 0;
+
+    dcd_event_xfer_complete(0, ep_num, xferred_len, XFER_RESULT_SUCCESS, true);
   } else {
     // Set endpoint active again for receiving more data. Note that isochronous endpoints stay active always
     if (!is_iso) {
