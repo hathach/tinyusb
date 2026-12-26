@@ -608,12 +608,16 @@ bool tud_remote_wakeup(void) {
 }
 
 bool tud_disconnect(void) {
-  dcd_disconnect(_usbd_rhport);
+  if (tud_inited()) {
+    dcd_disconnect(_usbd_rhport);
+  }
   return true;
 }
 
 bool tud_connect(void) {
-  dcd_connect(_usbd_rhport);
+  if (tud_inited()) {
+    dcd_connect(_usbd_rhport);
+  }
   return true;
 }
 
@@ -631,6 +635,7 @@ bool tud_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 
 bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   if (tud_inited()) {
+    TU_ASSERT(rhport == _usbd_rhport); // only one device port at a time
     return true; // skip if already initialized
   }
   TU_ASSERT(rh_init);
@@ -666,53 +671,68 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   tu_varclr(&_usbd_dev);
   _usbd_unplugged = false;
 
-  osal_spin_init(&_usbd_spin);
+  // Already set up when dcd_init() failed before: another task may use a class driver's mutex by now
+  if (_usbd_q == NULL) {
+    // Get application driver if available
+    _app_driver = usbd_app_driver_get_cb(&_app_driver_count);
 
-#if OSAL_MUTEX_REQUIRED
-  // Init device mutex
-  _usbd_mutex = osal_mutex_create(&_ubsd_mutexdef);
-  tu_sysview_name_resource(_usbd_mutex, "usbd_mutex");
-  TU_ASSERT(_usbd_mutex);
-#endif
+    // Check all drivers before _usbd_q is set, or a retry would skip the ones not initialized
+    TU_ASSERT(_app_driver_count + _builtin_driver_count <= UINT8_MAX);
+    for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
+      usbd_class_driver_t const* driver = get_driver(i);
+      TU_ASSERT(driver && driver->init);
+    }
 
-  // Init device queue & task
-  _usbd_q = osal_queue_create(&_usbd_qdef);
-  TU_ASSERT(_usbd_q);
+    osal_spin_init(&_usbd_spin);
 
-  // Get application driver if available
-  _app_driver = usbd_app_driver_get_cb(&_app_driver_count);
-  TU_ASSERT(_app_driver_count + _builtin_driver_count <= UINT8_MAX);
+  #if OSAL_MUTEX_REQUIRED
+    // Init device mutex
+    _usbd_mutex = osal_mutex_create(&_ubsd_mutexdef);
+    tu_sysview_name_resource(_usbd_mutex, "usbd_mutex");
+    TU_ASSERT(_usbd_mutex);
+  #endif
 
-  // Init class drivers
-  for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
-    usbd_class_driver_t const* driver = get_driver(i);
-    TU_ASSERT(driver && driver->init);
-    TU_LOG_USBD("%s init\r\n", driver->name);
-    driver->init();
+    // Init device queue & task
+    _usbd_q = osal_queue_create(&_usbd_qdef);
+    TU_ASSERT(_usbd_q);
+
+    // Init class drivers
+    for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
+      usbd_class_driver_t const* driver = get_driver(i);
+      if (driver != NULL) { // always, checked above: for -Wnull-dereference
+        TU_LOG_USBD("%s init\r\n", driver->name);
+        driver->init();
+      }
+    }
   }
 
   _usbd_rhport = rhport;
 
   // Init device controller driver
-  TU_ASSERT(dcd_init(rhport, rh_init));
+  if (!dcd_init(rhport, rh_init)) {
+    _usbd_rhport = RHPORT_INVALID; // or a retry is skipped as already initialized
+    TU_ASSERT(false);
+  }
   dcd_int_enable(rhport);
 
   return true;
 }
 
 bool tud_deinit(uint8_t rhport) {
-  if (!tud_inited()) {
-    return true; // skip if not initialized
+  if (_usbd_q == NULL) {
+    return true; // skip if nothing is set up
   }
-
-  TU_LOG_USBD("USBD deinit on controller %u\r\n", rhport);
 
   const uint8_t cfg_num = _usbd_dev.cfg_num;
 
-  // Deinit device controller driver
-  dcd_int_disable(rhport);
-  dcd_disconnect(rhport);
-  TU_ASSERT(dcd_deinit(rhport));
+  // Deinit device controller driver, not running after a failed dcd_init()
+  if (tud_inited()) {
+    TU_ASSERT(rhport == _usbd_rhport);
+    TU_LOG_USBD("USBD deinit on controller %u\r\n", rhport);
+    dcd_int_disable(rhport);
+    dcd_disconnect(rhport);
+    TU_ASSERT(dcd_deinit(rhport));
+  }
 
   // Deinit class drivers
   for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
@@ -1972,6 +1992,10 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
 //--------------------------------------------------------------------+
 
 void usbd_int_set(bool enabled) {
+  if (!tud_inited()) {
+    return; // no controller, but class APIs may be called after dcd_init() failed
+  }
+
   if (enabled) {
     dcd_int_enable(_usbd_rhport);
   } else {
@@ -2117,7 +2141,8 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
-  bool const ok = dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
+  // no controller runs with RHPORT_INVALID: refuse here, so that the caller's claim ends below
+  bool const ok = (rhport != RHPORT_INVALID) && dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
   TU_SYSVIEW_RET(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
 
   if (!ok) {
@@ -2154,7 +2179,7 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
   _usbd_dev.ep_status[epnum][dir] =
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
-  if (dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, is_isr)) {
+  if ((rhport != RHPORT_INVALID) && dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, is_isr)) {
     TU_LOG_USBD("OK\r\n");
     return true;
   } else {
@@ -2270,6 +2295,7 @@ void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
 }
 
 void usbd_sof_enable(uint8_t rhport, sof_consumer_t consumer, bool en) {
+  TU_VERIFY(tud_inited(),);
   rhport = _usbd_rhport;
 
   uint8_t consumer_old = _usbd_dev.sof_consumer;

@@ -148,17 +148,56 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport_, uint8_t stage, tusb_control_req
   return true;
 }
 
+static tusb_rhport_init_t const dev_init = {
+  .role = TUSB_ROLE_DEVICE,
+  .speed = TUSB_SPEED_AUTO
+};
+
+// application class driver counting the stack's setup of class drivers
+static unsigned driver_init_count;
+static unsigned driver_deinit_count;
+static unsigned driver_table_count;
+
+static void counting_init(void) {
+  driver_init_count++;
+}
+
+static bool counting_deinit(void) {
+  driver_deinit_count++;
+  return true;
+}
+
+static void counting_reset(uint8_t rhport_) {
+  (void) rhport_;
+}
+
+static uint16_t counting_open(uint8_t rhport_, tusb_desc_interface_t const* desc_intf, uint16_t max_len) {
+  (void) rhport_;
+  (void) desc_intf;
+  (void) max_len;
+  return 0;
+}
+
+static usbd_class_driver_t app_driver = {
+  .init   = counting_init,
+  .deinit = counting_deinit,
+  .reset  = counting_reset,
+  .open   = counting_open
+};
+
+usbd_class_driver_t const* usbd_app_driver_get_cb(uint8_t* driver_count) {
+  *driver_count = 1;
+  driver_table_count++;
+  return &app_driver;
+}
+
 void setUp(void) {
   dcd_int_disable_Ignore();
   dcd_int_enable_Ignore();
   dcd_edpt0_setup_begin_IgnoreAndReturn(true);
+  app_driver.init = counting_init;
 
   if ( !tud_inited() ) {
-    tusb_rhport_init_t dev_init = {
-      .role = TUSB_ROLE_DEVICE,
-      .speed = TUSB_SPEED_AUTO
-    };
-
     mscd_init_Expect();
     dcd_init_ExpectAndReturn(0, &dev_init, true);
 
@@ -189,6 +228,168 @@ static void drain_events(void) {
     tud_task();
   }
   TEST_ASSERT_FALSE(tud_task_event_ready());
+}
+
+//--------------------------------------------------------------------+
+// Init
+//--------------------------------------------------------------------+
+// #4802: after a failed dcd_init() a retry starts the controller. The class drivers are set up only once, since
+// another task may already use them.
+void test_usbd_init_retries_after_dcd_init_failure(void) {
+  dcd_disconnect_Expect(rhport);
+  dcd_deinit_ExpectAndReturn(rhport, true);
+  TEST_ASSERT_TRUE(tud_deinit(rhport));
+  driver_init_count  = 0;
+  driver_table_count = 0;
+
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, false);
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_FALSE(tud_inited());
+
+  // a task may still use a class driver: its call is kept, and there is no controller to mask
+  unsigned calls = 0;
+  dcd_int_disable_StopIgnore();
+  dcd_int_enable_StopIgnore();
+  TEST_ASSERT_TRUE(usbd_defer_func(count_call, &calls, false));
+  dcd_int_disable_Ignore();
+  dcd_int_enable_Ignore();
+
+  // no controller to reach: these must not call the DCD
+  TEST_ASSERT_TRUE(tud_disconnect());
+  TEST_ASSERT_TRUE(tud_connect());
+  tud_sof_cb_enable(true);
+  tud_sof_cb_enable(false);
+
+  dcd_init_ExpectAndReturn(rhport, &dev_init, false);
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+
+  dcd_init_ExpectAndReturn(rhport, &dev_init, true);
+  TEST_ASSERT_TRUE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_TRUE(tud_inited());
+  TEST_ASSERT_EQUAL(1, driver_init_count);
+  TEST_ASSERT_EQUAL(1, driver_table_count);
+
+  drain_events();
+  TEST_ASSERT_EQUAL(1, calls);
+
+  dcd_disconnect_Expect(rhport);
+  TEST_ASSERT_TRUE(tud_disconnect());
+  dcd_connect_Expect(rhport);
+  TEST_ASSERT_TRUE(tud_connect());
+  dcd_sof_enable_Expect(rhport, true);
+  tud_sof_cb_enable(true);
+  dcd_sof_enable_Expect(rhport, false);
+  tud_sof_cb_enable(false);
+}
+
+// tud_deinit() after a failed dcd_init() releases what the init set up. The DCD has nothing to stop.
+void test_usbd_deinit_after_dcd_init_failure(void) {
+  dcd_disconnect_Expect(rhport);
+  dcd_deinit_ExpectAndReturn(rhport, true);
+  TEST_ASSERT_TRUE(tud_deinit(rhport));
+  driver_init_count   = 0;
+  driver_deinit_count = 0;
+
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, false);
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_EQUAL(0, driver_deinit_count); // the failed init itself releases nothing
+
+  unsigned calls = 0;
+  TEST_ASSERT_TRUE(usbd_defer_func(count_call, &calls, false));
+
+  dcd_int_disable_StopIgnore();
+  dcd_int_enable_StopIgnore();
+  TEST_ASSERT_TRUE(tud_deinit(rhport));
+  TEST_ASSERT_EQUAL(1, driver_deinit_count);
+  TEST_ASSERT_TRUE(tud_deinit(rhport)); // nothing left to release
+  TEST_ASSERT_EQUAL(1, driver_deinit_count);
+  dcd_int_disable_Ignore();
+  dcd_int_enable_Ignore();
+
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, true);
+  TEST_ASSERT_TRUE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_EQUAL(2, driver_init_count);
+
+  drain_events();
+  TEST_ASSERT_EQUAL(0, calls);
+}
+
+// A class driver may submit a transfer after a failed init, e.g. tud_hid_n_report(): there is no controller to reach
+void test_usbd_edpt_xfer_refused_after_dcd_init_failure(void) {
+  uint8_t const ep_in = 0x81;
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t report[8] = {0};
+  static tu_fifo_t ff;
+
+  dcd_disconnect_Expect(rhport);
+  dcd_deinit_ExpectAndReturn(rhport, true);
+  TEST_ASSERT_TRUE(tud_deinit(rhport));
+
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, false);
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+  TEST_ASSERT_FALSE(usbd_edpt_xfer(rhport, ep_in, report, sizeof(report), false));
+
+  // each refusal ends the caller's claim
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+  TEST_ASSERT_FALSE(usbd_edpt_xfer_fifo(rhport, ep_in, &ff, sizeof(report), false));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+
+  // the retry drops a claim still held
+  dcd_init_ExpectAndReturn(rhport, &dev_init, true);
+  TEST_ASSERT_TRUE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+  TEST_ASSERT_TRUE(usbd_edpt_release(rhport, ep_in));
+}
+
+// A bad class driver table fails every init before any class driver or the controller is started
+void test_usbd_init_fails_again_with_bad_driver_table(void) {
+  dcd_disconnect_Expect(rhport);
+  dcd_deinit_ExpectAndReturn(rhport, true);
+  TEST_ASSERT_TRUE(tud_deinit(rhport));
+
+  app_driver.init = NULL;
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_FALSE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_FALSE(tud_inited());
+
+  app_driver.init   = counting_init;
+  driver_init_count = 0;
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, true);
+  TEST_ASSERT_TRUE(tud_rhport_init(rhport, &dev_init));
+  TEST_ASSERT_EQUAL(1, driver_init_count);
+}
+
+// The port of a failed init gives its role back: tusb_deinit() on it must not stop a device started on another port.
+void test_usbd_failed_init_releases_port_role(void) {
+  dcd_disconnect_Expect(rhport);
+  dcd_deinit_ExpectAndReturn(rhport, true);
+  TEST_ASSERT_TRUE(tusb_deinit(rhport));
+
+  mscd_init_Expect();
+  dcd_init_ExpectAndReturn(rhport, &dev_init, false);
+  TEST_ASSERT_FALSE(tusb_init(rhport, &dev_init));
+  TEST_ASSERT_FALSE(tusb_deinit(rhport)); // before another port starts: tud_deinit() would refuse this one after
+
+  dcd_init_ExpectAndReturn(1, &dev_init, true);
+  TEST_ASSERT_TRUE(tud_rhport_init(1, &dev_init));
+  TEST_ASSERT_FALSE(tusb_deinit(rhport));
+  TEST_ASSERT_TRUE(tud_inited());
+
+  // nor does a retry while the other port is active take the role again
+  TEST_ASSERT_FALSE(tusb_init(rhport, &dev_init));
+  TEST_ASSERT_FALSE(tusb_deinit(rhport));
+  TEST_ASSERT_FALSE(tud_deinit(rhport));
+  TEST_ASSERT_TRUE(tud_inited());
+  TEST_ASSERT_TRUE(tud_rhport_init(1, &dev_init)); // the active port itself is already initialized
+
+  dcd_disconnect_Expect(1);
+  dcd_deinit_ExpectAndReturn(1, true);
+  TEST_ASSERT_TRUE(tud_deinit(1)); // setUp() starts the device on its port again
 }
 
 //--------------------------------------------------------------------+
