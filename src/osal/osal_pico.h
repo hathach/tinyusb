@@ -163,6 +163,12 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send(osal_queue_t qhdl, cons
   return success;
 }
 
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send_ext(osal_queue_t qhdl, void const *data, bool in_isr,
+                                                             bool wait) {
+  (void) wait; // never waits
+  return osal_queue_send(qhdl, data, in_isr);
+}
+
 TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_empty(osal_queue_t qhdl) {
   // TODO: revisit; whether this is true or not currently, tu_fifo_empty is a single
   //  volatile read.

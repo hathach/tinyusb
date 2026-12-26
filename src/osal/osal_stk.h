@@ -433,6 +433,12 @@ static inline bool osal_queue_empty(osal_queue_t qhdl)
 
 #endif /* CFG_TUH_OSAL_STK_USE_CPP */
 
+/* Both backends: in_isr only selects STK's try-put, which a task may call too */
+static inline bool osal_queue_send_ext(osal_queue_t qhdl, void const *data, bool in_isr, bool wait)
+{
+  return osal_queue_send(qhdl, data, in_isr || !wait);
+}
+
 #ifdef __cplusplus
 }
 #endif

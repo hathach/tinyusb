@@ -462,7 +462,13 @@ static bool _usbd_task_stop;
 
 // reached from dcd_event_handler(), so TU_ATTR_FAST_FUNC like its caller
 TU_ATTR_FAST_FUNC static bool queue_event(dcd_event_t const * event, bool in_isr) {
-  TU_ASSERT(osal_queue_send(_usbd_q, event, in_isr));
+  // A DCD can post these two inside dcd_edpt_xfer(): in the usbd task, the only one that makes space, or in a task
+  // holding a class mutex the usbd task needs first. Never wait for space there.
+  bool const wait = (event->event_id != DCD_EVENT_XFER_COMPLETE) && (event->event_id != DCD_EVENT_SETUP_RECEIVED);
+  if (!osal_queue_send_ext(_usbd_q, event, in_isr, wait)) {
+    TU_LOG1("USBD event queue full: event %u dropped\r\n", event->event_id);
+    return false;
+  }
   tud_event_hook_cb(event->rhport, event->event_id, in_isr);
   return true;
 }

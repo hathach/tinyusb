@@ -84,6 +84,8 @@ typedef void (*osal_task_func_t)(void* param);
     bool osal_queue_delete(osal_queue_t qhdl);
     bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec);
     bool osal_queue_send(osal_queue_t qhdl, void const * data, bool in_isr);
+    bool osal_queue_send_ext(osal_queue_t qhdl, void const * data, bool in_isr, bool wait);
+      // wait = false: returns false on a full queue, in a task as well
     bool osal_queue_empty(osal_queue_t qhdl);
 --------------------------------------------------------------------------*/
 
