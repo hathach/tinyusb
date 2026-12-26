@@ -218,6 +218,7 @@
       - CFG_TUD_MSC=0
       - CFG_TUD_CDC=2 # two interfaces, each needs its own slot
     :test_hid_host:
+      - CFG_TUSB_OS_HAS_SCHEDULER=1 # for test_hid_host_* too, this matches them
       - CFG_TUH_ENABLED=1
       - CFG_TUH_HID=1
       - CFG_TUSB_DEBUG=0
@@ -417,6 +418,7 @@
     :test_usbh_scheduler:
       - CFG_TUSB_OS_HAS_SCHEDULER=1
       - CFG_TUH_DEVICE_MAX=2 # a second device, for EP0 aborts across devices
+      - CFG_TUH_API_EDPT_XFER=1
     # osal_none's real mutex, for _usbh_mutex's lifetime
     :test_usbh_mutex:
       - TUP_MCU_MULTIPLE_CORE=1

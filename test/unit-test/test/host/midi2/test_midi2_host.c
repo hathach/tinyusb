@@ -278,12 +278,11 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
   return true;
 }
 
-// tu_edpt_stream_read_xfer_complete() references it for device streams, a host stream never calls it
-void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport; (void) ep_addr;
+// The stream helpers of tusb.c, which this test does not link
+void tu_edpt_stream_rx_consume(const tu_edpt_stream_t *s) {
+  (void) s;
 }
 
-// The stream helpers of tusb.c, which this test does not link
 bool tu_edpt_stream_init(tu_edpt_stream_t *s, bool is_host, bool is_tx, bool overwritable, void *ff_buf,
                          uint16_t ff_bufsize, uint8_t *ep_buf) {
   (void) is_tx;

@@ -121,6 +121,14 @@ bool usbh_edpt_claim(uint8_t dev_addr, uint8_t ep_addr) {
   return true;
 }
 
+static bool ep_in_held; // the completed report is the driver's: no other task can receive
+
+void usbh_edpt_rx_consume(uint8_t dev_addr, uint8_t ep_addr) {
+  TEST_ASSERT_EQUAL(HID_DEV_ADDR, dev_addr);
+  TEST_ASSERT_EQUAL_HEX8(HID_EP_IN, ep_addr);
+  ep_in_held = false;
+}
+
 bool usbh_edpt_release(uint8_t dev_addr, uint8_t ep_addr) {
   (void)dev_addr;
   (void)ep_addr;
@@ -157,6 +165,7 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report_desc,
 }
 
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report, uint16_t len) {
+  TEST_ASSERT_FALSE(ep_in_held); // a task woken here may receive the next report before this returns
   report_cb_count++;
   report_cb_daddr  = dev_addr;
   report_cb_idx    = idx;
@@ -165,6 +174,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *re
 }
 
 void tuh_hid_report_failed_cb(uint8_t dev_addr, uint8_t idx, xfer_result_t result) {
+  TEST_ASSERT_FALSE(ep_in_held);
   failed_cb_count++;
   failed_cb_daddr  = dev_addr;
   failed_cb_idx    = idx;
@@ -211,6 +221,7 @@ void tearDown(void) {
 void test_hidh_report_received(void) {
   const uint8_t report[HID_EP_SIZE] = {0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
   memcpy(edpt_xfer_buffer, report, sizeof(report)); // what the HCD writes
+  ep_in_held = true;
 
   TEST_ASSERT_TRUE(hidh_xfer_cb(HID_DEV_ADDR, HID_EP_IN, XFER_RESULT_SUCCESS, sizeof(report)));
 
@@ -238,6 +249,7 @@ void test_hidh_report_failed(void) {
   const xfer_result_t results[] = {XFER_RESULT_FAILED, XFER_RESULT_STALLED, XFER_RESULT_TIMEOUT, XFER_RESULT_ABORTED};
 
   for (uint8_t i = 0; i < TU_ARRAY_SIZE(results); i++) {
+    ep_in_held = true;
     TEST_ASSERT_TRUE(hidh_xfer_cb(HID_DEV_ADDR, HID_EP_IN, results[i], 0));
 
     TEST_ASSERT_EQUAL(0, report_cb_count);

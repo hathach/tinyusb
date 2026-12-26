@@ -119,16 +119,35 @@ void usbh_driver_set_config_complete(uint8_t daddr, uint8_t itf_num) {
   configured_count++;
 }
 
-void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
-  (void) rhport;
-  (void) ep_addr;
+// the endpoint is released: another task receives into the buffer at once, overwriting it
+static uint8_t *held_buf; // NULL once released
+static unsigned rx_cb_count;
+
+void tu_edpt_stream_rx_consume(const tu_edpt_stream_t *s) {
+  TEST_ASSERT_TRUE(s->is_host);
+  TEST_ASSERT_EQUAL(DEV_ADDR, s->hwid);
+  TEST_ASSERT_EQUAL_HEX8(EP_IN, s->ep_addr);
+  if (held_buf != NULL) {
+    memset(held_buf, 0xEE, EP_SIZE);
+    held_buf = NULL;
+  }
 }
+
+void tuh_cdc_rx_cb(uint8_t idx) {
+  (void) idx;
+  TEST_ASSERT_NULL(held_buf); // released before the application is told
+  rx_cb_count++;
+}
+
+static uint8_t *rx_ep_buf; // of the first interface
 
 bool tu_edpt_stream_init(tu_edpt_stream_t *s, bool is_host, bool is_tx, bool overwritable, void *ff_buf,
                         uint16_t ff_bufsize, uint8_t *ep_buf) {
   s->is_host = is_host;
   s->ep_buf = ep_buf;
-  (void) is_tx;
+  if (!is_tx && rx_ep_buf == NULL) {
+    rx_ep_buf = ep_buf;
+  }
   return tu_fifo_config(&s->ff, ff_buf, ff_bufsize, overwritable);
 }
 
@@ -667,4 +686,39 @@ void test_ftdi_blocking_line_coding_caches_on_success_only(void) {
   TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, result);
   TEST_ASSERT_EQUAL(3, request_count);
   assert_line(idx, &new_coding, 0);
+}
+
+// the endpoint buffer is copied before the endpoint is released, and released before the application is told
+static void check_rx_released_after_copy(uint8_t idx, uint8_t status_len) {
+  uint8_t packet[10];
+  for (uint8_t i = 0; i < sizeof(packet); i++) {
+    packet[i] = (uint8_t) (0x30 + i);
+  }
+  memcpy(rx_ep_buf, packet, sizeof(packet));
+  held_buf    = rx_ep_buf;
+  rx_cb_count = 0;
+  TEST_ASSERT_TRUE(cdch_xfer_cb(DEV_ADDR, EP_IN, XFER_RESULT_SUCCESS, sizeof(packet)));
+  TEST_ASSERT_EQUAL(1, rx_cb_count);
+
+  uint8_t read[sizeof(packet)];
+  const uint32_t len = sizeof(packet) - status_len;
+  TEST_ASSERT_EQUAL(len, tuh_cdc_read(idx, read, sizeof(read)));
+  TEST_ASSERT_EQUAL_UINT8_ARRAY(packet + status_len, read, len);
+}
+
+void test_ftdi_rx_buffer_released_after_copy(void) {
+  check_rx_released_after_copy(open_ftdi(0x0600, 0), 2);
+}
+
+void test_acm_rx_buffer_released_after_copy(void) {
+  static const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 1, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, 0, 0,
+    7, TUSB_DESC_ENDPOINT, EP_NOTIF, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 16,
+    9, TUSB_DESC_INTERFACE, 1, 0, 2, TUSB_CLASS_CDC_DATA, 0, 0, 0,
+    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  };
+  TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+  check_rx_released_after_copy(tuh_cdc_itf_get_index(DEV_ADDR, 0), 0);
 }
