@@ -608,12 +608,16 @@ bool tud_remote_wakeup(void) {
 }
 
 bool tud_disconnect(void) {
-  dcd_disconnect(_usbd_rhport);
+  if (tud_inited()) {
+    dcd_disconnect(_usbd_rhport);
+  }
   return true;
 }
 
 bool tud_connect(void) {
-  dcd_connect(_usbd_rhport);
+  if (tud_inited()) {
+    dcd_connect(_usbd_rhport);
+  }
   return true;
 }
 
@@ -631,6 +635,7 @@ bool tud_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 
 bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   if (tud_inited()) {
+    TU_ASSERT(rhport == _usbd_rhport); // only one device port at a time
     return true; // skip if already initialized
   }
   TU_ASSERT(rh_init);
@@ -668,6 +673,16 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
   // Already set up when dcd_init() failed before: another task may use a class driver's mutex by now
   if (_usbd_q == NULL) {
+    // Get application driver if available
+    _app_driver = usbd_app_driver_get_cb(&_app_driver_count);
+
+    // Check all drivers before _usbd_q is set, or a retry would skip the ones not initialized
+    TU_ASSERT(_app_driver_count + _builtin_driver_count <= UINT8_MAX);
+    for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
+      usbd_class_driver_t const* driver = get_driver(i);
+      TU_ASSERT(driver && driver->init);
+    }
+
     osal_spin_init(&_usbd_spin);
 
   #if OSAL_MUTEX_REQUIRED
@@ -681,16 +696,13 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     _usbd_q = osal_queue_create(&_usbd_qdef);
     TU_ASSERT(_usbd_q);
 
-    // Get application driver if available
-    _app_driver = usbd_app_driver_get_cb(&_app_driver_count);
-    TU_ASSERT(_app_driver_count + _builtin_driver_count <= UINT8_MAX);
-
     // Init class drivers
     for (uint8_t i = 0; i < TOTAL_DRIVER_COUNT; i++) {
       usbd_class_driver_t const* driver = get_driver(i);
-      TU_ASSERT(driver && driver->init);
-      TU_LOG_USBD("%s init\r\n", driver->name);
-      driver->init();
+      if (driver != NULL) { // always, checked above: for -Wnull-dereference
+        TU_LOG_USBD("%s init\r\n", driver->name);
+        driver->init();
+      }
     }
   }
 
@@ -710,6 +722,7 @@ bool tud_deinit(uint8_t rhport) {
   if (!tud_inited()) {
     return true; // skip if not initialized
   }
+  TU_ASSERT(rhport == _usbd_rhport);
 
   TU_LOG_USBD("USBD deinit on controller %u\r\n", rhport);
 
@@ -2280,6 +2293,7 @@ void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
 }
 
 void usbd_sof_enable(uint8_t rhport, sof_consumer_t consumer, bool en) {
+  TU_VERIFY(tud_inited(),);
   rhport = _usbd_rhport;
 
   uint8_t consumer_old = _usbd_dev.sof_consumer;
