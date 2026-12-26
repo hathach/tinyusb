@@ -18,14 +18,6 @@
 
 TEST_SOURCE_FILE("tusb_fifo.c")
 
-// Pops of the driver's drain loop read plain RAM and cannot be counted: record where the loop starts
-static uint32_t drain_start;
-static uint32_t round_up_spy(uint32_t v, uint32_t f) {
-  drain_start = tu_round_up(v, f);
-  return drain_start;
-}
-#define tu_round_up round_up_spy
-
 // Compile the driver itself, against the registers above.
 #include "../../../../../src/portable/synopsys/dwc2/dcd_dwc2.c"
 
@@ -299,12 +291,12 @@ static void receive_to_fifo_holding(uint16_t held) {
   XFER_CTL_BASE(1, TUSB_DIR_OUT)->max_size = CFG_TUD_ENDPOINT0_SIZE;
   TEST_ASSERT_TRUE(dcd_edpt_xfer_fifo(RHPORT, 0x01, &ff, CFG_TUD_ENDPOINT0_SIZE, false));
 
-  words_read  = 0;
-  drain_start = UINT32_MAX;
+  words_read      = 0;
+  words_discarded = 0;
   latch_out_packet(GRXSTS_PKTSTS_RX_DATA, PACKET);
   handle_rxflvl_irq(RHPORT);
   TEST_ASSERT_EQUAL(tu_min16(held + PACKET, sizeof(ff_buf)), tu_fifo_count(&ff));
-  TEST_ASSERT_EQUAL_MESSAGE(4 * words_read, drain_start, "drain does not start behind the last word read");
+  TEST_ASSERT_EQUAL_MESSAGE(TU_DIV_CEIL(PACKET, 4), words_read + words_discarded, "packet is not popped exactly once");
   TEST_ASSERT_FALSE(_dcd_data.rx_data_pending);
 
   // the length is what the host sent, dropped bytes included
@@ -316,7 +308,7 @@ static void receive_to_fifo_holding(uint16_t held) {
 
 void test_packet_that_fits_software_fifo_is_not_drained(void) {
   receive_to_fifo_holding(0);
-  TEST_ASSERT_EQUAL(CFG_TUD_ENDPOINT0_SIZE, drain_start);
+  TEST_ASSERT_EQUAL(0, words_discarded);
 }
 
 void test_rest_of_packet_is_drained_when_software_fifo_is_short(void) {

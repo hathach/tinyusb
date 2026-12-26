@@ -1273,7 +1273,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
         }
         for (uint16_t count = (uint16_t) tu_round_up(read_len, sizeof(uint32_t)); count < byte_count;
              count += sizeof(uint32_t)) {
-          (void) *rx_fifo;
+          dfifo_discard_word(dwc2);
         }
       }
       usbd_spin_lock(true);

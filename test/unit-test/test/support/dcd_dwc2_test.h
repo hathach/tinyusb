@@ -28,6 +28,12 @@ static void dfifo_flush_rx(dwc2_regs_t* dwc2) {
   (void) dwc2;
 }
 
+static unsigned words_discarded; // by dfifo_discard_word()
+static void dfifo_discard_word(dwc2_regs_t* dwc2) {
+  (void) dwc2;
+  words_discarded++;
+}
+
 static bool dwc2_clock_init(uint8_t rhport, tusb_role_t role) {
   (void) rhport;
   (void) role;
