@@ -77,9 +77,18 @@ TU_VERIFY_STATIC(CFG_TUH_MSC_MAXLUN <= 255, "CFG_TUH_MSC_MAXLUN must fit in a ui
 
 // A host controller that needs aligned transfer buffers: the data of a caller's buffer that is not goes through the
 // endpoint buffer
-#define MSCH_STAGE_UNALIGNED (TUP_HCD_MEM_ALIGN > 1)
+#if TUP_HCD_MEM_ALIGN > 1
+  #define MSCH_STAGE_UNALIGNED 1
+#else
+  #define MSCH_STAGE_UNALIGNED 0
+#endif
 
-#define MSCH_STAGED (MSCH_BOUNCE || MSCH_STAGE_UNALIGNED) // data may go through the endpoint buffer
+// data may go through the endpoint buffer; a plain 0 or 1, or clang takes the code behind it for unreachable
+#if MSCH_BOUNCE || MSCH_STAGE_UNALIGNED
+  #define MSCH_STAGED 1
+#else
+  #define MSCH_STAGED 0
+#endif
 
 // Each device's endpoint buffer: the CBW is sent from it, then the CSW (and with MSCH_BOUNCE a data tail, with
 // MSCH_STAGE_UNALIGNED the data of an unaligned buffer) goes through it. One stage runs at a time, so they share it
