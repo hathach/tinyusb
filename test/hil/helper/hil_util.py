@@ -97,6 +97,10 @@ CMD_TIMEOUT = pos_int_env('HIL_CMD_TIMEOUT', 180)
 REAP_GRACE = 10
 
 TINYUSB_ROOT = Path(__file__).resolve().parents[3]  # test/hil/helper/ -> repo root
+# s, for a device after a flash. usbcore addresses one device at a time per host controller
+# (hcd->address0_mutex), so another board that does not answer delays this one, by 6 s in the runs
+# of #4700: this outlasts two such delays.
+ENUM_TIMEOUT = 15
 USBTEST_ID = ('0525', 'a4a0')   # examples/device/usbtest: Linux Gadget Zero, in usbtest's static ids
 
 

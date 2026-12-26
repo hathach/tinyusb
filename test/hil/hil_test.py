@@ -87,17 +87,15 @@ hil_util.openocd_esp()
 _mp = multiprocessing.get_context('fork')
 import string
 
-# Enumeration wait budget: first attempt ENUM_TIMEOUT, retries the shorter
+# Enumeration wait budget: first attempt hil_util.ENUM_TIMEOUT, retries the shorter
 # ENUM_TIMEOUT_RETRY -- a device that will enumerate shows up within seconds, so a failing
 # test costs ~3-5x a passing one instead of 10-30x. Set per attempt by test_example(); a
 # module global is safe because each board runs in its own process.
-ENUM_TIMEOUT = 8
 ENUM_TIMEOUT_RETRY = 4
 # Board-as-host tests must outlast one usbh watchdog recovery: CFG_TUH_CONTROL_TIMEOUT_MS (5 s)
-# + port re-reset + re-enumeration, on the first attempt and on a retry alike.
-HOST_ENUM_TIMEOUT = 12
+# + port re-reset + re-enumeration, on a retry too.
 HOST_ENUM_TIMEOUT_RETRY = 8
-_enum_timeout = ENUM_TIMEOUT
+_enum_timeout = hil_util.ENUM_TIMEOUT
 
 
 def enum_timeout() -> int:
@@ -2008,10 +2006,10 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
             # for every local run and for the workflows that pass no -r.
             wedge_break = True
             break
-        if example.startswith(('host/', 'dual/')):
-            _enum_timeout = HOST_ENUM_TIMEOUT if i == 0 else HOST_ENUM_TIMEOUT_RETRY
+        if i == 0:
+            _enum_timeout = hil_util.ENUM_TIMEOUT
         else:
-            _enum_timeout = ENUM_TIMEOUT if i == 0 else ENUM_TIMEOUT_RETRY
+            _enum_timeout = HOST_ENUM_TIMEOUT_RETRY if example.startswith(('host/', 'dual/')) else ENUM_TIMEOUT_RETRY
         attempt_out = io.StringIO()
         with redirect_stdout(attempt_out):
             if not skip_flash:
@@ -3149,8 +3147,8 @@ def main() -> None:
 
     seed = os.getenv('HIL_SHUFFLE_SEED') or str(int(time.time()))
     log_line(f'test-order shuffle seed: {seed} (HIL_SHUFFLE_SEED={seed} to replay); '
-             f'enum timeout first/retry: {ENUM_TIMEOUT}/{ENUM_TIMEOUT_RETRY}s '
-             f'(host {HOST_ENUM_TIMEOUT}/{HOST_ENUM_TIMEOUT_RETRY}s); '
+             f'enum timeout first/retry: {hil_util.ENUM_TIMEOUT}/{ENUM_TIMEOUT_RETRY}s '
+             f'(host retry {HOST_ENUM_TIMEOUT_RETRY}s); '
              # all three are env-tunable, so a run that dies on the guard is otherwise
              # unattributable from the log alone
              f'pool guard: {POOL_TIMEOUT}s')
