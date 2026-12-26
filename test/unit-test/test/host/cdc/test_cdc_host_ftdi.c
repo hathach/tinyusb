@@ -21,6 +21,8 @@ static bool pending;
 static unsigned request_count;
 static unsigned callback_count;
 static unsigned configured_count;
+static uint8_t  configured_itf; // interface number last reported configured
+static bool     control_xfer_refused; // tuh_control_xfer() takes no request
 static unsigned opened_count;
 static uint8_t  edpt_open_fail_addr; // tuh_edpt_open() fails for this endpoint, 0 for none
 static unsigned umount_count;
@@ -81,6 +83,9 @@ bool tuh_control_xfer(tuh_xfer_t *xfer) {
   TEST_ASSERT_FALSE(pending);
   TEST_ASSERT_EQUAL(DEV_ADDR, xfer->daddr);
   TEST_ASSERT_EQUAL(0, xfer->ep_addr);
+  if (control_xfer_refused) {
+    return false;
+  }
   if (xfer->setup->wLength == 0) {
     TEST_ASSERT_NULL(xfer->buffer);
   }
@@ -115,8 +120,8 @@ bool tuh_connected(uint8_t daddr) {
 
 void usbh_driver_set_config_complete(uint8_t daddr, uint8_t itf_num) {
   TEST_ASSERT_EQUAL(DEV_ADDR, daddr);
-  (void) itf_num;
   configured_count++;
+  configured_itf = itf_num;
 }
 
 void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
@@ -234,6 +239,7 @@ void setUp(void) {
   request_count = callback_count = configured_count = 0;
   opened_count = 0;
   edpt_open_fail_addr = 0;
+  control_xfer_refused = false;
   umount_count = 0;
   breakpoint_count = 0;
   blocking_result = XFER_RESULT_SUCCESS;
@@ -514,6 +520,67 @@ void test_set_config_unplug_stops_configuration(void) {
   TEST_ASSERT_EQUAL(0, configured_count);
   TEST_ASSERT_EQUAL(0, tuh_cdc_itf_get_index(DEV_ADDR, 0));
   TEST_ASSERT_FALSE(tuh_cdc_mounted(0));
+}
+
+// usbh configures every interface of the function it bound, by number: an ACM data interface completes on its own, else
+// the enumeration never ends, and the communication one reports itself, else usbh skips the interface after it (#4270)
+static void check_set_config_acm(uint8_t comm_itf, uint8_t data_itf) {
+  const uint8_t acm[] = {
+    9, TUSB_DESC_INTERFACE, comm_itf, 0, 1, TUSB_CLASS_CDC, CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL, 0, 0,
+    7, TUSB_DESC_ENDPOINT, EP_NOTIF, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(8), 16,
+    9, TUSB_DESC_INTERFACE, data_itf, 0, 2, TUSB_CLASS_CDC_DATA, 0, 0, 0,
+    7, TUSB_DESC_ENDPOINT, EP_OUT, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_BULK, U16_TO_U8S_LE(EP_SIZE), 0,
+  };
+  TEST_ASSERT_EQUAL(sizeof(acm), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) acm, sizeof(acm)));
+
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, data_itf));
+  TEST_ASSERT_EQUAL(1, configured_count);
+  TEST_ASSERT_EQUAL(data_itf, configured_itf);
+  TEST_ASSERT_FALSE(tuh_cdc_mounted(0));
+  TEST_ASSERT_EQUAL(0, breakpoint_count); // the device's numbering, not a failure of the host
+
+  TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, comm_itf));
+  TEST_ASSERT_EQUAL(2, configured_count);
+  TEST_ASSERT_EQUAL(comm_itf, configured_itf);
+  TEST_ASSERT_TRUE(tuh_cdc_mounted(0));
+}
+
+void test_set_config_acm_data_interface_first(void) {
+  check_set_config_acm(1, 0);
+}
+
+void test_set_config_acm_communication_interface_first(void) {
+  check_set_config_acm(0, 1);
+}
+
+void test_set_config_acm_interfaces_apart(void) {
+  check_set_config_acm(0, 3);
+}
+
+// a PL2303 configuration request that cannot be queued ends the configuration as failed, whichever step sends it
+void test_set_config_pl2303_request_refused_completes(void) {
+  static const uint8_t desc[] = {VENDOR_ITF, VENDOR_EP_NOTIF, VENDOR_EP_OUT, VENDOR_EP_IN};
+  device_desc.idVendor        = 0x067b;
+  device_desc.idProduct       = 0x2303;
+  device_desc.bMaxPacketSize0 = 64;
+  device_desc.bcdUSB          = 0x0110;
+  device_desc.bcdDevice       = 0x0400; // HXD
+
+  enum { REQUEST_COUNT = 13 }; // 11 of the startup sequence, 2 pipe resets
+  for (uint8_t accepted = 0; accepted < REQUEST_COUNT; accepted++) {
+    request_count = configured_count = 0;
+    TEST_ASSERT_EQUAL(sizeof(desc), cdch_open(0, DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+    control_xfer_refused = (accepted == 0);
+    TEST_ASSERT_TRUE(cdch_set_config(DEV_ADDR, 0));
+    while (pending) {
+      control_xfer_refused = (request_count == accepted);
+      complete_request();
+    }
+    TEST_ASSERT_EQUAL(accepted, request_count);
+    TEST_ASSERT_EQUAL(1, configured_count);
+    TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, tuh_cdc_itf_get_index(DEV_ADDR, 0));
+  }
 }
 
 // usbh closes every driver when a later interface fails to bind: an interface never configured was never reported

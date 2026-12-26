@@ -809,9 +809,8 @@ uint16_t cdch_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *i
 
 static void set_config_complete(cdch_interface_t *p_cdc, bool success) {
   // the failure path clears the entry, usbh still needs the device and interface
-  const uint8_t daddr      = p_cdc->daddr;
-  const uint8_t itf_num    = p_cdc->bInterfaceNumber;
-  const uint8_t itf_offset = (p_cdc->serial_drid == SERIAL_DRIVER_ACM) ? 1 : 0;
+  const uint8_t daddr   = p_cdc->daddr;
+  const uint8_t itf_num = p_cdc->bInterfaceNumber;
 
   if (success) {
     const uint8_t idx = get_idx_by_ptr(p_cdc);
@@ -826,13 +825,18 @@ static void set_config_complete(cdch_interface_t *p_cdc, bool success) {
   }
 
   // notify usbh that driver enumeration is complete
-  usbh_driver_set_config_complete(daddr, itf_num + itf_offset);
+  usbh_driver_set_config_complete(daddr, itf_num);
 }
 
 bool cdch_set_config(uint8_t daddr, uint8_t itf_num) {
-  const uint8_t     idx   = tuh_cdc_itf_get_index(daddr, itf_num);
-  cdch_interface_t *p_cdc = get_itf(idx);
-  TU_ASSERT(p_cdc && p_cdc->serial_drid < SERIAL_DRIVER_COUNT);
+  const uint8_t idx = tuh_cdc_itf_get_index(daddr, itf_num);
+  if (idx >= CFG_TUH_CDC) {
+    // an ACM data interface, whatever its number: its communication one configures both
+    TU_LOG_DRV("[:%u:%u] CDCh set config: no serial interface\r\n", daddr, itf_num);
+    usbh_driver_set_config_complete(daddr, itf_num);
+    return true;
+  }
+  cdch_interface_t *p_cdc = &cdch_data[idx];
   TU_LOG_CDC(p_cdc, "set config");
 
   // fake transfer to kick-off process_set_config()
@@ -2291,7 +2295,7 @@ static bool pl2303_process_set_config(cdch_interface_t *p_cdc, tuh_xfer_t *xfer)
                                         PL2303_HXN_RESET_UPSTREAM_PIPE | PL2303_HXN_RESET_DOWNSTREAM_PIPE,
                                         cdch_process_set_config, CONFIG_PL2303_COMPLETE));
         } else {
-          pl2303_vendor_write(p_cdc, 8, 0, cdch_process_set_config, CONFIG_PL2303_RESET_ENDP2);
+          TU_ASSERT(pl2303_vendor_write(p_cdc, 8, 0, cdch_process_set_config, CONFIG_PL2303_RESET_ENDP2));
         }
       }
       break;
