@@ -1256,7 +1256,8 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
 
       // Only process if new configure is different
       if (_usbd_dev.cfg_num != cfg_num) {
-        if (_usbd_dev.cfg_num != 0) {
+        const bool was_configured = _usbd_dev.cfg_num != 0;
+        if (was_configured) {
           // already configured: need to clear all endpoints and driver first
           TU_LOG_USBD("  Clear current Configuration (%u) before switching\r\n", _usbd_dev.cfg_num);
           configuration_close(rhport);
@@ -1270,6 +1271,9 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
         } else {
           if (!process_set_config(rhport, cfg_num)) {
             configuration_close(rhport); // drivers may have opened some interfaces and endpoints before the failure
+            if (was_configured) {
+              tud_umount_cb(); // the previous configuration is gone and no mount follows
+            }
             TU_ASSERT(false);
           }
           tud_mount_cb();

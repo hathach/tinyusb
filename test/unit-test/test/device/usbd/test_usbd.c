@@ -1246,6 +1246,12 @@ void tud_mount_cb(void) {
   }
 }
 
+static unsigned umount_cb_count;
+
+void tud_umount_cb(void) {
+  umount_cb_count++;
+}
+
 static void bus_reset(void) {
   mscd_reset_Ignore();
   dcd_event_bus_reset(rhport, TUSB_SPEED_FULL, false);
@@ -1378,6 +1384,38 @@ void test_usbd_configuration_refused_keeps_link_state(void) {
   TEST_ASSERT_TRUE(tud_suspended());
   bus_reset();
   TEST_ASSERT_FALSE(tud_suspended());
+}
+
+// SET_CONFIGURATION(cfg_num) refused by the class driver; returns how many times tud_umount_cb() ran
+static unsigned umount_cb_after_refused_configuration(uint8_t cfg_num, bool was_configured) {
+  tusb_control_request_t req = req_set_configuration;
+  req.wValue         = cfg_num;
+  desc_configuration = msc_desc_configuration;
+  mscd_open_IgnoreAndReturn(0);
+
+  // the previous configuration is closed first, then what the refused one opened
+  for (unsigned i = 0; i < (was_configured ? 2u : 1u); i++) {
+    dcd_sof_enable_Expect(rhport, false);
+    dcd_edpt_close_all_Expect(rhport);
+  }
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+
+  const unsigned before = umount_cb_count;
+  dcd_event_setup_received(rhport, (uint8_t*) &req, false);
+  drain_events();
+  TEST_ASSERT_FALSE(tud_mounted());
+  return umount_cb_count - before;
+}
+
+// A refused configuration unmounts the device only if it was configured before
+void test_usbd_configuration_refused_unmounts_previous_configuration(void) {
+  bus_reset();
+  set_configuration(1, false);
+  TEST_ASSERT_TRUE(tud_mounted());
+
+  TEST_ASSERT_EQUAL(1, umount_cb_after_refused_configuration(2, true));
+  TEST_ASSERT_EQUAL(0, umount_cb_after_refused_configuration(2, false)); // already in the Address state
 }
 
 static void mscd_reset_suspended(uint8_t rhport_, int num_calls) {

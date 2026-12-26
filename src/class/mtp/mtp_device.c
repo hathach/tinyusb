@@ -408,39 +408,37 @@ uint16_t mtpd_open(uint8_t rhport, tusb_desc_interface_t const* itf_desc, uint16
             MTP_SUBCLASS_STILL_IMAGE == itf_desc->bInterfaceSubClass &&
             MTP_PROTOCOL_PIMA_15470 == itf_desc->bInterfaceProtocol, 0);
 
-  const uint8_t* desc_end = (const uint8_t*) itf_desc + max_len;
-  // mtp driver length is fixed
-  uint16_t mtpd_itf_size = sizeof(tusb_desc_interface_t) + 3 * sizeof(tusb_desc_endpoint_t);
-  // SuperSpeed configuration: every endpoint descriptor is followed by a companion descriptor
-  mtpd_itf_size += usbd_ss_ep_companion_len(tu_desc_next(itf_desc), desc_end, 3);
+  // interrupt IN endpoint, then the bulk pair
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const uint8_t *p_desc   = tu_desc_next(itf_desc);
+  const tusb_desc_endpoint_t *desc_event = (const tusb_desc_endpoint_t *)p_desc;
+  TU_ASSERT(itf_desc->bNumEndpoints == 3 && tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc) && TUSB_XFER_INTERRUPT == desc_event->bmAttributes.xfer,
+            0);
 
-  // Max length must be at least 1 interface + 3 endpoints
-  TU_ASSERT(itf_desc->bNumEndpoints == 3 && max_len >= mtpd_itf_size);
+  const tusb_desc_endpoint_t *desc_epout;
+  const tusb_desc_endpoint_t *desc_epin;
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &desc_epout, &desc_epin);
+  TU_VERIFY(p_desc, 0); // the parser asserted
+
   mtpd_interface_t* p_mtp = &_mtpd_itf;
   tu_memclr(p_mtp, sizeof(mtpd_interface_t));
   p_mtp->rhport = rhport;
   p_mtp->itf_num = itf_desc->bInterfaceNumber;
 
-  // Open interrupt IN endpoint
-  const tusb_desc_endpoint_t* ep_desc_int = (const tusb_desc_endpoint_t*) tu_desc_next(itf_desc);
-  TU_ASSERT(ep_desc_int->bDescriptorType == TUSB_DESC_ENDPOINT && ep_desc_int->bmAttributes.xfer == TUSB_XFER_INTERRUPT, 0);
-  TU_ASSERT(usbd_edpt_open(rhport, ep_desc_int), 0);
-  p_mtp->ep_event = ep_desc_int->bEndpointAddress;
+  TU_ASSERT(usbd_edpt_open(rhport, desc_event), 0);
+  p_mtp->ep_event = desc_event->bEndpointAddress;
+  TU_ASSERT(usbd_edpt_open(rhport, desc_epout), 0);
+  p_mtp->ep_out = desc_epout->bEndpointAddress;
+  TU_ASSERT(usbd_edpt_open(rhport, desc_epin), 0);
+  p_mtp->ep_in = desc_epin->bEndpointAddress;
+  // full-speed bulk IN and OUT may report different wMaxPacketSize; data IN ends against the IN one
+  p_mtp->ep_sz_in = tu_edpt_packet_size(desc_epin);
 
-  // Open endpoint pair
-  const uint8_t* p_bulk = usbd_skip_ss_ep_companion(tu_desc_next(ep_desc_int), desc_end);
-  const tusb_desc_endpoint_t* ep_desc_bulk = (const tusb_desc_endpoint_t*) p_bulk;
-  TU_ASSERT(usbd_open_edpt_pair(rhport, (const uint8_t*)ep_desc_bulk, desc_end, 2, TUSB_XFER_BULK, &p_mtp->ep_out, &p_mtp->ep_in), 0);
   TU_ASSERT(prepare_new_command(p_mtp), 0);
 
-  // full-speed bulk IN and OUT may report different wMaxPacketSize; data IN ends against the IN one
-  const tusb_desc_endpoint_t* ep_desc_in = ep_desc_bulk;
-  if (tu_edpt_dir(ep_desc_in->bEndpointAddress) != TUSB_DIR_IN) {
-    ep_desc_in = (const tusb_desc_endpoint_t*) usbd_skip_ss_ep_companion(tu_desc_next(ep_desc_bulk), desc_end);
-  }
-  p_mtp->ep_sz_in = tu_edpt_packet_size(ep_desc_in);
-
-  return mtpd_itf_size;
+  return (uint16_t)(p_desc - (const uint8_t *)itf_desc);
 }
 
 // Invoked when a control transfer occurred on an interface of this class
