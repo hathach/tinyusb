@@ -43,6 +43,10 @@ driver follows.
      - Per-stream USB payload buffer, including the UVC payload header.  If it
        is smaller than the negotiated payload, TinyUSB caps each transfer to
        this size.
+       Give a bulk stream more than one packet (over 512 bytes at high speed):
+       Linux versions without uvcvideo commit 40d3ac25c113, 6.1 for example,
+       refuse to stream a smaller payload.  Keep it to 32 packets, the most
+       Linux takes in one transfer.
    * - ``CFG_TUD_VIDEO_STREAMING_BULK``
      - Example-defined
      - Chooses between the example's bulk and isochronous descriptor layouts;

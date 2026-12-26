@@ -94,8 +94,8 @@
 // The number of video streaming interfaces
 #define CFG_TUD_VIDEO_STREAMING  2
 
-// video streaming endpoint buffer size
-#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE  256
+// video streaming endpoint buffer size. Older Linux, e.g. 6.1, streams bulk only if a payload exceeds one packet
+#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE  ((CFG_TUD_VIDEO_STREAMING_BULK && TUD_OPT_HIGH_SPEED) ? 1024 : 256)
 
 // use bulk endpoint for streaming interface
 #define CFG_TUD_VIDEO_STREAMING_BULK 1
