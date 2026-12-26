@@ -777,8 +777,8 @@ def summarize(cfg: dict, boards: list, report: dict) -> dict:
 
 
 def normalised_rows(cfg: dict, boards: list, report: dict) -> list:
-    """`boards`' rows of `report` in the shared rules' shape ({board, verdict, detail, evidence},
-    the `hil` skill's Verdicts), folded from summarize()'s: wedged, never heard back from
+    """`boards`' rows of `report` in the shared rules' shape ({board, verdict, detail, evidence,
+    cells}, the `hil` skill's Verdicts), folded from summarize()'s: wedged, never heard back from
     (pool-timeout, run-aborted), left with a logged cleanup failure or refused by a legacy cleanup holder is a
     blocker; locked, build refused, unbuilt or skipped is not-run. A configured board without
     a report row gets no row, which apply_run_rules makes a blocker. Unlike the snapshot, a
@@ -787,14 +787,16 @@ def normalised_rows(cfg: dict, boards: list, report: dict) -> list:
 
 
 def _normalised(r: dict, cells: dict) -> dict:
+    states = {f'{n} {t}': cell_state(v) for n, c in cells.items() for t, v in _result_cells(c).items()}
     unreported = any(POOL_TIMEOUT_CELL in c or CLEANUP_PENDING_CELL in c or RECOVERY_BLOCKER_CELL in c
                      or c.get(RUN_ABORTED_CELL, BUILD_REFUSED) != BUILD_REFUSED for c in cells.values())
-    failed = any(cell_state(v) == 'fail' for c in cells.values() for v in _result_cells(c).values())
+    failed = 'fail' in states.values()
     passed = r['pass'] and any(exercised(c) for c in cells.values())
     verdict = ('blocker' if r['wedged'] or unreported else 'pass' if passed
                else 'not-run' if r['locked'] or not r['ran'] or not failed else 'fail')
     return {'board': r['board'], 'verdict': verdict, 'detail': r['detail'],
-            'evidence': [f'{n} {t}: {v}' for n, c in sorted(cells.items()) for t, v in sorted(c.items())]}
+            'evidence': [f'{n} {t}: {v}' for n, c in sorted(cells.items()) for t, v in sorted(c.items())],
+            'cells': states}
 
 
 def _attempt(cfg: dict, roster: dict, reading) -> tuple:
