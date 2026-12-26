@@ -237,8 +237,8 @@ static inline bool ep_shares_ep0_dma(uint8_t ep) {
 // the host times out the data or status stage (seen on CH32V203 with bulk IN streaming alongside
 // CDC SET_LINE_CODING / SET_CONTROL_LINE_STATE). Hold the non-iso IN endpoints at NAK from such a
 // SETUP until its status stage completes. OUT traffic and device-to-host transfers are unaffected.
-// The release re-arms only the endpoints the hold itself parked: a bus reset or reopen leaves a
-// transfer marked valid, and re-arming that would resend a stale packet.
+// The release re-arms only the endpoints the hold itself parked: a clear-halt NAKs an endpoint whose
+// transfer stays marked valid, and re-arming that would resend a stale packet.
 static inline bool ep_in_held(void) {
   return data.in_hold;
 }
@@ -262,15 +262,10 @@ static void ep_in_hold(bool hold) {
   if (!hold) { data.in_parked = 0; }
 }
 
-// Open, stall and clear-stall take an IN endpoint's response over from the hold. The IRQ stays
-// masked until their write is done, so neither a SETUP nor a status stage can interleave with it.
-static inline void ep_in_claim_begin(uint8_t rhport, uint8_t ep) {
-  dcd_int_disable(rhport);
+// Open, stall and clear-stall take an IN endpoint's response over from the hold. Call with the IRQ masked, until their
+// write is done, so neither a SETUP nor a status stage can interleave with it.
+static inline void ep_in_unpark(uint8_t ep) {
   data.in_parked &= (uint8_t) ~TU_BIT(ep);
-}
-
-static inline void ep_in_claim_end(uint8_t rhport) {
-  dcd_int_enable(rhport);
 }
 #else
 static inline bool ep_in_held(void) {
@@ -285,13 +280,8 @@ static inline void ep_in_hold(bool hold) {
   (void) hold;
 }
 
-static inline void ep_in_claim_begin(uint8_t rhport, uint8_t ep) {
-  (void) rhport;
+static inline void ep_in_unpark(uint8_t ep) {
   (void) ep;
-}
-
-static inline void ep_in_claim_end(uint8_t rhport) {
-  (void) rhport;
 }
 #endif
 
@@ -363,6 +353,11 @@ static void update_out(uint8_t rhport, uint8_t ep, size_t rx_len) {
   }
 }
 
+static inline void drop_xfers(uint8_t ep) {
+  data.xfer[ep][TUSB_DIR_OUT].valid = false;
+  data.xfer[ep][TUSB_DIR_IN].valid  = false;
+}
+
 static void reset_ep_ctrls(void) {
   for (uint8_t ep = 1; ep < EP_MAX; ep++) {
     if (!ep_shares_ep0_dma(ep)) { EP_DMA(ep) = ep_dma_addr(ep); }
@@ -425,7 +420,9 @@ void dcd_int_handler(uint8_t rhport) {
         if (ep == 0) { data.ep0_tog = !data.ep0_tog; }
 #ifdef CH32_USBFS_EP4_MANUAL_TOG
         // Advance the expected EP4 RX toggle after each accepted packet; iso endpoints are DATA0-only.
-        if (ep == 4 && !data.isochronous[ep][TUSB_DIR_OUT]) { EP_CTRL(ep) ^= USBFS_EPC_R_TOG; }
+        if (ep == 4 && data.xfer[ep][TUSB_DIR_OUT].valid && !data.isochronous[ep][TUSB_DIR_OUT]) {
+          EP_CTRL(ep) ^= USBFS_EPC_R_TOG;
+        }
 #endif
         update_out(rhport, ep, rx_len);
         break;
@@ -435,8 +432,11 @@ void dcd_int_handler(uint8_t rhport) {
         if (ep == 0) { data.ep0_tog = !data.ep0_tog; }
 #ifdef CH32_USBFS_EP4_MANUAL_TOG
         // Manual toggle: flip the TX toggle after each ACK'd IN packet for EP4.
-        // Isochronous transfers are DATA0-only (no toggle), so leave iso endpoints alone.
-        if (ep == 4 && !data.isochronous[ep][TUSB_DIR_IN]) { EP_CTRL(ep) ^= USBFS_EPC_T_TOG; }
+        // Isochronous transfers are DATA0-only (no toggle), so leave iso endpoints alone. A completion
+        // pending across a close must not flip the toggle the close cleared.
+        if (ep == 4 && data.xfer[ep][TUSB_DIR_IN].valid && !data.isochronous[ep][TUSB_DIR_IN]) {
+          EP_CTRL(ep) ^= USBFS_EPC_T_TOG;
+        }
 #endif
         update_in(rhport, ep, false);
         break;
@@ -447,8 +447,7 @@ void dcd_int_handler(uint8_t rhport) {
         ep_tx_ctrl_set(0, USBFS_EP_T_RES_NAK | USBFS_EP_T_TOG);
         // A new SETUP supersedes any control transfer still in flight; drop its stale EP0 state so a
         // spurious EP0 IN/OUT can't run update_in()/update_out() against the previous request.
-        data.xfer[0][TUSB_DIR_OUT].valid = false;
-        data.xfer[0][TUSB_DIR_IN].valid  = false;
+        drop_xfers(0);
 
         uint8_t *ep0_out = ep_out_buf(0);
         const tusb_control_request_t *setup = (const tusb_control_request_t *)ep0_out;
@@ -465,6 +464,10 @@ void dcd_int_handler(uint8_t rhport) {
 
     USBOTG_FS->INT_FG = USBFS_INT_FG_TRANSFER;
   } else if (status & USBFS_INT_FG_BUS_RST) {
+    // Before the hold is released below, or it would re-arm a parked transfer. The DMA buffers are left alone: the next
+    // SETUP can arrive before this handler ends.
+    tu_memclr(data.xfer, sizeof(data.xfer));
+    tu_memclr(data.isochronous, sizeof(data.isochronous));
     data.ep0_tog                        = true;
     data.xfer[0][TUSB_DIR_OUT].max_size = 64;
     data.xfer[0][TUSB_DIR_IN].max_size  = 64;
@@ -482,14 +485,9 @@ void dcd_int_handler(uint8_t rhport) {
 
     USBOTG_FS->INT_FG = USBFS_INT_FG_BUS_RST;
   } else if (status & USBFS_INT_FG_SUSPEND) {
-#if CFG_TUSB_MCU == OPT_MCU_CH583
-    // CH58x raises this single interrupt for both suspend and resume; MIS_ST's suspend bit tells
-    // them apart (set while suspended, clear once resumed) so tud_resume_cb() actually fires.
+    // One interrupt for both suspend and resume: MIS_ST's suspend bit tells them apart
     dcd_event_t event = {.rhport = rhport,
                          .event_id = (USBOTG_FS->MIS_ST & USBFS_MIS_ST_SUSPEND) ? DCD_EVENT_SUSPEND : DCD_EVENT_RESUME};
-#else
-    dcd_event_t event = {.rhport = rhport, .event_id = DCD_EVENT_SUSPEND};
-#endif
     dcd_event_handler(&event, true);
     USBOTG_FS->INT_FG = USBFS_INT_FG_SUSPEND;
   }
@@ -550,29 +548,38 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
   uint8_t dir = tu_edpt_dir(desc_ep->bEndpointAddress);
   TU_ASSERT(ep < EP_MAX);
 
+  // Masked: a transfer still armed must not complete with the new mode or packet size, and the ISR updates the other
+  // direction in a combined control register
+  dcd_int_disable(rhport);
   data.isochronous[ep][dir]   = false; // (re)opening as a non-iso endpoint clears any stale iso flag
   data.xfer[ep][dir].max_size = tu_edpt_packet_size(desc_ep);
 
   if (ep != 0) {
-    // a transfer armed before a bus reset or SET_CONFIGURATION survives to here (no dcd close on this port): drop it,
-    // or a clear-halt re-arms its buffer
+    // a class can arm a transfer between a bus reset or close and this open: drop it, or a clear-halt re-arms its buffer
     data.xfer[ep][dir].valid = false;
     // Opening clears the toggle to DATA0 (ep_*_ctrl_set writes the toggle bit clear since v has no
     // R/T_TOG); a CH32_USBFS_EP4_MANUAL_TOG EP4 has no AUTO_TOG, so the ISR owns its toggling.
     if (dir == TUSB_DIR_OUT) {
       ep_rx_ctrl_set(ep, USBFS_EP_R_AUTO_TOG | USBFS_EP_R_RES_NAK);
     } else {
-      ep_in_claim_begin(rhport, ep);
+      ep_in_unpark(ep);
       ep_tx_ctrl_set(ep, USBFS_EP_T_AUTO_TOG | USBFS_EP_T_RES_NAK);
-      ep_in_claim_end(rhport);
     }
   }
+  dcd_int_enable(rhport);
   return true;
 }
 
 void dcd_edpt_close_all(uint8_t rhport) {
-  (void)rhport;
-  // TODO optional
+  // Masked so a completion cannot use a transfer being dropped, nor interleave with the control register writes. EP0
+  // stays up: this runs within SET_CONFIGURATION, whose status stage also releases ep_in_hold.
+  dcd_int_disable(rhport);
+  for (uint8_t ep = 1; ep < EP_MAX; ep++) {
+    drop_xfers(ep);
+    ep_tx_ctrl_set(ep, USBFS_EP_T_AUTO_TOG | USBFS_EP_T_RES_NAK);
+    ep_rx_ctrl_set(ep, USBFS_EP_R_AUTO_TOG | USBFS_EP_R_RES_NAK);
+  }
+  dcd_int_enable(rhport);
 }
 
 bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size) {
@@ -596,18 +603,19 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
 }
 
 bool dcd_edpt_iso_activate(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
-  (void)rhport;
   const uint8_t ep = tu_edpt_number(desc_ep->bEndpointAddress);
   const uint8_t dir = tu_edpt_dir(desc_ep->bEndpointAddress);
 
-  // a transfer armed before SET_INTERFACE survives to here (no dcd close on this port): drop the
-  // stale descriptor and NAK the endpoint so the ISR can't complete it against the old buffer
+  // a transfer armed before SET_INTERFACE survives to here: drop the stale descriptor and NAK the
+  // endpoint so the ISR can't complete it against the old buffer
+  dcd_int_disable(rhport);
   data.xfer[ep][dir].valid = false;
   if (dir == TUSB_DIR_IN) {
     ep_tx_set_response(ep, USBFS_EP_T_RES_NAK);
   } else {
     ep_rx_set_response(ep, USBFS_EP_R_RES_NAK);
   }
+  dcd_int_enable(rhport);
   return true;
 }
 
@@ -672,10 +680,11 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
       ep_rx_set_response(ep, USBFS_EP_R_RES_STALL);
       dcd_int_enable(rhport);
     } else {
-      ep_in_claim_begin(rhport, ep);
+      dcd_int_disable(rhport);
+      ep_in_unpark(ep);
       data.xfer[ep][TUSB_DIR_IN].valid = false;
       ep_tx_set_response(ep, USBFS_EP_T_RES_STALL);
-      ep_in_claim_end(rhport);
+      dcd_int_enable(rhport);
     }
   }
 }
@@ -704,12 +713,13 @@ void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
       ep_rx_ctrl_set(ep, USBFS_EP_R_AUTO_TOG | res);
       dcd_int_enable(rhport);
     } else {
-      ep_in_claim_begin(rhport, ep);
+      dcd_int_disable(rhport);
+      ep_in_unpark(ep);
 #ifdef CH32_USBFS_EP4_MANUAL_TOG
       ep_tx_ctrl_set(ep, USBFS_EP_T_RES_NAK);
 #endif
       ep_tx_ctrl_set(ep, USBFS_EP_T_AUTO_TOG | USBFS_EP_T_RES_NAK);
-      ep_in_claim_end(rhport);
+      dcd_int_enable(rhport);
     }
   }
 }

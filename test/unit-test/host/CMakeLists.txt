@@ -72,6 +72,9 @@ foreach (device_hs IN ITEMS 0 1)
   endforeach ()
 endforeach ()
 
+add_host_test(test_nrf5x_errata_167 ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_errata_167.c)
+target_compile_options(test_nrf5x_errata_167 PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+
 # CFG_TUD_SPEED_SUPER: the port's capability by default, off under a nonzero CFG_TUD_MAX_SPEED, an explicit value wins
 foreach (mode IN ITEMS default capped off override)
   set(name test_speed_super_${mode})
@@ -95,8 +98,9 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
-add_host_test(test_nrf5x_errata_167 ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_errata_167.c)
-target_compile_options(test_nrf5x_errata_167 PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)
+# the driver stores DMA addresses in 32 bits; the test arms no transfer
+target_compile_options(test_ci_hs_sof PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
 
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).

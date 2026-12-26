@@ -29,10 +29,10 @@ Notable `tusb_config.h` settings (tuned for throughput):
 ```c
 #define CFG_TUD_CDC              1
 #define CFG_TUD_MSC              1
-#define CFG_TUD_MSC_EP_BUFSIZE   (TUD_OPT_HIGH_SPEED  ? 4096 : 1024)  // large MSC bulk buffer
-#define CFG_TUD_CDC_RX_EPSIZE    (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64)
+#define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 8192 : (TUD_OPT_HIGH_SPEED ? 4096 : 1024))  // large MSC bulk buffer
+#define CFG_TUD_CDC_RX_EPSIZE    (CFG_TUD_SPEED_SUPER ? 2*1024 : (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64))
 #define CFG_TUD_CDC_TX_EPSIZE    CFG_TUD_CDC_RX_EPSIZE
-#define CFG_TUD_CDC_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64)
+#define CFG_TUD_CDC_RX_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 2*1024 : (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64))
 #define CFG_TUD_CDC_TX_BUFSIZE   CFG_TUD_CDC_RX_BUFSIZE
 ```
 
