@@ -520,8 +520,8 @@ uint16_t hidh_open(uint8_t rhport, uint8_t daddr, const tusb_desc_interface_t *d
 
   const uint8_t *desc_ep_first = p_desc;
   for (uint8_t i = 0; i < desc_itf->bNumEndpoints; i++) {
-    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
-    TU_ASSERT(TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+                TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), 0);
     p_desc = tu_desc_next(p_desc);
   }
 

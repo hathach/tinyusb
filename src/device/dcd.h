@@ -151,12 +151,13 @@ bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid);
 // May help DCD to prepare for next control transfer, this API is optional.
 void dcd_edpt0_status_complete(uint8_t rhport, tusb_control_request_t const * request);
 
-// Configure endpoint's registers according to descriptor
+// Configure endpoint's registers according to descriptor. Must drop a transfer still armed on the endpoint: a class can
+// arm one between a bus reset or dcd_edpt_close_all() and this open.
 bool dcd_edpt_open            (uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
 // Close all non-control endpoints, cancel all pending transfers if any.
-// Invoked when switching from a non-zero Configuration by SET_CONFIGURE therefore
-// required for multiple configuration support.
+// Invoked when SET_CONFIGURATION leaves a non-zero configuration or is refused, the first one included: required for
+// multiple configuration support.
 void dcd_edpt_close_all       (uint8_t rhport);
 
 // Submit a transfer, When complete dcd_event_xfer_complete() is invoked to notify the stack
@@ -256,8 +257,8 @@ TU_ATTR_ALWAYS_INLINE static inline void dcd_event_xfer_complete (uint8_t rhport
   dcd_event_handler(&event, in_isr);
 }
 
-// helper to send SOF event. frame_count is the port's counter: usually 1 ms frames at full speed (ci_hs: steps of 8),
-// 125 us microframes at high speed and above. It wraps at the counter's width and may skip counts.
+// helper to send SOF event. frame_count is the port's counter: 1 ms frames at full speed, 125 us microframes at high
+// speed and above. It wraps at the counter's width and may skip counts.
 TU_ATTR_ALWAYS_INLINE static inline void dcd_event_sof(uint8_t rhport, uint32_t frame_count, bool in_isr) {
   dcd_event_t event;
   event.rhport = rhport;

@@ -51,13 +51,6 @@ typedef struct TU_ATTR_PACKED {
   uint8_t bEntityId;
 } tusb_desc_cs_video_entity_itf_t;
 
-typedef struct TU_ATTR_PACKED {
-  uint8_t  bLength;
-  uint8_t  bDescriptorType;
-  uint8_t  bDescriptorSubtype;
-  uint16_t wMaxTransferSize;
-} tusb_desc_cs_video_vc_ep_t;
-
 typedef union {
   struct TU_ATTR_PACKED {
     uint8_t bLength;
@@ -445,29 +438,6 @@ static tusb_desc_vs_itf_t const* _get_desc_vs(videod_streaming_interface_t const
   return vs;
 }
 
-/** Find the first endpoint descriptor belonging to the current interface descriptor.
- *
- * The search range is from `beg` to `end` or the next interface descriptor.
- *
- * @param[in] beg     The head of descriptor byte array.
- * @param[in] end     The tail of descriptor byte array.
- *
- * @return The pointer for endpoint descriptor.
- * @retval end   did not found endpoint descriptor */
-static void const* _find_desc_ep(void const *beg, void const *end)
-{
-  for (void const *cur = beg; cur < end; cur = _next_desc(cur, end)) {
-    uint_fast8_t desc_type = tu_desc_type(cur);
-    if (TUSB_DESC_ENDPOINT == desc_type) {
-      return cur;
-    }
-    if (TUSB_DESC_INTERFACE == desc_type) {
-      break;
-    }
-  }
-  return end;
-}
-
 /** Return the end of the video control descriptor. */
 static inline void const* _end_of_control_descriptor(void const *desc)
 {
@@ -542,9 +512,10 @@ static inline void const *_find_desc_frame(void const *beg, void const *end, uin
 
 /** Whether video data flows over a bulk endpoint, which alternate setting 0 then holds (UVC 1.5 2.4.3) */
 static bool _is_bulk_stream(videod_streaming_interface_t const *stm, tusb_desc_vs_itf_t const *vs) {
-  void const *end = _videod_itf[stm->index_vc].beg + stm->desc.end;
-  void const *ep  = _find_desc_ep(_next_desc(vs, end), end);
-  return (ep != end) && (vs->stm.bEndpointAddress == _desc_ep_addr(ep));
+  uint8_t const *end = _videod_itf[stm->index_vc].beg + stm->desc.end;
+  uint8_t const *ep  = tu_desc_edpt_next((uint8_t const *)vs, end);
+  return tu_desc_len_valid(ep, end, sizeof(tusb_desc_endpoint_t)) && (TUSB_DESC_ENDPOINT == tu_desc_type(ep)) &&
+         (vs->stm.bEndpointAddress == _desc_ep_addr(ep));
 }
 
 /** Largest payload transfer, including its header. An isochronous payload is one millisecond's share of a video
@@ -825,18 +796,11 @@ static bool _close_vc_itf(uint8_t rhport, videod_interface_t *self)
 {
   tusb_desc_vc_itf_t const *vc = _get_desc_vc(self);
 
-  /* The next descriptor after the class-specific VC interface header descriptor. */
-  void const *cur = (uint8_t const*)vc + vc->std.bLength + vc->ctl.bLength;
-
-  /* The end of the video control interface descriptor. */
-  void const *end = _end_of_control_descriptor(vc);
   if (vc->std.bNumEndpoints != 0) {
-    /* Extend end to cover the standard endpoint and class-specific endpoint descriptors
-     * that follow wTotalLength */
-    end = (uint8_t const*)end + sizeof(tusb_desc_endpoint_t) + sizeof(tusb_desc_cs_video_vc_ep_t);
     /* Find the notification endpoint descriptor. */
-    cur = _find_desc(cur, end, TUSB_DESC_ENDPOINT);
-    TU_ASSERT(cur < end);
+    uint8_t const *end = self->beg + self->len;
+    uint8_t const *cur = tu_desc_edpt_next((uint8_t const*)vc, end);
+    TU_ASSERT(tu_desc_len_valid(cur, end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(cur));
     tusb_desc_endpoint_t const *notif = (tusb_desc_endpoint_t const *)cur;
     usbd_edpt_close(rhport, notif->bEndpointAddress);
   }
@@ -864,22 +828,14 @@ static bool _open_vc_itf(uint8_t rhport, videod_interface_t *self, uint_fast8_t 
   /* Support for up to 2 streaming interfaces only. */
   TU_ASSERT(vc->ctl.bInCollection <= CFG_TUD_VIDEO_STREAMING);
 
-  /* Update to point the end of the video control interface descriptor. */
-  end = _end_of_control_descriptor(cur);
-
-  /* Advance to the next descriptor after the class-specific VC interface header descriptor. */
-  cur += vc->std.bLength + vc->ctl.bLength;
   TU_LOG_DRV("    bNumEndpoints %d\r\n", vc->std.bNumEndpoints);
   /* Open the notification endpoint if it exist. */
   if (vc->std.bNumEndpoints != 0) {
     /* Support for 1 endpoint only. */
     TU_VERIFY(1 == vc->std.bNumEndpoints);
-    /* Extend end to cover the standard endpoint and class-specific endpoint descriptors
-     * that follow wTotalLength */
-    end = (uint8_t const*)end + sizeof(tusb_desc_endpoint_t) + sizeof(tusb_desc_cs_video_vc_ep_t);
     /* Find the notification endpoint descriptor. */
-    cur = _find_desc(cur, end, TUSB_DESC_ENDPOINT);
-    TU_VERIFY(cur < end);
+    cur = tu_desc_edpt_next(cur, end);
+    TU_VERIFY(tu_desc_len_valid(cur, end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(cur));
     tusb_desc_endpoint_t const *notif = (tusb_desc_endpoint_t const *)cur;
     /* Open the notification endpoint */
     TU_ASSERT(usbd_edpt_open(rhport, notif));
@@ -944,9 +900,9 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
     TU_VERIFY(_init_vs_configuration(stm));
   }
   /* Open bulk or isochronous endpoints of the new settings. */
-  for (i = 0, cur = _next_desc(cur, end); i < numeps; ++i, cur = _next_desc(cur, end)) {
-    cur = _find_desc_ep(cur, end);
-    TU_ASSERT(cur < end);
+  for (i = 0; i < numeps; ++i) {
+    cur = tu_desc_edpt_next(cur, end);
+    TU_ASSERT(tu_desc_len_valid(cur, end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(cur));
     tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const*)cur;
     uint_fast32_t max_size = stm->max_payload_transfer_size;
     if (altnum && (TUSB_XFER_ISOCHRONOUS == ep->bmAttributes.xfer)) {
