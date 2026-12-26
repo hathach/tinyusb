@@ -443,7 +443,7 @@ static uint16_t correct_read_index(tu_fifo_t *f, uint16_t wr_idx) {
     rd_idx = wr_idx + f->depth;
   }
 
-  f->rd_idx = rd_idx;
+  tu_ff_store_release(&f->rd_idx, rd_idx);
   return rd_idx;
 }
 
@@ -488,7 +488,7 @@ uint16_t tu_fifo_peek_n_access_mode(tu_fifo_t *f, void *p_buffer, uint16_t n, ui
 // Read n items without removing it from the FIFO, correct read pointer if overflowed
 uint16_t tu_fifo_peek_n(tu_fifo_t *f, void *p_buffer, uint16_t n) {
   ff_lock(f->mutex_rd);
-  const uint16_t wr_idx = f->wr_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
   const uint16_t rd_idx = f->rd_idx;
   const uint16_t ret = tu_fifo_peek_n_access_mode(f, p_buffer, n, wr_idx, rd_idx, NULL);
   ff_unlock(f->mutex_rd);
@@ -500,9 +500,9 @@ uint16_t tu_fifo_read_n_access_mode(tu_fifo_t *f, void *buffer, uint16_t n, cons
   ff_lock(f->mutex_rd);
 
   // Peek the data: f->rd_idx might get modified in case of an overflow so we can not use a local variable
-  const uint16_t wr_idx = f->wr_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
   n         = tu_fifo_peek_n_access_mode(f, buffer, n, wr_idx, f->rd_idx, access_mode);
-  f->rd_idx = advance_index(f->depth, f->rd_idx, n);
+  tu_ff_store_release(&f->rd_idx, advance_index(f->depth, f->rd_idx, n));
 
   ff_unlock(f->mutex_rd);
   return n;
@@ -518,7 +518,7 @@ uint16_t tu_fifo_write_n_access_mode(tu_fifo_t *f, const void *data, uint16_t n,
   ff_lock(f->mutex_wr);
 
   uint16_t wr_idx = f->wr_idx;
-  uint16_t rd_idx = f->rd_idx;
+  uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
 
   const uint8_t *buf8 = (const uint8_t *)data;
 
@@ -564,9 +564,10 @@ uint16_t tu_fifo_write_n_access_mode(tu_fifo_t *f, const void *data, uint16_t n,
     {
       ff_push_n(f, buf8, n, wr_ptr);
     }
-    f->wr_idx = advance_write_index(f->depth, wr_idx, rd_idx, n);
+    const uint16_t new_wr = advance_write_index(f->depth, wr_idx, rd_idx, n);
+    tu_ff_store_release(&f->wr_idx, new_wr);
 
-    TU_LOG(TU_FIFO_DBG, "\tnew_wr = %u\r\n", f->wr_idx);
+    TU_LOG(TU_FIFO_DBG, "\tnew_wr = %u\r\n", new_wr);
   }
 
   ff_unlock(f->mutex_wr);
@@ -577,7 +578,7 @@ uint16_t tu_fifo_write_n_access_mode(tu_fifo_t *f, const void *data, uint16_t n,
 uint16_t tu_fifo_discard_n(tu_fifo_t *f, uint16_t n) {
   const uint16_t count = tu_min16(n, tu_fifo_count(f)); // limit to available count
   ff_lock(f->mutex_rd);
-  f->rd_idx = advance_index(f->depth, f->rd_idx, count);
+  tu_ff_store_release(&f->rd_idx, advance_index(f->depth, f->rd_idx, count));
   ff_unlock(f->mutex_rd);
 
   return count;
@@ -612,11 +613,11 @@ static bool ff_peek_local(tu_fifo_t *f, void *buf, uint16_t wr_idx, uint16_t rd_
 bool tu_fifo_read(tu_fifo_t *f, void *buffer) {
   // Peek the data
   // f->rd_idx might get modified in case of an overflow so we can not use a local variable
-  const uint16_t wr_idx = f->wr_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
   const bool ret = ff_peek_local(f, buffer, wr_idx, f->rd_idx);
   if (ret) {
     ff_lock(f->mutex_rd);
-    f->rd_idx = advance_index(f->depth, f->rd_idx, 1);
+    tu_ff_store_release(&f->rd_idx, advance_index(f->depth, f->rd_idx, 1));
     ff_unlock(f->mutex_rd);
   }
 
@@ -625,7 +626,7 @@ bool tu_fifo_read(tu_fifo_t *f, void *buffer) {
 
 // Read one item without removing it from the FIFO, correct read index if overflowed
 bool tu_fifo_peek(tu_fifo_t *f, void *p_buffer) {
-  const uint16_t wr_idx = f->wr_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
   const uint16_t rd_idx = f->rd_idx;
   return ff_peek_local(f, p_buffer, wr_idx, rd_idx);
 }
@@ -636,13 +637,14 @@ bool tu_fifo_write(tu_fifo_t *f, const void *data) {
   ff_lock(f->mutex_wr);
 
   const uint16_t wr_idx = f->wr_idx;
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
 
-  if (tu_fifo_full(f) && !f->overwritable) {
+  if ((tu_ff_overflow_count(f->depth, wr_idx, rd_idx) >= f->depth) && !f->overwritable) {
     ret = false;
   } else {
     const uint16_t wr_ptr = idx2ptr(f->depth, wr_idx);
     memcpy(f->buffer + wr_ptr, data, 1);
-    f->wr_idx = advance_write_index(f->depth, wr_idx, f->rd_idx, 1);
+    tu_ff_store_release(&f->wr_idx, advance_write_index(f->depth, wr_idx, tu_ff_load_acquire(&f->rd_idx), 1));
     ret       = true;
   }
 
@@ -672,13 +674,13 @@ bool tu_fifo_write(tu_fifo_t *f, const void *data) {
  */
 /******************************************************************************/
 void tu_fifo_advance_write_pointer(tu_fifo_t *f, uint16_t n) {
-  f->wr_idx = advance_index(f->depth, f->wr_idx, n);
+  tu_ff_store_release(&f->wr_idx, advance_index(f->depth, f->wr_idx, n));
 }
 
 // Correct the read index in case tu_fifo_overflow() returned true!
 void tu_fifo_correct_read_pointer(tu_fifo_t *f) {
   ff_lock(f->mutex_rd);
-  correct_read_index(f, f->wr_idx);
+  correct_read_index(f, tu_ff_load_acquire(&f->wr_idx));
   ff_unlock(f->mutex_rd);
 }
 
@@ -699,7 +701,7 @@ void tu_fifo_correct_read_pointer(tu_fifo_t *f) {
  */
 /******************************************************************************/
 void tu_fifo_advance_read_pointer(tu_fifo_t *f, uint16_t n) {
-  f->rd_idx = advance_index(f->depth, f->rd_idx, n);
+  tu_ff_store_release(&f->rd_idx, advance_index(f->depth, f->rd_idx, n));
 }
 
 /******************************************************************************/
@@ -719,7 +721,7 @@ void tu_fifo_advance_read_pointer(tu_fifo_t *f, uint16_t n) {
 /******************************************************************************/
 void tu_fifo_get_read_info(tu_fifo_t *f, tu_fifo_buffer_info_t *info) {
   // Operate on temporary values in case they change in between
-  uint16_t wr_idx = f->wr_idx;
+  uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
   uint16_t rd_idx = f->rd_idx;
 
   uint16_t cnt = tu_ff_overflow_count(f->depth, wr_idx, rd_idx);
@@ -781,7 +783,7 @@ void tu_fifo_get_read_info(tu_fifo_t *f, tu_fifo_buffer_info_t *info) {
 /******************************************************************************/
 void tu_fifo_get_write_info(tu_fifo_t *f, tu_fifo_buffer_info_t *info) {
   uint16_t wr_idx = f->wr_idx;
-  uint16_t rd_idx = f->rd_idx;
+  uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   uint16_t remain = tu_ff_remaining_local(f->depth, wr_idx, rd_idx);
 
   if (remain == 0) {
