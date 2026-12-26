@@ -782,11 +782,12 @@ static bool config_request_sense_complete(uint8_t dev_addr, tuh_msc_complete_dat
 static bool config_read_capacity_complete(uint8_t dev_addr, tuh_msc_complete_data_t const* cb_data) {
   msc_cbw_t const* cbw = cb_data->cbw;
   msc_csw_t const* csw = cb_data->csw;
-  if (csw->status != 0) {
+  msch_interface_t* p_msc = get_itf(dev_addr);
+  // a short data stage may still pass (BOT 1.0 §6.7.2), leaving earlier bytes in the buffer
+  if (csw->status != 0 || p_msc->data_xferred != sizeof(scsi_read_capacity10_resp_t)) {
     config_abort(dev_addr);
     return true;
   }
-  msch_interface_t* p_msc = get_itf(dev_addr);
   uint8_t* enum_buf = usbh_get_enum_buf();
 
   // Capacity response field: Block size and Last LBA are both Big-Endian

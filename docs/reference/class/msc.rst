@@ -121,7 +121,10 @@ controller until the ``tuh_msc_complete_cb_t`` callback runs.  Check
 ``tuh_msc_ready()`` before starting another command and check
 ``cb_data->csw->status`` in the completion callback.  The callback has no
 separate USB transfer result: a failed CBW, data or CSW transfer is reported
-through the CSW status, as below.
+through the CSW status, as below.  A Passed command may still have moved less
+data than requested: ``cb_data->csw->data_residue`` is the number of bytes that
+were not transferred or not processed.  A read or write of whole blocks is
+complete only if it is 0.
 
 A device may STALL the data stage to end a command early, for example a read
 past the end of the disk.  The driver then clears the halt of that endpoint and

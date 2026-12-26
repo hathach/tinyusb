@@ -232,6 +232,13 @@ static bool retry_complete(uint8_t daddr, const tuh_msc_complete_data_t *cb_data
   return true;
 }
 
+static uint8_t mount_count;
+
+void tuh_msc_mount_cb(uint8_t dev_addr) {
+  (void) dev_addr;
+  mount_count++;
+}
+
 void tuh_msc_umount_cb(uint8_t dev_addr) {
   (void) dev_addr;
 }
@@ -307,6 +314,7 @@ void setUp(void) {
   xfer_fail_index = UINT8_MAX;
   complete_count  = 0;
   set_config_count = 0;
+  mount_count     = 0;
   retry_submitted = false;
   ctrl_count      = 0;
   ctrl_fail_index = UINT8_MAX;
@@ -1798,6 +1806,40 @@ void test_msc_host_enum_read_capacity_data_stall(void) {
   assert_enum_ended_unmounted(5);
 }
 
+// Read Capacity's data ends short, STALLed or not, and yet the command passes: what the buffer held before is no
+// capacity, so the interface is left unmounted
+void test_msc_host_enum_read_capacity_short_data_not_mounted(void) {
+  const struct {
+    xfer_result_t result;
+    uint8_t       received;
+  } cases[] = {
+    {XFER_RESULT_STALLED, 0},
+    {XFER_RESULT_STALLED, 4},
+    {XFER_RESULT_SUCCESS, 0},
+    {XFER_RESULT_SUCCESS, 4},
+  };
+  for (size_t i = 0; i < TU_ARRAY_SIZE(cases); i++) {
+    msch_close(DADDR);
+    xfer_count       = 0;
+    ctrl_count       = 0;
+    set_config_count = 0;
+    mount_count      = 0;
+    mount_bot_interface();
+    get_max_lun_stalled();
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+    reply_csw_passed();
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_OUT, XFER_RESULT_SUCCESS, sizeof(msc_cbw_t)));
+    TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, cases[i].result, cases[i].received));
+    if (cases[i].result == XFER_RESULT_STALLED) {
+      complete_ctrl(XFER_RESULT_SUCCESS);
+    }
+    TEST_ASSERT_EQUAL(0, set_config_count);
+    reply_csw_passed();
+    assert_enum_ended_unmounted(5);
+    TEST_ASSERT_EQUAL(0, mount_count);
+  }
+}
+
 // Test Unit Ready's CSW STALLs once: the enumeration goes on and mounts
 void test_msc_host_enum_csw_stall_mounts(void) {
   get_max_lun_stalled();
@@ -1809,5 +1851,6 @@ void test_msc_host_enum_csw_stall_mounts(void) {
   TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, sizeof(scsi_read_capacity10_resp_t)));
   reply_csw_passed();
   TEST_ASSERT_TRUE(tuh_msc_mounted(DADDR));
+  TEST_ASSERT_EQUAL(1, mount_count);
   assert_config_completed();
 }
