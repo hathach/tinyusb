@@ -618,6 +618,11 @@ def _result_cells(cells: dict, *, include_board_state=False) -> dict:
             if k not in _MARKER_CELLS or (include_board_state and k not in (PREVIOUS_CLEANUP_CELL, FINAL_CELL))}
 
 
+def exercised(cells: dict) -> bool:
+    """Whether a row holds a passed test: a skip, a refusal or a notice is none."""
+    return any(cell_state(v) == 'pass' for v in _result_cells(cells).values())
+
+
 def _final_tests(cells: dict) -> list:
     return [t for t in cells.get(FINAL_CELL, '').split(',') if t]
 
@@ -786,8 +791,8 @@ def _normalised(r: dict, cells: dict) -> dict:
     unreported = any(POOL_TIMEOUT_CELL in c or CLEANUP_PENDING_CELL in c or RECOVERY_BLOCKER_CELL in c
                      or c.get(RUN_ABORTED_CELL, BUILD_REFUSED) != BUILD_REFUSED for c in cells.values())
     failed = 'fail' in states.values()
-    exercised = 'pass' in states.values()
-    verdict = ('blocker' if r['wedged'] or unreported else 'pass' if r['pass'] and exercised
+    passed = r['pass'] and any(exercised(c) for c in cells.values())
+    verdict = ('blocker' if r['wedged'] or unreported else 'pass' if passed
                else 'not-run' if r['locked'] or not r['ran'] or not failed else 'fail')
     return {'board': r['board'], 'verdict': verdict, 'detail': r['detail'],
             'evidence': [f'{n} {t}: {v}' for n, c in sorted(cells.items()) for t, v in sorted(c.items())],
