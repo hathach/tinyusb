@@ -350,6 +350,27 @@
       - CFG_TUD_VENDOR_TX_BUFSIZE=0
     :test_vendor_device_alt:
       - CFG_TUD_VENDOR_ALT_SETTINGS=1
+    # every direct endpoint type, armed by the application
+    :test_vendor_ep_ownership:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_RX_EPSIZE=64
+      - CFG_TUD_VENDOR_TX_EPSIZE=64
+      - CFG_TUD_VENDOR_RX_BUFSIZE=0
+      - CFG_TUD_VENDOR_TX_BUFSIZE=0
+      - CFG_TUD_VENDOR_RX_MANUAL_XFER=1
+      - CFG_TUD_VENDOR_ALT_SETTINGS=1
+      - CFG_TUD_VENDOR_EP_INT_OUT=1
+      - CFG_TUD_VENDOR_EP_INT_IN=1
+      - CFG_TUD_VENDOR_EP_ISO_OUT=1
+      - CFG_TUD_VENDOR_EP_ISO_IN=1
+    :test_vendor_open_poll:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_RX_EPSIZE=64
+      - CFG_TUD_VENDOR_RX_BUFSIZE=0
+      - CFG_TUD_VENDOR_TX_BUFSIZE=0
+      - CFG_TUD_VENDOR_EP_INT_OUT=1
     # buffered, on the suite's default dedicated HW FIFO: no RX endpoint buffer
     :test_vendor_buffered_hwfifo:
       - CFG_TUD_MSC=0

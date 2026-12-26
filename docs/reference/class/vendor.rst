@@ -64,8 +64,12 @@ using its null buffer argument.
 For direct transfers, configure zero RX/TX FIFO sizes and follow the ownership
 rules in ``vendor_device.h``.  Optional interrupt, isochronous, and alternate
 setting support is controlled by ``CFG_TUD_VENDOR_EP_*`` and
-``CFG_TUD_VENDOR_ALT_SETTINGS``.  Interrupt and isochronous OUT endpoints must
-be explicitly re-armed after their receive callbacks.
+``CFG_TUD_VENDOR_ALT_SETTINGS``.
+
+Interrupt and isochronous OUT endpoints, and a direct bulk OUT endpoint with
+``CFG_TUD_VENDOR_RX_MANUAL_XFER``, must be re-armed from or after each receive
+callback.  A request made while the callback runs, by any task, is accepted and
+submitted when the callback returns.
 
 .. list-table::
    :header-rows: 1
@@ -90,7 +94,7 @@ be explicitly re-armed after their receive callbacks.
        copy the receive pointer before returning from the callback.
    * - ``tud_vendor_n_int_read_xfer()`` /
        ``tud_vendor_n_iso_read_xfer()``
-     - Arms one optional OUT transfer; re-arm after each receive callback.
+     - Arms one optional OUT transfer.
    * - ``tud_vendor_n_int_write()`` /
        ``tud_vendor_n_iso_write()``
      - Copies and queues at most one optional endpoint buffer and returns the
