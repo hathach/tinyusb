@@ -120,12 +120,13 @@ buffer valid, correctly aligned, cache coherent, and accessible to the USB
 controller until the ``tuh_msc_complete_cb_t`` callback runs.  Check
 ``tuh_msc_ready()`` before starting another command and check
 ``cb_data->csw->status`` in the completion callback.  The callback has no
-separate USB transfer result: a failed CBW or CSW transfer is reported through
-the CSW status, as below.
+separate USB transfer result: a failed CBW, data or CSW transfer is reported
+through the CSW status, as below.
 
 If a command's data or status stage cannot be queued on the host controller
-after its CBW was sent, or the CBW transfer fails, or the CSW transfer fails
-or is short, or the CSW is not valid or not meaningful (BOT section
+after its CBW was sent, or the CBW transfer fails, or the data transfer fails
+other than by a STALL, or the CSW transfer fails or is short, or the CSW is
+not valid or not meaningful (BOT section
 6.3: a wrong ``dCSWSignature`` or ``dCSWTag``, a ``bCSWStatus`` above
 Phase Error, or a Passed or Failed CSW whose ``dCSWDataResidue``
 exceeds the CBW's ``dCBWDataTransferLength``), the driver completes
@@ -158,7 +159,7 @@ commands until it is re-enumerated.
      - Queues an integral number of logical blocks and completes through the
        supplied callback.  Returns ``false`` without queuing if the device is
        not mounted or is refusing commands after a failed stage submit, a
-       failed CBW/CSW transfer or an invalid or not meaningful CSW, the
+       failed CBW, data or CSW transfer or an invalid or not meaningful CSW, the
        LUN is not below ``tuh_msc_get_maxlun()``, or ``block_count`` x block
        size exceeds the 32-bit CBW data length.
    * - ``tuh_msc_inquiry()`` / ``tuh_msc_request_sense()``

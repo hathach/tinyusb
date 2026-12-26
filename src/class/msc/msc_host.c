@@ -530,7 +530,9 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
         memcpy((uint8_t*) p_msc->buffer + p_msc->data_xferred, epbuf->u.buf, xferred_bytes);
       }
       p_msc->data_xferred += xferred_bytes;
-      if (event == XFER_RESULT_SUCCESS && xferred_bytes == armed && p_msc->data_xferred < cbw->total_bytes) {
+      if (event != XFER_RESULT_SUCCESS && event != XFER_RESULT_STALLED) {
+        submitted = false; // whether all data arrived is uncertain, and a Passed CSW would hide that
+      } else if (event == XFER_RESULT_SUCCESS && xferred_bytes == armed && p_msc->data_xferred < cbw->total_bytes) {
         submitted = data_stage_xfer(dev_addr, p_msc, cbw);
       } else {
         submitted = status_stage_xfer(dev_addr, p_msc);

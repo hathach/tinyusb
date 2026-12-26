@@ -833,6 +833,14 @@ void test_msc_host_data_stage_status_submit_fail_completes(void) {
   assert_submit_fail_completed(3, sizeof(data) - 512);
 }
 
+// A failed data stage is not hidden by a Passed CSW: none is read, and the command fails
+void test_msc_host_data_stage_failed_fences(void) {
+  enumerate();
+  start_data_in_cb(retry_complete);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_FAILED, 512));
+  assert_submit_fail_completed(2, sizeof(data) - 512);
+}
+
 void test_msc_host_data_stage_chunk_submit_fail_completes(void) {
   enumerate();
   TEST_ASSERT_TRUE(tuh_msc_ready(DADDR));
