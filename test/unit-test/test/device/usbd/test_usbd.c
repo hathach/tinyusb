@@ -321,6 +321,7 @@ void test_usbd_deinit_after_dcd_init_failure(void) {
 void test_usbd_edpt_xfer_refused_after_dcd_init_failure(void) {
   uint8_t const ep_in = 0x81;
   TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t report[8] = {0};
+  static tu_fifo_t ff;
 
   dcd_disconnect_Expect(rhport);
   dcd_deinit_ExpectAndReturn(rhport, true);
@@ -332,7 +333,12 @@ void test_usbd_edpt_xfer_refused_after_dcd_init_failure(void) {
   TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
   TEST_ASSERT_FALSE(usbd_edpt_xfer(rhport, ep_in, report, sizeof(report), false));
 
-  // the retry drops the refused transfer's claim
+  // each refusal ends the caller's claim
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+  TEST_ASSERT_FALSE(usbd_edpt_xfer_fifo(rhport, ep_in, &ff, sizeof(report), false));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
+
+  // the retry drops a claim still held
   dcd_init_ExpectAndReturn(rhport, &dev_init, true);
   TEST_ASSERT_TRUE(tud_rhport_init(rhport, &dev_init));
   TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, ep_in));
