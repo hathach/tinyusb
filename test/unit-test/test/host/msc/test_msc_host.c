@@ -1819,7 +1819,6 @@ void test_msc_host_enum_read_capacity_short_data_not_mounted(void) {
     {XFER_RESULT_SUCCESS, 4},
   };
   for (size_t i = 0; i < TU_ARRAY_SIZE(cases); i++) {
-    msch_close(DADDR);
     xfer_count       = 0;
     ctrl_count       = 0;
     set_config_count = 0;
