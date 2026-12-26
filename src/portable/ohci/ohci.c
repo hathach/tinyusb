@@ -153,6 +153,7 @@ static ohci_ed_t * const p_ed_head[] = {
 static void ed_list_insert(ohci_ed_t * p_pre, ohci_ed_t * p_ed);
 static void ed_list_remove_by_addr(ohci_ed_t * p_head, uint8_t dev_addr);
 static void ed_reclaim_by_addr(uint8_t dev_addr);
+static void done_queue_process(bool in_isr);
 static gtd_extra_data_t *gtd_get_extra_data(ohci_gtd_t const * const gtd);
 static ohci_ed_t* ed_from_addr(uint8_t dev_addr, uint8_t ep_addr);
 
@@ -290,14 +291,31 @@ static void wait_next_frame(void) {
   }
 }
 
-// Wait until the controller no longer uses EDs skipped or unlinked before, and has handed over their retired TDs. The
-// ISR still reads the ED of such a TD, and a control TD has to leave the done queue before it is used again. The queue
-// is written at the frame boundary (DelayInterrupt is 0), or at the next one if WDH was not acknowledged yet (6.4.5.1).
+// Wait until the controller no longer uses EDs skipped or unlinked before, and process their retired TDs: a completion
+// is reported from the ED of its TD, and a control TD has to leave the done queue before it is used again. The queue is
+// written to the HCCA at the frame boundary (DelayInterrupt is 0) once WDH is acknowledged (6.4.5.1). The ISR cannot be
+// waited for: a preempted task may hold the NVIC interrupt disabled, which is also why only WDH is masked here.
 static void wait_ed_release(void) {
   wait_next_frame();
-  if (OHCI_REG->done_head != 0) {
-    wait_next_frame();
+
+  OHCI_REG->interrupt_disable = OHCI_INT_WRITEBACK_DONEHEAD_MASK;
+  while (OHCI_REG->interrupt_enable & OHCI_INT_WRITEBACK_DONEHEAD_MASK) {}
+
+  // The guard ends it when no frame starts
+  for (uint32_t guard = 0; guard < 0x100000u; guard++) {
+    const bool is_queued = (OHCI_REG->done_head != 0); // read first: cleared after HccaDoneHead is written (4.4.2.3)
+    if (ohci_data.hcca.done_head != 0) {
+      // WDH is set after HccaDoneHead is written: an acknowledge in between would be lost and block the next queue
+      if (OHCI_REG->interrupt_status & OHCI_INT_WRITEBACK_DONEHEAD_MASK) {
+        done_queue_process(false);
+        OHCI_REG->interrupt_status = OHCI_INT_WRITEBACK_DONEHEAD_MASK;
+      }
+    } else if (!is_queued) {
+      break;
+    }
   }
+
+  OHCI_REG->interrupt_enable = OHCI_INT_WRITEBACK_DONEHEAD_MASK;
 }
 
 // Called in task context. Waits for the controller to release the device's EDs, so the buffers of their transfers can
@@ -684,9 +702,8 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t gtd_xfer_byte_left(uint32_t buffer_
          tu_offset4k(buffer_end) - tu_offset4k(current_buffer) + 1;
 }
 
-static void done_queue_isr(uint8_t hostid) {
-  (void)hostid;
-
+// Called by the ISR, or in task context with the WDH interrupt masked
+static void done_queue_process(bool in_isr) {
   // done head is written in reversed order of completion --> need to reverse the done queue first
   ohci_td_item_t* td_head = list_reverse((ohci_td_item_t*)tu_align16(ohci_data.hcca.done_head));
   ohci_data.hcca.done_head = 0;
@@ -704,7 +721,7 @@ static void done_queue_isr(uint8_t hostid) {
       const uint32_t xferred_bytes = gtd_get_extra_data(qtd)->expected_bytes - gtd_xfer_byte_left((uint32_t)qtd->buffer_end, (uint32_t)qtd->current_buffer_pointer);
       uint8_t dir = (ed_w0.ep_number == 0) ? (qtd->pid == PID_IN) : (ed_w0.pid == PID_IN);
       const uint8_t ep_addr = tu_edpt_addr(ed_w0.ep_number, dir);
-      hcd_event_xfer_complete(ed_w0.dev_addr, ep_addr, xferred_bytes, event, true);
+      hcd_event_xfer_complete(ed_w0.dev_addr, ep_addr, xferred_bytes, event, in_isr);
     }
 
     td_head = (ohci_td_item_t*)_virt_addr((void*)td_head->next);
@@ -712,6 +729,7 @@ static void done_queue_isr(uint8_t hostid) {
 }
 
 void hcd_int_handler(uint8_t hostid, bool in_isr) {
+  (void)hostid;
   (void)in_isr;
   uint32_t const int_en = OHCI_REG->interrupt_enable;
   uint32_t const int_status = OHCI_REG->interrupt_status & int_en;
@@ -752,7 +770,7 @@ void hcd_int_handler(uint8_t hostid, bool in_isr) {
 
   //------------- Transfer Complete -------------//
   if (int_status & OHCI_INT_WRITEBACK_DONEHEAD_MASK) {
-    done_queue_isr(hostid);
+    done_queue_process(true);
   }
 
   OHCI_REG->interrupt_status = int_status; // Acknowledge handled interrupt
