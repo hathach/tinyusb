@@ -613,6 +613,19 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
   return true;
 }
 
+// Only drops the packet nRF may have ACKed on an idle bulk/interrupt OUT endpoint: an armed one, or IN, takes a stall.
+// The ISR only ends transfers, so an endpoint found idle stays idle until the release.
+bool dcd_edpt_abort_xfer(uint8_t rhport, uint8_t ep_addr) {
+  (void) rhport;
+  uint8_t const epnum = tu_edpt_number(ep_addr);
+
+  if (tu_edpt_dir(ep_addr) != TUSB_DIR_OUT || epnum == EP_ISO_NUM || get_td(epnum, TUSB_DIR_OUT)->started) {
+    return false;
+  }
+  release_out_buffer(epnum);
+  return true;
+}
+
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
   uint8_t const epnum = tu_edpt_number(ep_addr);

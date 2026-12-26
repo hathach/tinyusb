@@ -9,6 +9,7 @@
 
 #if (CFG_TUD_ENABLED && CFG_TUD_MSC)
 
+#include "device/dcd.h"
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
 
@@ -463,8 +464,8 @@ static void proc_bot_reset(mscd_interface_t* p_msc) {
 
   // Drop only a transfer the abandoned command left armed: a Data Stage chunk or a CSW on Bulk-In, or a Data-Out
   // receive on Bulk-Out. Reset Recovery's clear-halts (BOT 5.3.4) keep the transfer of an endpoint that isn't stalled,
-  // so stale data would reach the host's next IN. Where the DCD has no dcd_edpt_abort_xfer(), the abort is a stall and
-  // clear-stall, which also resets the data toggle. An idle endpoint, and the CBW receive armed on Bulk-Out between
+  // so stale data would reach the host's next IN. Without dcd_edpt_abort_xfer() support, the abort is a stall and
+  // clear-stall, which also resets the data toggle. An idle Bulk-In, and the CBW receive armed on Bulk-Out between
   // commands (the only transfer armed in the CMD stage), are left alone: BOT 3.1 preserves the data toggles and the
   // reset readies the device for that next CBW. A stalled endpoint dropped its transfer when it stalled, and keeps the
   // stall (BOT 3.1).
@@ -476,6 +477,11 @@ static void proc_bot_reset(mscd_interface_t* p_msc) {
   bool const cbw_armed   = out_armed && (p_msc->stage == MSC_STAGE_CMD);
   if (out_armed && !cbw_armed) {
     usbd_edpt_abort(rhport, p_msc->ep_out);
+  } else if (!out_stalled && !out_armed) {
+    // Idle: a DCD may hold a packet it ACKed with no receive armed, which the next CBW receive would take. Whatever the
+    // stage it is stale, as the host sends its next CBW only after this request. Only such a DCD needs this, so never
+    // fall back to a stall.
+    (void) dcd_edpt_abort_xfer(rhport, p_msc->ep_out);
   }
 
   // An async READ10/WRITE10 still pending is abandoned: pending_io stays set in the CMD stage, where no command

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// nRF ACKs one OUT packet with no transfer armed (#4212): one from before a halt or a new configuration must not reach
-// the next transfer.
+// nRF ACKs one OUT packet with no transfer armed (#4212): one from before a halt, an abort or a new configuration must
+// not reach the next transfer.
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -146,6 +146,33 @@ int main(void) {
   dcd_edpt_clear_stall(0, EP_OUT);
   arm();
   assert(isr_starts_dma());
+
+  // Abort of an idle endpoint: the packet is dropped, its EPDATA handled or still latched, and the buffer released,
+  // without a stall or a data toggle reset
+  for (int latched = 0; latched < 2; latched++) {
+    start();
+    ack_packet();
+    if (!latched) {
+      assert(!isr_starts_dma());
+    }
+    test_usbd.SIZE.EPOUT[EP_OUT] = 64;
+    test_usbd.EPSTALL = test_usbd.DTOGGLE = 0;
+    assert(dcd_edpt_abort_xfer(0, EP_OUT));
+    assert(test_usbd.SIZE.EPOUT[EP_OUT] == 0);
+    assert(test_usbd.EPSTALL == 0 && test_usbd.DTOGGLE == 0);
+    assert(!isr_starts_dma());
+    arm();
+    assert(!isr_starts_dma());
+    next_packet_is_received();
+  }
+
+  // No abort of an armed OUT, whose transfer goes on, nor of IN or isochronous
+  start();
+  arm();
+  assert(!dcd_edpt_abort_xfer(0, EP_OUT));
+  next_packet_is_received();
+  assert(!dcd_edpt_abort_xfer(0, EP_OUT | TUSB_DIR_IN_MASK));
+  assert(!dcd_edpt_abort_xfer(0, EP_ISO_NUM));
 
   // SET_CONFIGURATION: EPDATA handled between closing the endpoint and opening it again
   start();

@@ -312,13 +312,14 @@ static void reset_recovery_clear_halts(void) {
 
 // A BOT reset with a READ10 chunk still armed aborts that stale transfer on Bulk-In, here with a DCD whose
 // dcd_edpt_abort_xfer() drops it without a stall, and arms the CBW receive: Reset Recovery's clear-halts keep an armed
-// transfer, so the stale chunk would reach the host's next IN (#3188). Bulk-Out, idle since the CBW, is not touched,
-// and nothing is stalled
+// transfer, so the stale chunk would reach the host's next IN (#3188). On Bulk-Out, idle since the CBW, only the DCD's
+// own abort is tried, to drop a packet it may hold. Nothing is stalled
 void test_msc_bot_reset_aborts_armed_data_in(void) {
   read10_2blocks_first_chunk(512);
 
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
   dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_IN, true);
+  dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, true); // idle
   expect_cbw_receive();
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   tud_task();
@@ -327,7 +328,7 @@ void test_msc_bot_reset_aborts_armed_data_in(void) {
 }
 
 // The same reset with a DCD without dcd_edpt_abort_xfer(): usbd_edpt_abort() drops the stale chunk with a stall
-// cleared at once, on Bulk-In only, leaving nothing stalled. Bulk-Out is still not touched
+// cleared at once, on Bulk-In only, leaving nothing stalled. The idle Bulk-Out is never stalled
 void test_msc_bot_reset_aborts_armed_data_in_by_stall_without_dcd_abort(void) {
   read10_2blocks_first_chunk(512);
 
@@ -335,6 +336,7 @@ void test_msc_bot_reset_aborts_armed_data_in_by_stall_without_dcd_abort(void) {
   dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_IN, false);
   dcd_edpt_stall_Expect(rhport, EDPT_MSC_IN);
   dcd_edpt_clear_stall_Expect(rhport, EDPT_MSC_IN);
+  dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, false); // idle
   expect_cbw_receive();
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   tud_task();
@@ -343,8 +345,8 @@ void test_msc_bot_reset_aborts_armed_data_in_by_stall_without_dcd_abort(void) {
 }
 
 // A BOT reset keeps a stall (BOT 3.1): Bulk-In stalled by the short chunk (case 5) is neither aborted nor cleared, and
-// its clear-halt, now in the CMD stage, sends no CSW. Bulk-Out, idle since the CBW, is not aborted, and is armed for
-// the next CBW
+// its clear-halt, now in the CMD stage, sends no CSW. Bulk-Out, idle since the CBW, only drops a packet the DCD may
+// hold, and is armed for the next CBW
 void test_msc_bot_reset_keeps_bulk_in_stall(void) {
   read10_shortfall = 1;
   read10_2blocks_first_chunk(512 - 1);
@@ -354,6 +356,7 @@ void test_msc_bot_reset_keeps_bulk_in_stall(void) {
   tud_task();
 
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
+  dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, true); // idle
   expect_cbw_receive();
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   tud_task();
