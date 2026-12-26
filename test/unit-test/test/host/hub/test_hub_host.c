@@ -22,6 +22,8 @@ enum {
   MAX_CTRL = 8,
   MAX_CB   = 8,
 
+  BUS_RHPORT = 1,
+
   HUB_POLL_FAIL_THRESHOLD_TEST = 3, // hub.c HUB_POLL_FAIL_THRESHOLD
 };
 
@@ -138,6 +140,14 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
   (void) user_data;
   poll_count++;
   poll_buf = buffer;
+  return true;
+}
+
+static uint8_t bus_hub_addr; // the hub under test is behind this one, 0 if on the root port
+
+bool tuh_bus_info_get(uint8_t daddr, tuh_bus_info_t *bus_info) {
+  (void) daddr;
+  *bus_info = (tuh_bus_info_t) {.rhport = BUS_RHPORT, .hub_addr = bus_hub_addr, .hub_port = bus_hub_addr ? 1 : 0};
   return true;
 }
 
@@ -309,6 +319,7 @@ void setUp(void) {
   poll_count     = 0;
   poll_buf       = NULL;
   event_count    = 0;
+  bus_hub_addr   = 0;
   dev_mtt        = false;
   config_complete_count = 0;
   hub_init();
@@ -677,6 +688,56 @@ void test_recovery_failed_status_read_rearms(void) {
   complete_ctrl(0, XFER_RESULT_FAILED);
 
   TEST_ASSERT_EQUAL(polls + 1, poll_count);
+  TEST_ASSERT_EQUAL(0, event_count);
+}
+
+// every poll fails and every status read, one per HUB_POLL_FAIL_THRESHOLD polls, ends with result
+static void fail_reads(uint8_t daddr, xfer_result_t result, uint8_t reads) {
+  for (uint8_t i = 0; i < reads; i++) {
+    const uint8_t idx = ctrl_count;
+    fail_polls(daddr, XFER_RESULT_FAILED, HUB_POLL_FAIL_THRESHOLD_TEST);
+    TEST_ASSERT_EQUAL(idx + 1, ctrl_count);
+    complete_ctrl(idx, result);
+  }
+}
+
+// #3629: a hub reset on its own answers at address 0 only, and its root port may report no change
+void test_unreachable_root_hub_is_enumerated_again(void) {
+  configure_hub(HUB_A, 4);
+  fail_reads(HUB_A, XFER_RESULT_FAILED, 1);
+  fail_reads(HUB_A, XFER_RESULT_TIMEOUT, 1);
+  TEST_ASSERT_EQUAL(0, event_count);
+  fail_reads(HUB_A, XFER_RESULT_FAILED, 1);
+
+  TEST_ASSERT_EQUAL(1, event_count);
+  TEST_ASSERT_EQUAL(HCD_EVENT_DEVICE_ATTACH, events[0].event_id);
+  TEST_ASSERT_EQUAL(BUS_RHPORT, events[0].rhport);
+  TEST_ASSERT_EQUAL(0, events[0].connection.hub_addr);
+  TEST_ASSERT_EQUAL(0, events[0].connection.hub_port);
+}
+
+// a hub that answers, if only with a STALL, or whose status poll works again, keeps its devices
+void test_reachable_hub_is_kept(void) {
+  configure_hub(HUB_A, 4);
+  fail_reads(HUB_A, XFER_RESULT_FAILED, 2);
+  fail_reads(HUB_A, XFER_RESULT_STALLED, 1);
+  fail_reads(HUB_A, XFER_RESULT_FAILED, 2);
+  poll_buf[0] = 0;
+  TEST_ASSERT_TRUE(hub_xfer_cb(HUB_A, EP_IN, XFER_RESULT_SUCCESS, 1));
+  fail_reads(HUB_A, XFER_RESULT_FAILED, 2);
+  TEST_ASSERT_EQUAL(0, event_count);
+}
+
+// not for a hub behind another one: its poll goes on, with one read per HUB_POLL_FAIL_THRESHOLD polls
+void test_unreachable_nested_hub_keeps_polling(void) {
+  configure_hub(HUB_A, 4);
+  bus_hub_addr = HUB_B;
+  fail_reads(HUB_A, XFER_RESULT_FAILED, 3);
+  const uint8_t reads = ctrl_count;
+  const uint8_t polls = poll_count;
+  fail_polls(HUB_A, XFER_RESULT_FAILED, HUB_POLL_FAIL_THRESHOLD_TEST - 1);
+  TEST_ASSERT_EQUAL(reads, ctrl_count);
+  TEST_ASSERT_EQUAL(polls + HUB_POLL_FAIL_THRESHOLD_TEST - 1, poll_count);
   TEST_ASSERT_EQUAL(0, event_count);
 }
 
