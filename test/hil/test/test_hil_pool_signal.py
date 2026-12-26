@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -301,6 +302,7 @@ class ABoardProcessThatDies(FakeBoards):
                                    ('dies-b', {hil_report.RUN_ABORTED_CELL: cell}, None)])
         self.assertEqual(sorted(r[0] for r in rows), ['dies', 'next'])
 
+    @unittest.skipUnless(hasattr(signal, 'SIGRTMIN'), 'requires real-time signals')
     def test_by_a_signal_without_a_name_is_a_failed_row_too(self):
         def task(board):
             if board['name'] == 'dies':
@@ -490,6 +492,7 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
+        self.survives = False
         patch(self, hil_test, '_left_running', [])
         # a suite started in the background inherits it ignored
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
@@ -505,14 +508,20 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
             if self.point == 'during':
                 os.kill(os.getppid(), signal.SIGTERM)
                 time.sleep(0.2)
+            if self.survives:
+                wait_for((self.out / 'release').exists)
             (self.out / 'cleaned').touch()
 
-    def slow_cleanup(self, board):
+    @contextmanager
+    def surviving_board(self):
+        """The stopped board stays in its cleanup until the block ends, however late the run gets to it."""
+        self.survives = True
         try:
-            return self.task(board)
+            yield
         finally:
-            if board['name'] == 'cleaning':
-                time.sleep(1)
+            (self.out / 'release').touch()
+            for left in hil_test._left_running:
+                left.proc.join(10)
 
     def stop_with_a_signal(self, point, grace=60):
         """run_boards, its SIGTERM delivered at `point` of the stop that a board's exception or a SIGINT began."""
@@ -541,20 +550,20 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
                     (self.out / mark).unlink()
 
     def test_a_survivor_is_accounted_for(self):
-        self.stop_with_a_signal('during', grace=0.1)
-        (left,) = hil_test._left_running
-        self.assertEqual(left.board['name'], 'slow')
-        left.proc.join(10)
+        with self.surviving_board():
+            self.stop_with_a_signal('during', grace=0.1)
+            (left,) = hil_test._left_running
+            self.assertEqual(left.board['name'], 'slow')
 
     def test_a_survivor_is_accounted_for_without_its_warning(self):
         self.point = ''
-        with mock.patch.object(hil_test, 'STOP_GRACE_S', 0.1), \
-             mock.patch.object(hil_test, 'print', side_effect=BrokenPipeError, create=True), \
-             self.assertRaises(BrokenPipeError):
-            self.run_boards([{'name': 'raises'}, {'name': 'cleaning'}], time.monotonic() + 60, self.slow_cleanup)
-        (left,) = hil_test._left_running
-        self.assertEqual(left.board['name'], 'cleaning')
-        left.proc.join(10)
+        with self.surviving_board():
+            with mock.patch.object(hil_test, 'STOP_GRACE_S', 0.1), \
+                 mock.patch.object(hil_test, 'print', side_effect=BrokenPipeError, create=True), \
+                 self.assertRaises(BrokenPipeError):
+                self.run_boards([{'name': 'raises'}, {'name': 'slow'}], time.monotonic() + 60, self.task)
+            (left,) = hil_test._left_running
+            self.assertEqual(left.board['name'], 'slow')
 
     def test_a_second_interrupt_as_the_boards_are_stopped_cuts_nothing_short(self):
         def interrupts(board):
