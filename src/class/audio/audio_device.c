@@ -1907,9 +1907,6 @@ static void audiod_tx_trim_to_threshold(audiod_function_t *audio) {
   if (audio->format_type_tx != AUDIO20_FORMAT_TYPE_I || frame_sz == 0 || count <= audio->ep_in_fifo_threshold) {
     return;
   }
-  if (count >= ff->depth) {
-    tu_fifo_correct_read_pointer(ff); // an overflowed FIFO keeps a stale read index
-  }
   tu_fifo_discard_n(ff, (uint16_t) ((count - audio->ep_in_fifo_threshold) / frame_sz * frame_sz));
 }
 
