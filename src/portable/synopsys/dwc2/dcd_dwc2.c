@@ -73,9 +73,9 @@ typedef struct {
   // SOF enabling flag - required for SOF to not get disabled in ISR when SOF was enabled by
   bool sof_en;
 
-  // Tag bumped by every SETUP and bus reset, and the tag of the SETUP usbd is serving (dcd_edpt0_setup_begin()).
-  // While they differ, EP0 arms and stalls belong to a superseded request and are dropped. A uint8_t wrap (256 SETUPs
-  // while one is served) is accepted.
+  // Tag bumped by every SETUP (up to twice in DMA mode) and bus reset, and the tag of the SETUP usbd is
+  // serving (dcd_edpt0_setup_begin()). While they differ, EP0 arms and stalls belong to a superseded request and are
+  // dropped. A uint8_t wrap (128 or more SETUPs while one is served) is accepted.
   volatile uint8_t setup_rcv_tagid;
   uint8_t          setup_served_tagid;
 } dcd_data_t;
@@ -188,6 +188,10 @@ static void pti_configure(dwc2_regs_t* dwc2) {
 #endif
 }
 
+// DMA mode: STPKTRX comes when a SETUP is in memory, SETUP only after the next token. The core has set the NAKs of EP0
+// by then: a CNAK for the previous request in between would open the data stage of the new one.
+#define DOEPINT_SETUP_ANY (DOEPINT_STPKTRX | DOEPINT_SETUP)
+
 // Whether an EP0 arm or stall now would belong to a SETUP that a newer one superseded, including one the core has
 // latched but the ISR has not handled yet. Must be called with usbd_spin_lock held.
 static bool ep0_superseded(const dwc2_regs_t* dwc2) {
@@ -195,7 +199,7 @@ static bool ep0_superseded(const dwc2_regs_t* dwc2) {
     return true;
   }
   if (dma_device_enabled(dwc2)) {
-    return (dwc2->epout[0].doepint & DOEPINT_SETUP) != 0;
+    return (dwc2->epout[0].doepint & DOEPINT_SETUP_ANY) != 0;
   }
   // GRXSTSR shows the top of the RX FIFO without a pop. With an empty FIFO the manuals say it reads 0, but STM32F407
   // was measured to show an old word, often an earlier SETUP: trust it only while RXFLVL is set. RXFLVL is masked while
@@ -1496,7 +1500,7 @@ static void handle_ep_irq(uint8_t rhport, uint8_t dir) {
       } intr;
       intr.value = epout->intr;
 
-      if (is_dma && dir == TUSB_DIR_OUT && epnum == 0 && intr.doepint_bm.setup_phase_done) {
+      if (is_dma && dir == TUSB_DIR_OUT && epnum == 0 && (intr.value & DOEPINT_SETUP_ANY)) {
         ep0_supersede(); // before the clear, which hides this SETUP from ep0_superseded()
       }
       epout->intr = intr.value; // Clear interrupt //-V::2584::{otg_int}

@@ -36,6 +36,7 @@ static uint8_t  setup_tagid; // of the last SETUP event
 static unsigned setup_events;
 static unsigned status_events; // completed EP0 OUT transfers of 0 bytes
 static unsigned lock_depth;
+static uint32_t setup_dma_end; // DOEPDMA0 after the core has written a SETUP
 
 static void fifo_top(uint32_t packet_status) {
   const dwc2_grxstsp_t sts = {.packet_status = packet_status};
@@ -288,7 +289,8 @@ static void dma_receive_setup(uint8_t request_type, uint16_t length) {
   use_dma();
   ep0_idle();
   test_regs.epout[0].doeptsiz = 0;
-  epout0->doepdma             = (uint32_t) (uintptr_t) (setup + 1);
+  setup_dma_end               = (uint32_t) (uintptr_t) (setup + 1);
+  epout0->doepdma             = setup_dma_end;
   const dwc2_doepint_t intr   = {.value = DOEPINT_SETUP};
   handle_epout_dma(RHPORT, 0, intr);
   TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
@@ -318,6 +320,89 @@ void test_dma_control_read_leaves_ep0_out_ready_for_setup(void) {
   TEST_ASSERT_EQUAL(1, status_events);
   expect_ready_for_setup(0);
   TEST_ASSERT_BITS_HIGH(EPCTL_EPENA, epout0->ctl);
+}
+
+static void ep0_out_interrupt(uint32_t doepint) {
+  test_regs.daint = 1u << DAINT_OEPINT_Pos;
+  epout0->intr    = doepint;
+  handle_ep_irq(RHPORT, TUSB_DIR_OUT);
+  epout0->intr = 0;
+}
+
+// Setup phase done: the core has disabled EP0 OUT, DOEPDMA0 is behind the SETUP. The driver tells usbd.
+static void setup_phase_done(uint32_t doepint) {
+  ep0_idle();
+  epout0->doepdma = setup_dma_end;
+  setup_events    = 0;
+  ep0_out_interrupt(doepint | DOEPINT_SETUP);
+  TEST_ASSERT_EQUAL(1, setup_events);
+  TEST_ASSERT_EQUAL(_dcd_data.setup_rcv_tagid, setup_tagid);
+}
+
+static void expect_status_cnak(bool cleared) {
+  epout0->ctl &= ~EPCTL_CNAK;
+  TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x00, NULL, 0, false));
+  TEST_ASSERT_EQUAL_HEX32(cleared ? EPCTL_CNAK : 0, epout0->ctl & EPCTL_CNAK);
+}
+
+// A SETUP is in memory, its setup phase is not done yet. No event for usbd, but the status stage of the control read
+// before it must not clear the NAK that this SETUP has set.
+void test_dma_status_after_setup_reached_memory_is_dropped(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  epout0->intr = DOEPINT_XFRC | DOEPINT_STPKTRX;
+  expect_status_cnak(false); // latched
+
+  setup_events = 0;
+  ep0_out_interrupt(DOEPINT_XFRC | DOEPINT_STPKTRX);
+  TEST_ASSERT_EQUAL(0, setup_events);
+  TEST_ASSERT_EQUAL(0, status_events);
+  expect_status_cnak(false); // handled by the ISR
+}
+
+void test_dma_setup_is_served_after_its_phase_is_done(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  ep0_out_interrupt(DOEPINT_XFRC | DOEPINT_STPKTRX);
+  setup_phase_done(0);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  expect_status_cnak(true);
+}
+
+void test_dma_setup_received_and_done_in_one_interrupt(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  const uint8_t old_tagid = _dcd_data.setup_rcv_tagid;
+  setup_phase_done(DOEPINT_XFRC | DOEPINT_STPKTRX);
+  TEST_ASSERT_EQUAL_UINT8(old_tagid + 1, setup_tagid);
+  TEST_ASSERT_EQUAL(0, status_events);
+  expect_status_cnak(false); // of the old control read
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  expect_status_cnak(true);
+}
+
+// XMC4500: bit 15 of DOEPINT0 reads zero
+void test_dma_setup_done_supersedes_without_received_bit(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_2_92a;
+  dma_receive_setup(0x80, 18);
+  setup_phase_done(0);
+  expect_status_cnak(false);
+}
+
+void test_dma_setup_tag_rolls_over(void) {
+  test_regs.gsnpsid = DWC2_CORE_REV_3_10a;
+  dma_receive_setup(0x80, 18);
+  _dcd_data.setup_rcv_tagid    = UINT8_MAX;
+  _dcd_data.setup_served_tagid = UINT8_MAX;
+  expect_status_cnak(true);
+
+  ep0_out_interrupt(DOEPINT_XFRC | DOEPINT_STPKTRX);
+  TEST_ASSERT_EQUAL_UINT8(0, _dcd_data.setup_rcv_tagid);
+  expect_status_cnak(false);
+  setup_phase_done(0);
+  expect_status_cnak(false); // usbd has not begun the new one
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
+  expect_status_cnak(true);
 }
 
 void test_dma_control_read_stall_keeps_ep0_out_ready_for_setup(void) {
