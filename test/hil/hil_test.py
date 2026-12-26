@@ -165,7 +165,8 @@ PR_SET_PDEATHSIG = 1   # <linux/prctl.h>
 
 
 class RunInterrupted(KeyboardInterrupt):
-    """The run's SIGTERM or SIGINT, unwinding as a Ctrl-C does; `signum` is the signal."""
+    """The run's SIGTERM or SIGINT, unwinding as a Ctrl-C does; `signum` is the signal, `__cause__` the
+    failure that was already ending the run, if any."""
 
     def __init__(self, signum: int):
         super().__init__(signal.Signals(signum).name)
@@ -2686,7 +2687,7 @@ def run_boards(boards: list, deadline: float, out: list, seed: str, interrupts: 
     Raises PoolGuardExpired when `deadline` passes with boards unfinished, and re-raises a board's
     exception; on any way out, the boards still running are stopped first (_stop_boards), so
     `out` also holds a row sent while they stopped. A signal in `interrupts` (_interrupts_deferred)
-    starts no further board and ends the run the same way, as RunInterrupted in place of either.
+    starts no further board and ends the run the same way, as RunInterrupted from either, if raised.
 
     A fresh process per board makes cross-board contamination structural rather than dependent
     on every module global being reset by hand (board_wedged, _current_fw, hil_flash's warn-once
@@ -2717,7 +2718,7 @@ def run_boards(boards: list, deadline: float, out: list, seed: str, interrupts: 
     finally:
         _stop_boards(live, out)
         if interrupts:
-            raise RunInterrupted(interrupts[0])
+            raise RunInterrupted(interrupts[0]) from sys.exc_info()[1]
 
 
 def _stop_boards(live: list, out: list) -> None:
@@ -3179,8 +3180,14 @@ def main() -> None:
             raise
         except KeyboardInterrupt as e:
             sig = signal.Signals(getattr(e, 'signum', signal.SIGINT))
-            _abort_report(f'interrupted by {sig.name}', mret, config_boards, failed_fname,
-                          report_dir, fresh)
+            reason, failure, cell = f'interrupted by {sig.name}', '', hil_report.RUN_ABORTED_CELL
+            if isinstance(e.__cause__, PoolGuardExpired):
+                failure, cell = f'worker pool timed out after {POOL_TIMEOUT}s', hil_report.POOL_TIMEOUT_CELL
+            elif e.__cause__ is not None:
+                failure = f'a worker raised {type(e.__cause__).__name__}: {e.__cause__}'
+            # both notices whole, the abort first: report readers match either by its prefix
+            _abort_report(f'aborted: {failure}.** **HIL run {reason}' if failure else reason,
+                          mret, config_boards, failed_fname, report_dir, fresh, cell=cell)
             _exit_past_left_boards(128 + sig)
             sys.exit(128 + sig)
 

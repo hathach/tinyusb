@@ -523,8 +523,9 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
             for left in hil_test._left_running:
                 left.proc.join(10)
 
-    def stop_with_a_signal(self, point, grace=60):
-        """run_boards, its SIGTERM delivered at `point` of the stop that a board's exception or a SIGINT began."""
+    def stop_with_a_signal(self, point, grace=60, left=60):
+        """The RunInterrupted of run_boards, its SIGTERM delivered at `point` of the stop that a board's exception
+        began, or the pool guard with no time `left`."""
         self.point = point
         stop = hil_test._stop_boards
 
@@ -537,8 +538,9 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
         with mock.patch.object(hil_test, '_stop_boards', signalled), \
              mock.patch.object(hil_test, 'STOP_GRACE_S', grace), \
              self.assertRaises(hil_test.RunInterrupted) as cm:
-            self.run_boards([{'name': 'raises'}, {'name': 'slow'}], time.monotonic() + 60, self.task)
+            self.run_boards([{'name': 'raises'}, {'name': 'slow'}], time.monotonic() + left, self.task)
         self.assertEqual(cm.exception.signum, signal.SIGTERM)
+        return cm.exception
 
     def test_the_boards_are_stopped_and_the_signal_ends_the_run(self):
         for point in ('before', 'during', 'after'):
@@ -548,6 +550,12 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
                 self.assertEqual(hil_test._left_running, [])
                 for mark in ('started', 'cleaned'):
                     (self.out / mark).unlink()
+
+    def test_the_interrupt_keeps_the_failure_that_began_the_stop(self):
+        for point in ('before', 'after'):
+            for left, failure in ((60, ValueError), (-1, hil_test.PoolGuardExpired)):
+                with self.subTest(point=point, failure=failure.__name__):
+                    self.assertIs(type(self.stop_with_a_signal(point, left=left).__cause__), failure)
 
     def test_a_survivor_is_accounted_for(self):
         with self.surviving_board():
@@ -602,9 +610,10 @@ class AnInterruptInTheParentsCleanup(FakeBoards):
             with self.subTest(point), \
                  mock.patch.object(hil_test._BoardProcess, '__init__', enrolled), \
                  mock.patch.object(hil_test, '_interrupts_blocked', blocking), \
-                 self.assertRaises(hil_test.RunInterrupted):
+                 self.assertRaises(hil_test.RunInterrupted) as cm:
                 self.run_boards([{'name': n} for n in 'abcd'], time.monotonic() + 60, lambda board: time.sleep(30))
             self.assertEqual(started, ['a'], point)
+            self.assertIsNone(cm.exception.__cause__, 'no failure came first')
 
     def test_an_ignored_sigint_stays_ignored(self):
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.SIG_IGN))

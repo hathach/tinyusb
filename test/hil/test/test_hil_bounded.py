@@ -363,8 +363,32 @@ class BuildBoardContract(unittest.TestCase):
                 doc = json.loads((d / hil_report.REPORT_JSON).read_text())
                 self.assertEqual([r['board'] for r in doc['rows']], ['done'])
                 self.assertEqual(doc['_hil']['termination'], 'aborted')
-                self.assertIn(f'interrupted by {"SIGTERM" if rc == 143 else "SIGINT"}', doc['caveat'])
-                self.assertIn('cut', doc['caveat'])
+                self.assertEqual(doc['caveat'], f'**HIL run interrupted by {"SIGTERM" if rc == 143 else "SIGINT"}.** '
+                                 "1 board(s) below finished and are this run's; 1 never reported and are NOT in the "
+                                 'table: cut. The re-run spec covers those.\n')
+                self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b cut')
+
+    def test_an_interrupt_during_a_failed_runs_stop_reports_both(self):
+        from helper import hil_report
+        cfg = {'boards': [{'name': n, 'uid': f'U{i}', 'flasher': {'name': 'jlink', 'uid': 'p'}}
+                          for i, n in enumerate(('done', 'cut'))]}
+        done = ('done', 0, [], [('done', {'device/cdc_msc': 'pass'}, '1s')], None)
+        for cause, why, termination in (
+                (hil_test.PoolGuardExpired(), f'worker pool timed out after {hil_test.POOL_TIMEOUT}s', 'timeout'),
+                (ValueError('worker failed'), 'a worker raised ValueError: worker failed', 'aborted')):
+            interrupt = hil_test.RunInterrupted(signal.SIGTERM)
+            interrupt.__cause__ = cause
+            r, w = os.pipe()
+            os.close(r)   # a stderr whose reader is gone must not change the exit
+            with self.subTest(cause=type(cause).__name__), open(w, 'w', buffering=1) as gone, redirect_stderr(gone):
+                code, d, _, _ = self.run_main(cfg, [], [], set(), [done], interrupt=interrupt)
+                self.assertEqual(code, 143)
+                doc = json.loads((d / hil_report.REPORT_JSON).read_text())
+                self.assertEqual([r['board'] for r in doc['rows']], ['done'])
+                self.assertEqual(doc['_hil']['termination'], termination)
+                self.assertTrue(doc['caveat'].startswith(
+                    f'**HIL run aborted: {why}.** **HIL run interrupted by SIGTERM.** 1 board(s) below finished'),
+                    doc['caveat'])
                 self.assertEqual((d / 'rig.json.failed').read_text(), '--accumulate -b cut')
 
     def test_a_sigterm_as_a_timed_out_or_failed_run_reports_still_writes_it_and_exits_bounded(self):
