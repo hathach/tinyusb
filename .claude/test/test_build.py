@@ -270,7 +270,7 @@ class ResolveTest(unittest.TestCase):
                              ['nrf52840dk', 'nrf52833dk', 'nrf5340dk'])
 
     def test_a_make_only_family_is_never_picked_and_its_own_path_stays_a_gap(self):
-        # change_impact selects pic32mz for CircleCI's make legs; it has no family.cmake
+        # change_impact keeps pic32mz because Make can build it; it has no family.cmake
         boards, how = build.boards_for(manifest(families=['pic32mz', 'stm32f4'], rig=['stm32f407disco']))
         self.assertEqual(boards, ['stm32f407disco'])
         self.assertIn("Make-only families not built ['pic32mz']", how)
@@ -297,6 +297,8 @@ class ResolveTest(unittest.TestCase):
             b1.assert_not_called()
             self.assertEqual((rc, printed['pass'], len(printed['uncovered'])), (3, False, 2), printed)
             self.assertIn('boards unreadable', printed['uncovered'][0])
+            if fam == 'pic32mz':
+                self.assertIn("Make-only families not built ['pic32mz']", printed['resolution'])
 
     def test_boards_without_mcu_variant_share_one_group(self):
         pool = build.family_boards('rp2040')

@@ -347,9 +347,9 @@ def boards_for(manifest):
     The representative pair for the full matrix, plus boards for every family a scope
     path names (a port, bsp or mcu path): the pair stands in for the matrix on core
     code, not on a port it does not contain. A Make-only family, which change_impact
-    selects for CircleCI's make legs, is named in the resolution and gets no board. No
-    family is not a verdict on its own: see coverage() for what the scope's unbuilt
-    paths mean."""
+    keeps because Make can build it though no CI leg does, is named in the resolution and
+    gets no board. No family is not a verdict on its own: see coverage() for what the
+    scope's unbuilt paths mean."""
     build = manifest['build']
     records = build.get('paths', [])
     # required_boards holds only boards still in the tree: one the change deletes falls
@@ -384,7 +384,7 @@ def boards_for(manifest):
                 added.append(fam)
         return boards, 'full matrix' + note + (f', named families {added}' if added else '')
     if not build['families']:
-        return [], 'no build family'
+        return [], 'no build family' + note
     boards = []
     families = {f: sel for f, sel in build['families'].items() if f not in make_only}
     for fam, sel in families.items():
