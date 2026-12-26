@@ -220,7 +220,7 @@ typedef struct {
   bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   bool bus_hold; // start no transaction: from an unplug or hcd_port_reset() to hcd_port_reset_end()
-  volatile bool reset_request; // hcd_port_reset() waits for the handler: retry no NAK. Set without the lock
+  volatile bool reset_request; // a port reset or its end waits for the handler: retry no NAK. Set without the lock
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
 
@@ -276,8 +276,8 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
 }
 
 // Serializes a task-context interrupt handler (e.g. ESP32), which masking INT cannot stop once it runs, with task
-// work. ISR calls skip it: task-side code masks INT instead. With max_nak = 0, NAK retries can hold it until a port
-// reset is requested.
+// work. ISR calls skip it: task-side code masks INT instead. With max_nak = 0, NAK retries can hold it until
+// hcd_port_reset() or hcd_port_reset_end() is called.
 static void handler_lock(bool in_isr) {
   if (!in_isr) {
     (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
@@ -708,12 +708,14 @@ void hcd_port_reset(uint8_t rhport) {
 
 // Complete bus reset sequence, may be required by some controllers
 void hcd_port_reset_end(uint8_t rhport) {
+  _hcd_data.reset_request = true;
   max3421_driver_lock(rhport);
   reg_write(rhport, HCTL_ADDR, 0, true);
   if (_hcd_data.bus_hold) { // else no reset is active, and what is in the FIFO belongs to a live transfer
     xact_drop_leftover(rhport, true);
     _hcd_data.bus_hold = false; // the next FRAME starts what is queued
   }
+  _hcd_data.reset_request = false;
   max3421_driver_unlock(rhport);
 }
 
@@ -1090,7 +1092,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
         // switch to next pending endpoint
         xact_generic(rhport, next_ep, true, in_isr);
       } else {
-        // no more pending in this frame, or a port reset waits for the handler -> clear busy
+        // no more pending in this frame, or a port reset or its end waits for the handler -> clear busy
         _hcd_data.xact_busy = false;
       }
       return;

@@ -172,6 +172,18 @@ static void answer_third_launch(void) {
   }
 }
 
+// The NAKed IN whose retries were stopped goes on at the next frame
+static void check_nak_retries_resume(void) {
+  TEST_ASSERT_EQUAL_UINT(1, chip.launched);
+  TEST_ASSERT_EQUAL_UINT(0, chip_complete_count);
+  chip_launch_hook = answer_third_launch;
+  run_frame(); // retries at once again
+  TEST_ASSERT_EQUAL_UINT(3, chip.launched);
+  TEST_ASSERT_EQUAL_UINT(1, chip_complete_count);
+  assert_complete(0, 0x81, sizeof(packet));
+  TEST_ASSERT_EQUAL_MEMORY(packet, buf[0], sizeof(packet));
+}
+
 // With the handler in a task and max_nak = 0, hcd_port_reset() waits for a handler that retries a NAKed IN
 void test_port_reset_stops_endless_nak_retries(void) {
   set_max_nak(0);
@@ -180,16 +192,19 @@ void test_port_reset_stops_endless_nak_retries(void) {
   hcd_port_reset(0);
   TEST_ASSERT_NULL(lock_hook);
   TEST_ASSERT_TRUE(chip.bus_reset);
-  TEST_ASSERT_EQUAL_UINT(1, chip.launched);
-  TEST_ASSERT_EQUAL_UINT(0, chip_complete_count);
 
   hcd_port_reset_end(0);
-  chip_launch_hook = answer_third_launch;
-  run_frame(); // retries at once again
-  TEST_ASSERT_EQUAL_UINT(3, chip.launched);
-  TEST_ASSERT_EQUAL_UINT(1, chip_complete_count);
-  assert_complete(0, 0x81, sizeof(packet));
-  TEST_ASSERT_EQUAL_MEMORY(packet, buf[0], sizeof(packet));
+  check_nak_retries_resume();
+}
+
+// So does hcd_port_reset_end(), with no reset active
+void test_reset_end_without_a_reset_stops_endless_nak_retries(void) {
+  set_max_nak(0);
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf[0], sizeof(buf[0])));
+  lock_hook = run_handler_that_has_the_lock;
+  hcd_port_reset_end(0);
+  TEST_ASSERT_NULL(lock_hook);
+  check_nak_retries_resume();
 }
 
 void test_reset_end_without_a_reset_keeps_a_received_packet(void) {
