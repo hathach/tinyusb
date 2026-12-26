@@ -700,7 +700,7 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
   p_vendor->itf_num    = desc_itf->bInterfaceNumber;
   // p_itf_desc is assigned only after the parse succeeds: find_vendor_itf() treats a non-NULL
   // p_itf_desc as an occupied slot, so setting it before a mid-parse TU_ASSERT could fail would
-  // leak the slot (a retry would find no free interface until the next bus reset).
+  // leak the slot until the class is reset.
 
   // Consume every altsetting of this interface and hardware-open each endpoint exactly once
   // (bulk/interrupt via usbd_edpt_open on first sight, isochronous FIFO-allocated after the parse;

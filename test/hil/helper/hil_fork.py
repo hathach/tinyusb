@@ -146,8 +146,7 @@ def admit(src, config, dest) -> tuple:
 
 
 def tested(report) -> bool:
-    return any(hil_report.cell_state(v) == 'pass' for row in report['rows']
-               for v in hil_report._result_cells(row['cells']).values())
+    return any(hil_report.exercised(row['cells']) for row in report['rows'])
 
 
 def github(path, paginate_key=None):

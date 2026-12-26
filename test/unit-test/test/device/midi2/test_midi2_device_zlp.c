@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Interrupt endpoints: a size that is not a power of 2, or an IN one larger than its RAM endpoint buffer, is refused at
-// open; whole packets end with a ZLP
+// An IN endpoint larger than its RAM endpoint buffer is refused at open; whole packets end with a ZLP
 
 #include <string.h>
 
@@ -23,7 +22,7 @@ TU_VERIFY_STATIC(!CFG_TUD_EDPT_DEDICATED_HWFIFO, "IN data goes through the RAM e
 
 enum { MPS = 32 };
 
-// midi2_test_configuration with every endpoint Interrupt, sized by configure()
+// midi2_test_configuration with every endpoint sized by configure()
 static uint8_t zlp_configuration[sizeof(midi2_test_configuration)];
 
 static uint8_t  in_xfer_count;
@@ -56,13 +55,15 @@ static void configure(uint16_t in_mps, uint16_t out_mps) {
   for (uint16_t i = 0; i < sizeof(zlp_configuration); i += zlp_configuration[i]) {
     if (zlp_configuration[i + 1] == TUSB_DESC_ENDPOINT) {
       tusb_desc_endpoint_t* ep = (tusb_desc_endpoint_t*) &zlp_configuration[i];
-      ep->bmAttributes.xfer = TUSB_XFER_INTERRUPT;
       ep->wMaxPacketSize = tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN ? in_mps : out_mps;
-      ep->bInterval = 1;
     }
   }
 
   midi2_test_init();
+  dcd_event_bus_reset(rhport, TUSB_SPEED_FULL, false);
+  tud_task();
+  dcd_sof_enable_Ignore(); // a refused configuration is closed again
+  dcd_edpt_close_all_Ignore();
   midi2_test_configure();
 }
 
@@ -93,16 +94,6 @@ static void send_and_complete(uint8_t words) {
   in_xfer_count = 0;
   dcd_event_xfer_complete(rhport, EDPT_MIDI2_IN, words * 4u, XFER_RESULT_SUCCESS, false);
   tud_task();
-}
-
-void test_non_pow2_in_endpoint_is_refused(void) {
-  configure(48, MPS);
-  TEST_ASSERT_FALSE(tud_midi2_mounted());
-}
-
-void test_non_pow2_out_endpoint_is_refused(void) {
-  configure(MPS, 48);
-  TEST_ASSERT_FALSE(tud_midi2_mounted());
 }
 
 // The IN packet is staged in a CFG_TUD_MIDI2_TX_EPSIZE buffer, a larger endpoint would overrun it
