@@ -122,6 +122,13 @@ uint8_t const * tud_hid_descriptor_report_cb(uint8_t itf) {
     #define EPNUM_DEBUG       0x03
   #endif
 
+#elif CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101
+  // ERR050101 (see CFG_TUSB_MIMXRT1XXX_ERRATA_ERR050101): an isochronous IN endpoint needs a number
+  // no other device on the bus uses
+  #define EPNUM_AUDIO       0x01
+  #define EPNUM_AUDIO_FB    0x07
+  #define EPNUM_DEBUG       0x02
+
 #else
   #define EPNUM_AUDIO       0x01
   #define EPNUM_AUDIO_FB    0x01
