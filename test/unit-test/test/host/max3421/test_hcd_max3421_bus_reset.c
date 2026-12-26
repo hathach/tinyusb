@@ -7,7 +7,22 @@
 
 #include "unity.h"
 #include "test_watchdog.h"
+#include "tusb_option.h"
+#include "common/tusb_common.h"
+#include "osal/osal.h"
+
+static void (*lock_hook)(void); // the task that has the mutex runs before it is taken
+
+static bool test_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec) {
+  if (lock_hook != NULL) {
+    lock_hook();
+  }
+  return (osal_mutex_lock)(mutex_hdl, msec);
+}
+
+#define osal_mutex_lock(_hdl, _ms) test_mutex_lock(_hdl, _ms)
 #include "max3421_chip.inc"
+#undef osal_mutex_lock
 
 static uint8_t setup_packet[8] = {0x80, 0x06, 0, 1, 0, 0, 8, 0};
 static uint8_t packet[8] = "device";
@@ -18,9 +33,16 @@ static void spin_watchdog(int sig) {
   TEST_FAIL_MESSAGE("the handler never returned");
 }
 
+static void set_max_nak(uint8_t max_nak) {
+  const tuh_configure_param_t cfg = {.max3421 = {.max_nak = max_nak}};
+  TEST_ASSERT_TRUE(hcd_configure(0, TUH_CFGID_MAX3421, &cfg));
+}
+
 void setUp(void) {
   test_watchdog_arm(spin_watchdog, 5);
   memset(buf, 0, sizeof(buf));
+  lock_hook = NULL;
+  set_max_nak(MAX_NAK_DEFAULT);
   chip_init();
   open_ep(0, 0x00, TUSB_XFER_CONTROL);
   chip_attach_full_speed();
@@ -137,6 +159,48 @@ void test_port_reset_while_a_completion_is_posted(void) {
   hcd_int_handler(0, true);
   chip_complete_count = 0;
   end_reset(1);
+}
+
+static void run_handler_that_has_the_lock(void) {
+  lock_hook = NULL;
+  hcd_int_handler(0, true);
+}
+
+static void answer_third_launch(void) {
+  if (chip.launched == 3) {
+    chip_script(packet, sizeof(packet), 0);
+  }
+}
+
+// With the handler in a task and max_nak = 0, hcd_port_reset() waits for a handler that retries a NAKed IN
+void test_port_reset_stops_endless_nak_retries(void) {
+  set_max_nak(0);
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf[0], sizeof(buf[0])));
+  lock_hook = run_handler_that_has_the_lock;
+  hcd_port_reset(0);
+  TEST_ASSERT_NULL(lock_hook);
+  TEST_ASSERT_TRUE(chip.bus_reset);
+  TEST_ASSERT_EQUAL_UINT(1, chip.launched);
+  TEST_ASSERT_EQUAL_UINT(0, chip_complete_count);
+
+  hcd_port_reset_end(0);
+  chip_launch_hook = answer_third_launch;
+  run_frame(); // retries at once again
+  TEST_ASSERT_EQUAL_UINT(3, chip.launched);
+  TEST_ASSERT_EQUAL_UINT(1, chip_complete_count);
+  assert_complete(0, 0x81, sizeof(packet));
+  TEST_ASSERT_EQUAL_MEMORY(packet, buf[0], sizeof(packet));
+}
+
+void test_reset_end_without_a_reset_keeps_a_received_packet(void) {
+  chip_script(packet, sizeof(packet), 0);
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, buf[0], sizeof(buf[0])));
+  hcd_port_reset_end(0);
+  hcd_int_handler(0, true);
+  TEST_ASSERT_EQUAL_UINT(1, chip_complete_count);
+  assert_complete(0, 0x81, sizeof(packet));
+  TEST_ASSERT_EQUAL_MEMORY(packet, buf[0], sizeof(packet));
+  TEST_ASSERT_EQUAL_UINT(0, chip.acked_unread);
 }
 
 void test_transfer_queued_during_a_port_reset_waits(void) {
