@@ -27,6 +27,7 @@ enum {
   TCD_EVENT_CC_CHANGED,
   TCD_EVENT_RX_COMPLETE,
   TCD_EVENT_TX_COMPLETE,
+  TCD_EVENT_HARD_RESET, // received from the port partner; handled in the ISR, not queued
 };
 
 typedef struct TU_ATTR_PACKED {
@@ -73,6 +74,9 @@ void tcd_int_handler(uint8_t rhport);
 //--------------------------------------------------------------------+
 
 bool tcd_msg_receive(uint8_t rhport, uint8_t* buffer, uint16_t total_bytes);
+
+// Return false if nothing is attached. The buffer belongs to the driver until it reports TCD_EVENT_TX_COMPLETE, a
+// Hard Reset or the detach. The end of a GoodCRC that the driver sends by itself is not reported.
 bool tcd_msg_send(uint8_t rhport, uint8_t const* buffer, uint16_t total_bytes);
 
 //--------------------------------------------------------------------+
@@ -118,6 +122,16 @@ void tcd_event_tx_complete(uint8_t rhport, uint16_t xferred_bytes, uint8_t resul
           .xferred_bytes = xferred_bytes,
           .result        = result
       }
+  };
+
+  tcd_event_handler(&event, in_isr);
+}
+
+TU_ATTR_ALWAYS_INLINE static inline
+void tcd_event_hard_reset(uint8_t rhport, bool in_isr) {
+  tcd_event_t event = {
+    .rhport   = rhport,
+    .event_id = TCD_EVENT_HARD_RESET
   };
 
   tcd_event_handler(&event, in_isr);
