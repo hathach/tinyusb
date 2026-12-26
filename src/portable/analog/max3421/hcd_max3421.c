@@ -62,6 +62,10 @@ enum {
 };
 
 enum {
+  REVISION_V3 = 0x13, // v1 is 0x01, v2 is 0x12
+};
+
+enum {
   TIME_OSCOK_TIMEOUT_MS   = 10u, // datasheet: OSCOKIRQ after 3 ms typ, crystal dependent, no max given
 };
 
@@ -162,6 +166,10 @@ enum {
   EP_STATE_ATTEMPT_MAX = 15
 };
 
+enum {
+  XACT_ERROR_MAX = 3 // consecutive bus errors of a transaction that fail its transfer (USB 2.0 10.2.6)
+};
+
 //--------------------------------------------------------------------+
 //
 //--------------------------------------------------------------------+
@@ -198,6 +206,7 @@ TU_VERIFY_STATIC(sizeof(max3421_ep_t) == 8 + sizeof(uint8_t*), "size is not corr
 
 typedef struct {
   volatile uint16_t frame_count;
+  uint8_t revision;
 
   // cached register
   uint8_t sndbc;
@@ -215,12 +224,14 @@ typedef struct {
     uint8_t daddr;
     uint8_t hxfr;
   }sndfifo_owner;
+  bool sndfifo_loaded; // SNDFIFO holds a packet not ACKed yet, whether or not it still has an owner
 
   bool xact_busy; // transaction in flight or handler owns starting the next one
   bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
   max3421_ep_t* xact_ep; // endpoint of the last transaction started, NULL once its slot is freed
   bool xact_aborted; // the transaction in flight was aborted: drop its result, its endpoint may hold a new transfer
+  uint8_t xact_error_count; // consecutive bus errors of the transaction in flight
 
   max3421_ep_t ep[CFG_TUH_MAX3421_ENDPOINT_TOTAL]; // [0] is reserved for addr0
 } max3421_data_t;
@@ -560,10 +571,10 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   reg_write(rhport, PINCTL_ADDR, _tuh_cfg.pinctl | PINCTL_FDUPSPI, false);
 
   // v1 is 0x01, v2 is 0x12, v3 is 0x13
-  // Note: v1 and v2 has host OUT errata whose workaround is not implemented in this driver
   uint8_t const revision = reg_read(rhport, REVISION_ADDR, false);
   TU_LOG2_HEX(revision);
   TU_ASSERT(revision == 0x01 || revision == 0x12 || revision == 0x13, false);
+  _hcd_data.revision = revision;
 
   // Software reset via CHIPRES. Per the Programming Guide, CHIPRES stops the internal oscillator;
   // clearing it restarts the oscillator, and OSCOKIRQ latches on the resulting OSCOK 0->1 edge.
@@ -755,7 +766,7 @@ bool hcd_edpt_close(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
                                                | SNDFIFO-B |<---
                                                +-----------+
   Note: xact_out() is called when starting a new transfer, continue a transfer (isr) or retry a transfer (NAK)
-        For NAK retry, we do not need to write to FIFO or SNDBC register again.
+        For a NAK or bus error retry, we do not need to write to FIFO or SNDBC register again, except on v1 and v2.
 */
 static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_isr) {
   // Page 12: Programming BULK-OUT Transfers
@@ -766,11 +777,24 @@ static void xact_out(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool in_i
     reg_write(rhport, HCTL_ADDR, hctl, in_isr);
   }
 
-  // Only write to sndfifo and sdnbc register if it is not a NAKed retry
+  // Only write to sndfifo and sdnbc register if it is not a retry
   if (!sndfifo_is_owner(ep)) {
-    // skip SNDBAV IRQ check, overwrite sndfifo if needed
+    if (_hcd_data.sndfifo_loaded) {
+      // Another packet was left behind: NAKed, failed, aborted or closed. Only an ACK moves the SIE on from it, so a
+      // packet loaded now would wait in the second buffer while HXFR sends the old one. A dummy SNDBC write takes the
+      // old one's buffer back: Application Note 4000, written for v1 and v2, no document covers it for v3.
+      sndbc_write(rhport, 0, in_isr);
+    }
     const uint8_t xact_len = (uint8_t) tu_min16(ep->total_len - ep->xferred_len, ep->packet_size);
     hwfifo_send(rhport, ep->buf, xact_len, in_isr);
+    _hcd_data.sndfifo_loaded = true;
+  } else if (_hcd_data.revision < REVISION_V3 && _hcd_data.sndbc > 0) {
+    // v1 and v2 send a wrong first byte unless it is written again before each repeat (Application Note 4000). ep->buf
+    // still points at it: only an ACK advances it.
+    const uint8_t xact_len = _hcd_data.sndbc;
+    sndbc_write(rhport, 0, in_isr);
+    hwfifo_write(rhport, SNDFIFO_ADDR, ep->buf, 1, in_isr);
+    sndbc_write(rhport, xact_len, in_isr);
   }
   _hcd_data.sndfifo_owner.daddr = ep->daddr;
   _hcd_data.sndfifo_owner.hxfr = ep->hxfr;
@@ -902,11 +926,17 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
 
 // clear stall, data toggle is also reset to DATA0
 bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  (void) rhport;
-  (void) dev_addr;
-  (void) ep_addr;
+  max3421_driver_lock(rhport);
 
-  return false;
+  max3421_ep_t* ep = find_opened_ep(dev_addr, tu_edpt_number(ep_addr), (uint8_t) tu_edpt_dir(ep_addr));
+  // an aborted transaction is idle but may still be on the bus: its HXFRDN saves the toggle it leaves
+  const bool idle = (ep != NULL) && ep->state == EP_STATE_IDLE && !is_xact_in_flight(ep);
+  if (idle) {
+    ep->data_toggle = 0; // written to HCTL when the next transfer starts
+  }
+  max3421_driver_unlock(rhport);
+
+  return idle;
 }
 
 //--------------------------------------------------------------------+
@@ -975,6 +1005,17 @@ static void xact_next_pending(uint8_t rhport, max3421_ep_t *cur_ep, bool in_isr)
   }
 }
 
+// Whether hresult is a transmission error to retry (USB 2.0 10.2.6). Isochronous is never retried; a failed SETUP is
+// left to usbh, which resends the whole control transfer.
+static bool is_xact_retryable(uint8_t hresult, uint8_t hxfr) {
+  const uint16_t errors = TU_BIT(HRSL_WRONG_PID) | TU_BIT(HRSL_PID_ERR) | TU_BIT(HRSL_PKT_ERR) | TU_BIT(HRSL_CRC_ERR) |
+                          TU_BIT(HRSL_K_ERR) | TU_BIT(HRSL_J_ERR) | TU_BIT(HRSL_TIMEOUT);
+  if (hxfr & (HXFR_SETUP | HXFR_ISO)) {
+    return false;
+  }
+  return (errors & TU_BIT(hresult)) != 0;
+}
+
 static void save_data_toggle(max3421_ep_t *ep, uint8_t hrsl) {
   if (ep->hxfr_bm.is_out) {
     ep->data_toggle = (hrsl & HRSL_SNDTOGRD) ? 1u : 0u;
@@ -1010,8 +1051,21 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   const uint8_t hxfr_type = _hcd_data.hxfr & 0xf0;
   const uint8_t ep_dir = hxfr_dir(_hcd_data.hxfr);
 
+  if ((hxfr_type & (HXFR_SETUP | HXFR_OUT_NIN | HXFR_HS)) == HXFR_OUT_NIN &&
+      (hresult == HRSL_SUCCESS || (hxfr_type & HXFR_ISO))) {
+    // data is sent, also if closed or aborted meanwhile. Isochronous has no handshake to wait for: an error does not
+    // keep its packet
+    _hcd_data.sndfifo_loaded = false;
+    sndfifo_owner_clear();
+  }
+
   max3421_ep_t *ep = _hcd_data.xact_ep;
-  if (ep == NULL || _hcd_data.xact_aborted) {
+  const bool dropped = (ep == NULL) || _hcd_data.xact_aborted;
+  const bool retry = !dropped && is_xact_retryable(hresult, _hcd_data.hxfr) &&
+                     _hcd_data.xact_error_count + 1 < XACT_ERROR_MAX;
+  _hcd_data.xact_error_count = retry ? (uint8_t) (_hcd_data.xact_error_count + 1) : 0;
+
+  if (dropped) {
     // closed or aborted while in flight: its buffer may be released and an aborted ep may hold a new transfer, so drop
     // the result and keep scheduling. Its SNDFIFO owner is released when a transfer on its (daddr, hxfr) starts.
     _hcd_data.xact_aborted = false;
@@ -1022,8 +1076,18 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
     return;
   }
 
+  if (retry) {
+    // The SIE does not retry by itself. It kept the data toggle and SNDFIFO, and raised no RCVDAV: launch it again
+    xact_generic(rhport, ep, false, in_isr);
+    return;
+  }
+
+  // An IN toggle error is a duplicate: the device missed the last ACK and sent its packet again, which the SIE ACKed
+  // and dropped (Programming Guide p13). The next packet is due, paced like after a NAK in case duplicates never end.
+  const bool is_duplicate = hresult == HRSL_TOG_ERR && (hxfr_type & (HXFR_SETUP | HXFR_OUT_NIN | HXFR_ISO)) == 0;
+
   xfer_result_t xfer_result;
-  switch(hresult) {
+  switch(is_duplicate ? HRSL_NAK : hresult) {
     case HRSL_NAK:
       // a frame restart or endpoint switch restores the toggle from ep: save it now, mid-transfer
       save_data_toggle(ep, hrsl);
@@ -1034,7 +1098,7 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
       max3421_ep_t * next_ep = find_next_pending_ep(ep);
       if (ep == next_ep) {
         // this endpoint is only one pending -> retry immediately
-        hxfr_write(rhport, _hcd_data.hxfr, in_isr);
+        xact_generic(rhport, ep, false, in_isr);
       } else if (next_ep) {
         // switch to next pending endpoint
         xact_generic(rhport, next_ep, true, in_isr);
@@ -1083,8 +1147,6 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
     }
   } else {
     // SETUP or OUT transfer
-    sndfifo_owner_clear(); // data is sent
-
     uint8_t xact_len;
 
     if (hxfr_type & HXFR_SETUP) {
