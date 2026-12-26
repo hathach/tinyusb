@@ -602,6 +602,7 @@ static void assert_unaligned_ends(uint8_t csw_xfer, uint32_t residue) {
   reply_csw_raw(&(msc_csw_t) {.signature = MSC_CSW_SIGNATURE, .tag = last_cbw_tag, .data_residue = residue});
   TEST_ASSERT_EQUAL(1, complete_count);
   TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PASSED, complete_csw.status);
+  TEST_ASSERT_EQUAL(residue, complete_csw.data_residue);
 }
 
 void test_msc_host_unaligned_data_in(void) {
