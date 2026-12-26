@@ -504,8 +504,8 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
       dwc2->dctl |= DCTL_SGONAK;
       while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {}
 
-      // Ditto here disable the endpoint.
-      dep->doepctl |= DOEPCTL_EPDIS | stall_mask;
+      // Ditto here disable the endpoint: with its NAK set, or STALL instead (Programming Guide v4.20a 7.5.1, 7.5.2)
+      dep->doepctl |= DOEPCTL_EPDIS | (stall ? EPCTL_STALL : EPCTL_SNAK);
       while ((dep->doepint & DOEPINT_EPDISD_Msk) == 0) {}
 
       dep->doepint = DOEPINT_EPDISD;
