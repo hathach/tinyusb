@@ -1677,6 +1677,39 @@ void test_msc_host_data_stall_keeps_bounced_tail(void) {
   TEST_ASSERT_EQUAL(28, complete_csw.data_residue);
 }
 
+// a Passed CSW claiming no residue after a short data stage: the bytes that never arrived are reported
+static void assert_short_data_residue(uint32_t reported, uint32_t expected) {
+  const msc_csw_t csw = {.signature = MSC_CSW_SIGNATURE, .tag = 0x1234, .data_residue = reported,
+                         .status = MSC_CSW_STATUS_PASSED};
+  reply_csw_raw(&csw);
+  TEST_ASSERT_EQUAL(1, complete_count);
+  TEST_ASSERT_EQUAL(MSC_CSW_STATUS_PASSED, complete_csw.status);
+  TEST_ASSERT_EQUAL(expected, complete_csw.data_residue);
+  assert_unfenced();
+}
+
+void test_msc_host_short_data_passed_reports_missing_bytes(void) {
+  enumerate_for_stall();
+  start_data_in_len(STALL_LEN);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, 512));
+  assert_short_data_residue(0, STALL_LEN - 512);
+}
+
+void test_msc_host_stalled_data_passed_reports_missing_bytes(void) {
+  enumerate_for_stall();
+  start_data_stalled(TUSB_DIR_IN_MASK, 512, record_complete);
+  complete_ctrl(XFER_RESULT_SUCCESS);
+  assert_short_data_residue(0, STALL_LEN - 512);
+}
+
+// all bytes moved, but the device processed or padded fewer (BOT 1.0 5.2)
+void test_msc_host_larger_device_residue_kept(void) {
+  enumerate_for_stall();
+  start_data_in_len(STALL_LEN);
+  TEST_ASSERT_TRUE(msch_xfer_cb(DADDR, EP_IN, XFER_RESULT_SUCCESS, STALL_LEN));
+  assert_short_data_residue(100, 100);
+}
+
 void test_msc_host_csw_stall_cleared_and_read_again(void) {
   enumerate_for_stall();
   start_no_data_cb(record_complete);

@@ -123,8 +123,9 @@ controller until the ``tuh_msc_complete_cb_t`` callback runs.  Check
 separate USB transfer result: a failed CBW, data or CSW transfer is reported
 through the CSW status, as below.  A Passed command may still have moved less
 data than requested: ``cb_data->csw->data_residue`` is the number of bytes that
-were not transferred or not processed.  A read or write of whole blocks is
-complete only if it is 0.
+were not transferred or not processed.  For a Passed or Failed CSW the driver
+raises it to at least the bytes the host did not transfer, even if the device
+reports less.  A read or write of whole blocks is complete only if it is 0.
 
 A device may STALL the data stage to end a command early, for example a read
 past the end of the disk.  The driver then clears the halt of that endpoint and

@@ -586,6 +586,9 @@ bool msch_xfer_cb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t event, uint32
       // BOT 1.0 §5.3.3.1: a Phase Error needs Reset Recovery
       if (csw->status == MSC_CSW_STATUS_PHASE_ERROR) {
         p_msc->desync = true;
+      } else {
+        // a device may pass a short data stage with residue 0: report at least the bytes that were not transferred
+        csw->data_residue = tu_max32(csw->data_residue, cbw->total_bytes - p_msc->data_xferred);
       }
       scsi_command_complete(dev_addr, p_msc);
       break;

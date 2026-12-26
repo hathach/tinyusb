@@ -65,8 +65,9 @@ uint32_t tuh_msc_get_block_size(uint8_t dev_addr, uint8_t lun);
 // Complete callback is invoked when SCSI op is complete.
 // return true if success, false if the interface is not configured or is fenced, cbw->lun is not below
 // tuh_msc_get_maxlun(), or there is already pending operation. The commands below also return false in these cases.
-// A STALLed data or status stage is cleared and the device's own CSW is reported. If that or the transport fails (the
-// causes are listed in docs/reference/class/msc.rst), the callback gets a locally built CSW with
+// A STALLed data or status stage is cleared and the device's own status is reported, for Passed and Failed with
+// data_residue raised to at least the bytes not transferred. If that or the transport fails (the causes are listed in
+// docs/reference/class/msc.rst), the callback gets a locally built CSW with
 // MSC_CSW_STATUS_PHASE_ERROR. After it, or after a Phase Error CSW of the device, the interface is fenced: every
 // further command is refused until tuh_msc_reset() succeeds or the device is re-enumerated. The failed command is not
 // retried.
