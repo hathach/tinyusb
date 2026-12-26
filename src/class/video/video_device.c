@@ -1172,7 +1172,7 @@ static int handle_video_stm_std_req(uint8_t rhport, uint8_t stage,
         (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
         bool const opened = _open_vs_itf(rhport, self, request->wValue);
         /* A frame without a payload pending lost its completion to a full event queue. */
-        bool const lost = self->bufsize && !_payload_pending(rhport, self);
+        bool const lost = opened && self->bufsize && !_payload_pending(rhport, self);
         (void)osal_mutex_unlock(_videod_mutex);
         if (lost) {
           _finish_frame(self, true);

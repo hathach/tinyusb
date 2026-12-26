@@ -512,6 +512,14 @@ void test_video_refused_set_interface_keeps_frame(void) {
   TEST_ASSERT_TRUE(videod_xfer_cb(0, 0x81, XFER_RESULT_SUCCESS, payload_length));
   TEST_ASSERT_EQUAL(2, submitted);
   TEST_ASSERT_EQUAL(0, aborted);
+
+  // also a frame whose completion was lost, until a setting is accepted
+  claimed = false;
+  TEST_ASSERT_FALSE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  TEST_ASSERT_EQUAL(0, aborted);
+  set_interface(0);
+  TEST_ASSERT_EQUAL(1, aborted);
+  deliver_frame();
 }
 
 // Built with a real mutex (TUP_MCU_MULTIPLE_CORE): a release callback run under the class lock

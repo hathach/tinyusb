@@ -104,9 +104,9 @@ an abort from full-frame completion.  A COMMIT keeps the queued payload and
 buffer ownership until that payload drains; if it was the final payload and
 succeeds, the frame completes normally.  An endpoint halt, refused continuation,
 or a COMMIT after the payload completion was lost releases the frame without
-waiting for a completion that will not arrive.  SET_INTERFACE on a bulk stream
-also waits for the queued payload, unless its completion was lost, and always
-aborts the frame.
+waiting for a completion that will not arrive.  An accepted SET_INTERFACE on a
+bulk stream also waits for the queued payload, unless its completion was lost,
+and always aborts the frame.
 
 A queued bulk payload drains only when the host reads the endpoint again.  A host
 that stops the stream for good never does: the driver then owns the frame, with
