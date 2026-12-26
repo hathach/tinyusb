@@ -1218,12 +1218,13 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
 
     case TUSB_REQ_SET_CONFIGURATION: {
       uint8_t const cfg_num = (uint8_t) p_request->wValue;
+      uint8_t const old_cfg_num = _usbd_dev.cfg_num; // read once: unplug ISR can clear it
 
       // Only process if new configure is different
-      if (_usbd_dev.cfg_num != cfg_num) {
-        if (_usbd_dev.cfg_num != 0) {
+      if (old_cfg_num != cfg_num) {
+        if (old_cfg_num != 0) {
           // already configured: need to clear all endpoints and driver first
-          TU_LOG_USBD("  Clear current Configuration (%u) before switching\r\n", _usbd_dev.cfg_num);
+          TU_LOG_USBD("  Clear current Configuration (%u) before switching\r\n", old_cfg_num);
 
           dcd_sof_enable(rhport, false);
           dcd_edpt_close_all(rhport);
