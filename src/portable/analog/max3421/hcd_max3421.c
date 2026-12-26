@@ -152,7 +152,8 @@ enum {
 };
 
 enum {
-  // NAKs one handler call retries with max_nak = 0 before it leaves the rest to the next frame, at 4 SPI accesses each
+  // With max_nak = 0, NAKs after which one handler call stops retrying; a later call resumes. A retry takes 4 SPI
+  // accesses, or more when it switches endpoints.
   HANDLER_NAK_MAX = 32
 };
 
