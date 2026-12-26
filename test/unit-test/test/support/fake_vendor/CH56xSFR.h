@@ -19,6 +19,7 @@ extern uint32_t test_usb_regs[0x90 / 4];
 #define R8_USB_DEV_AD    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x03))
 #define R16_USB_FRAME_NO (*(volatile uint16_t*) (USB_BASE_ADDR + 0x04))
 #define R8_USB_SUSPEND   (*(volatile uint8_t*) (USB_BASE_ADDR + 0x06))
+#define R8_USB_SPD_TYPE  (*(volatile uint8_t*) (USB_BASE_ADDR + 0x08))
 #define R8_USB_MIS_ST    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x09))
 #define R8_USB_INT_FG    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x0a))
 #define R8_USB_INT_ST    (*(volatile uint8_t*) (USB_BASE_ADDR + 0x0b))
@@ -62,6 +63,7 @@ extern uint32_t test_usb_regs[0x90 / 4];
 #define RB_UEP_T_TOG_1     (1 << 3)
 #define RB_UEP_T_TOG_MASK  0x18
 #define RB_USBBUS_SUSPEND  0x04
+#define RB_USBSPEED_MASK   0x03
 #define RB_USB_CLR_ALL     0x02
 #define RB_USB_DMA_EN      0x01
 #define RB_USB_IE_BUSRST   0x01
@@ -86,5 +88,7 @@ extern uint32_t test_usb_regs[0x90 / 4];
 #define UIS_TOKEN_IN       0x20
 #define UIS_TOKEN_OUT      0x00
 #define UIS_TOKEN_SOF      0x10
+#define UST_FS             0x00
+#define UST_HS             0x01
 
 #endif
