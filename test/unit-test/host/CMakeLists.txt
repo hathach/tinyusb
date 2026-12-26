@@ -39,6 +39,9 @@ endforeach ()
 add_host_test(test_wch_usbhs_v1_device31 ${CMAKE_CURRENT_LIST_DIR}/wch_usbhs_v1/test_hcd.c)
 target_compile_definitions(test_wch_usbhs_v1_device31 PRIVATE CFG_TUH_HUB=0 CFG_TUH_DEVICE_MAX=31)
 
+add_host_test(test_nrf5x_halt ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_halt.c)
+target_compile_options(test_nrf5x_halt PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+
 # Speed selection must work without BSP-provided BOARD_TUx_MAX_SPEED defaults.
 foreach (device_hs IN ITEMS 0 1)
   math(EXPR host_hs "1 - ${device_hs}")
@@ -95,8 +98,9 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
-add_host_test(test_nrf5x_halt ${CMAKE_CURRENT_LIST_DIR}/nrf5x/test_halt.c)
-target_compile_options(test_nrf5x_halt PRIVATE -Wno-pointer-to-int-cast) # EasyDMA pointers are never followed
+add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)
+# the driver stores DMA addresses in 32 bits; the test arms no transfer
+target_compile_options(test_ci_hs_sof PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
 
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
