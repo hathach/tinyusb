@@ -152,6 +152,9 @@ static ohci_ed_t * const p_ed_head[] = {
 
 static void ed_list_insert(ohci_ed_t * p_pre, ohci_ed_t * p_ed);
 static void ed_list_remove_by_addr(ohci_ed_t * p_head, uint8_t dev_addr);
+static void ed_reclaim_by_addr(uint8_t dev_addr);
+static void done_queue_fetch(void);
+static void done_list_drop(uint8_t dev_addr);
 static gtd_extra_data_t *gtd_get_extra_data(ohci_gtd_t const * const gtd);
 static ohci_ed_t* ed_from_addr(uint8_t dev_addr, uint8_t ep_addr);
 
@@ -276,22 +279,83 @@ tusb_speed_t hcd_port_speed_get(uint8_t hostid)
   return OHCI_REG->rhport_status_bit[hostid].low_speed_device_attached ? TUSB_SPEED_LOW : TUSB_SPEED_FULL;
 }
 
-// endpoints are tied to an address, which only reclaim after a long delay when enumerating
-// thus there is no need to make sure ED is not in HC's cahed as it will not for sure
+// Wait for the next frame. The controller writes HccaFrameNumber after the last packet of the old frame and before it
+// reads an ED for the new one (OHCI 1.0a 4.4.2.2). From then on it no longer uses the TDs and buffers of an ED skipped
+// or unlinked before, nor processes a list disabled before (5.2.7.1.2, 5.2.7.1.3, 7.1.2). Clearing and polling
+// HcInterruptStatus.SF does not work: on LPC4088 it still reads 1 right after the clear.
+// The guard ends it when no frame starts: the controller should then process no list, but nothing here proves it.
+static void wait_next_frame(void) {
+  TU_MEMORY_BARRIER(); // the ED and list changes reach the controller before the frame number is read
+  const uint16_t frame = hcd_dcache_uncached(&ohci_data.hcca)->frame_number;
+  for (uint32_t guard = 0; guard < 0x100000u; guard++) {
+    if (hcd_dcache_uncached(&ohci_data.hcca)->frame_number != frame) { break; }
+  }
+}
+
+// Wait until the controller no longer uses the device's EDs, skipped or unlinked before, and free their retired TDs: a
+// completion is reported from the ED of its TD, and a control TD has to leave the done queue before it is used again.
+// The queue is written to the HCCA at the frame boundary (DelayInterrupt is 0) once WDH is acknowledged (6.4.5.1). The
+// ISR cannot be waited for: a preempted task may hold the NVIC interrupt disabled. For the same reason the interrupts
+// that use the done list are masked in the controller, not in the NVIC.
+static void wait_ed_release(uint8_t dev_addr) {
+  const uint32_t done_int = OHCI_INT_WRITEBACK_DONEHEAD_MASK | OHCI_INT_SOF_MASK;
+  wait_next_frame();
+
+  OHCI_REG->interrupt_disable = done_int;
+  while (OHCI_REG->interrupt_enable & done_int) {}
+
+  // The guard ends it when no frame starts
+  for (uint32_t guard = 0; guard < 0x100000u; guard++) {
+    const bool is_queued = (OHCI_REG->done_head != 0); // read first: cleared after HccaDoneHead is written (4.4.2.3)
+    if (hcd_dcache_uncached(&ohci_data.hcca)->done_head != 0) {
+      // WDH is set after HccaDoneHead is written: an acknowledge in between would be lost and block the next queue
+      if (OHCI_REG->interrupt_status & OHCI_INT_WRITEBACK_DONEHEAD_MASK) {
+        done_queue_fetch();
+        OHCI_REG->interrupt_status = OHCI_INT_WRITEBACK_DONEHEAD_MASK;
+      }
+    } else if (!is_queued) {
+      break;
+    }
+  }
+
+  // usbh fails the closed device's transfers itself. The others' completions are left to the ISR, brought in by SF, set
+  // at every frame (6.5.3): queueing an event here could wait forever, as this task is the one that empties the queue.
+  done_list_drop(dev_addr);
+  OHCI_REG->interrupt_enable = (ohci_data.done_list != 0) ? done_int : OHCI_INT_WRITEBACK_DONEHEAD_MASK;
+}
+
+// Called in task context. Waits for the controller to release the device's EDs, so the buffers of their transfers can
+// be reused on return, also for a device still attached.
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  // TODO OHCI
   (void) rhport;
 
-  // addr0 serves as static head --> only set skip bit
+  // addr0 serves as static head: skip it and drop its TD, which would otherwise run when addr0 is opened again
   if (dev_addr == 0) {
     ohci_ed_t* ed = ed_control(0);
     ed->w0.skip = 1;
-  } else {
-    ed_list_remove_by_addr(p_ed_head[TUSB_XFER_CONTROL], dev_addr); // remove control
-    ed_list_remove_by_addr(p_ed_head[TUSB_XFER_BULK], dev_addr); // remove bulk
-    ed_list_remove_by_addr(p_ed_head[TUSB_XFER_INTERRUPT], dev_addr); // remove interrupt
-    // TODO remove ISO
+    wait_ed_release(0);
+    ed->td_head.address = 0;
+    return;
   }
+
+  // 5.2.7.1.2 Removing
+  const uint32_t list_enable = OHCI_CONTROL_LIST_CONTROL_ENABLE_MASK | OHCI_CONTROL_LIST_BULK_ENABLE_MASK;
+  ed_list_remove_by_addr(p_ed_head[TUSB_XFER_CONTROL], dev_addr); // remove control
+  ed_list_remove_by_addr(p_ed_head[TUSB_XFER_BULK], dev_addr); // remove bulk
+  ed_list_remove_by_addr(p_ed_head[TUSB_XFER_INTERRUPT], dev_addr); // remove interrupt
+  // TODO remove ISO
+  OHCI_REG->control &= ~list_enable;
+  wait_ed_release(dev_addr);
+
+  ed_reclaim_by_addr(dev_addr);
+
+  // The current ED pointers may hold a removed ED. 6.4.2.2: with CurrentED = 0 the HC restarts from the head only if
+  // the list's filled bit is set, which the interrupted traversal may have consumed while other EDs have TDs queued.
+  OHCI_REG->control_current_ed = 0;
+  OHCI_REG->bulk_current_ed = 0;
+  OHCI_REG->command_status_bit.control_list_filled = 1;
+  OHCI_REG->command_status_bit.bulk_list_filled = 1;
+  OHCI_REG->control |= list_enable;
 }
 
 //--------------------------------------------------------------------+
@@ -398,31 +462,30 @@ static void ed_list_remove_by_addr(ohci_ed_t * p_head, uint8_t dev_addr) {
 
       // unlink ed, will also move up p_prev
       p_prev->next = ed->next;
-
-      // Control endpoints (EP number 0) are statically allocated with the device which are only reused
-      // after connection of another device long after HC has finished with them now, these can be freed immediately.
-      if (ed->w0.ep_number != 0) {
-        // Mask SOF so an earlier removal's reclaim cannot run, and re-enable bulk, between here and
-        // publishing this ED: that would leave the list disabled with nothing left to reclaim.
-        OHCI_REG->interrupt_disable = OHCI_INT_SOF_MASK;
-
-        // 5.2.7.1.2 Removing: disable bulk first, then wait until the frame after that to reclaim
-        if (p_head == p_ed_head[TUSB_XFER_BULK]) {
-          OHCI_REG->control &= ~OHCI_CONTROL_LIST_BULK_ENABLE_MASK;
-        }
-        ohci_data.reclaim_frame = (uint16_t)(OHCI_REG->frame_number + 1);
-        ed->w0.is_reclaiming = 1;
-
-        // Clear any pending SOF first to wait for the next frame.
-        OHCI_REG->interrupt_status = OHCI_INT_SOF_MASK;
-        OHCI_REG->interrupt_enable = OHCI_INT_SOF_MASK;
-      } else {
-        ed->w0.used = 0;
-        ed->w0.skip = 0;
-      }
     } else {
       p_prev = ed;
     }
+  }
+}
+
+// Free the EDs removed from the lists and their TDs, once the controller no longer uses them
+static void ed_reclaim_by_addr(uint8_t dev_addr) {
+  ed_control(dev_addr)->w0.used = 0;
+
+  for (size_t i = 0; i < ED_MAX; i++) {
+    ohci_ed_t* ed = hcd_dcache_uncached(&ohci_data.ed_pool[i]);
+    if (!ed->w0.used || ed->w0.dev_addr != dev_addr) {
+      continue;
+    }
+
+    uint32_t td_addr = ed->td_head.address & ~0x0Fu;
+    while (td_addr) {
+      ohci_gtd_t* gtd = (ohci_gtd_t*)_virt_addr((void*)(uintptr_t)td_addr); // TODO: ITD once implemented
+      td_addr = (td_addr == ed->td_tail) ? 0 : gtd->next;
+      gtd->used = 0; // last: a higher priority task may take the TD at once
+    }
+
+    ed->w0.used = 0;
   }
 }
 
@@ -570,12 +633,16 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
   ohci_ed_t * const p_ed = ed_from_addr(dev_addr, ep_addr);
   TU_ASSERT(p_ed);
 
-  ohci_ed_word2_t td_head = p_ed->td_head;
   // OHCI 1.0a §4.2.3: HeadP, toggleCarry and Halted may only be written while the ED is halted, skipped or unlinked
-  TU_VERIFY(td_head.halted);
+  if (!p_ed->td_head.halted) {
+    p_ed->w0.skip = 1;
+    wait_next_frame();
+  }
+  ohci_ed_word2_t td_head = p_ed->td_head;
   td_head.toggle = 0; // reset data toggle
   td_head.halted = 0;
   p_ed->td_head = td_head;
+  p_ed->w0.skip = 0;
 
   if (TUSB_XFER_BULK == ed_get_xfer_type(p_ed->w0)) {
     OHCI_REG->command_status_bit.bulk_list_filled = 1;
@@ -597,8 +664,6 @@ static ohci_td_item_t* list_reverse(ohci_td_item_t* td_head) {
   ohci_td_item_t* td_reverse_head = NULL;
   while(td_head != NULL) {
     td_head = _virt_addr(td_head);
-    const uint32_t item_size = is_itd(td_head) ? sizeof(ohci_itd_t) : sizeof(ohci_gtd_t);
-    hcd_dcache_invalidate(td_head, item_size);
     const uint32_t next = td_head->next;
 
     // make current's item become reverse's first item
@@ -645,12 +710,49 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t gtd_xfer_byte_left(uint32_t buffer_
          tu_offset4k(buffer_end) - tu_offset4k(current_buffer) + 1;
 }
 
-static void done_queue_isr(uint8_t hostid) {
-  (void)hostid;
+// Move the retired TDs from HccaDoneHead to the done list. Both have the last completed TD first. Called by the ISR, or
+// by a task that masked the interrupts for the done list.
+static void done_queue_fetch(void) {
+  ohci_hcca_t* const hcca = hcd_dcache_uncached(&ohci_data.hcca);
+  uint32_t head = tu_align16(hcca->done_head);
+  volatile uint32_t* p_next = &head;
 
-  // done head is written in reversed order of completion --> need to reverse the done queue first
-  ohci_td_item_t* td_head = list_reverse((ohci_td_item_t*)tu_align16(ohci_data.hcca.done_head));
-  ohci_data.hcca.done_head = 0;
+  while (*p_next != 0) {
+    ohci_td_item_t* item = (ohci_td_item_t*)_virt_addr((void*)(uintptr_t)*p_next);
+    hcd_dcache_invalidate(item, is_itd(item) ? sizeof(ohci_itd_t) : sizeof(ohci_gtd_t));
+    ohci_gtd_t* gtd = (ohci_gtd_t*)item; // TODO: ITD once implemented
+    if (gtd->done) {
+      break; // LPC546xx errata USB.5: NextTD of a failed TD may lead to a TD already on the list, which would loop
+    }
+    gtd->done = 1;
+    p_next = &gtd->next;
+  }
+
+  *p_next = ohci_data.done_list;
+  ohci_data.done_list = head;
+  hcca->done_head = 0;
+}
+
+// Free the device's TDs on the done list without reporting them. Called by a task that masked the interrupts for it.
+static void done_list_drop(uint8_t dev_addr) {
+  volatile uint32_t* p_next = &ohci_data.done_list;
+  while (*p_next != 0) {
+    ohci_gtd_t* gtd = (ohci_gtd_t*)_virt_addr((void*)(uintptr_t)*p_next);
+    if (gtd_get_ed(gtd)->w0.dev_addr == dev_addr) {
+      *p_next = gtd->next;
+      gtd->used = 0; // last: a higher priority task may take the TD at once
+    } else {
+      p_next = &gtd->next;
+    }
+  }
+}
+
+// Report and free the TDs on the done list. Called by the ISR only: no task can take a TD between its free and the
+// reads after it.
+static void done_list_report(void) {
+  // the list is in reversed order of completion
+  ohci_td_item_t* td_head = list_reverse((ohci_td_item_t*)(uintptr_t)ohci_data.done_list);
+  ohci_data.done_list = 0;
 
   while (td_head != NULL) {
     // TODO check if td_head is iso td
@@ -673,6 +775,7 @@ static void done_queue_isr(uint8_t hostid) {
 }
 
 void hcd_int_handler(uint8_t hostid, bool in_isr) {
+  (void)hostid;
   (void)in_isr;
   uint32_t const int_en = OHCI_REG->interrupt_enable;
   uint32_t const int_status = OHCI_REG->interrupt_status & int_en;
@@ -681,65 +784,8 @@ void hcd_int_handler(uint8_t hostid, bool in_isr) {
     return;
   }
 
-  // Disable MIE as per OHCI spec 5.3
-  OHCI_REG->interrupt_disable = OHCI_INT_MASTER_ENABLE_MASK;
-
-  // Start of frame (SOF). Signed subtraction handles frame number rollover and delayed interrupts.
-  if ((int_status & OHCI_INT_SOF_MASK) &&
-      ((int16_t)((uint16_t)OHCI_REG->frame_number - ohci_data.reclaim_frame) >= 0)) {
-    OHCI_REG->interrupt_disable = OHCI_INT_SOF_MASK;
-
-    bool re_enable_lists = false;
-
-    for (size_t i = 0; i < ED_MAX; i++) {
-      ohci_ed_t* ed = hcd_dcache_uncached(&ohci_data.ed_pool[i]);
-      if (ed->w0.used && ed->w0.is_reclaiming) {
-        TU_ASSERT(ed->w0.skip == 1, );
-        TU_ASSERT(ed->w0.ep_number != 0, );
-
-        // Reclaim orphaned TDs
-        uint32_t td_addr = ed->td_head.address & ~0x0F;
-        while (td_addr) {
-          if (!ed->w0.is_iso) {
-            ohci_gtd_t *gtd = (ohci_gtd_t*)_virt_addr((void*)(uintptr_t)td_addr);
-            gtd->used = 0;
-          } else {
-            // TODO: Free ITD once implemented
-          }
-
-          if (td_addr == ed->td_tail) {
-            break;
-          }
-          td_addr = ((ohci_td_item_t*)_virt_addr((void*)(uintptr_t)td_addr))->next;
-        }
-
-        ed->w0.is_reclaiming = 0;
-        ed->w0.used = 0;
-        ed->w0.skip = 0;
-
-        re_enable_lists = true;
-      }
-    }
-
-    if (re_enable_lists) {
-      // 5.2.7.1.2 Removing
-      // Reset current ED pointers and re-enable lists
-      // Once the next frame has started, the HcControlCurrentED or HcBulkCurrentED register should be adjusted so
-      // that it does not point to the Endpoint Descriptor being removed (for simplicity you may just write
-      // a zero to the register);
-      if (!(OHCI_REG->control & OHCI_CONTROL_LIST_CONTROL_ENABLE_MASK)) {
-        OHCI_REG->control_current_ed = 0;
-        OHCI_REG->control |= OHCI_CONTROL_LIST_CONTROL_ENABLE_MASK;
-      }
-      if (!(OHCI_REG->control & OHCI_CONTROL_LIST_BULK_ENABLE_MASK)) {
-        // 6.4.2.2: with BulkCurrentED = 0 the HC restarts from the head only if BLF is set, and BLF may
-        // have been consumed by the interrupted traversal while another ED still has TDs queued.
-        OHCI_REG->bulk_current_ed = 0;
-        OHCI_REG->command_status_bit.bulk_list_filled = 1;
-        OHCI_REG->control |= OHCI_CONTROL_LIST_BULK_ENABLE_MASK;
-      }
-    }
-  }
+  // Disable MIE as per OHCI spec 5.3, and SF, which wait_ed_release() enables for one interrupt
+  OHCI_REG->interrupt_disable = OHCI_INT_MASTER_ENABLE_MASK | (int_status & OHCI_INT_SOF_MASK);
 
   // Frame number overflow
   if (int_status & OHCI_INT_FRAME_OVERFLOW_MASK) {
@@ -770,7 +816,10 @@ void hcd_int_handler(uint8_t hostid, bool in_isr) {
 
   //------------- Transfer Complete -------------//
   if (int_status & OHCI_INT_WRITEBACK_DONEHEAD_MASK) {
-    done_queue_isr(hostid);
+    done_queue_fetch();
+  }
+  if (int_status & (OHCI_INT_WRITEBACK_DONEHEAD_MASK | OHCI_INT_SOF_MASK)) {
+    done_list_report();
   }
 
   OHCI_REG->interrupt_status = int_status; // Acknowledge handled interrupt
