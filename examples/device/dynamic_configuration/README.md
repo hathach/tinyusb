@@ -36,10 +36,10 @@ Notable `tusb_config.h` settings (both personalities share one config):
 #define CFG_TUD_CDC              1
 #define CFG_TUD_MSC              1
 #define CFG_TUD_MIDI             1
-#define CFG_TUD_CDC_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
-#define CFG_TUD_CDC_TX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
-#define CFG_TUD_MIDI_RX_BUFSIZE  (TUD_OPT_HIGH_SPEED ? 512 : 64)
-#define CFG_TUD_MIDI_TX_BUFSIZE  (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#define CFG_TUD_CDC_RX_BUFSIZE   TUD_EPSIZE_BULK_MAX
+#define CFG_TUD_CDC_TX_BUFSIZE   TUD_EPSIZE_BULK_MAX
+#define CFG_TUD_MIDI_RX_BUFSIZE  TUD_EPSIZE_BULK_MAX
+#define CFG_TUD_MIDI_TX_BUFSIZE  TUD_EPSIZE_BULK_MAX
 #define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 1024 : 512)
 ```
 

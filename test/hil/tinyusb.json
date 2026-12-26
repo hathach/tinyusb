@@ -30,7 +30,6 @@
                     "device/cdc_msc_freertos",
                     "device/cdc_msc_throughput",
                     "device/dfu_runtime",
-                    "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
                     "device/usbtest"
@@ -82,7 +81,6 @@
                     "device/cdc_msc_freertos",
                     "device/cdc_msc_throughput",
                     "device/dfu_runtime",
-                    "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
                     "device/usbtest",
@@ -105,7 +103,6 @@
                     "device/cdc_msc_freertos",
                     "device/cdc_msc_throughput",
                     "device/dfu_runtime",
-                    "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
                     "device/usbtest"
