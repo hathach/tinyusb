@@ -17,8 +17,6 @@ static const dwc2_controller_t _dwc2_controller[] = {
 };
 #define DWC2_REG(rhport) ((void) (rhport), &test_regs)
 
-static unsigned core_inits;
-
 static void dwc2_remote_wakeup_delay(void) {}
 
 static void dfifo_flush_tx(dwc2_regs_t* dwc2, uint8_t fnum) {
@@ -51,7 +49,6 @@ static bool dwc2_core_init(uint8_t rhport, bool is_hs_phy, bool is_dma) {
   (void) rhport;
   (void) is_hs_phy;
   (void) is_dma;
-  core_inits++;
   return true;
 }
 
