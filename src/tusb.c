@@ -289,23 +289,30 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return true;
 }
 
-const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
-                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+const uint8_t *tu_desc_edpt_next(const uint8_t *p_desc, const uint8_t *desc_end) {
+  do {
+    p_desc = tu_desc_next(p_desc);
+  } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
+           TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  return p_desc;
+}
+
+const uint8_t *tu_desc_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                                       uint8_t xfer_type, const tusb_desc_endpoint_t **ep_out,
+                                       const tusb_desc_endpoint_t **ep_in) {
   TU_ASSERT(ep_count == 1 || ep_count == 2, NULL);
   *ep_out = NULL;
   *ep_in  = NULL;
   for (uint8_t i = 0; i < ep_count; i++) {
-    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), NULL);
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
     const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer, NULL);
+    TU_ASSERT(xfer_type == desc_ep->bmAttributes.xfer, NULL);
     const tusb_desc_endpoint_t **slot = (TUSB_DIR_IN == tu_edpt_dir(desc_ep->bEndpointAddress)) ? ep_in : ep_out;
     TU_ASSERT(*slot == NULL, NULL);
     *slot = desc_ep;
     // class-specific and companion descriptors extend the endpoint they follow (USB 2.0 9.5, USB 3.2 9.6.7)
-    do {
-      p_desc = tu_desc_next(p_desc);
-    } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
-             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+    p_desc = tu_desc_edpt_next(p_desc, desc_end);
   }
   return p_desc;
 }

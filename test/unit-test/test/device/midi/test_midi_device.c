@@ -109,15 +109,15 @@ void test_open_endpoint_without_cs_endpoint_keeps_next_endpoint(void) {
 }
 
 // declare one endpoint in the MIDIStreaming interface of a descriptor that starts with MIDI_HEAD
-static void set_single_endpoint(uint8_t* desc) {
+static void set_endpoint_count(uint8_t* desc, uint8_t count) {
   tusb_desc_interface_t* desc_midi = (tusb_desc_interface_t*) &desc[2 * ITF_LEN]; // after the audio control interface
   TEST_ASSERT_EQUAL(AUDIO_SUBCLASS_MIDI_STREAMING, desc_midi->bInterfaceSubClass);
-  desc_midi->bNumEndpoints = 1;
+  desc_midi->bNumEndpoints = count;
 }
 
 void test_open_single_direction(void) {
   uint8_t desc[] = { MIDI_HEAD, AUDIO_EP(EP_IN, 64), CS_EP(3), NEXT_ITF };
-  set_single_endpoint(desc);
+  set_endpoint_count(desc, 1);
   host_bus_reset();
   TEST_ASSERT_EQUAL(sizeof(desc) - ITF_LEN, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(1, opened_count);
@@ -126,7 +126,7 @@ void test_open_single_direction(void) {
 // a declared endpoint that is missing fails the open: the next interface's is not taken for it
 void test_open_missing_endpoint_leaves_following_interface(void) {
   uint8_t desc[] = { MIDI_HEAD, NEXT_ITF, AUDIO_EP(EP_IN, 64) };
-  set_single_endpoint(desc);
+  set_endpoint_count(desc, 1);
   host_bus_reset();
   TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(0, opened_count);
@@ -135,7 +135,7 @@ void test_open_missing_endpoint_leaves_following_interface(void) {
 void test_open_missing_endpoint_leaves_following_association(void) {
   uint8_t desc[] = { MIDI_HEAD, 8, TUSB_DESC_INTERFACE_ASSOCIATION, 2, 1, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
                      AUDIO_EP(EP_IN, 64) };
-  set_single_endpoint(desc);
+  set_endpoint_count(desc, 1);
   host_bus_reset();
   TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, sizeof(desc)));
   TEST_ASSERT_EQUAL(0, opened_count);
@@ -145,8 +145,8 @@ void test_open_missing_endpoint_leaves_following_association(void) {
 static void expect_two_single_direction(uint8_t ep1, uint8_t ep2) {
   uint8_t desc1[] = { MIDI_HEAD, AUDIO_EP(ep1, 64), CS_EP(3) };
   uint8_t desc2[] = { MIDI_HEAD, AUDIO_EP(ep2, 64), CS_EP(3) };
-  set_single_endpoint(desc1);
-  set_single_endpoint(desc2);
+  set_endpoint_count(desc1, 1);
+  set_endpoint_count(desc2, 1);
   host_bus_reset();
   TEST_ASSERT_EQUAL(sizeof(desc1), midid_open(RHPORT, (const tusb_desc_interface_t*) desc1, sizeof(desc1)));
   TEST_ASSERT_EQUAL(sizeof(desc2), midid_open(RHPORT, (const tusb_desc_interface_t*) desc2, sizeof(desc2)));
@@ -161,4 +161,23 @@ void test_open_two_in_only_interfaces(void) {
 
 void test_open_two_out_only_interfaces(void) {
   expect_two_single_direction(0x01, 0x02);
+}
+
+// one bulk endpoint per direction is supported: an interface with more is refused before any opens
+static void expect_refused(uint8_t* desc, uint16_t len, uint8_t ep_count) {
+  set_endpoint_count(desc, ep_count);
+  host_bus_reset();
+  TEST_ASSERT_EQUAL(0, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, len));
+  TEST_ASSERT_EQUAL(0, opened_count);
+}
+
+void test_open_two_endpoints_in_one_direction_is_refused(void) {
+  uint8_t desc[] = { MIDI_HEAD, AUDIO_EP(0x81, 64), CS_EP(3), AUDIO_EP(0x82, 64), CS_EP(3) };
+  expect_refused(desc, sizeof(desc), 2);
+}
+
+void test_open_three_endpoints_is_refused(void) {
+  uint8_t desc[] = { MIDI_HEAD, AUDIO_EP(EP_OUT, 64), CS_EP(1), AUDIO_EP(0x81, 64), CS_EP(3), AUDIO_EP(0x82, 64),
+                     CS_EP(3) };
+  expect_refused(desc, sizeof(desc), 3);
 }

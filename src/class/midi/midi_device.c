@@ -437,21 +437,12 @@ void midid_reset(uint8_t rhport) {
   }
 }
 
+// ep_addr 0 finds a free slot: both directions closed, since an interface may have a single one
 TU_ATTR_ALWAYS_INLINE static inline uint8_t find_midi_itf(uint8_t ep_addr) {
   for (uint8_t idx = 0; idx < CFG_TUD_MIDI; idx++) {
-    const midid_interface_t *p_midi = &_midid_itf[idx];
-    if (ep_addr == p_midi->ep_stream.rx.ep_addr || ep_addr == p_midi->ep_stream.tx.ep_addr) {
-      return idx;
-    }
-  }
-  return TUSB_INDEX_INVALID_8;
-}
-
-// a slot is free only when both streams are closed: an interface may have a single direction
-TU_ATTR_ALWAYS_INLINE static inline uint8_t find_unused_midi_itf(void) {
-  for (uint8_t idx = 0; idx < CFG_TUD_MIDI; idx++) {
-    const midid_interface_t *p_midi = &_midid_itf[idx];
-    if (!tu_edpt_stream_is_opened(&p_midi->ep_stream.rx) && !tu_edpt_stream_is_opened(&p_midi->ep_stream.tx)) {
+    const uint8_t ep_rx = _midid_itf[idx].ep_stream.rx.ep_addr;
+    const uint8_t ep_tx = _midid_itf[idx].ep_stream.tx.ep_addr;
+    if ((ep_addr == 0) ? (ep_rx == 0 && ep_tx == 0) : (ep_addr == ep_rx || ep_addr == ep_tx)) {
       return idx;
     }
   }
@@ -484,7 +475,7 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
               AUDIO_FUNC_PROTOCOL_CODE_UNDEF == desc_midi->bInterfaceProtocol,
             0);
 
-  uint8_t idx = find_unused_midi_itf();
+  uint8_t idx = find_midi_itf(0);
   TU_ASSERT(idx < CFG_TUD_MIDI, 0);
   midid_interface_t *p_midi = &_midid_itf[idx];
 
@@ -492,15 +483,11 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
   p_midi->itf_num = desc_midi->bInterfaceNumber;
   (void) p_midi->itf_num;
 
-  // Skip to the first endpoint, without leaving this interface
-  do {
-    p_desc = tu_desc_next(p_desc);
-  } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
-           TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
 
   const tusb_desc_endpoint_t *ep_out;
   const tusb_desc_endpoint_t *ep_in;
-  p_desc = tu_edpt_pair_parse(p_desc, desc_end, desc_midi->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, desc_midi->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
   TU_VERIFY(p_desc, 0); // the parser asserted
 
   if (ep_out != NULL) {

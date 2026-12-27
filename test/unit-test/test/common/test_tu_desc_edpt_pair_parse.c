@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-// tu_edpt_pair_parse(): ep_count endpoints of one transfer type, one per direction, each with its extending descriptors
+// tu_desc_edpt_pair_parse(): ep_count endpoints of one transfer type, one per direction, each with its extending
+// descriptors
 
 #include "unity.h"
 
@@ -54,7 +55,7 @@ static const tusb_desc_endpoint_t *out_desc;
 static const tusb_desc_endpoint_t *in_desc;
 
 static const uint8_t *parse(const uint8_t *desc, size_t len, uint8_t ep_count, uint8_t xfer_type) {
-  return tu_edpt_pair_parse(desc, desc + len, ep_count, xfer_type, &out_desc, &in_desc);
+  return tu_desc_edpt_pair_parse(desc, desc + len, ep_count, xfer_type, &out_desc, &in_desc);
 }
 
 void setUp(void) {

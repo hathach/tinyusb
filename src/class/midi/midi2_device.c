@@ -822,10 +822,12 @@ void midi2d_reset(uint8_t rhport) {
   }
 }
 
+// ep_addr 0 finds a free slot: both directions closed, since an interface may have a single one
 TU_ATTR_ALWAYS_INLINE static inline uint8_t find_midi2_itf(uint8_t ep_addr) {
   for (uint8_t idx = 0; idx < CFG_TUD_MIDI2; idx++) {
-    const midi2d_interface_t* p_midi = &_midi2d_itf[idx];
-    if (ep_addr == p_midi->ep_stream.rx.ep_addr || ep_addr == p_midi->ep_stream.tx.ep_addr) {
+    const uint8_t ep_rx = _midi2d_itf[idx].ep_stream.rx.ep_addr;
+    const uint8_t ep_tx = _midi2d_itf[idx].ep_stream.tx.ep_addr;
+    if ((ep_addr == 0) ? (ep_rx == 0 && ep_tx == 0) : (ep_addr == ep_rx || ep_addr == ep_tx)) {
       return idx;
     }
   }
@@ -874,49 +876,39 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
   p_midi->protocol    = _gtb_protocol(p_midi);
   p_midi->negotiated  = false;
 
-  p_desc = tu_desc_next(p_desc);
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
 
-  // Skip class-specific descriptors
-  while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
-    p_desc = tu_desc_next(p_desc);
+  // setting 0 is the USB MIDI 1.0 one, whose endpoints are bulk (USB MIDI 2.0 3.1.1)
+  const tusb_desc_endpoint_t* desc_epout;
+  const tusb_desc_endpoint_t* desc_epin;
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, desc_midi->bNumEndpoints, TUSB_XFER_BULK, &desc_epout,
+                                   &desc_epin);
+  TU_VERIFY(p_desc, 0); // the parser asserted
+
+  // The rx stream arms one packet into its buffer, CFG_TUD_MIDI2_RX_EPSIZE, which must hold it (512 bytes for
+  // bulk at high speed): else a full packet writes past it. Failing here fails the open, so SET_CONFIGURATION
+  // stalls. A dedicated hw FIFO has no RAM buffer
+  tu_edpt_stream_t* stream_rx = &p_midi->ep_stream.rx;
+  TU_ASSERT(TUD_VALIDATE_BASIC(desc_epout == NULL || stream_rx->ep_buf == NULL ||
+                               tu_edpt_rx_buf_fits(desc_epout, CFG_TUD_MIDI2_RX_EPSIZE, false)),
+            0);
+#if CFG_TUD_EDPT_DEDICATED_HWFIFO == 0
+  // _tx_start_xfer copies up to a packet into ep_buf, CFG_TUD_MIDI2_TX_EPSIZE
+  TU_ASSERT(TUD_VALIDATE_BASIC(desc_epin == NULL || tu_edpt_packet_size(desc_epin) <= CFG_TUD_MIDI2_TX_EPSIZE), 0);
+#endif
+
+  if (desc_epout != NULL) {
+    TU_ASSERT(usbd_edpt_open(rhport, desc_epout), 0);
+    tu_edpt_stream_open(stream_rx, rhport, desc_epout, tu_edpt_packet_size(desc_epout));
+    tu_edpt_stream_clear(stream_rx);
+    TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0);
   }
 
-  // Find and open endpoint descriptors
-  uint8_t found_ep = 0;
-  while ((found_ep < desc_midi->bNumEndpoints) && tu_desc_in_bounds(p_desc, desc_end)) {
-    if (TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
-      TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
-      const tusb_desc_endpoint_t* desc_ep = (const tusb_desc_endpoint_t*) p_desc;
-      const uint16_t mps = tu_edpt_packet_size(desc_ep);
-      // the rx stream and the TX ZLP check mask with mps - 1, but an Interrupt endpoint size need not be a power of 2
-      TU_ASSERT(TUD_VALIDATE_BASIC(tu_is_power_of_two(mps)), 0);
-      TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
-      const uint8_t ep_addr = desc_ep->bEndpointAddress;
-
-      if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
-#if CFG_TUD_EDPT_DEDICATED_HWFIFO == 0
-        // _tx_start_xfer copies up to mps bytes into ep_buf, CFG_TUD_MIDI2_TX_EPSIZE
-        TU_ASSERT(TUD_VALIDATE_BASIC(mps <= CFG_TUD_MIDI2_TX_EPSIZE), 0);
-#endif
-        p_midi->ep_stream.tx.ep_addr = ep_addr;
-        p_midi->ep_stream.tx.mps = mps;
-        tu_fifo_clear(&p_midi->ep_stream.tx.ff);
-      } else {
-        // The rx stream arms one packet into its buffer, CFG_TUD_MIDI2_RX_EPSIZE, which must hold it (512 bytes for
-        // bulk at high speed): else a full packet writes past it. Failing here fails the open, so SET_CONFIGURATION
-        // stalls. A dedicated hw FIFO has no RAM buffer
-        TU_ASSERT(TUD_VALIDATE_BASIC(p_midi->ep_stream.rx.ep_buf == NULL ||
-                                     tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_MIDI2_RX_EPSIZE, false)),
-                  0);
-        tu_edpt_stream_open(&p_midi->ep_stream.rx, rhport, desc_ep, mps);
-        tu_edpt_stream_clear(&p_midi->ep_stream.rx);
-        TU_ASSERT(tu_edpt_stream_read_xfer(&p_midi->ep_stream.rx) > 0, 0);
-      }
-
-      found_ep++;
-    }
-
-    p_desc = tu_desc_next(p_desc);
+  if (desc_epin != NULL) {
+    TU_ASSERT(usbd_edpt_open(rhport, desc_epin), 0);
+    p_midi->ep_stream.tx.ep_addr = desc_epin->bEndpointAddress;
+    p_midi->ep_stream.tx.mps     = tu_edpt_packet_size(desc_epin);
+    tu_fifo_clear(&p_midi->ep_stream.tx.ff);
   }
 
   // Skip remaining descriptors (alt setting 1, CS endpoints, GTB)
@@ -927,7 +919,10 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
     if (dtype == TUSB_DESC_INTERFACE) {
       const tusb_desc_interface_t* next_itf = (const tusb_desc_interface_t*) p_desc;
       // Continue only if this is an alternate setting of our own interface
-      if (next_itf->bInterfaceNumber != desc_midi->bInterfaceNumber) break;
+      if (tu_desc_len(p_desc) < sizeof(tusb_desc_interface_t) ||
+          next_itf->bInterfaceNumber != desc_midi->bInterfaceNumber) {
+        break;
+      }
     } else if (dtype != TUSB_DESC_CS_INTERFACE && dtype != TUSB_DESC_CS_ENDPOINT &&
                dtype != TUSB_DESC_ENDPOINT && dtype != TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) {
       break;

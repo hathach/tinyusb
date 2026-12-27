@@ -98,11 +98,14 @@ TU_ATTR_WEAK void tud_cdc_send_break_cb(uint8_t itf, uint16_t duration_ms) {
 //--------------------------------------------------------------------+
 static cdcd_interface_t _cdcd_itf[CFG_TUD_CDC];
 
+// ep_addr 0 finds a free slot, one with no endpoint: the notification one and each data direction are optional
 TU_ATTR_ALWAYS_INLINE static inline uint8_t find_cdc_itf(uint8_t ep_addr) {
   for (uint8_t idx = 0; idx < CFG_TUD_CDC; idx++) {
-    const cdcd_interface_t *p_cdc = &_cdcd_itf[idx];
-    if (ep_addr == p_cdc->rx_stream.ep_addr || ep_addr == p_cdc->tx_stream.ep_addr ||
-        (ep_addr == p_cdc->ep_notify && ep_addr != 0)) {
+    const uint8_t ep_rx     = _cdcd_itf[idx].rx_stream.ep_addr;
+    const uint8_t ep_tx     = _cdcd_itf[idx].tx_stream.ep_addr;
+    const uint8_t ep_notify = _cdcd_itf[idx].ep_notify;
+    if ((ep_addr == 0) ? (ep_rx == 0 && ep_tx == 0 && ep_notify == 0)
+                       : (ep_addr == ep_rx || ep_addr == ep_tx || ep_addr == ep_notify)) {
       return idx;
     }
   }
@@ -285,7 +288,7 @@ uint16_t cdcd_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, uint16
               CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL == itf_desc->bInterfaceSubClass,
             0);
 
-  const uint8_t cdc_id = find_cdc_itf(0); // Find available interface
+  const uint8_t cdc_id = find_cdc_itf(0);
   TU_ASSERT(cdc_id < CFG_TUD_CDC, 0);
   cdcd_interface_t *p_cdc = &_cdcd_itf[cdc_id];
 
@@ -293,75 +296,62 @@ uint16_t cdcd_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, uint16
   p_cdc->rhport = rhport;
   p_cdc->itf_num = itf_desc->bInterfaceNumber;
 
-  const uint8_t *p_desc   = (const uint8_t *)itf_desc;
-  const uint8_t *desc_end = p_desc + max_len;
-
-  // Skip all class-specific descriptor
-  p_desc = tu_desc_next(itf_desc);
-  while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
-    p_desc = tu_desc_next(p_desc);
-  }
+  const uint8_t *desc_end = (const uint8_t *)itf_desc + max_len;
+  const uint8_t *p_desc   = tu_desc_edpt_next((const uint8_t *)itf_desc, desc_end);
 
   // notification endpoint (optional)
-  if (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
-    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
+  if (tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
     const tusb_desc_endpoint_t* desc_ep = (const tusb_desc_endpoint_t*) p_desc;
     TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
     p_cdc->ep_notify = desc_ep->bEndpointAddress;
 
-    p_desc = tu_desc_next(p_desc);
-    p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
+    p_desc = tu_desc_edpt_next(p_desc, desc_end);
   }
 
   //------------- Data Interface (optional) -------------//
-  if (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_INTERFACE == tu_desc_type(p_desc)) {
-    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
+  if (tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+      TUSB_DESC_INTERFACE == tu_desc_type(p_desc)) {
     const tusb_desc_interface_t *data_itf_desc = (const tusb_desc_interface_t *)p_desc;
     if (TUSB_CLASS_CDC_DATA == data_itf_desc->bInterfaceClass) {
-      for (uint8_t e = 0; e < data_itf_desc->bNumEndpoints; e++) {
-        p_desc = tu_desc_next(p_desc);
-        p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
-        TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)), 0);
+      const tusb_desc_endpoint_t *desc_epout = NULL;
+      const tusb_desc_endpoint_t *desc_epin  = NULL;
+      p_desc = tu_desc_next(p_desc);
+      if (data_itf_desc->bNumEndpoints > 0) {
+        p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, data_itf_desc->bNumEndpoints, TUSB_XFER_BULK, &desc_epout,
+                                         &desc_epin);
+        TU_VERIFY(p_desc, 0); // the parser asserted
+      }
 
-        const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-        TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && TUSB_XFER_BULK == desc_ep->bmAttributes.xfer, 0);
+      if (desc_epout != NULL) {
+        tu_edpt_stream_t *stream_rx = &p_cdc->rx_stream;
         // The rx stream arms the whole packets that fit its buffer, at least one (tu_edpt_stream_read_xfer()): the
         // buffer, CFG_TUD_CDC_RX_EPSIZE, must hold a packet of the endpoint (512 bytes at high speed), else a full
         // packet writes past it. Failing here fails the open, so SET_CONFIGURATION stalls. A dedicated hw FIFO has no
         // RAM buffer
-        TU_ASSERT(TUD_VALIDATE_BASIC(tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN ||
-                                     p_cdc->rx_stream.ep_buf == NULL ||
-                                     tu_edpt_rx_buf_fits(desc_ep, CFG_TUD_CDC_RX_EPSIZE, false)),
+        TU_ASSERT(TUD_VALIDATE_BASIC(stream_rx->ep_buf == NULL ||
+                                     tu_edpt_rx_buf_fits(desc_epout, CFG_TUD_CDC_RX_EPSIZE, false)),
                   0);
-
-        TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
-        if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
-          tu_edpt_stream_t *stream_tx = &p_cdc->tx_stream;
-          tu_edpt_stream_open(stream_tx, rhport, desc_ep, CFG_TUD_CDC_TX_EPSIZE);
-
-  #if !CFG_TUD_CDC_TX_PERSISTENT
-          tu_edpt_stream_clear(stream_tx);
-  #endif
-        } else {
-          tu_edpt_stream_t *stream_rx = &p_cdc->rx_stream;
+        TU_ASSERT(usbd_edpt_open(rhport, desc_epout), 0);
   #if CFG_TUD_CDC_RX_NEED_ZLP
-          const uint16_t xfer_len = CFG_TUD_CDC_RX_EPSIZE;
+        const uint16_t xfer_len = CFG_TUD_CDC_RX_EPSIZE;
   #else
-          const uint16_t xfer_len = tu_edpt_packet_size(desc_ep);
+        const uint16_t xfer_len = tu_edpt_packet_size(desc_epout);
   #endif
-
-          tu_edpt_stream_open(stream_rx, rhport, desc_ep, xfer_len);
-
+        tu_edpt_stream_open(stream_rx, rhport, desc_epout, xfer_len);
   #if !CFG_TUD_CDC_RX_PERSISTENT
-          tu_edpt_stream_clear(stream_rx);
+        tu_edpt_stream_clear(stream_rx);
   #endif
-
-          TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0); // prepare for incoming data
-        }
+        TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0); // prepare for incoming data
       }
 
-      p_desc = tu_desc_next(p_desc);
-      p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end); // include last endpoint's companion in driver length
+      if (desc_epin != NULL) {
+        tu_edpt_stream_t *stream_tx = &p_cdc->tx_stream;
+        TU_ASSERT(usbd_edpt_open(rhport, desc_epin), 0);
+        tu_edpt_stream_open(stream_tx, rhport, desc_epin, CFG_TUD_CDC_TX_EPSIZE);
+  #if !CFG_TUD_CDC_TX_PERSISTENT
+        tu_edpt_stream_clear(stream_tx);
+  #endif
+      }
     }
   }
 

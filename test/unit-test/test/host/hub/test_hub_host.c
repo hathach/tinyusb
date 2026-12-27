@@ -11,6 +11,7 @@
 #include "host/usbh.h"
 #include "host/usbh_pvt.h"
 #include "host/hub.h"
+#include "desc_edpt_next_stub.h"
 
 TEST_SOURCE_FILE("hub.c")
 
@@ -416,6 +417,21 @@ void test_open_mtt_walks_long_descriptors_by_length(void) {
   TEST_ASSERT_EQUAL(1, edpt_open_count);
   TEST_ASSERT_EQUAL(4, edpt_open_interval);
   TEST_ASSERT_TRUE(hub_tt_multi(HUB_A));
+}
+
+// a descriptor after each status endpoint belongs to its setting: the walk still reaches setting 1 and claims both
+void test_open_mtt_skips_descriptors_extending_the_endpoints(void) {
+  const uint8_t desc[] = {
+    9, TUSB_DESC_INTERFACE, 0, 0, 1, TUSB_CLASS_HUB, 0, 1, 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_INTERRUPT, 1, 0, 12, 3, TUSB_DESC_CS_ENDPOINT, 0,
+    9, TUSB_DESC_INTERFACE, 0, 1, 1, TUSB_CLASS_HUB, 0, 2, 0,
+    7, TUSB_DESC_ENDPOINT, EP_IN, TUSB_XFER_INTERRUPT, 1, 0, 4, 3, TUSB_DESC_CS_ENDPOINT, 0,
+  };
+  dev_mtt = true;
+  TEST_ASSERT_EQUAL(sizeof(desc), hub_open(0, HUB_A, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  dev_mtt = false;
+  TEST_ASSERT_EQUAL(1, edpt_open_count);
+  TEST_ASSERT_EQUAL(4, edpt_open_interval);
 }
 
 //--------------------------------------------------------------------+

@@ -623,7 +623,7 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
     const uint8_t               xfer_type = desc_ep->bmAttributes.xfer;
     const tusb_desc_endpoint_t *out;
     const tusb_desc_endpoint_t *in;
-    p_desc = tu_edpt_pair_parse(p_desc, desc_end, 1, xfer_type, &out, &in);
+    p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, 1, xfer_type, &out, &in);
     TU_VERIFY(p_desc, 0);
     if (TUSB_XFER_BULK == xfer_type) {
       ep_out = (ep_out == NULL) ? out : ep_out;
