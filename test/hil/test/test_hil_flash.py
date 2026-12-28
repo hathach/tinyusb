@@ -1060,7 +1060,7 @@ class Rosters(unittest.TestCase):
         max32666fthr's J-Link: 3/3 resets each re-enumerated the DUT and a reflash of cdc_msc verified
         and re-enumerated (ci.lan 2026-11-11).
         The STM32 entries empty
-        their target's reset-init event: stm32f0x/f4x/f7x/l4x.cfg set `adapter speed 8000` there,
+        their target's reset-init event: stm32f0x/f4x/l4x.cfg set `adapter speed 8000` there,
         these on-board J-Link probes cap at 4000 and fail even at 4000 (auto_probe failed, SWD
         parity mismatch; stm32f407disco and stm32f072disco, 2026-09-22), and `program` runs
         reset-init after anything the args set -- so no `adapter speed` can fix it, and one
@@ -1069,7 +1069,7 @@ class Rosters(unittest.TestCase):
         entries (lpc11xx, lpc40xx, lpc4357) keep verify off: openocd rewrites the vector checksum word
         the ELF lacks, so read-back never equals the image."""
         demonstrated = {'nrf52840dk', 'metro_m4_express', 'stm32f072disco',
-                        'stm32f407disco', 'stm32f723disco', 'stm32l476disco', 'lpcxpresso11u37',
+                        'stm32f407disco', 'stm32l476disco', 'lpcxpresso11u37',
                         'ea4088_quickstart', 'nrf54lm20dk', 'nrf5340dk', 'frdm_k64f', 'mimxrt1064_evk',
                         'lpcxpresso43s67', 'ra4m2_ek',   # hfp.json, demonstrated on tusb
                         'ek_tm4c123gxl',
@@ -1119,7 +1119,7 @@ class Rosters(unittest.TestCase):
                 self.assertEqual(prim['name'], 'jlink', name)
                 self.assertIn('interface/jlink.cfg', rec['args'], name)
                 self.assertIn('transport select swd', rec['args'], name)
-                stm32 = re.search(r'-f target/(stm32(?:f0|f4|f7|l4)x)\.cfg', rec['args'])
+                stm32 = re.search(r'-f target/(stm32(?:f0|f4|l4)x)\.cfg', rec['args'])
                 if name in reset_only:
                     self.assertEqual(rec['args'], reset_only[name])
                 elif stm32:
