@@ -1890,6 +1890,22 @@ class TheSequenceVerdictReadsEveryAttempt(unittest.TestCase):
         current = hil_report.sequence(self.cfg, ['a', 'b', 'c'], self.rd)['current']
         self.assertEqual([r['board'] for r in current['rows']], ['a'], 'the retry ran a alone')
 
+    def test_a_flaky_pass_owes_the_skips_of_the_attempt_it_answers(self):
+        skip = {'device/audio_test': '⚪ skipped', 'device/cdc_msc': '✅'}
+        rerun, ran = {'a-fs': {'device/cdc_msc': '✅'}}, {'a-hs': {'device/audio_test': '✅'}}
+        for name, later, want in (
+                ('only the failed test ran again', [rerun], ('not-run', False)),
+                ('the skipped test ran on another row', [{'a-fs': {'device/cdc_msc': '✅', 'device/audio_test': '✅'}}],
+                 ('not-run', False)),
+                ('the skipped test ran too', [{**rerun, **ran}], ('pass', True)),
+                ('the skipped test ran in between', [{'a-fs': {'device/cdc_msc': '⚪ skipped'}, **ran}, rerun],
+                 ('pass', True))):
+            with self.subTest(name):
+                self.attempt(False, {'a': {**self.FAIL_A, 'a-hs': skip}})
+                for rows in later:
+                    self.attempt(True, {'a': rows})
+                self.assertEqual(self.verdicts(['a'])['a'], want)
+
     def test_a_retry_after_a_locked_peer_is_not_eligible(self):
         self.attempt(False, {'a': self.FAIL_A, 'c': {'c': {hil_report.LOCKED_CELL: 'held'}}})
         self.attempt(True, {'a': self.PASS_A})
