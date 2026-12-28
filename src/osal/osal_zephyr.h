@@ -46,15 +46,15 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  if (!IS_ENABLED(CONFIG_SMP) && in_isr) {
+    return; // single-core kernel: the USB ISR cannot preempt itself
   }
   ctx->key = k_spin_lock(&ctx->lock);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  if (!IS_ENABLED(CONFIG_SMP) && in_isr) {
+    return; // single-core kernel: the USB ISR cannot preempt itself
   }
   k_spin_unlock(&ctx->lock, ctx->key);
 }

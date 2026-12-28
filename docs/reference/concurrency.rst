@@ -31,6 +31,23 @@ Apart from the device ``sof`` and ``xfer_isr`` handlers, interrupt handlers must
 
  ``usbd_*`` functions may be called from interrupts without any notice. They may also be called simultaneously by multiple tasks.
 
+Locking
+-------
+
+TinyUSB uses three kinds of exclusion. Each one does no exclusion work where none is needed.
+
+========================================  ===========================================  ====================================
+Primitive                                 Excludes                                     No exclusion work
+========================================  ===========================================  ====================================
+``usbd_critical_enter()``, ``usbh_..()``  the USB interrupt, other tasks, other cores  ISR side when tasks run on one core
+``usbd_int_mask_enter()``, ``usbh_..()``  the USB interrupt only, nested               called in the USB interrupt
+``osal_mutex``                            other tasks, long holds allowed              without an RTOS on a single-core MCU
+========================================  ===========================================  ====================================
+
+``osal_semaphore`` and ``osal_queue`` exclude nothing: they signal from the interrupt to a task.
+
+A spinlock is never used alone: on a multi-core MCU it sits inside the critical section, because a task holding a bare spinlock would deadlock against the USB interrupt on its own core. See :ref:`critical-section` in the porting guide for the rules a driver follows.
+
 Device Drivers
 --------------
 

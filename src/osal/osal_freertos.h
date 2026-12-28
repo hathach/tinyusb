@@ -103,8 +103,16 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t osal_time_millis(void) {
 #define OSAL_SPINLOCK_DEF(_name, _int_set) \
   osal_spinlock_t _name
 
+// The ISR side is needed when the kernel runs tasks on several cores, whatever the MCU has. Not TUP_MCU_MULTIPLE_CORE:
+// a dual-core ESP32 (MAX3421 host) leaves it 0. configNUM_CORES: FreeRTOS V10 SMP and ESP-IDF before v5.2.
+#if (defined(configNUMBER_OF_CORES) && configNUMBER_OF_CORES > 1) || (defined(configNUM_CORES) && configNUM_CORES > 1)
+  #define OSAL_FREERTOS_SMP 1
+#else
+  #define OSAL_FREERTOS_SMP 0
+#endif
+
 #ifdef ESP_PLATFORM
-// Espressif critical take spinlock as argument and does not use in_isr
+// Espressif critical sections take the spinlock (portMUX) as argument
 typedef portMUX_TYPE osal_spinlock_t;
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_init(osal_spinlock_t *ctx) {
@@ -116,17 +124,23 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  if (in_isr) {
+  #if OSAL_FREERTOS_SMP
+    portENTER_CRITICAL_ISR(ctx); // task variant aborts in ISR with CONFIG_FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE
+  #endif
+  } else {
+    portENTER_CRITICAL(ctx);
   }
-  portENTER_CRITICAL(ctx);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  if (in_isr) {
+  #if OSAL_FREERTOS_SMP
+    portEXIT_CRITICAL_ISR(ctx);
+  #endif
+  } else {
+    portEXIT_CRITICAL(ctx);
   }
-  portEXIT_CRITICAL(ctx);
 }
 
 #else
@@ -143,11 +157,11 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
   if (in_isr) {
-  #if TUP_MCU_MULTIPLE_CORE
+  #if OSAL_FREERTOS_SMP
     *ctx = taskENTER_CRITICAL_FROM_ISR();
   #else
     (void) ctx;
-    return; // single core MCU does not need to lock in ISR
+    return; // single-core kernel: the USB ISR cannot preempt itself
   #endif
   } else {
     taskENTER_CRITICAL();
@@ -156,11 +170,11 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bo
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
   if (in_isr) {
-  #if TUP_MCU_MULTIPLE_CORE
+  #if OSAL_FREERTOS_SMP
     taskEXIT_CRITICAL_FROM_ISR(*ctx);
   #else
     (void) ctx;
-    return; // single core MCU does not need to lock in ISR
+    return; // single-core kernel: the USB ISR cannot preempt itself
   #endif
   } else {
     taskEXIT_CRITICAL();

@@ -153,7 +153,7 @@ TU_ATTR_ALWAYS_INLINE static inline volatile uint32_t *usbss_rx_dma(uint8_t ep) 
 // USB_FC_CTRL: send ERDY so the host (re)issues the transaction. It is a single one-shot TP mailbox shared by
 // every endpoint: a write before the link layer sent the previous TP replaces it (back-to-back IN/OUT arms lost
 // OUT ERDYs and stalled the host), so hold a short drain window after the write.
-// The drain serializes only writers in one context: task-context callers hold usbd_spin_lock() (USBSS/LINK
+// The drain serializes only writers in one context: task-context callers hold usbd_critical_enter() (USBSS/LINK
 // vectors masked in the PFIC), so an ISR ERDY cannot replace their TP. Never an mstatus save/disable/restore
 // instead: on this core the mstatus RMW corrupts the hardware-stack interrupt return state and the device stops
 // answering SET_ADDRESS.

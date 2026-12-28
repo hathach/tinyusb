@@ -48,15 +48,15 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  if (in_isr) {
+    return; // Mynewt runs on one core: the USB ISR cannot preempt itself
   }
   OS_ENTER_CRITICAL(*ctx);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  if (in_isr) {
+    return; // Mynewt runs on one core: the USB ISR cannot preempt itself
   }
   OS_EXIT_CRITICAL(*ctx);
 }

@@ -34,7 +34,7 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_task_delay(uint32_t msec) {
 // Spinlock API
 //--------------------------------------------------------------------+
 // Note: This implementation is designed for bare-metal single-core systems without RTOS.
-// - Supports nested locking within the same execution context
+// - Nests, but a nested task-side entry is reported on a single core: other ports do not nest
 // - NOT suitable for true SMP (Symmetric Multi-Processing) systems
 // - NOT thread-safe for multi-threaded environments
 // - Primarily manages interrupt enable/disable state for critical sections
@@ -57,8 +57,18 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
   // Disable interrupts first to make nested_count increment atomic
-  if (!in_isr && ctx->nested_count == 0) {
-    ctx->interrupt_set(false);
+  if (!in_isr) {
+    if (ctx->nested_count == 0) {
+      ctx->interrupt_set(false);
+    }
+#if !TUP_MCU_MULTIPLE_CORE
+    else {
+      // never contended on one core: held here is a re-entry or a wrong in_isr. It nests on this port only
+      // (docs/porting.rst), so report it and go on
+      TU_MESS_FAILED();
+      TU_BREAKPOINT();
+    }
+#endif
   }
   ctx->nested_count++;
 }
