@@ -295,6 +295,19 @@ Both files are the source of truth — this table is generated from them.
 ```{include} hil_boards.md
 ```
 
+## Flash one board without running tests
+
+From the repository root, select the board by its name in the active roster:
+
+```sh
+python3 test/hil/hil_flash.py test/hil/tinyusb.json <board> device/cdc_msc
+```
+
+Pass `--variant <name>` for boards with multiple builds. The command locks the
+board and uses its registered J-Link, OpenOCD or ST-Link probe UID. It flashes
+the existing ELF and leaves it running. It does not rebuild or change the
+shared CMake cache. Use `-B` to select another build root.
+
 ## How CI runs the tests
 
 1. `hil-build` and `hil-build-esp` build the examples on GitHub-hosted runners and upload

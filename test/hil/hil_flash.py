@@ -503,3 +503,60 @@ def find_firmware(variant: str, example: str, flasher: str | None = None):
             if cand.with_suffix(s).exists():
                 return cand.with_suffix(s)
     return None
+
+
+def manual_flash(config, board_name, example, variant=None):
+    """Flash one existing build using the roster's probe, leaving the firmware running."""
+    from helper import hil_report
+
+    matches = [b for b in config['boards'] if b['name'] == board_name]
+    if len(matches) != 1:
+        raise ValueError(f'expected one active board named {board_name}, found {len(matches)}')
+    board = hil_util.hil_boards().resolve(matches[0])
+    variants = [v['name'] for v in hil_report.board_variants(board)]
+    if variant is None and len(variants) == 1:
+        variant = variants[0]
+    if variants.count(variant) != 1:
+        raise ValueError(f'select a unique --variant from {variants}')
+    flasher = board['flasher']
+    name = flasher['name'].lower()
+    if name not in ('jlink', 'openocd', 'stlink') or not flasher.get('uid'):
+        raise ValueError('manual flash needs a J-Link, OpenOCD or ST-Link probe with a uid')
+    if Path(example).is_absolute() or '..' in Path(example).parts:
+        raise ValueError('expected a relative example path')
+    firmware = find_firmware(variant, example, name)
+    if not firmware:
+        raise ValueError(f'no firmware for {variant}/{example}')
+
+    from helper import hil_lock
+
+    task = hil_lock.board_task(hil_util.lock_name(board), f'flash {example}',
+                               busy=lambda: probe_busy(board))
+    with task:
+        result = flash_primitive(name)(board, str(firmware))
+        if result.returncode:
+            task.failed(detail=f'{name} flash failed ({result.returncode})')
+        else:
+            task.clean()
+    if result.stdout:
+        print(hil_util.cmd_stdout_text(result.stdout))
+    if not task.ended_cleanly:
+        raise RuntimeError(task.describe())
+    return result.returncode
+
+
+if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description='Flash one roster board without rebuilding or running tests')
+    parser.add_argument('config', type=Path)
+    parser.add_argument('board')
+    parser.add_argument('example', help='e.g. device/cdc_msc')
+    parser.add_argument('--variant')
+    parser.add_argument('-B', '--build-dir', default=build_dir)
+    args = parser.parse_args()
+    build_dir = args.build_dir
+    try:
+        sys.exit(manual_flash(json.loads(args.config.read_text()), args.board, args.example, args.variant))
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        parser.error(str(exc))

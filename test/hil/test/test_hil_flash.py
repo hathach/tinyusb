@@ -1163,5 +1163,49 @@ class TestUsbtestRecoveryCoverage(unittest.TestCase):
             self.assertLessEqual(boards, eligible[name], name)
 
 
+class ManualFlash(unittest.TestCase):
+    def patched(self, patcher):
+        obj = patcher.start()
+        self.addCleanup(patcher.stop)
+        return obj
+
+    def setUp(self):
+        self.board = {'name': 'demo', 'flasher': BOARDS['jlink']}
+        self.config = {'boards': [self.board]}
+        self.registry = self.patched(mock.patch.object(hil_util, 'hil_boards')).return_value
+        self.registry.resolve.return_value = self.board
+        self.registry.lock_name.return_value = 'demo'
+        self.flash = self.patched(mock.patch.object(hil_flash, 'flash_primitive'))
+        self.find = self.patched(mock.patch.object(hil_flash, 'find_firmware', return_value='app.elf'))
+        self.task = self.patched(mock.patch('helper.hil_lock.board_task')).return_value
+        self.task.ended_cleanly = True
+
+    def test_selects_roster_probe_and_variant(self):
+        self.board['variant'] = [{'name': 'a'}, {'name': 'b'}]
+        for name in ('jlink', 'openocd', 'stlink'):
+            self.board['flasher'] = BOARDS[name]
+            self.flash.return_value.return_value = subprocess.CompletedProcess([], 0)
+            self.assertEqual(hil_flash.manual_flash(self.config, 'demo', 'device/app', 'b'), 0)
+            self.find.assert_called_with('b', 'device/app', name)
+            self.flash.assert_called_with(name)
+            self.flash.return_value.assert_called_with(self.board, 'app.elf')
+        self.assertEqual(self.task.clean.call_count, 3)
+
+    def test_refuses_ambiguous_or_missing_firmware(self):
+        self.board['variant'] = [{'name': 'a'}, {'name': 'b'}]
+        with self.assertRaises(ValueError):
+            hil_flash.manual_flash(self.config, 'demo', 'device/app')
+        self.find.return_value = None
+        with self.assertRaises(ValueError):
+            hil_flash.manual_flash(self.config, 'demo', 'device/app', 'a')
+        self.flash.assert_not_called()
+
+    def test_failed_flash(self):
+        self.flash.return_value.return_value = subprocess.CompletedProcess([], 9)
+        self.assertEqual(hil_flash.manual_flash(self.config, 'demo', 'device/app'), 9)
+        self.task.failed.assert_called_once()
+        self.task.clean.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
