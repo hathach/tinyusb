@@ -181,7 +181,7 @@ TU_ATTR_ALWAYS_INLINE static inline void rp2usb_critical_exit(void) {
 // Hardware Endpoint
 //--------------------------------------------------------------------+
 void rp2usb_xfer_start(hw_endpoint_t *ep, io_rw_32 *ep_reg, io_rw_32 *buf_reg, uint8_t *buffer, tu_fifo_t *ff,
-                       uint16_t total_len);
+                       uint16_t total_len, bool is_isr);
 // rearm: arm the completed buffer with the next packet (ping-pong); false leaves the buffer unarmed for the caller
 bool rp2usb_xfer_continue_ex(hw_endpoint_t *ep, io_rw_32 *ep_reg, io_rw_32 *buf_reg, uint8_t buf_id, bool is_rx,
                              bool rearm);
