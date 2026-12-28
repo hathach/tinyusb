@@ -98,9 +98,7 @@ bool dcd_dcache_clean_invalidate(const void* addr, uint32_t data_size);
 // Controller API
 //--------------------------------------------------------------------+
 
-// Operations a driver leaves to usbd to serialize against its interrupt handler: TUP_DCD_STACK_LOCK is an OR of these,
-// and usbd holds its critical section across each one listed. Such an operation takes no lock itself, never waits or
-// needs the driver's interrupt to run, and raises no event. The rest are the driver's own to serialize.
+// Operations usbd calls with its critical section held, to serialize them against the driver's interrupt handler
 #define DCD_STACK_LOCK_SET_ADDRESS      0x0001u
 #define DCD_STACK_LOCK_SOF_ENABLE       0x0002u
 #define DCD_STACK_LOCK_EDPT0_STATUS     0x0004u // dcd_edpt0_status_complete()
@@ -112,9 +110,16 @@ bool dcd_dcache_clean_invalidate(const void* addr, uint32_t data_size);
 #define DCD_STACK_LOCK_EDPT_ISO         0x0100u // dcd_edpt_iso_alloc(), dcd_edpt_iso_activate()
 #define DCD_STACK_LOCK_ALL              0x01FFu
 
-// A driver that took no lock is listed for the MCU families and the OSALs it ran on hardware with this lock
+// Operations whose lock moved from the driver to usbd: the driver takes none there, and refuses to build without them
+#define DCD_STACK_LOCK_DWC2 \
+  (DCD_STACK_LOCK_SET_ADDRESS | DCD_STACK_LOCK_SOF_ENABLE | DCD_STACK_LOCK_EDPT_CLOSE | DCD_STACK_LOCK_EDPT_XFER)
+
+// The operations of this build's controller. A driver that takes no lock is admitted per MCU family and OSAL:
+// docs/reference/concurrency.rst
 #ifndef TUP_DCD_STACK_LOCK
-  #if (CFG_TUSB_OS != OPT_OS_NONE) && (CFG_TUSB_OS != OPT_OS_FREERTOS)
+  #if defined(TUP_USBIP_DWC2)
+    #define TUP_DCD_STACK_LOCK DCD_STACK_LOCK_DWC2
+  #elif (CFG_TUSB_OS != OPT_OS_NONE) && (CFG_TUSB_OS != OPT_OS_FREERTOS)
     #define TUP_DCD_STACK_LOCK 0
   #elif TU_CHECK_MCU(OPT_MCU_SAMD51, OPT_MCU_SAME5X)
     #define TUP_DCD_STACK_LOCK DCD_STACK_LOCK_ALL

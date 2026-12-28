@@ -69,6 +69,7 @@ Driver Calls the Stack Serializes
 
 A controller driver's task-side functions race its interrupt handler. A driver serializes each one itself with the critical section, or leaves it to the stack: ``usbd`` holds its critical section across every operation ``TUP_DCD_STACK_LOCK`` lists for the controller (``device/dcd.h``). A listed operation takes no lock of the stack, which does not nest, raises no event and calls nothing of the stack.
 
+*  DWC2 lists the operations whose lock moved from the driver to ``usbd`` (``DCD_STACK_LOCK_DWC2``). The driver takes none there and refuses to build with any other mask. DWC2 still flushes its FIFOs under that hold in ``dcd_edpt_close_all()``.
 *  A driver that took no lock is admitted per operation: only one that never waits or needs the driver's interrupt to run, and only for the MCU family and the OSAL it ran on hardware with. A build may clear such an admission, for example ``-DTUP_DCD_STACK_LOCK=0`` to compare; adding an operation needs the same review.
 *  Everything else stays the driver's: initialization, connect and disconnect, remote wakeup, aborting a transfer, and every operation not listed for its controller.
 

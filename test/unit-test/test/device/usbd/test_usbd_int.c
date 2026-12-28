@@ -160,7 +160,7 @@ void test_usbd_int_deinit_while_masked_stays_off(void) {
   usbd_critical_exit(false);
 }
 
-// TUP_DCD_STACK_LOCK is 0 unless the controller's driver asks: CMock fails a dcd_int_disable() nobody expects
+// No operation is the stack's to lock on this controller: CMock fails a dcd_int_disable() nobody expects
 void test_usbd_int_driver_call_takes_no_lock_by_default(void) {
   static uint8_t buf[8];
   device_init(true);

@@ -502,7 +502,7 @@ TU_ATTR_FAST_FUNC static bool queue_event(dcd_event_t const * event, bool in_isr
 static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
 static bool process_setup_received(uint8_t rhport, tusb_control_request_t const * p_request);
 
-// Around a controller driver call: holds the critical section when the driver leaves that operation to the stack
+// Around a controller driver call: holds the critical section when that operation is the stack's to serialize
 TU_ATTR_ALWAYS_INLINE static inline void dcd_lock(uint16_t op, bool in_isr) {
 #if TUP_DCD_STACK_LOCK
   if ((TUP_DCD_STACK_LOCK & op) != 0) {

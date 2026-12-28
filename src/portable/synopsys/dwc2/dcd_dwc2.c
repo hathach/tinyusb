@@ -28,6 +28,10 @@
 #include "device/usbd_pvt.h"
 #include "dwc2_common.h"
 
+#if TUP_DCD_STACK_LOCK != DCD_STACK_LOCK_DWC2
+  #error "dcd_dwc2 leaves the lock of exactly DCD_STACK_LOCK_DWC2 to usbd: do not override TUP_DCD_STACK_LOCK"
+#endif
+
 //--------------------------------------------------------------------+
 // MACRO TYPEDEF CONSTANT ENUM
 //--------------------------------------------------------------------+
@@ -761,6 +765,8 @@ void dcd_int_disable(uint8_t rhport) {
   dwc2_int_set(rhport, TUSB_ROLE_DEVICE, false);
 }
 
+// usbd holds its critical section across this, dcd_sof_enable(), dcd_edpt_close_all(), dcd_edpt_xfer() and
+// dcd_edpt_xfer_fifo() (DCD_STACK_LOCK_DWC2), from the task and from the interrupt
 void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   dwc2->dcfg = (dwc2->dcfg & ~DCFG_DAD_Msk) | (dev_addr << DCFG_DAD_Pos);
@@ -834,7 +840,6 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
   (void) rhport;
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
 
-  usbd_critical_enter(false);
   _dcd_data.sof_en = en;
 
   if (en) {
@@ -843,7 +848,6 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
   } else {
     dwc2->gintmsk &= ~GINTMSK_SOFM;
   }
-  usbd_critical_exit(false);
 }
 
 /*------------------------------------------------------------------*/
@@ -861,8 +865,6 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_edpt) {
 void dcd_edpt_close_all(uint8_t rhport) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   uint8_t const ep_count = _dwc2_controller[rhport].ep_count;
-
-  usbd_critical_enter(false);
 
   // Disable non-control interrupt
   dwc2->daintmsk = (1 << DAINTMSK_OEPM_Pos) | (1 << DAINTMSK_IEPM_Pos);
@@ -884,8 +886,6 @@ void dcd_edpt_close_all(uint8_t rhport) {
   dfifo_flush_tx(dwc2, 0x10); // all tx fifo
   dfifo_flush_rx(dwc2);
   dfifo_device_init(rhport); // re-init dfifo
-
-  usbd_critical_exit(false);
 }
 
 bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size) {
@@ -907,8 +907,6 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
   xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, dir);
   bool ret;
 
-  usbd_critical_enter(is_isr);
-
   if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
     ret = false;  // Endpoint is closed or has no TX FIFO
   } else {
@@ -926,8 +924,6 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
     edpt_schedule_packets(rhport, epnum, dir);
     ret = true;
   }
-
-  usbd_critical_exit(is_isr);
 
   return ret;
 }
@@ -948,8 +944,6 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
   TU_ASSERT(!dma_device_enabled(DWC2_REG(rhport)));
 #endif
 
-  usbd_critical_enter(is_isr);
-
   if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
     ret = false;  // Endpoint is closed or has no TX FIFO
   } else {
@@ -962,8 +956,6 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
     edpt_schedule_packets(rhport, epnum, dir);
     ret = true;
   }
-
-  usbd_critical_exit(is_isr);
 
   return ret;
 }
