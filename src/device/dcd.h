@@ -113,12 +113,17 @@ bool dcd_dcache_clean_invalidate(const void* addr, uint32_t data_size);
 // Operations whose lock moved from the driver to usbd: the driver takes none there, and refuses to build without them
 #define DCD_STACK_LOCK_DWC2 \
   (DCD_STACK_LOCK_SET_ADDRESS | DCD_STACK_LOCK_SOF_ENABLE | DCD_STACK_LOCK_EDPT_CLOSE | DCD_STACK_LOCK_EDPT_XFER)
+#define DCD_STACK_LOCK_FSDEV                                                                                  \
+  (DCD_STACK_LOCK_EDPT_OPEN | DCD_STACK_LOCK_EDPT_CLOSE | DCD_STACK_LOCK_EDPT_ISO | DCD_STACK_LOCK_EDPT_STALL | \
+   DCD_STACK_LOCK_EDPT_CLEAR_STALL)
 
 // The operations of this build's controller. A driver that takes no lock is admitted per MCU family and OSAL:
 // docs/reference/concurrency.rst
 #ifndef TUP_DCD_STACK_LOCK
   #if defined(TUP_USBIP_DWC2)
     #define TUP_DCD_STACK_LOCK DCD_STACK_LOCK_DWC2
+  #elif defined(TUP_USBIP_FSDEV)
+    #define TUP_DCD_STACK_LOCK DCD_STACK_LOCK_FSDEV
   #elif (CFG_TUSB_OS != OPT_OS_NONE) && (CFG_TUSB_OS != OPT_OS_FREERTOS)
     #define TUP_DCD_STACK_LOCK 0
   #elif TU_CHECK_MCU(OPT_MCU_SAMD51, OPT_MCU_SAME5X)
