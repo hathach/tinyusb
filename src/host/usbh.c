@@ -2370,6 +2370,17 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     return;
   }
 
+  const uintptr_t state = xfer->user_data & 0xFFu;
+
+  if (XFER_RESULT_SUCCESS == xfer->result && ENUM_SET_ADDR == state) {
+    const tusb_desc_device_t *desc_device = (const tusb_desc_device_t *) _usbh_epbuf.ctrl;
+    if (xfer->actual_len < 8 ||
+        !(desc_device->bDescriptorType == TUSB_DESC_DEVICE && desc_device->bMaxPacketSize0 >= 8)) {
+      TU_LOG_USBH("Invalid Device descriptor\r\n");
+      xfer->result = XFER_RESULT_FAILED;
+    }
+  }
+
   if (XFER_RESULT_FAILED == xfer->result || XFER_RESULT_TIMEOUT == xfer->result) {
     if (!enum_xfer_retry(xfer) && !enum_retry()) {
       enum_failed();
@@ -2379,7 +2390,6 @@ static void process_enumeration(tuh_xfer_t *xfer) {
   _usbh_data.enum_xfer_retry = 0; // the device answered: the next request gets its own tries
 
   const uint8_t   daddr    = xfer->daddr;
-  const uintptr_t state    = xfer->user_data & 0xFFu;
   usbh_device_t  *dev      = get_device(daddr);
   tuh_bus_info_t *dev0_bus = &_usbh_data.dev0_bus;
   if (daddr > 0) {
@@ -2478,7 +2488,8 @@ static void process_enumeration(tuh_xfer_t *xfer) {
 
     case ENUM_SET_ADDR: {
       const tusb_desc_device_t *desc_device = (const tusb_desc_device_t *) _usbh_epbuf.ctrl;
-      if (!(desc_device->bDescriptorType == TUSB_DESC_DEVICE && desc_device->bMaxPacketSize0 >= 8)) {
+      if (xfer->result != XFER_RESULT_SUCCESS || xfer->actual_len < 8 ||
+          !(desc_device->bDescriptorType == TUSB_DESC_DEVICE && desc_device->bMaxPacketSize0 >= 8)) {
         TU_LOG_USBH("Invalid Device descriptor\r\n");
         is_enum_failed = true;
         break;
