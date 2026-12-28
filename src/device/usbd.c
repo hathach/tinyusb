@@ -2086,11 +2086,14 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
 #endif
 
   (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-  _usbd_dev.ep_status[epnum][dir] = 0;
-  _usbd_dev.cfg_active = 1;
+  bool const ok = dcd_edpt_open(rhport, desc_ep);
+  if (ok) {
+    _usbd_dev.ep_status[epnum][dir] = 0;
+    _usbd_dev.cfg_active = 1;
+  }
   (void) osal_mutex_unlock(_usbd_mutex);
 
-  return dcd_edpt_open(rhport, desc_ep);
+  return ok;
 }
 
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) {
