@@ -609,6 +609,64 @@ void test_usbd_control_out_overrun_clamp(void)
   tud_task();
 }
 
+// Host sends a multi-packet control OUT transfer whose wLength exceeds the class buffer (8 bytes).
+// usbd must drain all OUT packets up to wLength without arming a 0-byte OUT or overflowing the class buffer,
+// then queue the IN status stage once wLength bytes have been received (#4867).
+void test_usbd_control_out_longer_than_class_buffer(void)
+{
+  tusb_control_request_t const req_long_out = {
+    .bmRequestType = 0x40,
+    .bRequest      = 0x01,
+    .wValue        = 0x0000,
+    .wIndex        = 0x0000,
+    .wLength       = 3 * CFG_TUD_ENDPOINT0_SIZE
+  };
+
+  dcd_event_setup_received(rhport, (uint8_t*) &req_long_out, false);
+
+  for (uint32_t pkt = 0; pkt < 3; pkt++) {
+    dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_OUT, NULL, CFG_TUD_ENDPOINT0_SIZE, false, true);
+    dcd_edpt_xfer_IgnoreArg_buffer();
+    dcd_event_xfer_complete(rhport, EDPT_CTRL_OUT, CFG_TUD_ENDPOINT0_SIZE, XFER_RESULT_SUCCESS, false);
+  }
+
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, XFER_RESULT_SUCCESS, false);
+  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_long_out, 1);
+
+  tud_task();
+}
+
+// Host ends a long control OUT transfer early with a real short packet during overflow draining (#4867).
+void test_usbd_control_out_longer_than_class_buffer_short_packet(void)
+{
+  tusb_control_request_t const req_long_out = {
+    .bmRequestType = 0x40,
+    .bRequest      = 0x01,
+    .wValue        = 0x0000,
+    .wIndex        = 0x0000,
+    .wLength       = 3 * CFG_TUD_ENDPOINT0_SIZE
+  };
+
+  dcd_event_setup_received(rhport, (uint8_t*) &req_long_out, false);
+
+  // First full packet fills and exceeds the 8-byte class buffer
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_OUT, NULL, CFG_TUD_ENDPOINT0_SIZE, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_OUT, CFG_TUD_ENDPOINT0_SIZE, XFER_RESULT_SUCCESS, false);
+
+  // Second packet is a real short packet -> ends data stage and arms status IN
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_OUT, NULL, CFG_TUD_ENDPOINT0_SIZE, false, true);
+  dcd_edpt_xfer_IgnoreArg_buffer();
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_OUT, 10, XFER_RESULT_SUCCESS, false);
+
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, XFER_RESULT_SUCCESS, false);
+  dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_long_out, 1);
+
+  tud_task();
+}
+
 //--------------------------------------------------------------------+
 // OUT endpoint held by RX_PENDING until its buffer is consumed (#1292)
 //--------------------------------------------------------------------+
