@@ -295,16 +295,17 @@ class BuildBoardContract(unittest.TestCase):
         self.assertIn('was configured with CFLAGS_CLI', printed)
         self.assertEqual(self.build(1, 'Traceback')[0], (1, False))
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
     def test_an_interrupted_build_leaves_no_child(self):
-        """Ctrl-C or a SIGTERM as Popen returns, before build_board's cleanup is armed, or later as it waits. In a
-        process of its own: unhandled, the SIGTERM ends it."""
+        """Ctrl-C or a SIGTERM as Popen returns, before build_board's cleanup is armed, later as it waits, or then the
+        other one as the cleanup kills. In a process of its own: unhandled, the SIGTERM ends it."""
         run = '''
 import os, pathlib, signal, subprocess, sys, threading
 sys.path[:0] = [sys.argv[1], os.path.dirname(sys.argv[1])]
 import usbtest_harness
 import hil_test
 d, sig, window = pathlib.Path(sys.argv[2]), signal.Signals[sys.argv[3]], sys.argv[4]
-popen = subprocess.Popen
+popen, killpg = subprocess.Popen, os.killpg
 def started(*args, **kw):
     p = popen(*args, **kw)
     (d / 'pid').write_text(str(p.pid))
@@ -313,16 +314,22 @@ def started(*args, **kw):
     else:
         threading.Timer(0.5, os.kill, (os.getpid(), sig)).start()
     return p
+def interrupted_killpg(*args):
+    signal.raise_signal(signal.SIGTERM if sig == signal.SIGINT else signal.SIGINT)
+    killpg(*args)
+if window == 'cleanup':
+    os.killpg = interrupted_killpg
 hil_test.CHECK_BUILD = d / 'build.py'
 hil_test.subprocess.Popen = started
 signal.signal(signal.SIGINT, signal.default_int_handler)
 hil_test.build_board({'name': 'b'}, d / 'rig.json')
 '''
         for sig in ('SIGINT', 'SIGTERM'):
-            for window in ('fork', 'wait'):
+            for window in ('fork', 'wait', 'cleanup'):
                 with self.subTest(sig, window=window), TemporaryDirectory() as td:
                     d = Path(td)
-                    (d / 'build.py').write_text('import time\ntime.sleep(60)\n')
+                    # shorter than the timeout below: a runner that ignores the signal ends with its build
+                    (d / 'build.py').write_text('import time\ntime.sleep(30)\n')
                     r = subprocess.run([sys.executable, '-c', run, TEST_DIR, td, sig, window],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=50)
                     pid = int((d / 'pid').read_text())

@@ -2150,15 +2150,18 @@ def build_board(board: Board, config_file: Path) -> tuple[int, bool]:
             hold.release()
             raise
         try:
-            hold.release()
+            hold.deliver()
             out, _ = proc.communicate()
         except KeyboardInterrupt:
+            hold.deferring = True   # first: a second signal waits for the kill
             # start_new_session means the build never saw the terminal's SIGINT
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 proc.kill()
             raise
+        finally:
+            hold.release()
     try:
         verdict = json.loads(out)
     except ValueError:
