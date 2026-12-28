@@ -5,13 +5,17 @@ its verdict are agentrc's hil_usbtest, tested there; run_case here runs a fake t
 prints kernel tools/usb/testusb.c's own strings, main() runs with stubbed discovery. The
 strings are checked against the rig's testusb by a real battery run."""
 import io
+import itertools
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -20,6 +24,7 @@ if sys.platform == 'win32':
     raise unittest.SkipTest("usbtest imports agentrc's hil_usbtest (fcntl, Linux usbfs): POSIX only")
 
 import usbtest_harness  # noqa: E402 - stubs serial before hil_test is imported
+import session_child  # noqa: E402
 import usbtest  # noqa: E402
 
 NODE = '/dev/bus/usb/001/005'
@@ -261,6 +266,74 @@ class Adapters(unittest.TestCase):
         seen.clear()
         usbtest.bind_usbtest({**usbtest_harness.DEV, 'sysname': '2-3'})
         self.assertEqual(seen, [('bind', ('2-3:1.0', node))])
+
+
+# usbtest.py as a script, no device behind it: case 11 passes or hangs, and the Reset_TT or the recovery's
+# probe reset that follows is a child of the harness's own runner, which leaves its pid in argv[2]. A second
+# signal, argv[4] when not empty, lands as the runner's cleanup is entered, before any try of its own.
+SCRIPT = '''
+import os, runpy, signal, sys
+sys.path[:0] = [sys.argv[1], os.path.dirname(sys.argv[1])]
+import usbtest_harness
+import hil_flash, usbtest
+from helper import hil_tt, hil_util
+pidfile, status, second = sys.argv[2:5]
+CHILD = 'import os, sys, time; print(os.getpid(), file=open(sys.argv[1], "w"), flush=True); time.sleep(30)'
+def step(*args, **kw):
+    return hil_util.run_cmd([sys.executable, '-c', CHILD, pidfile], timeout=40)
+hil_tt.reset_tt = step
+hil_flash.convoy_safe = lambda flasher: True
+hil_flash.reset_primitive = lambda name: step
+runner = hil_util.provider().hil_process
+stop_interrupted = runner._stop_interrupted
+def stop_after_second(*args):
+    if second:
+        signal.raise_signal(signal.Signals[second])
+    stop_interrupted(*args)
+runner._stop_interrupted = stop_after_second
+provider = usbtest.hil_usbtest
+provider.find_device = lambda *a: dict(usbtest_harness.DEV)
+provider.check_host_compat = provider.ensure_usbtest_bound = provider.set_pattern = lambda *a: None
+provider.run_case = lambda *a, **kw: {'status': status, 'secs': 0.1, '_proc': None}
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.argv = ['usbtest.py', '--json', '--tests', '11', '--testusb', sys.executable, '--recover-fw', 'fw',
+            '--recover-board', '{"name": "b", "flasher": {"name": "openocd"}}']
+runpy.run_path(usbtest.__file__, run_name='__main__')
+'''
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+class Interrupted(unittest.TestCase):
+    def test_it_leaves_no_child_and_no_verdict(self):
+        for (step, status), first, second in itertools.product(
+                (('Reset_TT', 'PASS'), ('recovery', 'HUNG')), ('SIGTERM', 'SIGINT'), ('', 'SIGTERM', 'SIGINT')):
+            with self.subTest(step, first=first, second=second), TemporaryDirectory() as td:
+                self.interrupt(Path(td) / 'pid', step, status, first, second)
+
+    def interrupt(self, pidfile, step, status, first, second):
+        def child():
+            text = pidfile.read_text() if pidfile.exists() else ''
+            return int(text) if text.endswith('\n') else None
+
+        def ended():
+            state = session_child.proc_state_start(f'/proc/{child()}/stat')
+            return state is None or state[0] == 'Z'
+        run = subprocess.Popen([sys.executable, '-c', SCRIPT, TEST_DIR, str(pidfile), status, second],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            started = usbtest_harness.wait_for(child)
+            run.send_signal(signal.Signals[first])
+            out, err = run.communicate(timeout=20)
+            self.assertTrue(started, err)
+            self.assertTrue(usbtest_harness.wait_for(ended, 5), f'the {step} child outlived usbtest.py')
+        finally:
+            run.kill()
+            if child() and not ended():
+                os.killpg(child(), signal.SIGKILL)
+        sigterm = first == 'SIGTERM'
+        self.assertEqual((run.returncode, out), (128 + signal.SIGTERM if sigterm else -signal.SIGINT, ''))
+        self.assertEqual('Traceback' in err, not sigterm)
+        self.assertEqual('unrecovered hang' in err, status == 'HUNG')   # main's finally ran
 
 
 if __name__ == '__main__':

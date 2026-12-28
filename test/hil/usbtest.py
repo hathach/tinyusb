@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -536,5 +537,29 @@ def main():
     return len(failed) + len(notrun) or int(unrecovered_hang)
 
 
+class Terminated(KeyboardInterrupt):
+    """SIGTERM, unwinding as a Ctrl-C does: run_cmd then kills its child, whose own session the
+    caller's killpg does not reach."""
+
+
+_interrupted = False
+
+
+def on_interrupt(signum, frame):
+    """The first SIGINT or SIGTERM unwinds the run; a later one of either must not cut that short.
+    A flag, not SIG_IGN: agentrc's InterruptHold puts this handler back as it releases."""
+    global _interrupted
+    if _interrupted:
+        return
+    _interrupted = True
+    raise Terminated if signum == signal.SIGTERM else KeyboardInterrupt
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    signal.signal(signal.SIGTERM, on_interrupt)
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:   # a run started with SIGINT ignored keeps it so
+        signal.signal(signal.SIGINT, on_interrupt)
+    try:
+        sys.exit(main())
+    except Terminated:   # no traceback: hil_test.py reports this stderr when there is no JSON
+        sys.exit(128 + signal.SIGTERM)
