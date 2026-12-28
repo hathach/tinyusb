@@ -144,6 +144,27 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_delete(osal_mutex_t mutex_hd
   return true; // nothing to do
 }
 
+#if CFG_TUD_TASK_IN_ISR
+// The device task may run in the USB ISR, which cannot wait for a task-side holder: the holder masks the USB
+// interrupt instead, nested, and the ISR side takes nothing. Defined by usbd.c.
+void osal_mutex_int_mask(bool in_isr);
+void osal_mutex_int_unmask(bool in_isr);
+
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr) {
+  (void) mutex_hdl;
+  (void) msec;
+  osal_mutex_int_mask(in_isr);
+  return true;
+}
+
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr) {
+  (void) mutex_hdl;
+  osal_mutex_int_unmask(in_isr);
+  return true;
+}
+
+#else
+
 TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock (osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr) {
   TU_ASSERT(!in_isr); // would spin on a holder that cannot run
   return osal_semaphore_wait(mutex_hdl, msec);
@@ -153,6 +174,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hd
   TU_ASSERT(!in_isr);
   return osal_semaphore_post(mutex_hdl, false);
 }
+
+#endif
 
 #else
 
@@ -170,7 +193,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hd
 // rd_idx past it. Writers are the USB ISR, which runs to completion against the task, and the task, which
 // masks the USB interrupt (interrupt_set) while it writes. So the task never holds off the ISR to read,
 // which matters on controllers that NAK every endpoint until the ISR runs (WCH USBHS INT_BUSY).
-// On a multi-core MCU (OSAL_MUTEX_REQUIRED) the reader masks the interrupt too, as this queue always did
+// On a multi-core MCU the reader masks the interrupt too, as this queue always did
 // before: the publish order above has no memory barrier. The mask acts on the calling core only, so the
 // USB ISR and the task must run on the same core; use an RTOS or OPT_OS_PICO to split them.
 //
@@ -256,7 +279,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, v
   (void) msec; // not used, always behave as msec = 0
   (void) in_isr;
 
-  #if OSAL_MUTEX_REQUIRED
+  #if TUP_MCU_MULTIPLE_CORE
   if (!in_isr) {
     qhdl->interrupt_set(false);
   }
@@ -270,7 +293,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, v
     qhdl->rd_idx = osal_queue_next_(qhdl, rd);
   }
 
-  #if OSAL_MUTEX_REQUIRED
+  #if TUP_MCU_MULTIPLE_CORE
   if (!in_isr) {
     qhdl->interrupt_set(true);
   }

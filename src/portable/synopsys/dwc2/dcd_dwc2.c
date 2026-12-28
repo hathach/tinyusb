@@ -128,6 +128,9 @@ TU_ATTR_ALWAYS_INLINE static inline bool edpt_is_enabled(dwc2_dep_t* dep) {
   #if CFG_TUD_DWC2_SLAVE_ENABLE
 static uint16_t epin_write_tx_fifo(dwc2_regs_t *dwc2, uint8_t epnum);
   #endif
+  #if CFG_TUD_TASK_IN_ISR
+static void handle_rxflvl_irq(uint8_t rhport);
+  #endif
 
   //--------------------------------------------------------------------
   // DMA
@@ -502,7 +505,17 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
       // anyway, and it can't be cleared by user code. If this while loop never
       // finishes, we have bigger problems than just the stack.
       dwc2->dctl |= DCTL_SGONAK;
-      while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {}
+      while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {
+  #if CFG_TUD_TASK_IN_ISR
+        // Slave mode sets it once the application pops the Global OUT NAK pattern from the RX FIFO (Programming
+        // Guide v4.20a 7.5.3). The interrupt cannot: this may run in it, or under its mask.
+        usbd_int_mask_enter(is_isr);
+        if ((dwc2->gintsts & GINTSTS_RXFLVL) != 0) {
+          handle_rxflvl_irq(rhport);
+        }
+        usbd_int_mask_exit(is_isr);
+  #endif
+      }
 
       // Ditto here disable the endpoint.
       dep->doepctl |= DOEPCTL_EPDIS | stall_mask;

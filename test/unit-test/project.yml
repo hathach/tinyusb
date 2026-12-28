@@ -285,6 +285,10 @@
       - CFG_TUD_MSC=0
     :test_usbd_int:
       - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
+    :test_usbd_task_in_isr:
+      - CFG_TUD_TASK_IN_ISR=1
+      - CFG_TUSB_MCU=OPT_MCU_STM32F4 # the MCU the option admits
+      - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
     :test_usbh_int:
       - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST

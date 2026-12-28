@@ -729,6 +729,14 @@
   #define CFG_TUD_TASK_EVENTS_PER_RUN  16
 #endif
 
+// 1 to run the device task in the USB interrupt: tud_int_handler() processes the queued events, as tud_task_ext(0, true)
+// does, once the controller's handler returns. See "Device task in the USB interrupt" in docs/reference/concurrency.rst
+// for what it requires
+#if !defined(CFG_TUD_TASK_IN_ISR) || !CFG_TUD_ENABLED
+  #undef CFG_TUD_TASK_IN_ISR
+  #define CFG_TUD_TASK_IN_ISR  0
+#endif
+
 // default to max hardware endpoint, but can be smaller to save RAM
 #ifndef CFG_TUD_ENDPPOINT_MAX
   #define CFG_TUD_ENDPPOINT_MAX   TUP_DCD_ENDPOINT_MAX
@@ -1064,6 +1072,23 @@
 //------------------------------------------------------------------
 #if CFG_TUD_ENDPOINT0_SIZE > 64
   #error Control Endpoint Max Packet Size cannot be larger than 64
+#endif
+
+#if CFG_TUD_TASK_IN_ISR
+  #if CFG_TUSB_OS != OPT_OS_NONE || TUP_MCU_MULTIPLE_CORE
+    #error "CFG_TUD_TASK_IN_ISR needs CFG_TUSB_OS = OPT_OS_NONE on a single-core MCU"
+  #endif
+  #if CFG_TUH_ENABLED || CFG_TUC_ENABLED
+    #error "CFG_TUD_TASK_IN_ISR is device only: the host and Type-C stacks are not supported with it"
+  #endif
+  #if CFG_TUD_TASK_EVENTS_PER_RUN == 0
+    #error "CFG_TUD_TASK_IN_ISR needs CFG_TUD_TASK_EVENTS_PER_RUN > 0 to bound the time spent in the interrupt"
+  #endif
+  // Default deny. A controller driver is admitted once none of its task-side functions waits for state only its
+  // interrupt changes, and it passed the usbtest battery with the option on.
+  #if !(TU_CHECK_MCU(OPT_MCU_STM32F4) && !CFG_TUD_DWC2_DMA_ENABLE)
+    #error "CFG_TUD_TASK_IN_ISR is not validated for this MCU's device controller"
+  #endif
 #endif
 
 // To avoid GCC compiler warnings when -pedantic option is used (strict ISO C)

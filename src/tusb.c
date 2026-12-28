@@ -135,7 +135,14 @@ void tusb_int_handler(uint8_t rhport, bool in_isr) {
   #if CFG_TUD_ENABLED
   if (_tusb_rhport_role[rhport] == TUSB_ROLE_DEVICE) {
     (void) in_isr;
-    dcd_int_handler(rhport);
+  #if CFG_TUD_TASK_IN_ISR
+    if (in_isr) {
+      usbd_int_handler(rhport);
+    } else
+  #endif
+    {
+      dcd_int_handler(rhport); // also a port polling from task context, which runs no task
+    }
   }
   #endif
 

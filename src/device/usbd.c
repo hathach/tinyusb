@@ -454,6 +454,17 @@ static void usbd_int_set_owned(bool enabled) {
   }
 }
 
+#if CFG_TUD_TASK_IN_ISR
+// Who is processing events: nobody, a main-loop tud_task_ext(), or the USB interrupt (the controller's handler and
+// the task run that follows it), which restores the state it preempted. Every in_isr the stack takes is ORed with
+// the last, so code that passes false in the interrupt still takes nothing.
+enum { USBD_RUN_IDLE = 0, USBD_RUN_MAIN, USBD_RUN_USB_ISR };
+static volatile uint8_t _usbd_run;
+  #define USBD_IN_ISR(_in_isr) ((_in_isr) || _usbd_run == USBD_RUN_USB_ISR)
+#else
+  #define USBD_IN_ISR(_in_isr) (_in_isr)
+#endif
+
 static OSAL_SPINLOCK_DEF(_usbd_spin, usbd_int_set);
 
 // Event queue: usbd_int_set() is used as mutex in OS NONE config
@@ -479,8 +490,9 @@ static bool _usbd_task_stop;
 
 // reached from dcd_event_handler(), so TU_ATTR_FAST_FUNC like its caller
 TU_ATTR_FAST_FUNC static bool queue_event(dcd_event_t const * event, bool in_isr) {
-  TU_ASSERT(osal_queue_send(_usbd_q, event, in_isr));
-  tud_event_hook_cb(event->rhport, event->event_id, in_isr);
+  const bool isr = USBD_IN_ISR(in_isr);
+  TU_ASSERT(osal_queue_send(_usbd_q, event, isr));
+  tud_event_hook_cb(event->rhport, event->event_id, isr);
   return true;
 }
 
@@ -727,6 +739,10 @@ bool tud_deinit(uint8_t rhport) {
   if (!tud_inited()) {
     return true; // skip if not initialized
   }
+
+#if CFG_TUD_TASK_IN_ISR
+  TU_ASSERT(_usbd_run != USBD_RUN_USB_ISR); // not from a callback of the task the interrupt runs
+#endif
 
   TU_LOG_USBD("USBD deinit on controller %u\r\n", rhport);
 
@@ -989,15 +1005,18 @@ static void usbd_process_event(dcd_event_t* event) {
       tusb_deinit(0); // same task as tud_task()
     }
  */
-bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
-  (void) in_isr; // not implemented yet
-
+static bool task_run(uint32_t timeout_ms, bool in_isr) {
   // Skip if stack is not initialized
   if (!tud_inited()) {
     return true;
   }
 
-#if CFG_TUSB_OS == OPT_OS_NONE
+#if CFG_TUD_TASK_IN_ISR
+  // A stop the interrupt's run met is still pending here
+  if (!tud_task_event_ready() && !_usbd_task_stop) {
+    return false;
+  }
+#elif CFG_TUSB_OS == OPT_OS_NONE
   // Avoid masking USB interrupts just to read an empty event queue. No stop can be pending: only an event processed
   // in the loop below sets it, and the next iteration returns on it before checking the limit or the queue.
   if (!tud_task_event_ready()) {
@@ -1008,6 +1027,9 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
   // Loop until there are no more events in the queue or CFG_TUD_TASK_EVENTS_PER_RUN is reached
   for (unsigned epr = 0;; epr++) {
     if (_usbd_task_stop) {
+      if (in_isr) {
+        break; // the interrupt has no caller to tell: left for the main loop's tud_task()
+      }
       _usbd_task_stop = false;
       TU_LOG_USBD("USBD task stop\r\n");
       return true; // events queued after the stop wait for the next run, or are dropped by tud_deinit()
@@ -1021,7 +1043,7 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
 #endif
     // initialized: the queue copies a run-time item length, which gcc's LTO cannot prove fills the event
     dcd_event_t event = { 0 };
-    if (!osal_queue_receive(_usbd_q, &event, (_usbd_after_queue.func != NULL) ? 0 : timeout_ms, false)) {
+    if (!osal_queue_receive(_usbd_q, &event, (_usbd_after_queue.func != NULL) ? 0 : timeout_ms, in_isr)) {
       if (!run_after_queue_call()) {
         return false;
       }
@@ -1049,6 +1071,49 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
   return false;
 }
 
+#if CFG_TUD_TASK_IN_ISR
+
+bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
+  if (_usbd_run != USBD_RUN_IDLE) {
+    return false; // a callback of the run in progress, or the USB interrupt that preempted a main-loop run
+  }
+
+  if (in_isr) {
+    // the USB interrupt calling it itself, after tud_int_handler()
+    _usbd_run = USBD_RUN_USB_ISR;
+    (void) task_run(0, true);
+    _usbd_run = USBD_RUN_IDLE;
+    return false;
+  }
+
+  // The interrupt runs to completion: either it ends, idle again, before the store below, or it sees the store
+  // and leaves the events here
+  _usbd_run = USBD_RUN_MAIN;
+  const bool stop = task_run(timeout_ms, false);
+  _usbd_run = USBD_RUN_IDLE;
+  return stop;
+}
+
+// tusb_int_handler() and tud_int_handler(), in the USB interrupt
+void usbd_int_handler(uint8_t rhport) {
+  const uint8_t preempted = _usbd_run;
+  _usbd_run = USBD_RUN_USB_ISR;
+  dcd_int_handler(rhport);
+  if (preempted == USBD_RUN_IDLE) {
+    (void) task_run(0, true);
+  }
+  _usbd_run = preempted;
+}
+
+#else
+
+bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
+  (void) in_isr; // needs CFG_TUD_TASK_IN_ISR
+  return task_run(timeout_ms, false);
+}
+
+#endif
+
 static void task_stop_call(void* param) {
   (void) param;
   _usbd_task_stop = true;
@@ -1065,8 +1130,9 @@ bool tud_task_stop(void) {
     .event_id  = USBD_EVENT_FUNC_CALL,
     .func_call = { .func = task_stop_call, .param = NULL },
   };
-  TU_VERIFY(osal_queue_send(_usbd_q, &event, false));
-  tud_event_hook_cb(event.rhport, event.event_id, false);
+  const bool in_isr = USBD_IN_ISR(false);
+  TU_VERIFY(osal_queue_send(_usbd_q, &event, in_isr));
+  tud_event_hook_cb(event.rhport, event.event_id, in_isr);
   return true;
 }
 
@@ -2022,16 +2088,16 @@ void usbd_int_set(bool enabled) {
 }
 
 void usbd_critical_enter(bool in_isr) {
-  osal_spin_lock(&_usbd_spin, in_isr);
+  osal_spin_lock(&_usbd_spin, USBD_IN_ISR(in_isr));
 }
 
 void usbd_critical_exit(bool in_isr) {
-  osal_spin_unlock(&_usbd_spin, in_isr);
+  osal_spin_unlock(&_usbd_spin, USBD_IN_ISR(in_isr));
 }
 
 // The critical section serializes the depth update with the IRQ mask change against other task callers
 void usbd_int_mask_enter(bool in_isr) {
-  if (in_isr) {
+  if (USBD_IN_ISR(in_isr)) {
     return; // the USB ISR cannot preempt itself
   }
   usbd_critical_enter(false);
@@ -2040,13 +2106,24 @@ void usbd_int_mask_enter(bool in_isr) {
 }
 
 void usbd_int_mask_exit(bool in_isr) {
-  if (in_isr) {
+  if (USBD_IN_ISR(in_isr)) {
     return; // the USB ISR cannot preempt itself
   }
   usbd_critical_enter(false);
   usbd_int_set(true);
   usbd_critical_exit(false);
 }
+
+#if CFG_TUD_TASK_IN_ISR
+// osal_none.h's mutex
+void osal_mutex_int_mask(bool in_isr) {
+  usbd_int_mask_enter(in_isr);
+}
+
+void osal_mutex_int_unmask(bool in_isr) {
+  usbd_int_mask_exit(in_isr);
+}
+#endif
 
 // Parse consecutive endpoint descriptors (IN & OUT)
 bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
@@ -2178,7 +2255,7 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
-  bool const ok = dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
+  bool const ok = dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, USBD_IN_ISR(is_isr));
   TU_SYSVIEW_RET(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
 
   if (!ok) {
@@ -2215,7 +2292,7 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
   _usbd_dev.ep_status[epnum][dir] =
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
-  if (dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, is_isr)) {
+  if (dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, USBD_IN_ISR(is_isr))) {
     TU_LOG_USBD("OK\r\n");
     return true;
   } else {
