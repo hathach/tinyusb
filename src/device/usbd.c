@@ -1135,6 +1135,13 @@ bool tud_control_xfer(uint8_t rhport, const tusb_control_request_t* request, voi
   if (ctrl_xfer->request.wLength > 0U) {
     if (ctrl_xfer->data_len > 0U) {
       TU_ASSERT(buffer);
+      // A multi-packet OUT transfer cannot drain overflow packets into _ctrl_epbuf.buf without
+      // overwriting retained data when the caller aliased _ctrl_epbuf.buf (e.g. usbd_get_ctrl_buf()).
+      if (ctrl_xfer->request.bmRequestType_bit.direction == TUSB_DIR_OUT &&
+          ctrl_xfer->buffer == _ctrl_epbuf.buf &&
+          ctrl_xfer->request.wLength > ep0_xact_limit()) {
+        return false;
+      }
     }
     TU_VERIFY(data_stage_xact(rhport));
   } else {

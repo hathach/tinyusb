@@ -140,10 +140,10 @@ uint16_t const* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
 static uint8_t vendor_out_buf[CFG_TUD_ENDPOINT0_SIZE];
 
 bool tud_vendor_control_xfer_cb(uint8_t rhport_, uint8_t stage, tusb_control_request_t const* request) {
-  (void) request;
   if (stage == CONTROL_STAGE_SETUP) {
+    void* buf = (request->bRequest == 0x02) ? usbd_get_ctrl_buf() : vendor_out_buf;
     // Offer only an 8-byte capacity even though the data stage may receive a larger packet
-    return tud_control_xfer(rhport_, request, vendor_out_buf, 8);
+    return tud_control_xfer(rhport_, request, buf, 8);
   }
   return true;
 }
@@ -663,6 +663,25 @@ void test_usbd_control_out_longer_than_class_buffer_short_packet(void)
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
   dcd_event_xfer_complete(rhport, EDPT_CTRL_IN, 0, XFER_RESULT_SUCCESS, false);
   dcd_edpt0_status_complete_ExpectWithArray(rhport, &req_long_out, 1);
+
+  tud_task();
+}
+
+// When a class aliases _ctrl_epbuf.buf via usbd_get_ctrl_buf(), draining a second OUT packet would
+// overwrite the retained prefix, so usbd must stall EP0 instead of corrupting the buffer (#4867).
+void test_usbd_control_out_aliased_ep0_buf_stalls_multi_packet(void)
+{
+  tusb_control_request_t const req_aliased_long_out = {
+    .bmRequestType = 0x40,
+    .bRequest      = 0x02,
+    .wValue        = 0x0000,
+    .wIndex        = 0x0000,
+    .wLength       = 2 * CFG_TUD_ENDPOINT0_SIZE
+  };
+
+  dcd_event_setup_received(rhport, (uint8_t*) &req_aliased_long_out, false);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
 
   tud_task();
 }
