@@ -305,7 +305,7 @@
         {
             "name": "stm32f723disco",
             "uid": "460029001951373031313335",
-            "probe": "000776606156",
+            "probe": "0664FF504955857567133834",
             "variant": [
                 { "name": "stm32f723disco", "flags": "" },
                 { "name": "stm32f723disco-DMA", "flags": "-DCFG_TUH_DWC2_DMA_ENABLE=1" }
