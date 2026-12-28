@@ -11,9 +11,9 @@
 // osal_none ignores the wait, so record what an RTOS build would block for
 #include "tusb.h"
 static uint32_t queue_wait_ms;
-static bool queue_receive_recorded(osal_queue_t qhdl, void *data, uint32_t msec) {
+static bool queue_receive_recorded(osal_queue_t qhdl, void *data, uint32_t msec, bool in_isr) {
   queue_wait_ms = msec;
-  return osal_queue_receive(qhdl, data, msec);
+  return osal_queue_receive(qhdl, data, msec, in_isr);
 }
 #define osal_queue_receive queue_receive_recorded
 
@@ -382,7 +382,7 @@ static void assert_next_child_enumerates(void) {
 static void run_deferred_attach(void) {
   TEST_ASSERT_TRUE(tuh_task_event_ready());
   hcd_event_t event;
-  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_daq, &event, 0));
+  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_daq, &event, 0, false));
   TEST_ASSERT_TRUE(usbh_process_event(&event, false));
   assert_attach_ran(RHPORT, HUB_ADDR, HUB_PORT + 1);
 }
@@ -1300,7 +1300,7 @@ void test_hub_child_port_disable_holds_hub_child_on_other_rhport(void) {
   assert_dev0_stage_ended();
   TEST_ASSERT_TRUE(tuh_task_event_ready());
   hcd_event_t event;
-  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_daq, &event, 0));
+  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_daq, &event, 0, false));
   TEST_ASSERT_TRUE(usbh_process_event(&event, false));
   assert_attach_ran(RHPORT + 1, HUB2_ADDR, HUB_PORT);
 }

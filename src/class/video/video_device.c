@@ -215,10 +215,10 @@ static void _clear_frame(videod_streaming_interface_t *stm) {
 /* Release the accepted frame, if any, only after its payload completes or is aborted. */
 static void _finish_frame(videod_streaming_interface_t *stm, bool aborted) {
   /* A submitter that sees bufsize cleared must also see the rest of the frame state reset. */
-  (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   bool const owned = stm->bufsize != 0;
   _clear_frame(stm);
-  (void)osal_mutex_unlock(_videod_mutex);
+  (void)osal_mutex_unlock(_videod_mutex, false);
   if (!owned) {
     return;
   }
@@ -1257,7 +1257,7 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
               stm->commit_payload  = *param;
               stm->commit_accepted = true;
               stm->probe_payload   = *param;
-              (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+              (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
               stm->max_payload_transfer_size = param->dwMaxPayloadTransferSize;
               stm->state = VS_STATE_COMMITTED;
               /* COMMIT does not reset the endpoint or the bulk data toggle. Keep any
@@ -1277,7 +1277,7 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
                 hdr->bHeaderLength = sizeof(*hdr);
                 hdr->bmHeaderInfo  = 0;
               }
-              (void)osal_mutex_unlock(_videod_mutex);
+              (void)osal_mutex_unlock(_videod_mutex, false);
               if (dropped) {
                 tud_video_frame_xfer_abort_cb(stm->index_vc, stm->index_vs);
               }
@@ -1433,9 +1433,9 @@ static bool _submit_frame(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *buff
 }
 
 bool tud_video_n_frame_xfer(uint_fast8_t ctl_idx, uint_fast8_t stm_idx, void *buffer, size_t bufsize) {
-  (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   bool const ret = _submit_frame(ctl_idx, stm_idx, buffer, bufsize);
-  (void)osal_mutex_unlock(_videod_mutex);
+  (void)osal_mutex_unlock(_videod_mutex, false);
   return ret;
 }
 

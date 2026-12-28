@@ -91,6 +91,8 @@ Under RTX4 the task side waits on a kernel mutex, which needs a running task to 
 
 RT-Thread: the single-core build of v5.0.0 has no ``struct rt_spinlock``, so use v5.0.1 or later.
 
+``osal_mutex_lock()``, ``osal_mutex_unlock()`` and ``osal_queue_receive()`` take the caller's context in ``in_isr``, like the spin lock. The stack passes ``false`` everywhere today: it is there so the USB task can later run in the USB interrupt (``tud_task_ext(timeout, true)``), which is not supported yet. A mutex cannot be taken in an interrupt, so a port asserts ``in_isr`` false there unless its mutex is empty (no RTOS on a single core); an ``OPT_OS_CUSTOM`` port, and STK's out-of-tree C++ companion (``CFG_TUH_OSAL_STK_USE_CPP=1``), add the parameter and do the same.
+
 Device API
 ^^^^^^^^^^
 

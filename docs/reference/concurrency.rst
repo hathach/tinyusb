@@ -44,7 +44,7 @@ Primitive                                 Excludes                              
 ``osal_mutex``                            other tasks, long holds allowed              without an RTOS on a single-core MCU
 ========================================  ===========================================  ====================================
 
-``osal_semaphore`` and ``osal_queue`` exclude nothing: they signal from the interrupt to a task.
+``osal_semaphore`` and ``osal_queue`` exclude nothing: they signal from the interrupt to a task. A mutex is task-only: its ``in_isr`` argument is ``false`` in every supported configuration (see :doc:`../porting`).
 
 A spinlock is never used alone: on a multi-core MCU it sits inside the critical section, because a task holding a bare spinlock would deadlock against the USB interrupt on its own core. See :ref:`critical-section` in the porting guide for the rules a driver follows.
 

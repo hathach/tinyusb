@@ -138,7 +138,7 @@ void tuc_task_ext(uint32_t timeout_ms, bool in_isr) {
   // Loop until there is no more events in the queue
   while (1) {
     usbc_qitem_t item;
-    if (!osal_queue_receive(_usbc_q, &item, timeout_ms)) return;
+    if (!osal_queue_receive(_usbc_q, &item, timeout_ms, false)) return;
     tcd_event_t event = item.event;
 
     switch (event.event_id) {

@@ -1021,7 +1021,7 @@ bool tud_task_ext(uint32_t timeout_ms, bool in_isr) {
 #endif
     // initialized: the queue copies a run-time item length, which gcc's LTO cannot prove fills the event
     dcd_event_t event = { 0 };
-    if (!osal_queue_receive(_usbd_q, &event,(_usbd_after_queue.func != NULL) ? 0 : timeout_ms)) {
+    if (!osal_queue_receive(_usbd_q, &event, (_usbd_after_queue.func != NULL) ? 0 : timeout_ms, false)) {
       if (!run_after_queue_call()) {
         return false;
       }
@@ -2135,9 +2135,9 @@ void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) {
   volatile uint8_t *ep_state = &_usbd_dev.ep_status[epnum][dir];
 
   TU_VERIFY((*ep_state & TU_EDPT_STATE_RX_PENDING) != 0,);
-  (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   *ep_state &= (uint8_t) ~TU_EDPT_STATE_RX_PENDING;
-  (void) osal_mutex_unlock(_usbd_mutex);
+  (void) osal_mutex_unlock(_usbd_mutex, false);
 }
 
 bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr) {

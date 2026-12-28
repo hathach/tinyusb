@@ -37,7 +37,7 @@ static bool test_mutex_lock(osal_mutex_t* mutex_slot, uint32_t msec);
 #define osal_mutex_create(_mdef)         test_mutex_create(_mdef)
 #define osal_mutex_delete(_hdl)          test_mutex_delete(_hdl)
 // takes the handle after the hook, as a preempted task reads it once it runs again
-#define osal_mutex_lock(_mutex_hdl, _ms) test_mutex_lock(&(_mutex_hdl), _ms)
+#define osal_mutex_lock(_mutex_hdl, _ms, _in_isr) test_mutex_lock(&(_mutex_hdl), _ms)
 
 #include "host/usbh.c"
 
@@ -58,7 +58,7 @@ static bool test_mutex_lock(osal_mutex_t* mutex_slot, uint32_t msec) {
     hook();
   }
   TEST_ASSERT_EQUAL_PTR(&_usbh_mutexdef, *mutex_slot);
-  return (osal_mutex_lock)(*mutex_slot, msec);
+  return (osal_mutex_lock)(*mutex_slot, msec, false);
 }
 
 enum { DADDR = 1 };
@@ -152,12 +152,12 @@ void test_mutex_kept_across_failed_hcd_init(void) {
 void test_reinit_while_mutex_held_does_not_recreate_it(void) {
   init_stack();
   deinit_stack();
-  TEST_ASSERT_TRUE((osal_mutex_lock)(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER));
+  TEST_ASSERT_TRUE((osal_mutex_lock)(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false));
 
   init_stack();
   assert_mutex_kept(1);
   TEST_ASSERT_EQUAL_UINT16(0, _usbh_mutexdef.count);
-  TEST_ASSERT_TRUE((osal_mutex_unlock)(_usbh_mutex));
+  TEST_ASSERT_TRUE((osal_mutex_unlock)(_usbh_mutex, false));
 }
 
 void test_failed_mutex_create_is_retried_by_next_init(void) {

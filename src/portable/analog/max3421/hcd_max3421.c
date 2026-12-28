@@ -254,7 +254,7 @@ static tuh_configure_max3421_t _tuh_cfg = {
 static void max3421_spi_lock(uint8_t rhport, bool in_isr) {
   // disable interrupt and mutex lock (for pre-emptive RTOS) if not in_isr
   if (!in_isr) {
-    (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
     tuh_max3421_int_api(rhport, false);
   }
 
@@ -269,7 +269,7 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
   // mutex unlock and re-enable interrupt
   if (!in_isr) {
     tuh_max3421_int_api(rhport, true);
-    (void) osal_mutex_unlock(_spi_mutex);
+    (void) osal_mutex_unlock(_spi_mutex, false);
   }
 }
 
@@ -277,13 +277,13 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
 // work. ISR calls skip it: task-side code masks INT instead. With max_nak = 0, NAK retries can hold it indefinitely.
 static void handler_lock(bool in_isr) {
   if (!in_isr) {
-    (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   }
 }
 
 static void handler_unlock(bool in_isr) {
   if (!in_isr) {
-    (void) osal_mutex_unlock(_handler_mutex);
+    (void) osal_mutex_unlock(_handler_mutex, false);
   }
 }
 
@@ -292,13 +292,13 @@ static void handler_unlock(bool in_isr) {
 // usbh makes no endpoint call after hcd_deinit().
 static void max3421_driver_lock(uint8_t rhport) {
   handler_lock(false);
-  (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_spi_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   tuh_max3421_int_api(rhport, false);
 }
 
 static void max3421_driver_unlock(uint8_t rhport) {
   tuh_max3421_int_api(rhport, true);
-  (void) osal_mutex_unlock(_spi_mutex);
+  (void) osal_mutex_unlock(_spi_mutex, false);
   handler_unlock(false);
 }
 

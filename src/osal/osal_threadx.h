@@ -147,11 +147,13 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_delete(osal_mutex_t mutex_hd
   return TX_SUCCESS == tx_mutex_delete(mutex_hdl);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return TX_SUCCESS == tx_mutex_get(mutex_hdl, _osal_ms2tick(msec));
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return TX_SUCCESS == tx_mutex_put(mutex_hdl);
 }
 
@@ -184,7 +186,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_delete(osal_queue_t qhdl) {
   return TX_SUCCESS == tx_queue_delete(qhdl);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return 0 == tx_queue_receive(qhdl, data, _osal_ms2tick(msec));
 }
 

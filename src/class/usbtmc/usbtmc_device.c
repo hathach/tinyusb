@@ -189,11 +189,11 @@ static osal_mutex_t usbtmc_mutex;
 // in one locked block, so the other task never sees one without the other. usbd's endpoint functions take
 // no lock of ours; application callbacks are never called with the lock held.
 TU_ATTR_ALWAYS_INLINE static inline void usbtmc_lock(void) {
-  (void) osal_mutex_lock(usbtmc_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(usbtmc_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void usbtmc_unlock(void) {
-  (void) osal_mutex_unlock(usbtmc_mutex);
+  (void) osal_mutex_unlock(usbtmc_mutex, false);
 }
 
 // Move from expected to new_state, false if the state is no longer expected

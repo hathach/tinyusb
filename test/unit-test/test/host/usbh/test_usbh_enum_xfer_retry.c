@@ -132,7 +132,7 @@ static void fire_delay(void) {
 // Handle the next queued host event as tuh_task_ext() does
 static void process_next_event(void) {
   hcd_event_t event;
-  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_q, &event, 0));
+  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_q, &event, 0, false));
   TEST_ASSERT_TRUE(usbh_process_event(&event, false));
 }
 

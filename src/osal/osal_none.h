@@ -126,7 +126,6 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_semaphore_reset(osal_semaphore_t s
 
 //--------------------------------------------------------------------+
 // MUTEX API
-// Within tinyusb, mutex is never used in ISR context
 //--------------------------------------------------------------------+
 typedef osal_semaphore_def_t osal_mutex_def_t;
 typedef osal_semaphore_t osal_mutex_t;
@@ -145,19 +144,21 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_delete(osal_mutex_t mutex_hd
   return true; // nothing to do
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock (osal_mutex_t mutex_hdl, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock (osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr); // would spin on a holder that cannot run
   return osal_semaphore_wait(mutex_hdl, msec);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return osal_semaphore_post(mutex_hdl, false);
 }
 
 #else
 
 #define osal_mutex_create(_mdef)          (NULL)
-#define osal_mutex_lock(_mutex_hdl, _ms)  (true)
-#define osal_mutex_unlock(_mutex_hdl)     (true)
+#define osal_mutex_lock(_mutex_hdl, _ms, _in_isr)  (true)
+#define osal_mutex_unlock(_mutex_hdl, _in_isr)     (true)
 
 #endif
 
@@ -251,11 +252,14 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_delete(osal_queue_t qhdl) {
   return true; // nothing to do
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec, bool in_isr) {
   (void) msec; // not used, always behave as msec = 0
+  (void) in_isr;
 
   #if OSAL_MUTEX_REQUIRED
-  qhdl->interrupt_set(false);
+  if (!in_isr) {
+    qhdl->interrupt_set(false);
+  }
   #endif
 
   // Only the task reads. Read wr_idx, then the item, then release the slot through rd_idx.
@@ -267,7 +271,9 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, v
   }
 
   #if OSAL_MUTEX_REQUIRED
-  qhdl->interrupt_set(true);
+  if (!in_isr) {
+    qhdl->interrupt_set(true);
+  }
   #endif
 
   return success;

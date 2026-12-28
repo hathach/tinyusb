@@ -23,10 +23,10 @@ bool test_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t 
 
 #define osal_task_get_current_handle() test_task_current()
 #undef osal_mutex_lock
-#define osal_mutex_lock(_mutex_hdl, _ms) test_mutex_lock()
+#define osal_mutex_lock(_mutex_hdl, _ms, _in_isr) test_mutex_lock()
 #undef osal_mutex_unlock
-#define osal_mutex_unlock(_mutex_hdl) test_mutex_unlock()
-#define osal_queue_receive(_qhdl, _data, _msec) test_queue_receive(_qhdl, _data, _msec)
+#define osal_mutex_unlock(_mutex_hdl, _in_isr) test_mutex_unlock()
+#define osal_queue_receive(_qhdl, _data, _msec, _in_isr) test_queue_receive(_qhdl, _data, _msec)
 #define osal_task_delay(_msec) test_task_delay(_msec)
 #define tu_fifo_get_read_info(_f, _info) test_fifo_get_read_info(_f, _info)
 #define hcd_edpt_abort_xfer test_hcd_edpt_abort_xfer
@@ -101,7 +101,7 @@ static bool test_mutex_lock(void) {
 
 static bool test_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec) {
   receive_wait_ms = msec;
-  const bool received = (osal_queue_receive)(qhdl, data, msec);
+  const bool received = (osal_queue_receive)(qhdl, data, msec, false);
   run_hook_once(&receive_hook);
   return received;
 }
@@ -223,7 +223,7 @@ static void submit_async_started(void) {
 static unsigned drain_wakes(void) {
   unsigned count = 0;
   hcd_event_t event;
-  while (osal_queue_receive(_usbh_q, &event, 0)) {
+  while (osal_queue_receive(_usbh_q, &event, 0, false)) {
     TEST_ASSERT_EQUAL(USBH_EVENT_FUNC_CALL, event.event_id);
     TEST_ASSERT_NULL(event.func_call.func);
     count++;
@@ -496,7 +496,7 @@ static void stall_in_flight_event_only(void) {
   const osal_task_handle_t caller = current_task;
   current_task = USBH_TASK;
   hcd_event_t event;
-  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_q, &event, 0));
+  TEST_ASSERT_TRUE(osal_queue_receive(_usbh_q, &event, 0, false));
   TEST_ASSERT_TRUE(usbh_process_event(&event, false));
   current_task = caller;
 }

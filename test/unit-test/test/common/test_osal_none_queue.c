@@ -94,7 +94,7 @@ static void step(osal_queue_def_t* qdef, model_t* m, bool send, bool in_isr, uin
     TEST_ASSERT_EQUAL_UINT(in_isr ? 0u : 2u, int_calls - calls);
   } else {
     memset(item, 0xA5, sizeof(buf));
-    bool const ok = osal_queue_receive(q, item, 0);
+    bool const ok = osal_queue_receive(q, item, 0, false);
     TEST_ASSERT_EQUAL(m->count > 0, ok);
     if (ok) {
       TEST_ASSERT_EQUAL_MEMORY(m->items[m->head], item, m->size);
@@ -176,7 +176,7 @@ void test_queue_keeps_function_and_data_pointers(void) {
   event_item_t in = {.id = 1, .kind = 2, .len16 = 0xBEEF, .len = 0x12345678u, .ptr = (void*) deferred_call};
   TEST_ASSERT_TRUE(osal_queue_send(q, &in, true));
   event_item_t out = {0};
-  TEST_ASSERT_TRUE(osal_queue_receive(q, &out, 0));
+  TEST_ASSERT_TRUE(osal_queue_receive(q, &out, 0, false));
   // Fields, not bytes: a memcmp passes even when the compiler keeps the zeros
   TEST_ASSERT_EQUAL_HEX8(1, out.id);
   TEST_ASSERT_EQUAL_HEX8(2, out.kind);
@@ -192,7 +192,7 @@ void test_queue_carries_a_wrapped_packed_type(void) {
   TEST_ASSERT_TRUE(osal_queue_send(q, &in, false));
   packed_item_t out;
   memset(&out, 0, sizeof(out));
-  TEST_ASSERT_TRUE(osal_queue_receive(q, &out, 0));
+  TEST_ASSERT_TRUE(osal_queue_receive(q, &out, 0, false));
   TEST_ASSERT_EQUAL_HEX8(0x11, out.v.a);
   TEST_ASSERT_EQUAL_HEX16(0x2233, out.v.b);
   TEST_ASSERT_EQUAL_HEX8(0x44, out.v.c);
