@@ -501,6 +501,37 @@ TU_ATTR_FAST_FUNC static bool queue_event(dcd_event_t const * event, bool in_isr
 //--------------------------------------------------------------------+
 static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes);
 static bool process_setup_received(uint8_t rhport, tusb_control_request_t const * p_request);
+
+// Around a controller driver call: holds the critical section when the driver leaves that operation to the stack
+TU_ATTR_ALWAYS_INLINE static inline void dcd_lock(uint16_t op, bool in_isr) {
+#if TUP_DCD_STACK_LOCK
+  if ((TUP_DCD_STACK_LOCK & op) != 0) {
+    usbd_critical_enter(in_isr);
+  }
+#else
+  (void) op;
+  (void) in_isr;
+#endif
+}
+
+TU_ATTR_ALWAYS_INLINE static inline void dcd_unlock(uint16_t op, bool in_isr) {
+#if TUP_DCD_STACK_LOCK
+  if ((TUP_DCD_STACK_LOCK & op) != 0) {
+    usbd_critical_exit(in_isr);
+  }
+#else
+  (void) op;
+  (void) in_isr;
+#endif
+}
+
+// Stall both control endpoints
+static void edpt0_stall(uint8_t rhport) {
+  dcd_lock(DCD_STACK_LOCK_EDPT_STALL, false);
+  dcd_edpt_stall(rhport, TU_EP0_OUT);
+  dcd_edpt_stall(rhport, TU_EP0_IN);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_STALL, false);
+}
 static bool process_get_status(uint8_t rhport, tusb_control_request_t const * request, uint16_t status);
 static bool process_set_config(uint8_t rhport, uint8_t cfg_num);
 static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const * p_request);
@@ -818,8 +849,12 @@ static void usbd_reset(uint8_t rhport) {
 
 // Back to the Address state without a bus reset: close all endpoints and drivers, keep the link state
 static void configuration_close(uint8_t rhport) {
+  dcd_lock(DCD_STACK_LOCK_SOF_ENABLE, false);
   dcd_sof_enable(rhport, false);
+  dcd_unlock(DCD_STACK_LOCK_SOF_ENABLE, false);
+  dcd_lock(DCD_STACK_LOCK_EDPT_CLOSE, false);
   dcd_edpt_close_all(rhport);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_CLOSE, false);
 
   const uint8_t speed = _usbd_dev.speed;
   #if CFG_TUD_SPEED_SUPER
@@ -900,9 +935,7 @@ static void usbd_process_event(dcd_event_t* event) {
       // Process control request
       if (!process_setup_received(event->rhport, &event->setup_received)) {
         TU_LOG_USBD("  Stall EP0\r\n");
-        // Failed -> stall both control endpoint IN and OUT
-        dcd_edpt_stall(event->rhport, TU_EP0_OUT);
-        dcd_edpt_stall(event->rhport, TU_EP0_IN);
+        edpt0_stall(event->rhport); // Failed
       }
       break;
 
@@ -1234,7 +1267,9 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
     TU_ASSERT(0 == xferred_bytes);
 
     // invoke optional dcd hook if available
+    dcd_lock(DCD_STACK_LOCK_EDPT0_STATUS, false);
     dcd_edpt0_status_complete(rhport, &ctrl_xfer->request);
+    dcd_unlock(DCD_STACK_LOCK_EDPT0_STATUS, false);
 
     if (NULL != ctrl_xfer->complete_cb) {
       ctrl_xfer->complete_cb(rhport, CONTROL_STAGE_ACK, &ctrl_xfer->request);
@@ -1270,9 +1305,7 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
     if (is_ok) {
       TU_VERIFY(status_stage_xact(rhport, ep_status));
     } else {
-      // Stall both IN and OUT control endpoint
-      dcd_edpt_stall(rhport, TU_EP0_OUT);
-      dcd_edpt_stall(rhport, TU_EP0_IN);
+      edpt0_stall(rhport);
     }
   } else {
     // More data to transfer
@@ -1323,7 +1356,9 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
         func_wakeup_clear_all(); // ... and FUNCTION REMOTE WAKEUP
       }
       #endif
+      dcd_lock(DCD_STACK_LOCK_SET_ADDRESS, false);
       dcd_set_address(rhport, (uint8_t) p_request->wValue);
+      dcd_unlock(DCD_STACK_LOCK_SET_ADDRESS, false);
       tud_address_cb((uint8_t) p_request->wValue);
       _usbd_link.addressed = 1;
       return true;
@@ -2182,7 +2217,10 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
   TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
-  return dcd_edpt_open(rhport, desc_ep);
+  dcd_lock(DCD_STACK_LOCK_EDPT_OPEN, false);
+  const bool ok = dcd_edpt_open(rhport, desc_ep);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_OPEN, false);
+  return ok;
 }
 
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) {
@@ -2255,7 +2293,9 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
+  dcd_lock(DCD_STACK_LOCK_EDPT_XFER, is_isr);
   bool const ok = dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, USBD_IN_ISR(is_isr));
+  dcd_unlock(DCD_STACK_LOCK_EDPT_XFER, is_isr);
   TU_SYSVIEW_RET(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
 
   if (!ok) {
@@ -2292,7 +2332,11 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
   _usbd_dev.ep_status[epnum][dir] =
     (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
 
-  if (dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, USBD_IN_ISR(is_isr))) {
+  dcd_lock(DCD_STACK_LOCK_EDPT_XFER, is_isr);
+  const bool ok = dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, USBD_IN_ISR(is_isr));
+  dcd_unlock(DCD_STACK_LOCK_EDPT_XFER, is_isr);
+
+  if (ok) {
     TU_LOG_USBD("OK\r\n");
     return true;
   } else {
@@ -2329,7 +2373,9 @@ void usbd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
 
   // only stalled if currently cleared
   TU_LOG_USBD("    Stall EP %02X\r\n", ep_addr);
+  dcd_lock(DCD_STACK_LOCK_EDPT_STALL, false);
   dcd_edpt_stall(rhport, ep_addr);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_STALL, false);
   _usbd_dev.ep_status[epnum][dir] |= (TU_EDPT_STATE_STALLED | TU_EDPT_STATE_BUSY);
 }
 
@@ -2341,7 +2387,9 @@ void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
 
   TU_LOG_USBD("    Clear Stall EP %02X\r\n", ep_addr);
   const bool was_stalled = (_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_STALLED) != 0;
+  dcd_lock(DCD_STACK_LOCK_EDPT_CLEAR_STALL, false);
   dcd_edpt_clear_stall(rhport, ep_addr);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_CLEAR_STALL, false);
   // Clear STALLED|BUSY unconditionally (long-standing behavior; some classes, e.g. audio's
   // set-interface, call this on a non-stalled endpoint solely to drop a leftover BUSY bit).
   // Only release the CLAIMED ownership bit when the endpoint was actually stalled: the stall
@@ -2400,7 +2448,9 @@ void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr) {
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
 
+  dcd_lock(DCD_STACK_LOCK_EDPT_CLOSE, false);
   dcd_edpt_close(rhport, ep_addr);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_CLOSE, false);
   _usbd_dev.ep_status[epnum][dir] = 0;
 #endif
 
@@ -2420,7 +2470,9 @@ void usbd_sof_enable(uint8_t rhport, sof_consumer_t consumer, bool en) {
 
   // Test logically unequal
   if(!_usbd_dev.sof_consumer != !consumer_old) {
+    dcd_lock(DCD_STACK_LOCK_SOF_ENABLE, false);
     dcd_sof_enable(rhport, _usbd_dev.sof_consumer);
+    dcd_unlock(DCD_STACK_LOCK_SOF_ENABLE, false);
   }
 }
 
@@ -2429,7 +2481,10 @@ bool usbd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packe
   rhport = _usbd_rhport;
 
   TU_ASSERT(tu_edpt_number(ep_addr) < CFG_TUD_ENDPPOINT_MAX);
-  return dcd_edpt_iso_alloc(rhport, ep_addr, largest_packet_size);
+  dcd_lock(DCD_STACK_LOCK_EDPT_ISO, false);
+  const bool ok = dcd_edpt_iso_alloc(rhport, ep_addr, largest_packet_size);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_ISO, false);
+  return ok;
 #else
   (void) rhport; (void) ep_addr; (void) largest_packet_size;
   return false;
@@ -2447,7 +2502,10 @@ bool usbd_edpt_iso_activate(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep)
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
   _usbd_dev.ep_status[epnum][dir] = 0;
-  return dcd_edpt_iso_activate(rhport, desc_ep);
+  dcd_lock(DCD_STACK_LOCK_EDPT_ISO, false);
+  const bool ok = dcd_edpt_iso_activate(rhport, desc_ep);
+  dcd_unlock(DCD_STACK_LOCK_EDPT_ISO, false);
+  return ok;
 #else
   (void) rhport; (void) desc_ep;
   return false;

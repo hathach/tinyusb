@@ -285,8 +285,17 @@
       - CFG_TUD_MSC=0
     :test_usbd_int:
       - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
+    :test_usbd_dcd_lock:
+      - TUP_DCD_STACK_LOCK=DCD_STACK_LOCK_ALL
+      - CFG_TUD_EDPT_XFER_FIFO=1
+      - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
+    :test_usbd_dcd_partial_lock:
+      - TUP_DCD_STACK_LOCK=0x01F7u # DCD_STACK_LOCK_ALL without DCD_STACK_LOCK_EDPT_OPEN
+      - CFG_TUSB_MCU=OPT_MCU_MM32F327X # a controller with TUP_DCD_EDPT_CLOSE_API
+      - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
     :test_usbd_task_in_isr:
       - CFG_TUD_TASK_IN_ISR=1
+      - TUP_DCD_STACK_LOCK=DCD_STACK_LOCK_ALL
       - CFG_TUSB_MCU=OPT_MCU_STM32F4 # the MCU the option admits
       - CFG_TUSB_DEBUG_BREAKPOINT=test_assert_hit
     :test_usbh_int:

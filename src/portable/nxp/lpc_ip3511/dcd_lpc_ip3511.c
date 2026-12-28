@@ -43,6 +43,10 @@
 
 #include "device/dcd.h"
 
+// This driver takes no lock. On LPC11Uxx, without an OS or under FreeRTOS, usbd holds its critical section around
+// the operations of the default TUP_DCD_STACK_LOCK (device/dcd.h), which leaves out dcd_edpt_open(); everything else
+// runs unlocked against the handler.
+
 //--------------------------------------------------------------------+
 // IP3511 Registers
 //--------------------------------------------------------------------+

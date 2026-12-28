@@ -62,6 +62,16 @@ Device Task in the USB Interrupt
 *  The interrupt must enter through ``tud_int_handler()`` or ``tusb_int_handler()``, never ``dcd_int_handler()`` directly.
 *  With this option, ``in_isr=true`` may also identify a main-context callback (``tud_event_hook_cb()``, a class ``xfer_isr``) running with the USB interrupt masked: DWC2 reports the SETUP and transfers it drains from the RX FIFO that way, while a main-loop call waits for the Global OUT NAK to disable an OUT endpoint.
 
+.. _stack-driver-lock:
+
+Driver Calls the Stack Serializes
+---------------------------------
+
+A controller driver's task-side functions race its interrupt handler. A driver serializes each one itself with the critical section, or leaves it to the stack: ``usbd`` holds its critical section across every operation ``TUP_DCD_STACK_LOCK`` lists for the controller (``device/dcd.h``). A listed operation takes no lock of the stack, which does not nest, raises no event and calls nothing of the stack.
+
+*  A driver that took no lock is admitted per operation: only one that never waits or needs the driver's interrupt to run, and only for the MCU family and the OSAL it ran on hardware with. A build may clear such an admission, for example ``-DTUP_DCD_STACK_LOCK=0`` to compare; adding an operation needs the same review.
+*  Everything else stays the driver's: initialization, connect and disconnect, remote wakeup, aborting a transfer, and every operation not listed for its controller.
+
 Device Drivers
 --------------
 

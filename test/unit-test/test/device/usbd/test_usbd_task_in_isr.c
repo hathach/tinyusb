@@ -311,6 +311,43 @@ void test_explicit_isr_call_runs_with_isr_context(void) {
   usbd_critical_exit(false);
 }
 
+// TUP_DCD_STACK_LOCK (project.yml lists every operation): the lock the stack holds across a driver call
+static uint8_t xfer_buf[8];
+static bool    xfer_irq_on;
+
+static bool xfer_seen(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr,
+                      int num_calls) {
+  (void) rhport; (void) ep_addr; (void) buffer; (void) total_bytes; (void) is_isr; (void) num_calls;
+  xfer_irq_on = irq_on;
+  return true;
+}
+
+static void xfer_call(void *param) {
+  call_begin();
+  TEST_ASSERT_TRUE(usbd_edpt_xfer(0, (uint8_t) (uintptr_t) param, xfer_buf, sizeof(xfer_buf), false));
+  call_depth--;
+}
+
+static void queue_xfer_call(void) {
+  TEST_ASSERT_TRUE(usbd_defer_func(xfer_call, (void *) (uintptr_t) 0x82, false));
+}
+
+void test_driver_call_is_locked_in_the_main_loop_and_not_in_the_interrupt(void) {
+  dcd_edpt_xfer_Stub(xfer_seen);
+
+  TEST_ASSERT_TRUE(usbd_defer_func(xfer_call, (void *) (uintptr_t) 0x81, false));
+  TEST_ASSERT_FALSE(tud_task());
+  TEST_ASSERT_FALSE(xfer_irq_on);
+
+  const unsigned before = irq_disables;
+  dcd_handler_body = queue_xfer_call;
+  tud_int_handler(0);
+  TEST_ASSERT_EQUAL(2, calls);
+  TEST_ASSERT_TRUE(xfer_irq_on);
+  TEST_ASSERT_EQUAL(before, irq_disables);
+  TEST_ASSERT_EQUAL(0, assert_count);
+}
+
 static bool reschedule;
 
 static void rescheduling_call(void *param) {
