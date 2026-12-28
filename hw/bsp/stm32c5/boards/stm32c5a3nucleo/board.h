@@ -63,7 +63,7 @@ static inline void board_clock_init(void) {
   hal_rcc_bus_clk_config_t config_bus;
   config_bus.hclk_prescaler  = HAL_RCC_HCLK_PRESCALER1;
   config_bus.pclk1_prescaler = HAL_RCC_PCLK_PRESCALER1;
-  config_bus.pclk2_prescaler = HAL_RCC_PCLK_PRESCALER1;
+  config_bus.pclk2_prescaler = HAL_RCC_PCLK_PRESCALER1; //-V537 all three buses are undivided
   config_bus.pclk3_prescaler = HAL_RCC_PCLK_PRESCALER1;
   HAL_RCC_SetBusClockConfig(&config_bus);
 

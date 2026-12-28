@@ -173,6 +173,13 @@ repos:
     language: python
     pass_filenames: false
 
+  - id: pvs-studio-test
+    name: pvs-studio-test
+    files: ^(tools/(pvs_studio|family_json|build_utils)\.py|\.PVS-Studio/matrix\.json|test/hil/test/test_pvs_studio\.py)$
+    entry: python test/hil/test/test_pvs_studio.py
+    pass_filenames: false
+    language: python
+
 #  - id: build-fuzzer
 #    name: build-fuzzer
 #    files: ^(src/|test/fuzz/)

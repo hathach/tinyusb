@@ -2013,7 +2013,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
       periodic_frame = channel_enable(dwc2, channel, is_period, split_ss);
       // an isochronous split BEGIN is written after the periodic writes pending ahead of it, by FIFO-empty interrupt
       const bool behind = HCD_SPLIT && split_iso && is_period && (dwc2->gintmsk & GINTSTS_PTX_FIFO_EMPTY);
-      if (periodic_frame != HCD_PERIODIC_FRAME_NOT_STARTED && edpt->buflen > 0 &&
+      if (periodic_frame != HCD_PERIODIC_FRAME_NOT_STARTED && edpt->buflen > 0 && //-V560 constant without split support
           (behind || channel_txfifo_write(dwc2, ch_id, is_period))) {
         // The FIFO-empty interrupt handles only work that did not fit in the
         // initial synchronous write.
@@ -2024,7 +2024,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
   }
 #endif
 
-  if (periodic_frame == HCD_PERIODIC_FRAME_NOT_STARTED) {
+  if (periodic_frame == HCD_PERIODIC_FRAME_NOT_STARTED) { //-V547 constant without split support
     // too late in the frame for a periodic start-split: the caller defers it to a later microframe
     edpt->next_pid = saved_pid;
     edpt->next_do_ping = saved_do_ping;
@@ -2037,7 +2037,7 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
   }
 #endif
 
-  if (is_period && defer_periodic_out && split_ss == HCD_SPLIT_SLOT_NONE) {
+  if (is_period && defer_periodic_out && split_ss == HCD_SPLIT_SLOT_NONE) { //-V560 constant without split support
     edpt->periodic_frame = periodic_frame; // a start-split recorded the frame of its slot
   }
 
@@ -2841,7 +2841,7 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
     }
     const uint16_t packet_bytes = (uint16_t) (xfer->fifo_bytes + xfer->int_mdata);
     xfer->int_mdata      = 0; // DATA0/DATA1 ended the packet: its MDATA bytes are taken
-    xfer->int_mdata_last = false;
+    xfer->int_mdata_last = false; //-V1048 false here already, kept explicit
     xfer->int_pid        = (uint8_t) hctsiz.pid; // the next packet of the transfer starts with the toggled PID
 #else
     const uint16_t packet_bytes = xfer->fifo_bytes;
@@ -3603,7 +3603,7 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
     hcd_endpoint_t* edpt    = &_hcd_data.edpt[ep_id];
     const bool      iso_out = HCD_SPLIT && edpt->hcsplt_bm.split_en &&
                          edpt->hcchar_bm.ep_type == HCCHAR_EPTYPE_ISOCHRONOUS && edpt->hcchar_bm.ep_dir == TUSB_DIR_OUT;
-    if (edpt->closing == 0 && iso_out == (i >= CFG_TUH_DWC2_ENDPOINT_MAX)) {
+    if (edpt->closing == 0 && iso_out == (i >= CFG_TUH_DWC2_ENDPOINT_MAX)) { //-V547 //-V560 one pass without split support
       if (edpt->hcchar_bm.enable && channel_is_periodic(edpt->hcchar) && edpt->xfer_pending) {
         if (edpt->uframe_countdown > 0) {
           edpt->uframe_countdown -= tu_min32(ucount, edpt->uframe_countdown);
@@ -3630,7 +3630,7 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
           }
         }
 
-        more_isr = more_isr || edpt->xfer_pending;
+        more_isr = more_isr || edpt->xfer_pending; //-V560 kickoff may clear xfer_pending
       }
     }
   }
@@ -3705,7 +3705,7 @@ static bool handle_sof_irq(uint8_t rhport, bool in_isr) {
     } else if (kind == PARK_IN_TOKEN || kind == PARK_IN_TOKEN_PERIODIC) {
       const uint16_t periodic_frame = channel_send_in_token(dwc2, &dwc2->channel[ch_id],
                                                             kind == PARK_IN_TOKEN_PERIODIC, HCD_SPLIT_SLOT_NONE);
-      if (periodic_frame != DWC2_LS_PARKED && kind == PARK_IN_TOKEN_PERIODIC) {
+      if (periodic_frame != DWC2_LS_PARKED && kind == PARK_IN_TOKEN_PERIODIC) { //-V560 constant without DWC2_LS_ONE_XACT_PER_FRAME
         edpt->periodic_frame = periodic_frame;
       }
     } else if (!channel_xfer_start(dwc2, ch_id, kind == PARK_XFER_START_PERIODIC)) {
@@ -3761,7 +3761,7 @@ static void port0_enable(dwc2_regs_t* dwc2, tusb_speed_t speed) {
         // may need to reset port
       }
     }
-    hcfg |= HCFG_FSLS_PHYCLK_SEL_30_60MHZ;
+    hcfg |= HCFG_FSLS_PHYCLK_SEL_30_60MHZ; //-V684 the 30/60 MHz select is 0
   }
 
   dwc2->hcfg = hcfg;

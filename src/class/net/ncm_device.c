@@ -630,7 +630,7 @@ static bool recv_validate_datagram(const recv_ntb_t *ntb, uint32_t len) {
     TU_LOG_DRV("(EE) ill block length: %d > %lu\n", nth16->wBlockLength, len);
     return false;
   }
-  if (nth16->wBlockLength > CFG_TUD_NCM_OUT_NTB_MAX_SIZE) {
+  if (nth16->wBlockLength > CFG_TUD_NCM_OUT_NTB_MAX_SIZE) { //-V547 bounded by len when TUD_VALIDATE_BASIC is on
     TU_LOG_DRV("(EE) ill block length2: %d > %d\n", nth16->wBlockLength, CFG_TUD_NCM_OUT_NTB_MAX_SIZE);
     return false;
   }
@@ -873,7 +873,7 @@ void *tud_network_recv_hold(void) {
 
   int held = 0;
   for (int i = 0; i < RECV_NTB_N; ++i) {
-    if (i != idx && ncm_recv_hold.count[i] != 0) {
+    if (i != idx && ncm_recv_hold.count[i] != 0) { //-V560 single NTB in this configuration
       ++held;
     }
   }

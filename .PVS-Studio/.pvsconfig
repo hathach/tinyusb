@@ -4,6 +4,18 @@
 //V_EXCLUDE_PATH */hw/mcu/*
 //V_EXCLUDE_PATH */hw/bsp/espressif/components/*
 //V_EXCLUDE_PATH */lib/*
+// toolchain headers
+//V_EXCLUDE_PATH */xtensa-esp-elf/*
+//V_EXCLUDE_PATH */riscv32-esp-elf/*
+// vendor or tool-generated files kept in hw/bsp, replaced whole when updated
+//V_EXCLUDE_PATH */hw/bsp/ch32f20x/system_ch32f20x.c
+//V_EXCLUDE_PATH */hw/bsp/ch32v10x/system_ch32v10x.c
+//V_EXCLUDE_PATH */hw/bsp/ch32v20x/system_ch32v20x.c
+//V_EXCLUDE_PATH */hw/bsp/ch32v30x/system_ch32v30x.c
+//V_EXCLUDE_PATH */hw/bsp/gd32vf103/system_gd32vf103.c
+//V_EXCLUDE_PATH */hw/bsp/hpmicro/boards/hpm6750evk2/pinmux.c
+//V_EXCLUDE_PATH */hw/bsp/lpc55/boards/lpcxpresso55s69/board/peripherals.c
+//V_EXCLUDE_PATH */hw/bsp/mcx/drivers/spc/fsl_spc.h
 
 //-V::2506 MISRA. A function should have a single point of exit at the end.
 //-V::2514 MISRA. Unions should not be used.
@@ -17,3 +29,28 @@
 //+V2614 DISABLE_LENGHT_LIMIT_CHECK:YES
 //-V:memcpy:2628 Pointer arguments to the 'memcpy' function should be pointers to qualified or unqualified versions of compatible types.
 //-V::2659 [MISRA-C-16.1] Switch statements should be well-formed. Every switch-clause should be terminated by an unconditional 'break' statement
+
+// Classes disabled globally: every instance in src/ was triaged as one of the intended patterns below, but new
+// instances go unreported too. Any other finding is suppressed at its line with a reason.
+//-V::525 Register tables and per-endpoint lookups repeat by design
+//-V::566 MMIO base addresses and the osal task-handle sentinel are integer-to-pointer casts by design
+//-V::785 switch on a configuration constant selects the build's variant
+//-V::796 Missing breaks are caught by GCC's -Wimplicit-fallthrough; a profile without __has_attribute sees TU_ATTR_FALLTHROUGH empty
+//-V::1008 Loops bounded by a CFG_* count run once when the configuration sets it to 1
+//-V::1044 Register poll loops wait on volatile hardware state
+
+// Idioms silenced only on lines holding the named token
+//-V:TU_VERIFY_STATIC:560 The asserted values are constants
+//-V:TU_VERIFY_STATIC:609 In the enum fallback a failed assertion is a division by zero, which the compiler rejects
+//-V:_usbd_rhport:763 The active port overrides the class driver's rhport
+//-V:HID_ITF_PROTOCOL_NONE:501 The HID descriptor macros compare their protocol argument with it
+//-V:GPIO_InitStruct:1048 Every field is set before each HAL call
+//-V:RCC_CRSInitStruct:1048 Every field is set before each HAL call
+//-V:MPU_InitStruct:1048 Every field is set before each HAL call
+//-V:gpio_init:1048 Every field is set before each HAL call
+//-V:attr_config:1048 Every field is set before each HAL call
+//-V:gpio_set_pin_level:616 Pin 0 of port A is numbered 0
+//-V:gpio_set_pin_direction:616 Pin 0 of port A is numbered 0
+//-V:gpio_set_pin_pull_mode:616 Pin 0 of port A is numbered 0
+//-V:gpio_set_pin_function:616 Pin 0 of port A is numbered 0
+//-V:gpio_get_pin_level:616 Pin 0 of port A is numbered 0

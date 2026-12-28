@@ -93,7 +93,7 @@ void board_init(void) {
   board_led_write(false);
 
   // Button
-  gpioConfig.drvstr = MXC_GPIO_DRVSTR_0;
+  gpioConfig.drvstr = MXC_GPIO_DRVSTR_0; //-V1048 every field is set for each pin
   gpioConfig.func = MXC_GPIO_FUNC_IN;
   gpioConfig.mask = BUTTON_PIN;
   gpioConfig.pad = BUTTON_PULL;

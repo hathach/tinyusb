@@ -116,7 +116,7 @@ void board_init(void) {
     for (int sent = 0; sent < len;) {
       sent += board_uart_write(msg + sent, len - sent);
     }
-    while (1) {}
+    while (1) {} //-V776 halts without the USB clock
   }
 
   __enable_irq();

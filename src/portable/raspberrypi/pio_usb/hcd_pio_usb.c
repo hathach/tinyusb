@@ -118,7 +118,7 @@ bool hcd_deinit(uint8_t rhport) {
 
   // All ports: the IRQ handler drops the events of every port. Without SOF, the devices enter USB suspend.
   for (uint8_t root_idx = 0; root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
-    if (PIO_USB_ROOT_PORT(root_idx)->initialized) {
+    if (PIO_USB_ROOT_PORT(root_idx)->initialized) { //-V619 one root port per index
       root_port_park(root_idx);
     }
   }
@@ -158,7 +158,7 @@ bool hcd_port_connect_status(uint8_t rhport) {
 tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
   // TODO determine link speed
   uint8_t const pio_rhport = RHPORT_PIO(rhport);
-  return PIO_USB_ROOT_PORT(pio_rhport)->is_fullspeed ? TUSB_SPEED_FULL : TUSB_SPEED_LOW;
+  return PIO_USB_ROOT_PORT(pio_rhport)->is_fullspeed ? TUSB_SPEED_FULL : TUSB_SPEED_LOW; //-V619 one root port per rhport
 }
 
 // Close all opened endpoint belong to this device

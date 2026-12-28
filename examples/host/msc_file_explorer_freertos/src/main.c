@@ -128,7 +128,7 @@ static void usb_host_task(void* param) {
     vTaskSuspend(NULL);
   }
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // TinyUSB host task.
     tuh_task();
   }

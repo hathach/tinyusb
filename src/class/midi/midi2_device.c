@@ -278,7 +278,6 @@ static uint16_t _tx_nonseg_len_to_mps(midi2d_tx_t* tx) {
     uint8_t pkt_words = midi2_ump_word_count(mt);
     uint16_t pkt_bytes = (uint16_t) pkt_words * 4;
 
-    if (pkt_bytes == 0) break;
     if ((uint16_t) (available - bytes) < pkt_bytes) break;
     if ((uint16_t) (bytes + pkt_bytes) > tx->mps) break;
 
@@ -370,7 +369,7 @@ static uint16_t _nego_send_stream_text(midi2d_interface_t* p_midi, uint16_t stat
                                        uint16_t offset) {
   if (!str || str[0] == '\0') return 0;
 
-  const uint16_t total_len = (uint16_t) strlen(str);
+  const uint16_t total_len = (uint16_t) strlen(str); //-V1029 descriptor text is far below 64 KiB
   const uint8_t per_pkt = has_index ? 13 : 14;
   const uint8_t head_chars = has_index ? 1 : 2;  // chars carried in word0
   if (offset >= total_len) return total_len;
@@ -396,15 +395,15 @@ static uint16_t _nego_send_stream_text(midi2d_interface_t* p_midi, uint16_t stat
     const char* p = str + offset;
     if (has_index) {
       msg[0] |= ((uint32_t) index << 8);                       // bits 15:8 = index
-      if (n > 0) msg[0] |= (uint32_t)(uint8_t) p[0];           // bits  7:0 = char 0
+      msg[0] |= (uint32_t)(uint8_t) p[0];                      // bits  7:0 = char 0
     } else {
-      if (n > 0) msg[0] |= ((uint32_t)(uint8_t) p[0] << 8);    // bits 15:8 = char 0
+      msg[0] |= ((uint32_t)(uint8_t) p[0] << 8);               // bits 15:8 = char 0
       if (n > 1) msg[0] |= (uint32_t)(uint8_t) p[1];           // bits  7:0 = char 1
     }
     for (uint8_t i = head_chars; i < n; i++) {
       uint8_t word_idx = (uint8_t)(1 + (i - head_chars) / 4);
       uint8_t shift    = (uint8_t)(24 - ((i - head_chars) % 4) * 8);
-      msg[word_idx] |= ((uint32_t)(uint8_t) p[i] << shift);
+      msg[word_idx] |= ((uint32_t)(uint8_t) p[i] << shift); //-V557 n <= head_chars + 12 keeps word_idx within 1..3
     }
 
     _nego_send_ump(p_midi, msg, 4);
@@ -430,7 +429,7 @@ static void _nego_send_device_identity(midi2d_interface_t* p_midi) {
   // order as the MIDI 1.0 Device Inquiry reply this message mirrors. A 1-byte
   // manufacturer ID occupies the first of the three bytes, the other two stay
   // zero, so the caller passes it as 0x7D0000 and not 0x00007D.
-  uint32_t msg[4] = {0};
+  uint32_t msg[4] = {0}; //-V779 reachable when the weak callback returns
   msg[0] = ((uint32_t) MT_STREAM << 28)
          | ((uint32_t) STREAM_DEVICE_IDENTITY << 16);
   msg[1] = id.manufacturer & UINT32_C(0x7F7F7F);

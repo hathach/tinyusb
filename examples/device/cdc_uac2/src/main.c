@@ -93,7 +93,7 @@ void tud_suspend_cb(bool remote_wakeup_en)
 }
 
 // Invoked when usb bus is resumed
-void tud_resume_cb(void)
+void tud_resume_cb(void) //-V524 same action, a separate event
 {
   blink_interval_ms = BLINK_MOUNTED;
 }

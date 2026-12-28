@@ -465,3 +465,16 @@ void test_stream_read_rejects_buffer_smaller_than_event(void) {
   TEST_ASSERT_EQUAL(0, tuh_midi_stream_read(0, &cable_num, buf, sizeof(buf)));
   TEST_ASSERT_EQUAL(sizeof(packet), tuh_midi_read_available(0));
 }
+
+void test_itf_get_info_rejects_out_of_range_index(void) {
+  tuh_itf_info_t info;
+  memset(&info, 0xA5, sizeof(info));
+  tuh_itf_info_t const untouched = info;
+
+  TEST_ASSERT_FALSE(tuh_midi_itf_get_info(CFG_TUH_MIDI, &info));
+  TEST_ASSERT_EQUAL_MEMORY(&untouched, &info, sizeof(info));
+  TEST_ASSERT_FALSE(tuh_midi_itf_get_info(0, NULL));
+
+  TEST_ASSERT_TRUE(tuh_midi_itf_get_info(0, &info));
+  TEST_ASSERT_EQUAL(MIDI_DEV_ADDR, info.daddr);
+}

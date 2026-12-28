@@ -179,7 +179,7 @@ void board_init(void) {
   RESET_PeripheralReset(kUSB1D_RST_SHIFT_RSTn);
   RESET_PeripheralReset(kUSB1RAM_RST_SHIFT_RSTn);
 
-  if (CFG_TUD_ENABLED && BOARD_TUD_RHPORT == 1) {
+  if (CFG_TUD_ENABLED && BOARD_TUD_RHPORT == 1) { //-V560 constant in this configuration
     /* According to reference manual, device mode setting has to be set by access usb host register */
     CLOCK_EnableClock(kCLOCK_Usbh1); // enable usb0 host clock
 

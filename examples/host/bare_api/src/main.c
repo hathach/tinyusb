@@ -413,7 +413,7 @@ static void print_utf16(uint16_t *buf, size_t buf_len) {
   enum { CHUNK_CHARS = 8 };
   uint8_t utf8[3 * CHUNK_CHARS + 1];
   for (size_t i = 0; i < utf16_len; i += CHUNK_CHARS) {
-    size_t const nchars = TU_MIN(utf16_len - i, (size_t) CHUNK_CHARS);
+    size_t const nchars = TU_MIN(utf16_len - i, (size_t) CHUNK_CHARS); //-V658 i < utf16_len
     size_t const utf8_len = _convert_utf16le_to_utf8(buf + 1 + i, nchars, utf8, sizeof(utf8));
     utf8[utf8_len] = '\0';
     printf("%s", (char *) utf8);

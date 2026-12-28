@@ -260,7 +260,7 @@ bool tud_network_recv_cb(const uint8_t *src, uint16_t size) {
   if (size) {
     struct pbuf *p = rx_pbuf_in_place(src, size);
 
-    if (p == NULL) {
+    if (p == NULL) { //-V547 constant without zero-copy receive
       p = pbuf_alloc(PBUF_RAW, size, PBUF_POOL);
       if (p == NULL) {
         printf("ERROR: Failed to allocate pbuf of size %d\n", size);

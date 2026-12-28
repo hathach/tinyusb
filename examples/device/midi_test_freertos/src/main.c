@@ -126,7 +126,7 @@ void usb_device_task(void *param) {
   board_init_after_tusb();
 
   // RTOS forever loop
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // put this thread to waiting state until there is new events
     tud_task();
   }
@@ -179,7 +179,7 @@ void midi_task(void* param) {
   // Variable that holds the current position in the sequence.
   uint32_t note_pos = 0;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // send note periodically
     vTaskDelay(286  / portTICK_PERIOD_MS);
 
@@ -225,7 +225,7 @@ void led_blinking_task(void* param) {
   (void) param;
   static bool led_state = false;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // Blink every interval ms
     vTaskDelay(blink_interval_ms / portTICK_PERIOD_MS);
 

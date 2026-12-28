@@ -48,7 +48,7 @@ void tusb_rusb2_set_irqnum(uint8_t rhport, int32_t irqnum) {
 //--------------------------------------------------------------------+
 static void hwfifo_set_mbw(rusb2_reg_t *rusb, uintptr_t hwfifo, uint16_t mbw) {
   volatile uint16_t *fifo_sel;
-  if (hwfifo == (uintptr_t)&rusb->CFIFO) {
+  if (hwfifo == (uintptr_t)&rusb->CFIFO) { //-V517 D0FIFO is CFIFO on parts with one FIFO
     fifo_sel = &rusb->CFIFOSEL;
   } else if (hwfifo == (uintptr_t)&rusb->D0FIFO) {
     fifo_sel = &rusb->D0FIFOSEL;

@@ -170,7 +170,7 @@ void usb_device_task(void *param) {
   board_init_after_tusb();
 
   // RTOS forever loop
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // tinyusb device task
     tud_task();
   }
@@ -212,7 +212,7 @@ void tud_resume_cb(void) {
 // In a real application, this would be replaced with actual I2S receive callback.
 void audio_isr_task(void *param) {
   (void) param;
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     vTaskDelay(1);
     for (size_t cnt = 0; cnt < sizeof(test_buffer_audio) / 2; cnt++) {
       test_buffer_audio[cnt] = startVal++;
@@ -478,7 +478,7 @@ void led_blinking_task(void *param) {
   (void) param;
   static bool led_state = false;
 
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // Blink every interval ms
     vTaskDelay(blink_interval_ms / portTICK_PERIOD_MS);
 

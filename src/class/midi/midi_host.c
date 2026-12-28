@@ -387,8 +387,8 @@ uint8_t tuh_midi_itf_get_index(uint8_t daddr, uint8_t itf_num) {
 }
 
 bool tuh_midi_itf_get_info(uint8_t idx, tuh_itf_info_t* info) {
+  TU_VERIFY(idx < CFG_TUH_MIDI && info);
   midih_interface_t* p_midi = &_midi_host[idx];
-  TU_VERIFY(p_midi && info);
 
   info->daddr = p_midi->daddr;
 
@@ -530,8 +530,7 @@ uint32_t tuh_midi_stream_write(uint8_t idx, uint8_t cable_num, uint8_t const *bu
         stream->buffer[0] = (uint8_t) (cable_num << 4 | 0xf);
         stream->buffer[2] = 0;
         stream->buffer[3] = 0;
-        stream->index = 2;
-        stream->total = 2;
+        stream->total = 2; // index already set to 2
       }
     } else {
       //------------- On-going (buffering) packet -------------//
@@ -656,7 +655,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
     }
     bytes_buffered += bytes_to_add_to_stream;
     nread = 0;
-    if (bufsize - bytes_buffered >= 3 && tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) {
+    if (bufsize - bytes_buffered >= 3 && tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) { //-V658 the loop never buffers more than bufsize
       uint8_t new_cable = (one_byte >> 4) & 0xf;
       // nothing buffered yet (only discarded packets): the next packet picks the cable
       if (new_cable == *p_cable_num || bytes_buffered == 0) {

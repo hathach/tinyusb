@@ -189,7 +189,7 @@ static void usb_device_task(void *param) {
   board_init_after_tusb();
 
   // tud_task() blocks until an event: pump CDC after each event batch without waiting for a tick
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     tud_task();
     cdc_throughput_task();
   }

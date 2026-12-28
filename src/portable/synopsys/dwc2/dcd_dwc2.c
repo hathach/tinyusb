@@ -639,7 +639,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   uint32_t dcfg = dwc2->dcfg & ~DCFG_DSPD_Msk;
   if (is_hs_phy) {
     // dcfg Highspeed's mask is 0, full speed is forced on HS PHY if requested (e.g. HS-only core with UTMI)
-    if (rh_init->speed == TUSB_SPEED_FULL || !TUD_OPT_HIGH_SPEED) {
+    if (rh_init->speed == TUSB_SPEED_FULL || !TUD_OPT_HIGH_SPEED) { //-V560 constant in this configuration
       dcfg |= DCFG_DSPD_FS_HSPHY << DCFG_DSPD_Pos;
     }
 
@@ -1420,7 +1420,7 @@ static void handle_ep_irq(uint8_t rhport, uint8_t dir) {
       } intr;
       intr.value = epout->intr;
 
-      epout->intr = intr.value; // Clear interrupt //-V::2584::{otg_int}
+      epout->intr = intr.value; // Clear interrupt //-V::2584::{otg_int} //-V1048 write-1-to-clear
 
       if (is_dma) {
         #if CFG_TUD_DWC2_DMA_ENABLE
@@ -1561,7 +1561,7 @@ void dcd_int_handler(uint8_t rhport) {
       dcd_event_bus_signal(rhport, DCD_EVENT_UNPLUGGED, true);
     }
 
-    dwc2->gotgint = otg_int;
+    dwc2->gotgint = otg_int; //-V1048 write-1-to-clear
   }
 
   if(gintsts & GINTSTS_SOF && dwc2->gintmsk & GINTMSK_SOFM) {

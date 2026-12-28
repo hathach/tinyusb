@@ -174,7 +174,7 @@ static osal_mutex_t _usbh_mutex;
 static OSAL_SPINLOCK_DEF(_usbh_spin, usbh_int_set);
 
 // Event queue: usbh_int_set() is used as mutex in OS NONE config
-OSAL_QUEUE_DEF(usbh_int_set, _usbh_qdef, CFG_TUH_TASK_QUEUE_SZ, hcd_event_t);
+OSAL_QUEUE_DEF(usbh_int_set, _usbh_qdef, CFG_TUH_TASK_QUEUE_SZ, hcd_event_t); //-V1063 the copy unit is one byte on some MCUs
 static osal_queue_t _usbh_q;
 
 #if CFG_TUH_HUB
@@ -384,7 +384,7 @@ TU_ATTR_ALWAYS_INLINE static inline usbh_class_driver_t const *get_driver(uint8_
     driver = &_app_driver[drv_id];
   } else {
     drv_id -= _app_driver_count;
-    if (_builtin_driver_count > 0 && drv_id < _builtin_driver_count) {
+    if (drv_id < _builtin_driver_count) {
       driver = &usbh_class_drivers[drv_id];
     }
   }
@@ -452,7 +452,7 @@ static void usbh_wake_task(void) {
   if (usbh_in_task() || !osal_queue_empty(_usbh_q)) {
     return;
   }
-  const hcd_event_t event = {.rhport = _usbh_controller_id, .event_id = USBH_EVENT_FUNC_CALL};
+  const hcd_event_t event = {.rhport = _usbh_controller_id, .event_id = USBH_EVENT_FUNC_CALL}; //-V779 reachable with an RTOS
   if (usbh_queue_send(_usbh_q, &event, false)) {
     tuh_event_hook_cb(event.rhport, event.event_id, false);
   }
@@ -600,7 +600,7 @@ bool tuh_configure(uint8_t rhport, uint32_t cfg_id, const void *cfg_param) {
 }
 
 static void clear_device(usbh_device_t* dev) {
-  tu_memclr(dev, sizeof(usbh_device_t));
+  tu_memclr(dev, sizeof(usbh_device_t)); //-V522 callers pass a device in range
   (void) memset(dev->itf2drv, TUSB_INDEX_INVALID_8, sizeof(dev->itf2drv)); // invalid mapping
   (void) memset(dev->ep2drv , TUSB_INDEX_INVALID_8, sizeof(dev->ep2drv )); // invalid mapping
 }
@@ -650,7 +650,7 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   }
   tu_sysview_init(); // no-op unless a SYSVIEW level is set; here so tuh_init() alone starts recording
 #if CFG_TUSB_DEBUG >= CFG_TUH_LOG_LEVEL
-  char const* speed_str = 0;
+  char const* speed_str = "Unknown";
   switch (rh_init->speed) {
     case TUSB_SPEED_HIGH:
       speed_str = "High";
@@ -683,12 +683,12 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 
     // Event queue
     _usbh_q = osal_queue_create(&_usbh_qdef);
-    TU_ASSERT(_usbh_q != NULL);
+    TU_ASSERT(_usbh_q != NULL); //-V547 NULL on OSALs whose queue create can fail
 
   #if CFG_TUH_HUB
     // Deferred attachment queue
     _usbh_daq = osal_queue_create(&_usbh_daqdef);
-    TU_ASSERT(_usbh_daq != NULL);
+    TU_ASSERT(_usbh_daq != NULL); //-V547 NULL on OSALs whose queue create can fail
   #endif
 
   #if OSAL_MUTEX_REQUIRED
@@ -707,7 +707,6 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     tu_memclr(_usbh_devices, sizeof(_usbh_devices));
     tu_memclr(&_usbh_data, sizeof(_usbh_data));
 
-    _usbh_controller_id = TUSB_INDEX_INVALID_8;
     _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
     _usbh_data.ctrl_abort_daddr  = TUSB_INDEX_INVALID_8;
 
@@ -756,7 +755,7 @@ bool tuh_deinit(uint8_t rhport) {
   // deinit host controller
   hcd_int_disable(rhport);
   TU_ASSERT(hcd_deinit(rhport));
-  _usbh_controller_id = TUSB_INDEX_INVALID_8;
+  _usbh_controller_id = TUSB_INDEX_INVALID_8; //-V779 reachable when the port overrides the weak hcd_deinit
 
   // deinit host stack if no controller is active
   if (!tuh_inited()) {
@@ -950,7 +949,7 @@ static bool usbh_task_loop(uint32_t timeout_ms, bool in_isr, bool stoppable) {
 
 #if CFG_TUSB_OS_HAS_SCHEDULER
   // Save task handle on 1st run
-  if (_usbh_data.task_hdl == NULL) {
+  if (!_usbh_data.task_hdl) {
     _usbh_data.task_hdl = osal_task_get_current_handle();
   }
 #endif
@@ -1547,8 +1546,8 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
       _usbh_data.task_depth--;
       return aborted;
     }
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
-    const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr;
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER); //-V779 reachable with an RTOS
+    const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr; //-V779 reachable with an RTOS
     const bool    recorded       = ((recorded_daddr == TUSB_INDEX_INVALID_8 || recorded_daddr == daddr) &&
                                     (control_xfer_in_slot(daddr) || control_xfer_is_queued(daddr)));
     if (recorded) {
@@ -1736,7 +1735,7 @@ bool tuh_edpt_open(uint8_t dev_addr, tusb_desc_endpoint_t const* desc_ep) {
   TU_VERIFY(dev == NULL || !dev->removing);
   // EP0 is usbh's, usbh keeps no state for an endpoint number from CFG_TUH_ENDPOINT_MAX up
   const uint8_t epnum = tu_edpt_number(desc_ep->bEndpointAddress);
-  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
+  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX); //-V560 constant in this configuration
   // enumeration already fixed the configuration descriptor, this covers descriptors the application opens itself
   edpt_fix_fullspeed_bulk_size((tusb_desc_endpoint_t *)(uintptr_t)desc_ep, tuh_speed_get(dev_addr));
   TU_ASSERT(tu_edpt_validate(desc_ep, tuh_speed_get(dev_addr)));
@@ -1777,7 +1776,7 @@ bool usbh_edpt_clear_stall(uint8_t dev_addr, uint8_t ep_addr) {
 
   const uint8_t epnum = tu_edpt_number(ep_addr);
   const uint8_t dir   = tu_edpt_dir(ep_addr);
-  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX);
+  TU_VERIFY(epnum > 0 && epnum < CFG_TUH_ENDPOINT_MAX); //-V560 constant in this configuration
   TU_VERIFY((dev->ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) == 0);
 
   return hcd_edpt_clear_stall(dev->bus_info.rhport, dev_addr, ep_addr);
@@ -2097,7 +2096,7 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
         #if CFG_TUH_HUB
         if (is_hub_addr(daddr)) {
           TU_LOG_USBH("  is a HUB device %u\r\n", daddr);
-          removing_hubs[dev_id - CFG_TUH_DEVICE_MAX] = 1;
+          removing_hubs[dev_id - CFG_TUH_DEVICE_MAX] = 1; //-V557 hub addresses start at CFG_TUH_DEVICE_MAX + 1
         } else
         #endif
         {
@@ -2492,6 +2491,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       }
 
       usbh_device_t* new_dev = get_device(new_addr);
+      TU_ASSERT(new_dev, );
       new_dev->bus_info = *dev0_bus;
       new_dev->desc_device.bMaxPacketSize0 = desc_device->bMaxPacketSize0;
 
@@ -2518,7 +2518,7 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       // save the received device descriptor
       tusb_desc_device_t const *desc_device = (tusb_desc_device_t const *) _usbh_epbuf.ctrl;
 
-      memcpy(&dev->desc_device, (const uint8_t*) desc_device + offsetof(tusb_desc_device_t, bcdUSB), sizeof(desc_device_noheader_t));
+      memcpy(&dev->desc_device, (const uint8_t*) desc_device + offsetof(tusb_desc_device_t, bcdUSB), sizeof(desc_device_noheader_t)); //-V522 dev asserted non-NULL for daddr > 0
 
       tuh_enum_descriptor_device_cb(daddr, desc_device); // callback
       is_enum_failed = !tuh_descriptor_get_string_langid(daddr, _usbh_epbuf.ctrl, 2, process_enumeration,

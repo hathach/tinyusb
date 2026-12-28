@@ -127,7 +127,7 @@ static void usb_host_task(void *param) {
   msc_app_init();
 
   // RTOS forever loop
-  while (1) {
+  while (1) { //-V776 an RTOS task never returns
     // put this thread to waiting state until there is new events
     tuh_task();
 

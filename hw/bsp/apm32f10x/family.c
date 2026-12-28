@@ -60,7 +60,7 @@ void USBD1_HP_CAN1_TX_IRQHandler(void) {
   tud_int_handler(0);
 }
 
-void USBD1_LP_CAN1_RX0_IRQHandler(void) {
+void USBD1_LP_CAN1_RX0_IRQHandler(void) { //-V524 USB vectors share one handler
   tud_int_handler(0);
 }
 

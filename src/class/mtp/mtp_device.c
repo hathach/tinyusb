@@ -588,7 +588,7 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
 
   if (event != XFER_RESULT_SUCCESS) {
     // a failed transfer's length is meaningless: a 0-byte failure would pass for a ZLP
-    TU_LOG_DRV("  MTP xfer failed: %u\r\n", event);
+    TU_LOG_DRV("  MTP xfer failed: %d\r\n", (int) event);
     p_mtp->phase = MTP_PHASE_ERROR;
   }
 
@@ -724,7 +724,7 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
           }
           p_mtp->out_owed = false;
         }
-        if (!is_complete && p_mtp->phase == MTP_PHASE_RESPONSE) {
+        if (!is_complete && p_mtp->phase == MTP_PHASE_RESPONSE) { //-V560 phase changes in the callbacks above
           // Answered before the host finished sending: device-initiated cancel. The response was
           // not queued (tud_mtp_response_send), the halt alone ends the transaction.
           p_mtp->phase = MTP_PHASE_ERROR;
@@ -743,7 +743,7 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
       }
 
       // skipped when a data callback above already answered
-      if (is_complete && p_mtp->phase == MTP_PHASE_DATA) {
+      if (is_complete && p_mtp->phase == MTP_PHASE_DATA) { //-V560 phase changes in the callbacks above
         p_mtp->phase = MTP_PHASE_DATA_COMPLETE;
         cb_data.phase = MTP_PHASE_DATA_COMPLETE;
         cb_data.io_container = headered_packet;
