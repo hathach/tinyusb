@@ -22,15 +22,9 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t l
   return true;
 }
 
-bool usbd_open_edpt_pair(uint8_t rhport, uint8_t const *desc, uint8_t const *desc_end, uint8_t count,
-                         uint8_t type, uint8_t *ep_out, uint8_t *ep_in) {
+bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const *desc_ep) {
   (void) rhport;
-  (void) desc;
-  (void) desc_end;
-  (void) count;
-  (void) type;
-  *ep_out = 0x01;
-  *ep_in = 0x81;
+  (void) desc_ep;
   return true;
 }
 
