@@ -75,7 +75,10 @@ typedef struct {
   // USBHS port (rhport 1) fails in rusb2_utmi_phy_powerup(). The port can be chosen at runtime
   // through tusb_init(), so this cannot be a build error.
   #ifndef RUSB2_PHYSET_CLKSEL_VALUE
-    #if   BSP_CFG_XTAL_HZ == 12000000
+    // CLKSEL=00 is 12 MHz on S5D9 (R01UM0004EU 33.2.17), but a prohibited setting on
+    // S7G2 (R01UM0001EU 33.2.17: only 20/24 MHz), so only select it for S5D9. A 12 MHz
+    // S7G2 build then takes the unsupported-crystal failure path below.
+    #if   defined(BSP_MCU_GROUP_S5D9) && BSP_CFG_XTAL_HZ == 12000000
       #define RUSB2_PHYSET_CLKSEL_VALUE 0u
     #elif BSP_CFG_XTAL_HZ == 20000000
       #define RUSB2_PHYSET_CLKSEL_VALUE 2u
