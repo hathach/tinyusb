@@ -23,13 +23,23 @@ extern "C" {
 #define LED_STATE_ON          0
 #define LED_CLOCK             RCC_HB2Periph_GPIOE
 
-// KEY (S2): optional jumper P5-2 (KEY) to P5-4 (PB6), active low
+// KEY (S2): optional jumper P5-2 (KEY) to P5-5 (PB5), active low
 #define BUTTON_PORT           GPIOB
-#define BUTTON_PIN            GPIO_Pin_6
+#define BUTTON_PIN            GPIO_Pin_5
 #define BUTTON_STATE_ACTIVE   0
 #define BUTTON_CLOCK          RCC_HB2Periph_GPIOB
 
-// USART1 TX = PA9 (P5-32), RX = PA10 (P5-30), wired to an external WCH-LinkE virtual COM port
+// USART1 TX = PB6 (P5-4), RX = PB7 (P5-3), wired to an external WCH-LinkE virtual COM port. These are
+// also the boot ROM's UART pins, so a board that lost the loader in family.c is recovered over the
+// same wires: power-cycle P2 while an ISP tool calls the ROM (S1 and NRST do not enter it), then
+// flash a .bin with wchisp -s (git f51b1ce or newer; release 0.3.0 lacks this chip).
+#define UART_CLOCK            RCC_HB2Periph_GPIOB
+#define UART_TX_PORT          GPIOB
+#define UART_TX_PIN           GPIO_Pin_6
+#define UART_TX_PIN_SOURCE    GPIO_PinSource6
+#define UART_RX_PORT          GPIOB
+#define UART_RX_PIN           GPIO_Pin_7
+#define UART_RX_PIN_SOURCE    GPIO_PinSource7
 #ifndef CFG_BOARD_UART_BAUDRATE
 #define CFG_BOARD_UART_BAUDRATE   115200
 #endif
