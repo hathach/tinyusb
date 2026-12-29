@@ -448,7 +448,7 @@ static inline void const* _end_of_control_descriptor(void const *desc)
  * @param[in] entityid  The target entity id.
  *
  * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
+ * @retval NULL   there is no such entity */
 static void const* _find_desc_entity(void const *desc, uint_fast8_t entityid)
 {
   void const *end = _end_of_control_descriptor(desc);
@@ -461,7 +461,7 @@ static void const* _find_desc_entity(void const *desc, uint_fast8_t entityid)
     }
     cur = _next_desc(cur, end);
   }
-  return end;
+  return NULL;
 }
 
 /** Return the end of the video streaming descriptor. */
@@ -979,6 +979,7 @@ static int handle_video_ctl_std_req(uint8_t rhport, uint8_t stage,
       if (stage == CONTROL_STAGE_SETUP)
       {
         TU_VERIFY(0 == request->wLength, VIDEO_ERROR_UNKNOWN);
+        TU_VERIFY(0 == request->wValue, VIDEO_ERROR_UNKNOWN); /* the only setting (UVC 1.5 2.4.2) */
         TU_VERIFY(_close_vc_itf(rhport, &_videod_itf[ctl_idx]), VIDEO_ERROR_UNKNOWN);
         TU_VERIFY(_open_vc_itf(rhport, &_videod_itf[ctl_idx], request->wValue), VIDEO_ERROR_UNKNOWN);
         tud_control_status(rhport, request);
@@ -1506,6 +1507,8 @@ uint16_t videod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
   /* Find the end of the video interface descriptor */
   void const *cur = _next_desc_itf(itf_desc, end);
   for (uint8_t stm_idx = 0; stm_idx < bInCollection; ++stm_idx) {
+    TU_VERIFY(tu_desc_len_valid(cur, end, sizeof(tusb_desc_interface_t)) &&
+                TUSB_DESC_INTERFACE == tu_desc_type(cur), 0);
     videod_streaming_interface_t *stm = NULL;
     /* find free streaming interface handle */
     for (uint8_t i = 0; i < CFG_TUD_VIDEO_STREAMING; ++i) {
