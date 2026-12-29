@@ -64,13 +64,14 @@ uint8_t* usbd_get_ctrl_buf(void);
 // followed by its endpoint companion
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
-// Maximum packets per burst for a new transfer on the selected endpoint.
-#define USBD_TRACK_EP_BURSTS (CFG_TUD_SPEED_SUPER && TUP_DCD_SS_BULK_BURST_PACKETS > 1)
-#if USBD_TRACK_EP_BURSTS
-uint8_t usbd_edpt_max_burst(uint8_t ep_addr);
+// Packets per burst desc_ep's SuperSpeed Endpoint Companion allows (bMaxBurst + 1), before any limit of the DCD. 1 if the
+// link is not SuperSpeed, or if desc_ep is not in the active configuration descriptor with a valid companion next to it.
+#define USBD_SS_BURST (CFG_TUD_SPEED_SUPER && TUP_DCD_SS_BULK_BURST_PACKETS > 1)
+#if USBD_SS_BURST
+uint8_t usbd_edpt_ss_burst_packets(tusb_desc_endpoint_t const * desc_ep);
 #else
-TU_ATTR_ALWAYS_INLINE static inline uint8_t usbd_edpt_max_burst(uint8_t ep_addr) {
-  (void) ep_addr;
+TU_ATTR_ALWAYS_INLINE static inline uint8_t usbd_edpt_ss_burst_packets(tusb_desc_endpoint_t const * desc_ep) {
+  (void) desc_ep;
   return 1;
 }
 #endif

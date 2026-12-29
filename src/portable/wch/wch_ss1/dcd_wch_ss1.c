@@ -963,6 +963,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
   xfer_ctl_t *xfer = &xfer_status[ep_num][dir];
   xfer->mps = tu_edpt_packet_size(desc_edpt);
   TU_ASSERT(xfer->mps <= BOUNCE_SLOT_SIZE); // RX chain has no length limit: an oversize mps would overrun the slot
+  xfer->max_burst = tu_min8(usbd_edpt_ss_burst_packets(desc_edpt), CFG_TUD_WCH_USB30_MAX_BURST);
   xfer->active = false;
   xfer->stalled = false; // (re)configuring the endpoint clears any prior halt (USB 2.0 §9.4.5)
 
@@ -1084,9 +1085,6 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
 
   // the arm ends in usbss_send_erdy(): keep the ISR's ERDYs out of its mailbox drain window
   usbd_spin_lock(is_isr);
-  // Keep the same limit when an interrupt rearms the rest of this transfer.
-  const uint8_t packets = xfer->mps == 1024 ? usbd_edpt_max_burst(ep_addr) : 1;
-  xfer->max_burst = tu_min8(packets, CFG_TUD_WCH_USB30_MAX_BURST);
   if (dir == TUSB_DIR_IN) {
     xfer_in_arm(ep_num);
   } else {
