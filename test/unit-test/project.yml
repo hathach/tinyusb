@@ -385,6 +385,11 @@
       - CFG_TUD_MSC=0
       - CFG_TUD_ECM_RNDIS=1
       - CFG_TUSB_DEBUG=0
+    :test_bth_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_BTH=1
+      - CFG_TUD_BTH_ISO_ALT_COUNT=2
+      - CFG_TUSB_DEBUG=0
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1
