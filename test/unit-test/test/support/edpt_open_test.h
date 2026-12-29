@@ -76,7 +76,7 @@ static inline void edpt_open_test_init(driver_open_t open) {
 
 // the driver takes the whole descriptor and nothing of what follows it
 static inline void expect_open(const uint8_t* desc, uint16_t len) {
-  static uint8_t with_next[256]; // static: ECM keeps pointers into it until SET_INTERFACE
+  uint8_t with_next[256];
   const uint8_t next[] = { ITF_DESC(9, 0, 0, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0) };
   TEST_ASSERT_LESS_OR_EQUAL(sizeof(with_next), len + sizeof(next));
   memcpy(with_next, desc, len);

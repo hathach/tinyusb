@@ -95,7 +95,7 @@ uint16_t tud_network_xmit_cb(uint8_t *dst, void *ref, uint16_t arg);
 
 //------------- ECM/RNDIS -------------//
 
-// Optional: invoked once per configuration when the data endpoints open (RNDIS: on
+// Optional: invoked once per configuration when the network starts (RNDIS: on
 // SET_CONFIGURATION, ECM: first SET_INTERFACE alt 1), to reset network state
 void tud_network_init_cb(void);
 
