@@ -464,6 +464,32 @@ class FakeWchLoader:
                 return
 
 
+class WchUartFlashImageCheck(unittest.TestCase):
+    """The loader overwrites itself with whatever it is sent, so only a raw .bin may reach the port."""
+
+    @staticmethod
+    def main(name, data):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / name
+            path.write_bytes(data)
+            with mock.patch.object(sys, 'argv', ['wch_uart_flash.py', '--port', '/dev/ttyX', str(path)]), \
+                 mock.patch.object(wch_uart_flash, 'open_tty', return_value=-1) as open_tty, \
+                 mock.patch.object(wch_uart_flash.os, 'close'), \
+                 mock.patch.object(wch_uart_flash, 'flash', return_value=True) as flash, \
+                 mock.patch('sys.stdout', io.StringIO()), mock.patch('sys.stderr', io.StringIO()):
+                return wch_uart_flash.main(), open_tty.called, flash.call_args
+
+    def test_only_a_raw_bin_reaches_the_port(self):
+        image = b'\x6f\x00\x00\x01'
+        for name, data in (('fw.elf', b'\x7fELF' + image), ('fw.bin', b'\x7fELF' + image), ('fw.hex', b':10'),
+                           ('fw', image), ('fw.bin', b'')):
+            with self.subTest(name=name, data=data):
+                self.assertEqual((1, False, None), self.main(name, data))
+        for name in ('fw.bin', 'FW.BIN'):
+            with self.subTest(name=name):
+                self.assertEqual((0, True, mock.call(-1, image)), self.main(name, image))
+
+
 class WchUartFlashMagicResend(unittest.TestCase):
     """A back-to-back flash's first magic can land while the previous loader drains its 'D' and
     resets; the magic is resent until the banner shows, within the same 8 s wait."""
