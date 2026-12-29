@@ -24,7 +24,7 @@ Notable `tusb_config.h` settings:
 ```c
 #define CFG_TUD_VIDEO                       2   // 2 video control interfaces
 #define CFG_TUD_VIDEO_STREAMING            2   // 2 video streaming interfaces
-#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE 256
+#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE 1024 // 256 at full speed
 #define CFG_TUD_VIDEO_STREAMING_BULK       1   // bulk streaming endpoints
 ```
 

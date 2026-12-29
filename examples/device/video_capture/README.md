@@ -23,7 +23,7 @@ Notable `tusb_config.h` settings:
 ```c
 #define CFG_TUD_VIDEO                       1
 #define CFG_TUD_VIDEO_STREAMING            1
-#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE 256
+#define CFG_TUD_VIDEO_STREAMING_EP_BUFSIZE 256 // 1024 for high-speed bulk
 #define CFG_TUD_VIDEO_STREAMING_BULK       0   // 0 = isochronous, 1 = bulk streaming
 ```
 

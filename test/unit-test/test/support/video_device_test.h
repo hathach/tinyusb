@@ -103,7 +103,7 @@ static const video_fixture_t descriptor =
                  .bDescriptorType  = TUSB_DESC_ENDPOINT,
                  .bEndpointAddress = 0x81,
                  .bmAttributes     = {.xfer = TUSB_XFER_BULK},
-                 .wMaxPacketSize   = 64}};
+                 .wMaxPacketSize   = 32}};
 
 static video_iso_fixture_t iso_descriptor;
 
@@ -249,7 +249,7 @@ static inline bool vs_set_cur(uint8_t itf, uint8_t selector, uint32_t frame_inte
   video_probe_and_commit_control_t parameters = {.bFormatIndex             = 1,
                                                  .bFrameIndex              = 1,
                                                  .dwFrameInterval          = frame_interval,
-                                                 .dwMaxPayloadTransferSize = 64};
+                                                 .dwMaxPayloadTransferSize = 32}; // no payload size of ours
   memcpy(control_buffer, &parameters, sizeof(parameters));
   return videod_control_xfer_cb(0, CONTROL_STAGE_DATA, &request);
 }
@@ -276,7 +276,8 @@ static inline void commit_itf(uint8_t itf, uint32_t frame_interval) {
   in_commit = false;
 }
 
-// The driver derives the payload size from the interval: 8 bytes at 100 ms, 3 bytes at 1 s.
+// The driver derives an isochronous payload size from the interval: 8 bytes at 100 ms, 3 bytes at 1 s. A bulk payload
+// fills the 64-byte endpoint buffer at either.
 static inline void commit_interval(uint32_t frame_interval) {
   commit_itf(1, frame_interval);
 }
