@@ -222,6 +222,20 @@ class ManifestTest(unittest.TestCase):
                          (True, {}, ['examples-membrowse-upload']))
         self.assertIs(m['hil']['needed'], False)
 
+    def test_family_needs_names_every_family_and_its_host_needs(self):
+        # full: build.families is empty, so family_needs carries the family list
+        # a consumer checks host setup against, SDK needs included (#4930)
+        m, _, _ = change_impact.manifest(['tools/membrowse_cli.py'], str(ROOT), [], None, {})
+        needs = m['build']['family_needs']
+        self.assertEqual(set(needs), set(change_impact.all_bsp_families(str(ROOT))))
+        self.assertTrue(any('idf.py' in n for n in needs['espressif']))
+        self.assertTrue(any('SSP' in n for n in needs['synergy']))
+        self.assertEqual(needs['stm32f4'], [])
+        self.assertIs(change_impact.check_manifest(m), m)
+        # scoped: only the selected families
+        m, _, _ = change_impact.manifest(['hw/bsp/stm32f4/family.c'], str(ROOT), [], None, {})
+        self.assertEqual(m['build']['family_needs'], {'stm32f4': []})
+
     def test_rule_17_is_scoped_to_build_input_locations(self):
         rosters = [(c, json.loads((ROOT / 'test/hil' / c).read_text())['boards'])
                    for c in ('tinyusb.json', 'hfp.json')]

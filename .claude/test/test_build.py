@@ -494,6 +494,20 @@ class VerdictTest(unittest.TestCase):
         r = self.build(0, row('stm32f407disco', 'examples (PR filter)', SKIPPED))
         self.assertEqual(r['status'], 'skipped')
 
+    def test_a_missing_sdk_is_unverifiable_not_failed(self):
+        # #4930: the host lacking the ESP-IDF environment or the licensed Synergy
+        # SSP must not read as a broken build
+        out = ("CMake Error at hw/bsp/synergy/family.cmake:21 (message):\n"
+               "  Renesas Synergy SSP was not found or is incomplete at 'hw/mcu/renesas/synergy/ssp'.\n"
+               + row('dk_s124', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('RENESAS_SSP_PATH', r['firstError'])
+        out = "FileNotFoundError: [Errno 2] No such file or directory: 'idf.py'\n"
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('export.sh', r['firstError'])
+
     def test_no_rows_surfaces_the_tool_message(self):
         r = self.build(2, "build.py: error: -e/--example 'device/nope': no such example\n")
         self.assertEqual(r['status'], 'error')

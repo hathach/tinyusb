@@ -28,7 +28,10 @@ empty or not at the pinned commit is an error naming the remedy, or fetched when
 --fetch-deps is given.
 
 stdout ends with one JSON line: {"pass", "boards": [{"board", "family", "buildDir",
-"status", "built" and "okExamples" (elfs this run wrote), "firstError", "familyJson"
+"status" (ok, failed, skipped, error, or unverifiable when the host lacks the board's
+toolchain or SDK - ESP-IDF not exported, the licensed Synergy SSP absent, no cross
+compiler - so nothing compiled and firstError names the remedy), "built" and
+"okExamples" (elfs this run wrote), "firstError", "familyJson"
 (tools/build.py's line on the board's catalog row, when the configure was the default
 one)}], "resolution", "nothingToBuild", "uncovered", "familyJsonChanged" (a build
 rewrote hw/bsp/family.json; commit it with the change)}. A scope path nothing builds is one of two kinds, in change_impact's words:
@@ -657,6 +660,31 @@ def stale_options(build_dir, supplied):
     return out
 
 
+# A board that never compiled because the host lacks its toolchain or SDK is
+# not a failed build (#4930): the fix under test is unverified here, not broken.
+# Each pattern names the missing piece and its remedy; anything else a build
+# prints stays failed/error as before.
+MISSING_HOST_SDK = (
+    (re.compile(r'Renesas Synergy SSP was not found or is incomplete'),
+     'Renesas Synergy SSP not found or incomplete: install the licensed SSP and set '
+     'RENESAS_SSP_PATH to its root (the directory containing inc/ and src/)'),
+    (re.compile(r"(?:FileNotFoundError.*'idf\.py'|No such file or directory: 'idf\.py')"),
+     'idf.py not found: source the ESP-IDF environment first (. "$IDF_PATH/export.sh")'),
+    (re.compile(r'No CMAKE_(?:C|CXX)_COMPILER could be found|'
+                r'is not a full path to an existing compiler tool'),
+     'cross compiler not found: install the family toolchain or put it on PATH'),
+)
+
+
+def missing_host_sdk(out):
+    """The remedy when the build output says the host lacks the board's toolchain
+    or SDK, else None."""
+    for pattern, remedy in MISSING_HOST_SDK:
+        if pattern.search(out):
+            return remedy
+    return None
+
+
 def roster_variants(boards, config):
     """(board, build name, defines, cflags) for each variant hil_test.py runs of each board; a parked
     boards-skip board builds only when named, as CI's matrix never does."""
@@ -733,6 +761,8 @@ def build_one(board, examples, targets, defines, cflags, shared, fetch, verbose,
         status, first = 'failed', tools_build.build_utils.first_error(out) or rows[-1][1]
     else:
         status, first = 'ok', ''
+    if status in ('failed', 'error') and (remedy := missing_host_sdk(out)):
+        status, first = 'unverifiable', remedy
     # built counts only what this invocation wrote: a shared dir keeps older elfs. A
     # green build leaves every configured target up to date, so an elf it did not
     # relink is verified too, but only if its target is still configured: a shared dir
