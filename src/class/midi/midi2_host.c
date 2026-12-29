@@ -621,22 +621,16 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
   // (following midi_host.c pattern from Ha Thach)
   if (AUDIO_SUBCLASS_CONTROL == desc_itf->bInterfaceSubClass) {
     const uint8_t *p_desc = tu_desc_next((const uint8_t *)desc_itf);
-    // Skip CS_INTERFACE header
+    // A CS_INTERFACE header has to follow
     TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE, 0);
-    p_desc = tu_desc_next(p_desc);
-    desc_itf = (const tusb_desc_interface_t *) p_desc;
-    // Skip until we find MIDI Streaming interface. A short interface descriptor ends the walk before
-    // its class fields are read, and is rejected below.
-    while (tu_desc_in_bounds(p_desc, desc_end) &&
-           (desc_itf->bDescriptorType != TUSB_DESC_INTERFACE ||
-            (tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t) &&
-             desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
-             desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING))) {
-      p_desc = tu_desc_next(p_desc);
+    // Skip until we find MIDI Streaming interface
+    do {
+      p_desc   = tu_desc_interface_next(p_desc, desc_end);
       desc_itf = (const tusb_desc_interface_t *) p_desc;
-    }
-    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
-    TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
+      TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+                  TUSB_DESC_INTERFACE == desc_itf->bDescriptorType && TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass,
+                0);
+    } while (desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING);
   }
 
   TU_VERIFY(AUDIO_SUBCLASS_MIDI_STREAMING == desc_itf->bInterfaceSubClass, 0);

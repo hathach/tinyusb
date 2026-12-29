@@ -51,3 +51,22 @@ void test_audio_missing_endpoint_is_not_taken_from_next_setting(void) {
   TEST_ASSERT_TRUE(audiod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
   TEST_ASSERT_EQUAL(1, out_submitted);
 }
+
+// the function ends at the first interface that is not audio streaming, or at an association
+void test_audio_open_leaves_next_function(void) {
+  typedef struct TU_ATTR_PACKED {
+    audio_fixture_t audio;
+    uint8_t         next[9];
+  } two_functions_t;
+  static two_functions_t desc = {
+    .next = {9, TUSB_DESC_INTERFACE, 2, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0}
+  };
+  desc.audio = descriptor;
+
+  audiod_reset(0);
+  TEST_ASSERT_EQUAL(sizeof(desc.audio), audiod_open(0, (const tusb_desc_interface_t*) &desc, sizeof(desc)));
+
+  desc.next[1] = TUSB_DESC_INTERFACE_ASSOCIATION;
+  audiod_reset(0);
+  TEST_ASSERT_EQUAL(sizeof(desc.audio), audiod_open(0, (const tusb_desc_interface_t*) &desc, sizeof(desc)));
+}

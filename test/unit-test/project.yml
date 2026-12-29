@@ -207,6 +207,11 @@
     :test_hid_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_HID=1
+    :test_hid_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_HID=1
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     :test_cdc_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_CDC=1
@@ -315,6 +320,10 @@
       - CFG_TUD_MTP=1
       - CFG_TUD_SPEED_SUPER=1
       - CFG_TUSB_CONFIG_FILE=<tusb_config_mtp_ss.h>
+    :test_mtp_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_MTP=1
+      - CFG_TUSB_DEBUG=0
     # tusb.c's SystemView body (and the TU_SYSVIEW_ISR_ENTER/EXIT declarations it needs) only
     # compile in when CFG_TUSB_SYSVIEW is nonzero with a stack enabled; every other test
     # leaves it at the tusb_option.h default of 0 (undefined here) so this test is fully isolated.
@@ -367,6 +376,20 @@
       - CFG_TUD_NCM=1
       - CFG_TUD_NCM_OUT_NTB_N=2
       - CFG_TUSB_DEBUG=0
+    :test_ncm_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_NCM=1
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
+    :test_ecm_rndis_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_ECM_RNDIS=1
+      - CFG_TUSB_DEBUG=0
+    :test_bth_open:
+      - CFG_TUD_MSC=0
+      - CFG_TUD_BTH=1
+      - CFG_TUD_BTH_ISO_ALT_COUNT=2
+      - CFG_TUSB_DEBUG=0
     :test_dfu_device:
       - CFG_TUD_MSC=0
       - CFG_TUD_DFU=1
@@ -389,6 +412,10 @@
     :test_msc_nopad_device:
       - CFG_TUD_MSC_PAD_SHORT_REPLY=0
       - CFG_TUD_MAX_SPEED=OPT_MODE_FULL_SPEED
+    :test_msc_open:
+      - CFG_TUD_MSC_EP_BUFSIZE=1024
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     # FIFO transfers (usbd_edpt_xfer_fifo, the tu_fifo hwfifo copies) without a class that turns them on
     :test_fifo:
       - CFG_TUD_EDPT_XFER_FIFO=1
@@ -434,6 +461,8 @@
       :test_osal_none_queue: # as an integrator may build: the queue copy must not need -fno-strict-aliasing
         - -O2
         - -fstrict-aliasing
+      :test_ecm_rndis_open: # rndis_protocol.h
+        - -I../../lib/networking
 # :flags:
 #   :release:
 #     :compile:         # Add '-Wall' and '--02' to compilation of all files in release target

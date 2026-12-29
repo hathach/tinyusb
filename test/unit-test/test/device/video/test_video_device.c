@@ -525,3 +525,29 @@ void test_video_short_notification_endpoint_fails_open(void) {
   TEST_ASSERT_EQUAL(0, open_notif(sizeof(tusb_desc_endpoint_t) - 1, TUSB_DESC_ENDPOINT));
   TEST_ASSERT_EQUAL_HEX8(0, opened_ep);
 }
+
+// the control interface has no setting but 0: another is refused with the notification endpoint left open
+void test_video_control_interface_refuses_other_setting(void) {
+  open_notif(sizeof(tusb_desc_endpoint_t), TUSB_DESC_ENDPOINT);
+  closed_ep = 0;
+  tusb_control_request_t const request = {.bmRequestType = 0x01, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = 1};
+  TEST_ASSERT_FALSE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  TEST_ASSERT_EQUAL_HEX8(0, closed_ep);
+}
+
+// bInCollection counts a streaming interface that the configuration does not have
+void test_video_missing_streaming_interface_fails_open(void) {
+  open_two_streams();
+  videod_reset(0);
+  TEST_ASSERT_EQUAL(0, videod_open(0, &two_stream_descriptor.vc,
+                                   offsetof(video_2vs_fixture_t, stream) + sizeof(two_stream_descriptor.stream[0])));
+}
+
+// a class request to an entity that the control interface does not have
+void test_video_unknown_entity_is_refused(void) {
+  tusb_control_request_t request = {.bmRequestType = 0xA1, .bRequest = VIDEO_REQUEST_GET_CUR, .wIndex = 1 << 8,
+                                    .wLength = 1};
+  TEST_ASSERT_TRUE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+  request.wIndex = 9 << 8;
+  TEST_ASSERT_FALSE(videod_control_xfer_cb(0, CONTROL_STAGE_SETUP, &request));
+}

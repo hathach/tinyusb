@@ -138,26 +138,6 @@ const uint8_t* usbd_skip_ss_ep_companion(const uint8_t* p_desc, const uint8_t* d
   return p_desc;
 }
 
-// SuperSpeed: total length of the endpoint companion descriptor(s) belonging to the next ep_count
-// endpoint descriptors starting at p_desc, for class drivers to add to their driver length.
-// Always 0 in a non-SuperSpeed build (no companion exists). Both companion types are accounted
-// (6-byte bulk/interrupt, 8-byte isochronous), and the walk is bounds-checked against desc_end.
-TU_ATTR_ALWAYS_INLINE static inline
-uint16_t usbd_ss_ep_companion_len(const uint8_t* p_desc, const uint8_t* desc_end, uint8_t ep_count) {
-#if CFG_TUD_SPEED_SUPER
-  uint16_t total = 0;
-  while (ep_count-- > 0 && tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
-    const uint8_t* p_comp = tu_desc_next(p_desc);
-    p_desc = usbd_skip_ss_ep_companion(p_comp, desc_end);
-    total = (uint16_t) (total + (p_desc - p_comp));
-  }
-  return total;
-#else
-  (void) p_desc; (void) desc_end; (void) ep_count;
-  return 0;
-#endif
-}
-
 // Queue func(param) to run in the usbd task. False if the event could not be queued (OS_NONE: queue full).
 bool usbd_defer_func(osal_task_func_t func, void *param, bool in_isr);
 
