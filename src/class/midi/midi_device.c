@@ -457,11 +457,7 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
   if (TUSB_CLASS_AUDIO               == desc_itf->bInterfaceClass    &&
       AUDIO_SUBCLASS_CONTROL         == desc_itf->bInterfaceSubClass &&
       AUDIO_FUNC_PROTOCOL_CODE_UNDEF == desc_itf->bInterfaceProtocol) {
-    p_desc = tu_desc_next(desc_itf);
-    // Skip Class Specific descriptors
-    while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
-      p_desc = tu_desc_next(p_desc);
-    }
+    p_desc = tu_desc_interface_next(p_desc, desc_end);
   }
 
   // 2nd Interface is MIDI Streaming

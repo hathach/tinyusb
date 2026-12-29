@@ -214,24 +214,21 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
               0);
     desc_cb.desc_audio_control = desc_itf;
 
-    p_desc = tu_desc_next(p_desc);
-    desc_itf = (const tusb_desc_interface_t *)p_desc;
     p_midi->itf_count = 1;
-    // skip non-interface and non-midi streaming descriptors. A short interface descriptor ends the walk before its
-    // class fields are read, and is rejected below.
-    while (tu_desc_in_bounds(p_desc, desc_end) && (desc_itf->bDescriptorType != TUSB_DESC_INTERFACE ||
-                                                   (tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t) &&
-                                                    desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
-                                                    desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING))) {
-      if (desc_itf->bDescriptorType == TUSB_DESC_INTERFACE && desc_itf->bAlternateSetting == 0) {
+    // skip to the MIDI Streaming interface
+    while (true) {
+      p_desc   = tu_desc_interface_next(p_desc, desc_end);
+      desc_itf = (const tusb_desc_interface_t *)p_desc;
+      TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+                  TUSB_DESC_INTERFACE == desc_itf->bDescriptorType && TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass,
+                0);
+      if (desc_itf->bInterfaceSubClass == AUDIO_SUBCLASS_MIDI_STREAMING) {
+        break;
+      }
+      if (desc_itf->bAlternateSetting == 0) {
         p_midi->itf_count++;
       }
-      p_desc = tu_desc_next(p_desc);
-      desc_itf = (const tusb_desc_interface_t *)p_desc;
     }
-    // the loop also stops at a malformed descriptor, which is not the MIDI Streaming interface
-    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
-    TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
   }
   TU_VERIFY(AUDIO_SUBCLASS_MIDI_STREAMING == desc_itf->bInterfaceSubClass, 0);
 
@@ -244,7 +241,7 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
   bool found_new_interface = false;
   do {
     p_desc = tu_desc_next(p_desc);
-    if (!tu_desc_in_bounds(p_desc, desc_end)) {
+    if (!tu_desc_len_valid(p_desc, desc_end, 3)) { // up to the subtype
       break;
     }
     switch (tu_desc_type(p_desc)) {
@@ -253,9 +250,6 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
         break;
 
       case TUSB_DESC_CS_INTERFACE:
-        if (tu_desc_len(p_desc) < 3) {
-          break; // too short to have a subtype
-        }
         switch (tu_desc_subtype(p_desc)) {
           case MIDI_CS_INTERFACE_HEADER:
             // the application reads bcdMSC and wTotalLength through desc_header

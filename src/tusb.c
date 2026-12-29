@@ -289,11 +289,13 @@ bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed) {
   return true;
 }
 
-const uint8_t *tu_desc_edpt_next(const uint8_t *p_desc, const uint8_t *desc_end) {
-  do {
-    p_desc = tu_desc_next(p_desc);
-  } while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_ENDPOINT != tu_desc_type(p_desc) &&
-           TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+const uint8_t *tu_desc_type_next(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t type) {
+  if (tu_desc_in_bounds(p_desc, desc_end)) {
+    do {
+      p_desc = tu_desc_next(p_desc);
+    } while (tu_desc_in_bounds(p_desc, desc_end) && type != tu_desc_type(p_desc) &&
+             TUSB_DESC_INTERFACE != tu_desc_type(p_desc) && TUSB_DESC_INTERFACE_ASSOCIATION != tu_desc_type(p_desc));
+  }
   return p_desc;
 }
 
