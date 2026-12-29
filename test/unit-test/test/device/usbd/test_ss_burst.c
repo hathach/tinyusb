@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-// usbd_edpt_ss_burst_packets() on a SuperSpeed DCD that bursts and closes endpoints, like the CH569's
+// usbd_edpt_ss_burst_packets(), and the vendor class's alternate settings, on a SuperSpeed DCD that bursts and closes
+// endpoints, like the CH569's
 
 #include "unity.h"
 #include "osal/osal.h"
@@ -161,6 +162,27 @@ void test_no_burst_once_the_configuration_ended(void) {
 //--------------------------------------------------------------------+
 // Alternate settings
 //--------------------------------------------------------------------+
+void test_alternates_with_different_bursts_are_refused(void) {
+  check_alts_with_different_bursts(1024, false);
+}
+
+void test_bursts_are_compared_before_the_dcd_caps_them(void) {
+  check_vendor_alt(EP_OUT, TUSB_XFER_BULK, 1024, 7, 15, false);
+}
+
+void test_alternates_with_the_same_burst(void) {
+  check_vendor_alt(EP_OUT, TUSB_XFER_BULK, 1024, 3, 3, true);
+  TEST_ASSERT_EQUAL(4, opened[0].burst);
+  check_vendor_alt(EP_IN, TUSB_XFER_INTERRUPT, 1024, 1, 1, true);
+  TEST_ASSERT_EQUAL(2, opened[0].burst);
+}
+
+// a USB2 link ignores companions, on a bursting DCD too. Interrupt: 1024-byte packets are valid at high speed
+void test_alternates_on_a_high_speed_link(void) {
+  connect(TUSB_SPEED_HIGH);
+  check_alts_with_different_bursts(512, true);
+}
+
 static void set_interface(uint8_t alt) {
   const tusb_control_request_t req = { .bmRequestType = 0x01, .bRequest = TUSB_REQ_SET_INTERFACE, .wValue = alt };
   host_no_data(&req);

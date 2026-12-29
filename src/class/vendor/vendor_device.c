@@ -707,8 +707,12 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
   // iso activation and the toggle reset happen on altsetting selection). An endpoint address that
   // recurs in another altsetting must carry the same type, and the same packet size unless it is
   // isochronous: each direction has one isochronous endpoint, reserved with its largest packet.
+  // The SuperSpeed burst follows the packet size rule: a dcd takes it when it opens the endpoint.
   uint8_t seen_type[CFG_TUD_ENDPPOINT_MAX][2];
   uint16_t seen_mps[CFG_TUD_ENDPPOINT_MAX][2];
+  #if USBD_SS_BURST
+  uint8_t seen_burst[CFG_TUD_ENDPPOINT_MAX][2];
+  #endif
   tu_memclr(seen_type, sizeof(seen_type)); // 0 == TUSB_XFER_CONTROL, never used as a data ep here
   #if CFG_TUD_VENDOR_EP_ISO_IN
   const tusb_desc_endpoint_t* iso_in_largest = NULL;
@@ -733,10 +737,16 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
       const uint8_t xfer = desc_ep->bmAttributes.xfer;
       const uint16_t mps = tu_edpt_packet_size(desc_ep);
       TU_ASSERT(epnum < CFG_TUD_ENDPPOINT_MAX, 0);
+  #if USBD_SS_BURST
+      const uint8_t burst = usbd_edpt_ss_burst_packets(desc_ep);
+  #endif
 
       if (seen_type[epnum][dir] != 0) {
         // reused address in a later altsetting: same type, same packet size unless isochronous
         TU_ASSERT(seen_type[epnum][dir] == xfer && (xfer == TUSB_XFER_ISOCHRONOUS || seen_mps[epnum][dir] == mps), 0);
+  #if USBD_SS_BURST
+        TU_ASSERT(xfer == TUSB_XFER_ISOCHRONOUS || seen_burst[epnum][dir] == burst, 0);
+  #endif
       } else {
         switch (xfer) {
           case TUSB_XFER_BULK:
@@ -766,6 +776,9 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
         }
         seen_type[epnum][dir] = xfer;
         seen_mps[epnum][dir] = mps;
+  #if USBD_SS_BURST
+        seen_burst[epnum][dir] = burst;
+  #endif
       }
 
   #if CFG_TUD_VENDOR_EP_ISO_IN

@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Fixture of test_ss_burst.c. It defines SS_BURST_TEST_FIXTURE before including this header; the generated runner
-// includes it without and gets nothing.
+// Shared by the test_ss_burst suites, which build usbd and the vendor class for a bursting SuperSpeed DCD, a SuperSpeed
+// DCD without bursts and a USB2 one. Each test file defines SS_BURST_TEST_FIXTURE before including this header; the
+// generated runner includes it without and gets nothing.
 #ifndef TUSB_SS_BURST_TEST_H_
 #define TUSB_SS_BURST_TEST_H_
 
@@ -88,6 +89,25 @@ static void set_config(const uint8_t* desc, bool accepted) {
     host_setup_stalled(&req);
   }
   TEST_ASSERT_EQUAL(accepted, tud_mounted());
+}
+
+// alternate setting 1 reuses alternate setting 0's endpoint, with another burst
+static void check_vendor_alt(uint8_t ep_addr, uint8_t xfer, uint16_t mps, uint8_t burst0, uint8_t burst1, bool accepted) {
+  const uint8_t desc[] = {
+    CONFIG(2 * (ITF_LEN + SS_EP_LEN)),
+    VENDOR_ITF(0, 1), SS_EP(ep_addr, xfer, mps, burst0),
+    VENDOR_ITF(1, 1), SS_EP(ep_addr, xfer, mps, burst1),
+  };
+  set_config(desc, accepted);
+  TEST_ASSERT_EQUAL(1, opened_count);
+}
+
+// whether alternate settings of an endpoint opened once may have different bursts
+static void check_alts_with_different_bursts(uint16_t bulk_mps, bool accepted) {
+  check_vendor_alt(EP_OUT, TUSB_XFER_BULK, bulk_mps, 3, 0, accepted);
+  check_vendor_alt(EP_IN, TUSB_XFER_BULK, bulk_mps, 0, 3, accepted);
+  check_vendor_alt(EP_OUT, TUSB_XFER_INTERRUPT, 1024, 0, 1, accepted);
+  check_vendor_alt(EP_IN, TUSB_XFER_INTERRUPT, 1024, 1, 0, accepted);
 }
 
 #endif // SS_BURST_TEST_FIXTURE
