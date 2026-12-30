@@ -203,7 +203,8 @@ Human-readable strings (manufacturer, product name, etc.)
 
 **TinyUSB Implementation**: You provide descriptors in ``usb_descriptors.c`` via callback functions:
 - ``tud_descriptor_device_cb()`` - Device descriptor
-- ``tud_descriptor_configuration_cb()`` - Configuration descriptor
+- ``tud_descriptor_configuration_cb()`` - Configuration descriptor.  Keep the selected one unchanged while the device is
+  configured: class drivers read it later
 - ``tud_descriptor_string_cb()`` - String descriptors
 
 The stack automatically handles descriptor requests during enumeration. See examples in ``examples/device/*/usb_descriptors.c`` for reference implementations.
