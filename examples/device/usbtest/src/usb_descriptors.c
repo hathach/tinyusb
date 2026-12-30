@@ -130,7 +130,7 @@ enum {
 
 #if CFG_TUD_SPEED_SUPER
 // SuperSpeed variant: gadget-zero altsettings with an endpoint companion after every
-// endpoint. Bulk mps fixed at 1024; interrupt/iso keep the high-speed sizes (iso: CH32H417 1024). The iso pair
+// endpoint. Bulk mps fixed at 1024; interrupt/iso keep the high-speed sizes. The iso pair
 // (and thus alt-1's endpoint count / descriptor length) is gated on the tier exactly like
 // the FS/HS descriptor above, so a tier < 4 SS build emits no isochronous endpoints.
 #if USBTEST_TIER >= 4
@@ -297,7 +297,7 @@ static uint8_t const desc_ss_configuration[] = {
   // Interface number, string index, bulk out/in + max burst, int out/in + mps + interval, iso out/in + mps + interval
   USBTEST_SS_DESCRIPTOR(ITF_NUM_VENDOR, 4, EPNUM_BULK_OUT, 0x80 | EPNUM_BULK_IN, TUD_OPT_SS_BULK_MAXBURST,
                         EPNUM_INT_OUT, 0x80 | EPNUM_INT_IN, USBTEST_INT_EP_MPS_HS, 4,
-                        EPNUM_ISO_OUT, 0x80 | EPNUM_ISO_IN, USBTEST_ISO_EP_MPS_SS, 4)
+                        EPNUM_ISO_OUT, 0x80 | EPNUM_ISO_IN, USBTEST_ISO_EP_MPS_HS, 4)
 };
 
 // BOS descriptor: USB 2.0 extension (LPM) + SuperSpeed device capability

@@ -276,3 +276,13 @@ void test_out_clear_stall_after_stall_does_not_rearm(void) {
   TEST_ASSERT_EQUAL_UINT8(0, event_count);
   TEST_ASSERT_EQUAL_UINT8(0, USBSSD->EP1_RX.UEP_RX_CHAIN_MAX_NUMP);
 }
+
+// EOB_MODE makes the host fail every full-size isochronous packet below 1024 bytes (#4693); bulk needs it
+void test_in_eob_mode_is_off_for_isochronous_only(void) {
+  static const uint8_t bulk[] = {7, TUSB_DESC_ENDPOINT, 0x81, TUSB_XFER_BULK, U16_TO_U8S_LE(MPS), 0};
+  static const uint8_t iso[]  = {7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_ISOCHRONOUS, U16_TO_U8S_LE(512), 1};
+  TEST_ASSERT_TRUE(dcd_edpt_open(RHPORT, (const tusb_desc_endpoint_t*) bulk));
+  TEST_ASSERT_TRUE(dcd_edpt_open(RHPORT, (const tusb_desc_endpoint_t*) iso));
+  TEST_ASSERT_BITS(USBSS_EP_TX_EOB_MODE | USBSS_EP_TX_ISO_MODE, USBSS_EP_TX_EOB_MODE, USBSSD->EP1_TX.UEP_TX_CFG);
+  TEST_ASSERT_BITS(USBSS_EP_TX_EOB_MODE | USBSS_EP_TX_ISO_MODE, USBSS_EP_TX_ISO_MODE, USBSSD->EP2_TX.UEP_TX_CFG);
+}

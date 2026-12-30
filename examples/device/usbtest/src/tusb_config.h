@@ -125,9 +125,8 @@
 // altsetting 1: alt 0 has no endpoints so no iso bandwidth is claimed by default
 #define CFG_TUD_VENDOR_EP_ISO_OUT          1
 #define CFG_TUD_VENDOR_EP_ISO_IN           1
-// CH32H417 runs iso mps 1024 at SuperSpeed, see usb_descriptors.h
-#define CFG_TUD_VENDOR_EP_ISO_OUT_BUFSIZE  ((CFG_TUD_SPEED_SUPER && TU_CHECK_MCU(OPT_MCU_CH32H417)) ? 1024 : (TUD_OPT_HIGH_SPEED ? 512 : 128))
-#define CFG_TUD_VENDOR_EP_ISO_IN_BUFSIZE   ((CFG_TUD_SPEED_SUPER && TU_CHECK_MCU(OPT_MCU_CH32H417)) ? 1024 : (TUD_OPT_HIGH_SPEED ? 512 : 128))
+#define CFG_TUD_VENDOR_EP_ISO_OUT_BUFSIZE  (TUD_OPT_HIGH_SPEED ? 512 : 128)
+#define CFG_TUD_VENDOR_EP_ISO_IN_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 128)
 #define CFG_TUD_VENDOR_ALT_SETTINGS        1
 
 // CH32V20X fsdev port has only 512 B PMA and single-buffered iso can't keep the iso IN endpoint

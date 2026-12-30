@@ -1005,9 +1005,9 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
     volatile USBSS_EP_TX_TypeDef *tx = usbss_ep_tx(ep_num);
     // EOB_MODE=1 (RM 27.2.3.1 bit3): the RM text reads inverted; on silicon the reset default (0) puts no EOB/LPF on
     // a short DP, leaving only a CHAIN_ST.EOB_LPF latch that races the departing DP. With 1 hardware tags it.
+    // Not for iso: with 1 the host fails every full-size DP of a wMaxPacketSize below 1024 (Linux EOVERFLOW, #4693).
     tx->UEP_TX_CFG = USBSS_EP_TX_CHAIN_AUTO | USBSS_EP_TX_ERDY_AUTO | USBSS_EP_TX_SEQ_AUTO |
-                     USBSS_EP_TX_EOB_MODE |
-                     (is_iso ? USBSS_EP_TX_ISO_MODE : 0);
+                     (is_iso ? USBSS_EP_TX_ISO_MODE : USBSS_EP_TX_EOB_MODE);
     ep_tx_reset(tx);
     USBSSD->UEP_TX_EN |= (uint16_t)(1u << ep_num);
   } else {
