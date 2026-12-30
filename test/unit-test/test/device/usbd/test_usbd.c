@@ -1252,10 +1252,14 @@ void tud_umount_cb(void) {
   umount_cb_count++;
 }
 
-static void bus_reset(void) {
+static void bus_reset_to(tusb_speed_t speed) {
   mscd_reset_Ignore();
-  dcd_event_bus_reset(rhport, TUSB_SPEED_FULL, false);
+  dcd_event_bus_reset(rhport, speed, false);
   tud_task();
+}
+
+static void bus_reset(void) {
+  bus_reset_to(TUSB_SPEED_FULL);
 }
 
 // SET_CONFIGURATION(cfg_num) of the configuration without interfaces, status stage included
@@ -1479,48 +1483,147 @@ static void switch_to_superspeed(void) {
   tud_task();
 }
 
-// SuperSpeed configuration interleaves an endpoint companion descriptor after each
-// endpoint descriptor; usbd_open_edpt_pair must skip them
-void test_usbd_open_edpt_pair_ss_companion(void)
-{
-  switch_to_superspeed();
+#define SS_BULK_EP_BARE(_ep)  7, TUSB_DESC_ENDPOINT, _ep, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0
+// configuration with one two-endpoint interface, whose endpoint descriptors start at PAIR_EP_OFS
+#define PAIR_CONFIG(_ep_len) \
+  TUD_CONFIG_DESCRIPTOR(1, 1, 0, PAIR_EP_OFS + (_ep_len), 0, 100), \
+  9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_MSC, MSC_SUBCLASS_SCSI, MSC_PROTOCOL_BOT, 0
+enum { PAIR_EP_OFS = TUD_CONFIG_DESC_LEN + 9 };
 
-  uint8_t const desc_ep_pair[] = {
-    // EP Out (bulk 1024) + companion
-    7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
-    TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0),
-    // EP In (bulk 1024) + companion
-    7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
-    TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0),
-  };
+static uint8_t pair_ep_out, pair_ep_in;
 
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[0], true);
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[13], true);
-
-  uint8_t ep_out = 0, ep_in = 0;
-  TEST_ASSERT_TRUE(usbd_open_edpt_pair(rhport, desc_ep_pair, desc_ep_pair + sizeof(desc_ep_pair), 2, TUSB_XFER_BULK, &ep_out, &ep_in));
-  TEST_ASSERT_EQUAL_HEX8(0x02, ep_out);
-  TEST_ASSERT_EQUAL_HEX8(0x82, ep_in);
+static uint16_t mscd_open_pair(uint8_t rhport_, tusb_desc_interface_t const* desc_itf, uint16_t max_len,
+                               int num_calls) {
+  (void) num_calls;
+  uint8_t const* p_itf = (uint8_t const*) desc_itf;
+  pair_ep_out = pair_ep_in = 0;
+  return usbd_open_edpt_pair(rhport_, tu_desc_next(p_itf), p_itf + max_len, 2, TUSB_XFER_BULK, &pair_ep_out,
+                             &pair_ep_in) ? max_len : 0;
 }
+
+// SET_CONFIGURATION(cfg_num) with desc_cfg, whose driver opens a bulk pair
+static void set_pair_configuration(uint8_t cfg_num, uint8_t const* desc_cfg, bool was_configured) {
+  tusb_control_request_t req = req_set_configuration;
+  req.wValue         = cfg_num;
+  desc_configuration = desc_cfg;
+  mscd_open_Stub(mscd_open_pair);
+  if (was_configured) {
+    dcd_sof_enable_Expect(rhport, false);
+    dcd_edpt_close_all_Expect(rhport);
+  }
+  dcd_event_setup_received(rhport, (uint8_t*) &req, false);
+}
+
+static void expect_pair_configured(void) {
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  drain_events();
+  TEST_ASSERT_TRUE(tud_mounted());
+  TEST_ASSERT_EQUAL_HEX8(0x02, pair_ep_out);
+  TEST_ASSERT_EQUAL_HEX8(0x82, pair_ep_in);
+}
+
+static void expect_pair_refused(void) {
+  dcd_sof_enable_Expect(rhport, false);
+  dcd_edpt_close_all_Expect(rhport);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
+  dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
+  drain_events();
+  TEST_ASSERT_FALSE(tud_mounted());
+}
+
+static void expect_ep_open(uint8_t const* desc_ep) {
+  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) desc_ep, true);
+}
+
+static uint8_t const desc_pair_ss[] = {
+  PAIR_CONFIG(26), TUD_SS_BULK_EP_DESCRIPTOR(0x02, 0), TUD_SS_BULK_EP_DESCRIPTOR(0x82, 0)
+};
 
 // A second endpoint whose bLength is shorter than an endpoint descriptor must be rejected, not
 // read past desc_end: the bytes after it look like a valid bulk IN endpoint
-void test_usbd_open_edpt_pair_short_endpoint(void)
-{
-  switch_to_superspeed();
-
-  uint8_t const desc_ep_pair[] = {
-    7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
-    TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0),
-    4, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0,
+void test_usbd_open_edpt_pair_short_endpoint(void) {
+  static uint8_t const desc_cfg[] = {
+    PAIR_CONFIG(13 + 4), TUD_SS_BULK_EP_DESCRIPTOR(0x02, 0),
+    4, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(1024), 0
   };
-  uint8_t const* desc_end = desc_ep_pair + 13 + 4;
+  bus_reset_to(TUSB_SPEED_SUPER);
+  set_pair_configuration(1, desc_cfg, false);
+  expect_ep_open(desc_cfg + PAIR_EP_OFS);
+  expect_pair_refused();
+  TEST_ASSERT_EQUAL_HEX8(0, pair_ep_in);
+}
 
-  dcd_edpt_open_ExpectAndReturn(rhport, (tusb_desc_endpoint_t const*) &desc_ep_pair[0], true);
+// At SuperSpeed the DCD reads the companion unchecked: an endpoint without a whole one right behind it is not opened
+void test_usbd_edpt_open_ss_needs_companion(void) {
+  // the first endpoint's is missing, or not the next descriptor
+  static uint8_t const missing_first[]  = {PAIR_CONFIG(20), SS_BULK_EP_BARE(0x02), TUD_SS_BULK_EP_DESCRIPTOR(0x82, 0)};
+  static uint8_t const not_next_first[] = {PAIR_CONFIG(29), SS_BULK_EP_BARE(0x02), 3, TUSB_DESC_CS_ENDPOINT, 0,
+                                           TUD_SS_EP_COMP_DESCRIPTOR(0, 0, 0), TUD_SS_BULK_EP_DESCRIPTOR(0x82, 0)};
+  uint8_t const* const first[] = {missing_first, not_next_first};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(first); i++) {
+    bus_reset_to(TUSB_SPEED_SUPER);
+    set_pair_configuration(1, first[i], false);
+    expect_pair_refused(); // dcd_edpt_open() has no expectation
+    TEST_ASSERT_EQUAL_HEX8(0, pair_ep_out);
+  }
 
-  uint8_t ep_out = 0, ep_in = 0;
-  TEST_ASSERT_FALSE(usbd_open_edpt_pair(rhport, desc_ep_pair, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in));
-  TEST_ASSERT_EQUAL_HEX8(0, ep_in);
+  // the last one's is missing, cut by the end of the configuration, or shorter than a companion
+  static uint8_t const missing_last[] = {PAIR_CONFIG(20), TUD_SS_BULK_EP_DESCRIPTOR(0x02, 0),
+                                         TUD_SS_BULK_EP_DESCRIPTOR(0x82, 0)};
+  static uint8_t const cut_last[]     = {PAIR_CONFIG(25), TUD_SS_BULK_EP_DESCRIPTOR(0x02, 0),
+                                         TUD_SS_BULK_EP_DESCRIPTOR(0x82, 0)};
+  static uint8_t const short_last[]   = {PAIR_CONFIG(26), TUD_SS_BULK_EP_DESCRIPTOR(0x02, 0), SS_BULK_EP_BARE(0x82),
+                                         5, TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION, 0, 0, 0, 0};
+  uint8_t const* const last[] = {missing_last, cut_last, short_last};
+  for (size_t i = 0; i < TU_ARRAY_SIZE(last); i++) {
+    bus_reset_to(TUSB_SPEED_SUPER);
+    set_pair_configuration(1, last[i], false);
+    expect_ep_open(last[i] + PAIR_EP_OFS);
+    expect_pair_refused();
+    TEST_ASSERT_EQUAL_HEX8(0, pair_ep_in);
+  }
+}
+
+// The USB 2.0 link of a SuperSpeed build has no companions
+void test_usbd_edpt_open_hs_link_needs_no_companion(void) {
+  static uint8_t const desc_cfg[] = {
+    PAIR_CONFIG(14),
+    7, TUSB_DESC_ENDPOINT, 0x02, TUSB_XFER_BULK, U16_TO_U8S_LE(512), 0,
+    7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(512), 0,
+  };
+  bus_reset_to(TUSB_SPEED_HIGH);
+  set_pair_configuration(1, desc_cfg, false);
+  expect_ep_open(desc_cfg + PAIR_EP_OFS);
+  expect_ep_open(desc_cfg + PAIR_EP_OFS + 7);
+  expect_pair_configured();
+}
+
+// A driver opens an alternate setting's endpoint long after SET_CONFIGURATION: the bound is the active configuration's,
+// whatever the callback returns meanwhile
+void test_usbd_edpt_open_ss_companion_bound_follows_configuration(void) {
+  static uint8_t desc_other[sizeof(desc_pair_ss)];
+  memcpy(desc_other, desc_pair_ss, sizeof(desc_other));
+  tusb_desc_endpoint_t const* ep_in    = (tusb_desc_endpoint_t const*) (desc_pair_ss + PAIR_EP_OFS + 13);
+  tusb_desc_endpoint_t const* ep_other = (tusb_desc_endpoint_t const*) (desc_other + PAIR_EP_OFS + 13);
+
+  bus_reset_to(TUSB_SPEED_SUPER);
+  set_pair_configuration(1, desc_pair_ss, false);
+  expect_ep_open(desc_pair_ss + PAIR_EP_OFS);
+  expect_ep_open((uint8_t const*) ep_in);
+  expect_pair_configured();
+
+  // same configuration again: not processed
+  set_pair_configuration(1, NULL, false);
+  expect_pair_configured();
+  expect_ep_open((uint8_t const*) ep_in);
+  TEST_ASSERT_TRUE(usbd_edpt_open(rhport, ep_in));
+
+  set_pair_configuration(2, desc_other, true);
+  expect_ep_open(desc_other + PAIR_EP_OFS);
+  expect_ep_open((uint8_t const*) ep_other);
+  expect_pair_configured();
+  expect_ep_open((uint8_t const*) ep_other);
+  TEST_ASSERT_TRUE(usbd_edpt_open(rhport, ep_other));
 }
 
 // SET_SEL (0x30): 6-byte OUT data stage, received and discarded

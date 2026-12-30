@@ -142,6 +142,7 @@ typedef struct {
   // without this they would arm, reset and report three different bits for one multi-interface
   // function (CDC, UAC2, UVC, BTH ...).
   uint8_t itf2func[CFG_TUD_INTERFACE_MAX];
+  const uint8_t *desc_cfg_end; // end of the active configuration descriptor, for usbd_edpt_open()
   #endif
 
   uint8_t itf2drv[CFG_TUD_INTERFACE_MAX];   // map interface number to driver (0xff is invalid)
@@ -1692,6 +1693,8 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
   // span [iad_first, iad_first + iad_count) of the last IAD seen
   uint8_t iad_first = 0;
   uint8_t iad_count = 0;
+
+  _usbd_dev.desc_cfg_end = desc_end; // before the drivers open their endpoints
   #endif
 
   while (tu_desc_in_bounds(p_desc, desc_end)) {
@@ -2064,6 +2067,15 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
 
   TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
+
+#if CFG_TUD_SPEED_SUPER
+  if (link_is_superspeed()) {
+    // USB 3.2 §9.6.7: a companion immediately follows every endpoint descriptor. The DCD reads it unchecked
+    const uint8_t *p_comp = tu_desc_next(desc_ep);
+    TU_ASSERT(tu_desc_len_valid(p_comp, _usbd_dev.desc_cfg_end, sizeof(tusb_desc_ss_ep_companion_t)) &&
+              TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION == tu_desc_type(p_comp));
+  }
+#endif
 
   return dcd_edpt_open(rhport, desc_ep);
 }

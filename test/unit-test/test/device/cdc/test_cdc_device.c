@@ -32,7 +32,8 @@ enum { RHPORT = 0, EP_NOTIF = 0x81, EP_OUT = 0x02, EP_IN = 0x82 };
 
 uint32_t tusb_time_millis_api(void) { return 0; }
 const uint8_t* tud_descriptor_device_cb(void) { return NULL; }
-const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return NULL; }
+static const uint8_t* desc_configuration;
+const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return desc_configuration; }
 const uint16_t* tud_descriptor_string_cb(uint8_t index, uint16_t langid) { (void) index; (void) langid; return NULL; }
 
 static uint16_t open_itf(const uint8_t* desc, uint16_t len) {
@@ -128,16 +129,23 @@ static void bus_reset(tusb_speed_t speed) {
 
 // cdcd_open() steps over each companion to the next endpoint, and the driver length includes the last one
 void test_open_ss_interface_with_companions(void) {
-  uint8_t desc[] = { TUD_CDC_SS_DESCRIPTOR(0, 0, EP_NOTIF, 8, EP_OUT, EP_IN, 0) };
-  uint8_t* itf = desc + 8; // after the IAD
-  const uint16_t len = (uint16_t) (sizeof(desc) - 8);
+  static const uint8_t desc[] = {
+    TUD_CONFIG_DESCRIPTOR(1, 2, 0, TUD_CONFIG_DESC_LEN + TUD_CDC_SS_DESC_LEN, 0, 100),
+    TUD_CDC_SS_DESCRIPTOR(0, 0, EP_NOTIF, 8, EP_OUT, EP_IN, 0)
+  };
+  static const tusb_control_request_t req = {.bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1};
+  const uint8_t* itf = desc + TUD_CONFIG_DESC_LEN + 8; // after the IAD
 
   bus_reset(TUSB_SPEED_SUPER); // usbd_edpt_open() accepts the 1024-byte bulk endpoints only at SuperSpeed
+  desc_configuration = desc;
   dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 28), true);
   dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 50), true);
   dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 63), true);
   dcd_edpt_xfer_IgnoreAndReturn(true);
   dcd_edpt_xfer_fifo_IgnoreAndReturn(true);
-  TEST_ASSERT_EQUAL_UINT16(len, open_itf(itf, len));
+  dcd_edpt0_setup_begin_IgnoreAndReturn(true);
+  dcd_event_setup_received(RHPORT, (const uint8_t*) &req, false);
+  tud_task();
+  TEST_ASSERT_TRUE(tud_mounted()); // the driver claimed the whole function
   bus_reset(TUSB_SPEED_FULL); // later tests open full-speed descriptors
 }
