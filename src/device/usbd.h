@@ -92,13 +92,20 @@ bool tud_task_event_ready(void);
 extern void dcd_int_handler(uint8_t rhport);
 #endif
 
+// With CFG_TUD_TASK_IN_ISR: the controller's handler, then the device task
+#if CFG_TUD_TASK_IN_ISR
+void usbd_int_handler(uint8_t rhport);
+#else
+  #define usbd_int_handler  dcd_int_handler
+#endif
+
 // Interrupt handler, name alias to DCD. Most BSPs call it from their vector ISR rather than
 // tusb_int_handler(), so the SystemView ISR span is recorded here.
 #if CFG_TUSB_SYSVIEW >= CFG_TUSB_SYSVIEW_LEVEL_ISR
   #define tud_int_handler(_rhport) \
-    do { TU_SYSVIEW_ISR_ENTER(); dcd_int_handler(_rhport); TU_SYSVIEW_ISR_EXIT(); } while(0)
+    do { TU_SYSVIEW_ISR_ENTER(); usbd_int_handler(_rhport); TU_SYSVIEW_ISR_EXIT(); } while(0)
 #else
-  #define tud_int_handler   dcd_int_handler
+  #define tud_int_handler   usbd_int_handler
 #endif
 
 // Get current bus speed

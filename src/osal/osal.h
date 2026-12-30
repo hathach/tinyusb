@@ -22,8 +22,8 @@ typedef void (*osal_task_func_t)(void* param);
 #define OSAL_TIMEOUT_WAIT_FOREVER  (UINT32_MAX) // Wait forever
 #define OSAL_TIMEOUT_CONTROL_XFER  OSAL_TIMEOUT_WAIT_FOREVER
 
-// Mutex is required when using a preempted RTOS or MCU has multiple cores
-#if (CFG_TUSB_OS == OPT_OS_NONE) && !TUP_MCU_MULTIPLE_CORE
+// Mutex is required when using a preempted RTOS, the MCU has multiple cores, or the device task runs in the USB ISR
+#if (CFG_TUSB_OS == OPT_OS_NONE) && !TUP_MCU_MULTIPLE_CORE && !CFG_TUD_TASK_IN_ISR
   #define OSAL_MUTEX_REQUIRED   0
   #define OSAL_MUTEX_DEF(_name) uint8_t :0
 #else
@@ -66,7 +66,7 @@ typedef void (*osal_task_func_t)(void* param);
 
     void osal_spin_init(osal_spinlock_t *ctx);
     void osal_spin_deinit(osal_spinlock_t *ctx);
-    void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr);
+    void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr);   // backs usbd/usbh_critical_enter(): see docs/porting.rst
     void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr);
 
     osal_semaphore_t osal_semaphore_create(osal_semaphore_def_t* semdef);
@@ -75,14 +75,17 @@ typedef void (*osal_task_func_t)(void* param);
     bool osal_semaphore_wait(osal_semaphore_t sem_hdl, uint32_t msec);
     void osal_semaphore_reset(osal_semaphore_t sem_hdl);
 
+    // in_isr: the caller's context. A mutex cannot be taken in an ISR: every in-tree port asserts it false, except
+    // OPT_OS_NONE on a single core, where the mutex is empty, or with CFG_TUD_TASK_IN_ISR masks the USB interrupt
+    // from task code. See docs/porting.rst
     osal_mutex_t osal_mutex_create(osal_mutex_def_t* mdef);
     bool osal_mutex_delete(osal_mutex_t mutex_hdl)
-    bool osal_mutex_lock (osal_mutex_t sem_hdl, uint32_t msec);
-    bool osal_mutex_unlock(osal_mutex_t mutex_hdl);
+    bool osal_mutex_lock (osal_mutex_t sem_hdl, uint32_t msec, bool in_isr);
+    bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr);
 
     osal_queue_t osal_queue_create(osal_queue_def_t* qdef);
     bool osal_queue_delete(osal_queue_t qhdl);
-    bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec);
+    bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec, bool in_isr);
     bool osal_queue_send(osal_queue_t qhdl, void const * data, bool in_isr);
     bool osal_queue_empty(osal_queue_t qhdl);
 --------------------------------------------------------------------------*/

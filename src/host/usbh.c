@@ -260,6 +260,24 @@ typedef struct {
 } usbh_data_t;
 
 static uint8_t _usbh_controller_id = TUSB_INDEX_INVALID_8;
+
+// Stack-owned USB IRQ (on from tuh_rhport_init() until tuh_deinit()); usbh_int_set() masks it on top, nested, for the
+// critical section without an OS or under ThreadX and RTX4, and for usbh_int_mask_enter(). Task context only: ISR-side
+// lock and queue calls never reach usbh_int_set().
+static bool    _usbh_int_owned;
+static uint8_t _usbh_int_depth;
+
+static void usbh_int_set_owned(bool enabled) {
+  _usbh_int_owned = enabled;
+  if (_usbh_int_depth == 0) {
+    if (enabled) {
+      hcd_int_enable(_usbh_controller_id);
+    } else {
+      hcd_int_disable(_usbh_controller_id);
+    }
+  }
+}
+
 static usbh_data_t _usbh_data;
 
 typedef struct {
@@ -427,7 +445,7 @@ TU_ATTR_FAST_FUNC static bool usbh_queue_send(osal_queue_t q, hcd_event_t const*
 }
 
 static bool usbh_queue_receive(osal_queue_t q, hcd_event_t* event, uint32_t timeout_ms) {
-  return osal_queue_receive(q, event, timeout_ms);
+  return osal_queue_receive(q, event, timeout_ms, false);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool queue_event(hcd_event_t const * event, bool in_isr) {
@@ -500,7 +518,7 @@ static void usbh_device_close(uint8_t rhport, uint8_t daddr) {
   hcd_device_close(rhport, daddr);
 
   // tuh_control_xfer() admits under this mutex
-  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   usbh_device_t* dev = get_device(daddr);
   if (dev != NULL) {
     dev->removing = 1; // every caller clears an addressed device after closing it
@@ -513,7 +531,7 @@ static void usbh_device_close(uint8_t rhport, uint8_t daddr) {
     _usbh_data.enumerating_daddr       = TUSB_INDEX_INVALID_8;
     _usbh_data.enum_failed_child_daddr = 0;
   }
-  (void) osal_mutex_unlock(_usbh_mutex);
+  (void) osal_mutex_unlock(_usbh_mutex, false);
 
   if (is_enumerating) {
     // Torn down from outside the enumeration (an unplug, or an attach on its port), which ends its attachment. Waiting
@@ -735,7 +753,7 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     }
     TU_ASSERT(false);
   }
-  hcd_int_enable(rhport);
+  usbh_int_set_owned(true);
 
   return true;
 }
@@ -754,7 +772,7 @@ bool tuh_deinit(uint8_t rhport) {
   _usbh_data.deinit_teardown = false;
 
   // deinit host controller
-  hcd_int_disable(rhport);
+  usbh_int_set_owned(false);
   TU_ASSERT(hcd_deinit(rhport));
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
 
@@ -1095,12 +1113,12 @@ TU_ATTR_ALWAYS_INLINE static inline bool control_xfer_in_slot(uint8_t daddr) {
 // Release the control slot, and an EP0 abort recorded for its device: that request ended first, the abort must not move
 // on to the device's next one
 static void control_xfer_release_slot(void) {
-  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   _usbh_data.ctrl_xfer_info.stage = CONTROL_STAGE_IDLE;
   if (_usbh_data.ctrl_abort_daddr == _usbh_data.ctrl_xfer_info.daddr) {
     _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
   }
-  (void) osal_mutex_unlock(_usbh_mutex);
+  (void) osal_mutex_unlock(_usbh_mutex, false);
 }
 
 // Carries both fields the sync waiter cares about, captured by its callback from the finished request's copy: the slot
@@ -1132,7 +1150,7 @@ static bool control_xfer_enqueue(const usbh_pending_ctrl_t* entry, bool* connect
   *connected = false;
   TU_VERIFY(tuh_inited()); // _usbh_mutex exists from the first init
   bool is_queued = false;
-  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   // under the mutex usbh_device_close() takes, so nothing is queued for a device after its drain
   *connected = tuh_connected(entry->daddr);
   if (*connected) {
@@ -1142,7 +1160,7 @@ static bool control_xfer_enqueue(const usbh_pending_ctrl_t* entry, bool* connect
       is_queued = (tu_fifo_write_n(&_usbh_pending_ctrl_q, entry, sizeof(*entry)) == sizeof(*entry));
     }
   }
-  (void) osal_mutex_unlock(_usbh_mutex);
+  (void) osal_mutex_unlock(_usbh_mutex, false);
   if (is_queued) {
     usbh_wake_task(); // a host task blocked in its queue wait has not seen the request
   }
@@ -1223,10 +1241,10 @@ static void control_xfer_start_next(void) {
 
   for (uint16_t count = control_xfer_pending_count(); count > 0; count--) {
     usbh_pending_ctrl_t head;
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
     if (ctrl_info->stage != CONTROL_STAGE_IDLE ||
         tu_fifo_read_n(&_usbh_pending_ctrl_q, &head, sizeof(head)) != sizeof(head)) {
-      (void) osal_mutex_unlock(_usbh_mutex);
+      (void) osal_mutex_unlock(_usbh_mutex, false);
       return;
     }
     // a removing device's request, e.g. queued from another device's teardown callback: fail it unsent
@@ -1241,7 +1259,7 @@ static void control_xfer_start_next(void) {
       ctrl_info->data           = head.data;
       _usbh_epbuf.request       = head.setup;
     }
-    (void) osal_mutex_unlock(_usbh_mutex);
+    (void) osal_mutex_unlock(_usbh_mutex, false);
 
     if (!is_stale) {
       TU_LOG_USBH("[%u:%u] %s: ", usbh_get_rhport(head.daddr), head.daddr,
@@ -1445,12 +1463,12 @@ static void control_xfer_cancel_device(uint8_t daddr) {
 
   while (true) {
     usbh_pending_ctrl_t pending;
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
     if (_usbh_data.ctrl_abort_daddr == daddr) {
       _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
     }
     const bool found = control_xfer_take_queued(daddr, &pending);
-    (void) osal_mutex_unlock(_usbh_mutex);
+    (void) osal_mutex_unlock(_usbh_mutex, false);
     if (!found) {
       break;
     }
@@ -1482,13 +1500,13 @@ static void control_xfer_abort(xfer_result_t result) {
 // record cannot pick it again. Leaves ctrl_cancelling as it is: an abort is an ordinary completion.
 static bool control_xfer_abort_device(uint8_t daddr) {
   usbh_pending_ctrl_t pending;
-  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
   if (_usbh_data.ctrl_abort_daddr == daddr) {
     _usbh_data.ctrl_abort_daddr = TUSB_INDEX_INVALID_8;
   }
   const bool in_slot = control_xfer_in_slot(daddr);
   const bool queued  = (!in_slot && control_xfer_take_queued(daddr, &pending));
-  (void) osal_mutex_unlock(_usbh_mutex);
+  (void) osal_mutex_unlock(_usbh_mutex, false);
 
   if (in_slot) {
     control_xfer_abort(XFER_RESULT_ABORTED);
@@ -1547,14 +1565,14 @@ bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr) {
       _usbh_data.task_depth--;
       return aborted;
     }
-    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
     const uint8_t recorded_daddr = _usbh_data.ctrl_abort_daddr;
     const bool    recorded       = ((recorded_daddr == TUSB_INDEX_INVALID_8 || recorded_daddr == daddr) &&
                                     (control_xfer_in_slot(daddr) || control_xfer_is_queued(daddr)));
     if (recorded) {
       _usbh_data.ctrl_abort_daddr = daddr;
     }
-    (void) osal_mutex_unlock(_usbh_mutex);
+    (void) osal_mutex_unlock(_usbh_mutex, false);
     TU_VERIFY(recorded);
     usbh_wake_task();
   } else {
@@ -1593,19 +1611,44 @@ uint8_t *usbh_get_enum_buf(void) {
 
 void usbh_int_set(bool enabled) {
   // TODO all host controller if multiple are used since they shared the same event queue
-  if (enabled) {
-    hcd_int_enable(_usbh_controller_id);
+  TU_ASSERT(_usbh_int_depth < UINT8_MAX, ); // saturated by a leaked mask: the IRQ stays off for good
+  if (!enabled) {
+    if (_usbh_int_depth++ == 0 && _usbh_int_owned) {
+      hcd_int_disable(_usbh_controller_id);
+    }
   } else {
-    hcd_int_disable(_usbh_controller_id);
+    TU_ASSERT(_usbh_int_depth > 0, );
+    if (--_usbh_int_depth == 0 && _usbh_int_owned) {
+      hcd_int_enable(_usbh_controller_id);
+    }
   }
 }
 
-void usbh_spin_lock(bool in_isr) {
+void usbh_critical_enter(bool in_isr) {
   osal_spin_lock(&_usbh_spin, in_isr);
 }
 
-void usbh_spin_unlock(bool in_isr) {
+void usbh_critical_exit(bool in_isr) {
   osal_spin_unlock(&_usbh_spin, in_isr);
+}
+
+// The critical section serializes the depth update with the IRQ mask change against other task callers
+void usbh_int_mask_enter(bool in_isr) {
+  if (in_isr) {
+    return; // the USB ISR cannot preempt itself
+  }
+  usbh_critical_enter(false);
+  usbh_int_set(false);
+  usbh_critical_exit(false);
+}
+
+void usbh_int_mask_exit(bool in_isr) {
+  if (in_isr) {
+    return; // the USB ISR cannot preempt itself
+  }
+  usbh_critical_enter(false);
+  usbh_int_set(true);
+  usbh_critical_exit(false);
 }
 
 void usbh_defer_func(osal_task_func_t func, void *param, bool in_isr) {
@@ -2042,7 +2085,7 @@ static void process_remove_event(hcd_event_t *event) {
 // tuh_task() may deliver a completion for any of them, which its driver must see as unplugged
 static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port) {
   bool marked;
-  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER); // tuh_control_xfer() admits under it
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER, false); // tuh_control_xfer() admits under it
   do {
     marked = false;
     for (uint8_t dev_id = 0; dev_id < TOTAL_DEVICES; dev_id++) {
@@ -2059,7 +2102,7 @@ static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t 
       }
     }
   } while (marked);
-  (void) osal_mutex_unlock(_usbh_mutex);
+  (void) osal_mutex_unlock(_usbh_mutex, false);
 }
 
 static void close_class_drivers(uint8_t daddr) {

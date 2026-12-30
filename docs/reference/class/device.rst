@@ -85,6 +85,10 @@ pages.  Defaults come from ``src/tusb_option.h``.
      - Maximum events handled by one ``tud_task_ext()`` call.  ``0`` removes
        the limit; a smaller value reduces one-call latency at the cost of more
        task invocations.
+   * - ``CFG_TUD_TASK_IN_ISR``
+     - ``0``
+     - ``1`` runs the device task in the USB interrupt.  No RTOS, single-core
+       MCUs and admitted controllers only; see :ref:`task-in-isr`.
    * - ``CFG_TUD_ENDPPOINT_MAX``
      - Controller maximum
      - Highest endpoint-number pool retained by the stack.  Lowering it can
@@ -117,8 +121,10 @@ Core API and callbacks
        after the scheduler starts, from the task that runs ``tud_task()``.
    * - ``tud_task()`` / ``tud_task_ext()``
      - Dispatches bus, control, class, and completion events.  The extended
-       form selects a wait timeout; its ``in_isr`` argument is currently
-       ignored.  Never call either from an ISR.  Both return ``true`` when the
+       form selects a wait timeout; its ``in_isr`` argument is ignored
+       without ``CFG_TUD_TASK_IN_ISR`` (:ref:`task-in-isr`), and neither may
+       then be called from an ISR.  With the option, a call with ``in_isr``
+       true always returns ``false``.  Otherwise both return ``true`` when the
        stack is not initialized or ``tud_task_stop()`` was called.
    * - ``tud_task_stop()``
      - Makes ``tud_task()`` return ``true`` once the events queued before the

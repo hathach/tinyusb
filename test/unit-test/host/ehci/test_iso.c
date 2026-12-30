@@ -73,8 +73,8 @@ static uint32_t controller_tick(void) {
 
 void hcd_int_enable(uint8_t rhport) { (void) rhport; }
 void hcd_int_disable(uint8_t rhport) { (void) rhport; }
-void usbh_spin_lock(bool in_isr) { (void) in_isr; }
-void usbh_spin_unlock(bool in_isr) { (void) in_isr; }
+void usbh_critical_enter(bool in_isr) { (void) in_isr; }
+void usbh_critical_exit(bool in_isr) { (void) in_isr; }
 bool tuh_bus_info_get(uint8_t daddr, tuh_bus_info_t* bus) {
   memset(bus, 0, sizeof(*bus));
   if (daddr >= TU_ARRAY_SIZE(buses)) {

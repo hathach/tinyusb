@@ -13,6 +13,10 @@
 #include "device/dcd.h"
 #include "samd_common.h"
 
+// This driver takes no lock. On SAMD51/SAME5x, without an OS or under FreeRTOS, usbd holds its critical section
+// around the operations of the default TUP_DCD_STACK_LOCK (device/dcd.h); everything else runs unlocked against the
+// handler.
+
 /*------------------------------------------------------------------*/
 /* MACRO TYPEDEF CONSTANT ENUM
  *------------------------------------------------------------------*/

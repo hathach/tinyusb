@@ -37,13 +37,17 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t osal_time_millis(void) {
 //--------------------------------------------------------------------+
 // Spinlock API
 //--------------------------------------------------------------------+
-typedef struct rt_spinlock osal_spinlock_t;
+// rt_spin_lock() only locks the scheduler on UP, the irqsave variant also masks interrupts (UP and SMP)
+typedef struct {
+  struct rt_spinlock lock;
+  rt_base_t level;
+} osal_spinlock_t;
 
 #define OSAL_SPINLOCK_DEF(_name, _int_set) \
   osal_spinlock_t _name
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_init(osal_spinlock_t *ctx) {
-  rt_spin_lock_init(ctx);
+  rt_spin_lock_init(&ctx->lock);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) {
@@ -51,17 +55,23 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  (void) in_isr;
+#ifndef RT_USING_SMP
+  if (in_isr) {
+    return; // single-core kernel: the USB ISR cannot preempt itself
   }
-  rt_spin_lock(ctx);
+#endif
+  ctx->level = rt_spin_lock_irqsave(&ctx->lock);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
-  if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
-    return; // single core MCU does not need to lock in ISR
+  (void) in_isr;
+#ifndef RT_USING_SMP
+  if (in_isr) {
+    return; // single-core kernel: the USB ISR cannot preempt itself
   }
-  rt_spin_unlock(ctx);
+#endif
+  rt_spin_unlock_irqrestore(&ctx->lock, ctx->level);
 }
 
 //--------------------------------------------------------------------+
@@ -108,11 +118,13 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_delete(osal_mutex_t mutex_hd
   return RT_EOK == rt_mutex_detach(mutex_hdl);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return rt_mutex_take(mutex_hdl, rt_tick_from_millisecond((rt_int32_t) msec)) == RT_EOK;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return rt_mutex_release(mutex_hdl) == RT_EOK;
 }
 
@@ -145,7 +157,8 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_delete(osal_queue_t qhdl) {
   return RT_EOK == rt_mq_detach(qhdl);
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr);
   rt_tick_t tick = rt_tick_from_millisecond((rt_int32_t) msec);
 #if RT_VERSION_MAJOR >= 5
   return rt_mq_recv(qhdl, data, qhdl->msg_size, tick) > 0;

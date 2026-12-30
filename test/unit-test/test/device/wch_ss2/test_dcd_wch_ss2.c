@@ -54,12 +54,21 @@ void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   (void) in_isr;
 }
 
-void usbd_spin_lock(bool in_isr) {
+static unsigned critical_depth;
+static unsigned critical_depth_max;
+static unsigned critical_enters;
+
+void usbd_critical_enter(bool in_isr) {
   (void) in_isr;
+  critical_enters++;
+  critical_depth++;
+  critical_depth_max = TU_MAX(critical_depth_max, critical_depth);
 }
 
-void usbd_spin_unlock(bool in_isr) {
+void usbd_critical_exit(bool in_isr) {
   (void) in_isr;
+  TEST_ASSERT_NOT_EQUAL(0, critical_depth);
+  critical_depth--;
 }
 
 // a zero-length request whose status stage completed
@@ -77,9 +86,21 @@ void setUp(void) {
   memset(&test_usbssd, 0, sizeof(test_usbssd));
   USBSSD->LINK_CFG     = LINK_CFG_OTHER;
   USBSSD->LINK_ISO_DLY = ISO_DLY_RESET;
+  critical_depth = critical_depth_max = critical_enters = 0;
 }
 
 void tearDown(void) {
+  // the critical section does not nest on every OSAL port
+  TEST_ASSERT_EQUAL(0, critical_depth);
+  TEST_ASSERT_LESS_OR_EQUAL(1, critical_depth_max);
+}
+
+// arms the status ZLP inside its own section rather than through dcd_edpt_xfer(), which takes it again
+void test_set_address_arms_status_in_one_section(void) {
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_rcv_tagid));
+  critical_enters = 0;
+  dcd_set_address(RHPORT, 5);
+  TEST_ASSERT_EQUAL(1, critical_enters);
 }
 
 //--------------------------------------------------------------------+

@@ -20,6 +20,8 @@
  *     TinyUSB), which must be added to the build and is compiled as C++. Pick this
  *     mode only if something else in your build already requires STK's C++ API; the C backend
  *     above covers everything this OSAL port needs.
+ *     It needs an STK release whose osal_stk.cpp takes in_isr in osal_mutex_lock(),
+ *     osal_mutex_unlock() and osal_queue_receive() (docs/porting.rst).
  *
  * The other consequence of the C++ backend being C++-only: TinyUSB's OSAL_*_DEF macros are meant
  * to produce statically-allocated control blocks at file scope in plain C (mirroring FreeRTOS's
@@ -161,12 +163,12 @@ void osal_semaphore_reset(osal_semaphore_t sem_hdl);
 
 osal_mutex_t osal_mutex_create(osal_mutex_def_t *mdef);
 bool osal_mutex_delete(osal_mutex_t mutex_hdl);
-bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec);
-bool osal_mutex_unlock(osal_mutex_t mutex_hdl);
+bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr);
+bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr);
 
 osal_queue_t osal_queue_create(osal_queue_def_t *qdef);
 bool osal_queue_delete(osal_queue_t qhdl);
-bool osal_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec);
+bool osal_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec, bool in_isr);
 bool osal_queue_send(osal_queue_t qhdl, void const *data, bool in_isr);
 bool osal_queue_empty(osal_queue_t qhdl);
 
@@ -376,13 +378,15 @@ static inline bool osal_mutex_delete(osal_mutex_t mutex_hdl)
   return true;
 }
 
-static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec)
+static inline bool osal_mutex_lock(osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr)
 {
+  TU_ASSERT(!in_isr);
   return stk_fastmutex_timed_lock(mutex_hdl->hdl, osal_stk_timeout_from_ms(msec));
 }
 
-static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl)
+static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr)
 {
+  TU_ASSERT(!in_isr);
   stk_fastmutex_unlock(mutex_hdl->hdl);
   return true;
 }
@@ -406,8 +410,9 @@ static inline bool osal_queue_delete(osal_queue_t qhdl)
   return true;
 }
 
-static inline bool osal_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec)
+static inline bool osal_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec, bool in_isr)
 {
+  TU_ASSERT(!in_isr);
   return stk_msgq_get(qhdl->hdl, data, osal_stk_timeout_from_ms(msec));
 }
 

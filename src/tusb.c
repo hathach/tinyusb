@@ -135,7 +135,14 @@ void tusb_int_handler(uint8_t rhport, bool in_isr) {
   #if CFG_TUD_ENABLED
   if (_tusb_rhport_role[rhport] == TUSB_ROLE_DEVICE) {
     (void) in_isr;
-    dcd_int_handler(rhport);
+  #if CFG_TUD_TASK_IN_ISR
+    if (in_isr) {
+      usbd_int_handler(rhport);
+    } else
+  #endif
+    {
+      dcd_int_handler(rhport); // also a port polling from task context, which runs no task
+    }
   }
   #endif
 
@@ -214,7 +221,7 @@ bool tu_edpt_claim(volatile uint8_t* ep_state, osal_mutex_t mutex) {
 
   // pre-check to help reducing mutex lock
   TU_VERIFY((*ep_state & (TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED | TU_EDPT_STATE_RX_PENDING)) == 0);
-  (void) osal_mutex_lock(mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
 
   // can only claim the endpoint if it is not busy, not claimed yet and its received data is consumed.
   bool const available = (*ep_state & (TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED | TU_EDPT_STATE_RX_PENDING)) == 0;
@@ -222,13 +229,13 @@ bool tu_edpt_claim(volatile uint8_t* ep_state, osal_mutex_t mutex) {
     *ep_state |= TU_EDPT_STATE_CLAIMED;
   }
 
-  (void) osal_mutex_unlock(mutex);
+  (void) osal_mutex_unlock(mutex, false);
   return available;
 }
 
 bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex) {
   (void) mutex;
-  (void) osal_mutex_lock(mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  (void) osal_mutex_lock(mutex, OSAL_TIMEOUT_WAIT_FOREVER, false);
 
   // can only release the endpoint if it is claimed and not busy
   bool const ret = (*ep_state & (TU_EDPT_STATE_CLAIMED | TU_EDPT_STATE_BUSY)) == TU_EDPT_STATE_CLAIMED;
@@ -236,7 +243,7 @@ bool tu_edpt_release(volatile uint8_t* ep_state, osal_mutex_t mutex) {
     *ep_state &= (uint8_t) ~TU_EDPT_STATE_CLAIMED;
   }
 
-  (void) osal_mutex_unlock(mutex);
+  (void) osal_mutex_unlock(mutex, false);
   return ret;
 }
 
@@ -430,13 +437,13 @@ static bool stream_release(tu_edpt_stream_t *s) {
 #if OSAL_MUTEX_REQUIRED
 TU_ATTR_ALWAYS_INLINE static inline void stream_tx_lock(tu_edpt_stream_t *s) {
   if (s->ff.mutex_wr != NULL) {
-    (void) osal_mutex_lock(s->ff.mutex_wr, OSAL_TIMEOUT_WAIT_FOREVER);
+    (void) osal_mutex_lock(s->ff.mutex_wr, OSAL_TIMEOUT_WAIT_FOREVER, false);
   }
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void stream_tx_unlock(tu_edpt_stream_t *s) {
   if (s->ff.mutex_wr != NULL) {
-    (void) osal_mutex_unlock(s->ff.mutex_wr);
+    (void) osal_mutex_unlock(s->ff.mutex_wr, false);
   }
 }
 #else

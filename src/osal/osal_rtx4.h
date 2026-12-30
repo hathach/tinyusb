@@ -48,14 +48,22 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t msec2wait(uint32_t msec) {
 }
 
 //--------------------------------------------------------------------+
-// Spinlock API, stub not implemented
+// Spinlock API: a mutex excludes other tasks, the USB IRQ mask excludes the ISR; RTX4 is single core.
+// Not tsk_lock(): it does not nest, so its unlock would end a scheduler lock the caller already holds.
+// The mutex needs the kernel running: call tusb_init() from a task os_sys_init() started (it never
+// returns). The holder stays preemptible with the USB IRQ masked, which adds to its latency
+// (docs/porting.rst).
 //--------------------------------------------------------------------+
-typedef uint8_t osal_spinlock_t;
+typedef struct {
+  void (*interrupt_set)(bool enabled);
+  OS_MUT mutex;
+} osal_spinlock_t;
+
 #define OSAL_SPINLOCK_DEF(_name, _int_set) \
-  osal_spinlock_t _name
+  osal_spinlock_t _name = {.interrupt_set = _int_set}
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_init(osal_spinlock_t *ctx) {
-  (void) ctx;
+  os_mut_init(&ctx->mutex);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) {
@@ -63,11 +71,17 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
-  (void) ctx; (void) in_isr;
+  if (!in_isr) {
+    (void) os_mut_wait(&ctx->mutex, msec2wait(OSAL_TIMEOUT_WAIT_FOREVER));
+    ctx->interrupt_set(false);
+  }
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
-  (void) ctx; (void) in_isr;
+  if (!in_isr) {
+    ctx->interrupt_set(true);
+    (void) os_mut_release(&ctx->mutex);
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -120,11 +134,13 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_delete(osal_mutex_t mutex_hd
   return true; // nothing to do
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock (osal_mutex_t mutex_hdl, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_lock (osal_mutex_t mutex_hdl, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return os_mut_wait(mutex_hdl, msec2wait(msec)) != OS_R_TMO;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hdl, bool in_isr) {
+  TU_ASSERT(!in_isr);
   return os_mut_release(mutex_hdl) == OS_R_OK;
 }
 
@@ -156,7 +172,8 @@ TU_ATTR_ALWAYS_INLINE static inline osal_queue_t osal_queue_create(osal_queue_de
   return qdef;
 }
 
-TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec) {
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_receive(osal_queue_t qhdl, void* data, uint32_t msec, bool in_isr) {
+  TU_ASSERT(!in_isr);
   void* buf;
   if (os_mbx_wait(qhdl->mbox, &buf, msec2wait(msec)) == OS_R_TMO) {
     return false;
