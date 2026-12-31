@@ -2168,6 +2168,48 @@ void test_audio_host_retains_same_rate_in_different_alternate_settings(void) {
   TEST_ASSERT_EQUAL_UINT32(96000, config.sample_rate);
 }
 
+#define UAC1_RATES_PLAYBACK(...)                                                              \
+  TEST_UAC1_AC_HEADER,                                                                        \
+  TEST_UAC1_INPUT_TERM(PLAYBACK_INPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, 2),                \
+  TEST_UAC1_FEATURE_UNIT(PLAYBACK_FU, PLAYBACK_INPUT_TERM),                                   \
+  TEST_UAC1_OUTPUT_TERM(PLAYBACK_OUTPUT_TERM, AUDIO_TERM_TYPE_OUT_HEADPHONES, PLAYBACK_FU),   \
+  TEST_UAC1_AS_ALT0,                                                                          \
+  TEST_UAC1_AS_INTERFACE(1, 1),                                                               \
+  TEST_UAC1_AS_GENERAL(PLAYBACK_INPUT_TERM),                                                  \
+  TEST_UAC1_FORMAT(2, 2, 16, __VA_ARGS__),                                                    \
+  TEST_UAC1_DATA_EP(0x01, TUSB_ISO_EP_ATT_ADAPTIVE, 192, 1),                                  \
+  TEST_UAC1_CS_DATA_EP
+
+static void check_uac1_rates(const uint8_t *desc, uint16_t len, const uint32_t *rates, uint8_t count) {
+  tuh_audio_stream_config_t config;
+  mount_descriptors(desc, len);
+  TEST_ASSERT_EQUAL_UINT8(count, tuh_audio_config_count(0, 0));
+  for (uint8_t i = 0; i < count; i++) {
+    TEST_ASSERT_TRUE(tuh_audio_config_get(0, 0, i, &config));
+    TEST_ASSERT_EQUAL_UINT32(rates[i], config.sample_rate);
+  }
+}
+
+void test_audio_host_uac1_keeps_usual_rates_of_a_long_list(void) {
+  static const uint8_t  desc[]  = {UAC1_RATES_PLAYBACK(8000, 11025, 16000, 22050, 32000, 44100, 48000)};
+  static const uint32_t rates[] = {8000, 16000, 32000, 44100, 48000};
+  check_uac1_rates(desc, sizeof(desc), rates, TU_ARRAY_SIZE(rates));
+}
+
+// Rates too fast for the 192-byte endpoint must not take the place of those that fit
+void test_audio_host_uac1_skips_unfit_rates_before_limiting(void) {
+  static const uint8_t  desc[]  = {UAC1_RATES_PLAYBACK(192000, 176400, 96000, 88200, 64000, 48000, 44100)};
+  static const uint32_t rates[] = {48000, 44100};
+  check_uac1_rates(desc, sizeof(desc), rates, TU_ARRAY_SIZE(rates));
+}
+
+// Without a usual rate among those left out, the first ones stay
+void test_audio_host_uac1_keeps_first_unusual_rates(void) {
+  static const uint8_t  desc[]  = {UAC1_RATES_PLAYBACK(5512, 11025, 12000, 22050, 24000, 37800, 47250)};
+  static const uint32_t rates[] = {5512, 11025, 12000, 22050, 24000};
+  check_uac1_rates(desc, sizeof(desc), rates, TU_ARRAY_SIZE(rates));
+}
+
 void test_audio_host_keeps_supported_stream_when_other_as_format_is_unsupported(void) {
   open_descriptors(playback_with_unsupported_capture, sizeof(playback_with_unsupported_capture));
 

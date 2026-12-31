@@ -1251,7 +1251,7 @@ static bool audioh_uac1_parse_as_interface(const uint8_t *p_desc, audioh_as_clas
       info->sample_rate_data  = NULL;
       if (p_desc[7] > 0) {
         TU_VERIFY(TUH_VALIDATE_BASIC(p_desc[7] <= (tu_desc_len(p_desc) - 8u) / 3u), false);
-        info->sample_rate_count = TU_MIN(p_desc[7], CFG_TUH_AUDIO_MAX_SAM_FREQ);
+        info->sample_rate_count = p_desc[7];
         info->sample_rate_data  = &p_desc[8];
       }
       break;
@@ -1332,6 +1332,17 @@ static int8_t audioh_uac2_rate_source_get(audioh_interface_t *p_audio, const aud
   #endif
 
   #if CFG_TUH_AUDIO_PROTOCOLS & TUH_AUDIO_PROTOCOL_UAC1
+// Position in the list of usual rates, most common first. Any other rate ranks last.
+static uint8_t audioh_uac1_rate_rank(uint32_t sample_rate) {
+  static const uint32_t usual_rates[] = {48000, 44100, 96000, 32000, 16000, 8000};
+  uint8_t               rank          = 0;
+  while (rank < TU_ARRAY_SIZE(usual_rates) && usual_rates[rank] != sample_rate) {
+    rank++;
+  }
+  return rank;
+}
+
+// Store the rates the endpoint can carry, in descriptor order. When they do not all fit, the usual ones are kept.
 static bool audioh_uac1_rates_store(const audioh_interface_t *p_audio, const tuh_audio_stream_t *stream,
                                     audioh_as_config_t *as, const audioh_as_class_info_t *info,
                                     audioh_rate_source_t *rate_source) {
@@ -1343,10 +1354,28 @@ static bool audioh_uac1_rates_store(const audioh_interface_t *p_audio, const tuh
       continue;
     }
 
-    const uint8_t rate_idx             = rate_source->sample_rate_count++;
-    rate_source->sample_rate[rate_idx] = sample_rate;
-    as->rate_count++;
+    if (rate_source->sample_rate_count == CFG_TUH_AUDIO_MAX_SAM_FREQ) {
+      // full: drop the least usual rate, the last one of equals, unless the new rate is no better
+      uint8_t drop_idx  = 0;
+      uint8_t drop_rank = 0;
+      for (uint8_t j = 0; j < CFG_TUH_AUDIO_MAX_SAM_FREQ; j++) {
+        const uint8_t rank = audioh_uac1_rate_rank(rate_source->sample_rate[j]);
+        if (rank >= drop_rank) {
+          drop_idx  = j;
+          drop_rank = rank;
+        }
+      }
+      if (audioh_uac1_rate_rank(sample_rate) >= drop_rank) {
+        continue;
+      }
+      rate_source->sample_rate_count--;
+      for (uint8_t j = drop_idx; j < rate_source->sample_rate_count; j++) {
+        rate_source->sample_rate[j] = rate_source->sample_rate[j + 1];
+      }
+    }
+    rate_source->sample_rate[rate_source->sample_rate_count++] = sample_rate;
   }
+  as->rate_count = rate_source->sample_rate_count;
   return as->rate_count > 0;
 }
   #endif
