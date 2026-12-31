@@ -433,7 +433,7 @@ bool tuh_ccid_is_card_sync(uint8_t itf, uint8_t card) {
   const ccidh_interface_t *p_ccid = get_itf(itf);
   TU_VERIFY(p_ccid);
   uint8_t command_type = p_ccid->smartcards[card].pending_command.command_buf[0];
-  uint8_t response_size = p_ccid->smartcards[card].pending_command.response_size;
+  uint32_t response_size = p_ccid->smartcards[card].pending_command.response_size;
   if (command_type != 0 && response_size == 0) {
     return false;
   }
