@@ -53,7 +53,7 @@
 #define TU_LOG_CCID_INLINE(_ccid, _format, ...)                                                \
   TU_LOG_DRV("" _format, ##__VA_ARGS__)
 
-#define TU_LOG_CCID_BYTEARRAY(_ccid, _length, _buffer_ptr, _offset, _preffix) \
+#define TU_LOG_CCID_BYTEARRAY(_ccid, _buffer_ptr, _length, _offset, _preffix) \
   do { \
     for (size_t i = 0; i < _length; i++) { \
       if (i % 16 == 0) { TU_LOG_CCID_NEWLINE(_ccid, _preffix "%03u:", i); } \
@@ -231,7 +231,7 @@ static void send_pending_command(ccidh_interface_t* p_ccid, uint8_t card) {
   }
   ccid_command_header_t* command_header = (ccid_command_header_t*) p_card->pending_command.command_buf;
   TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] --- CCID COMMAND --------------------------------------", card);
-  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_command_header_t) + command_header->dwLength, command_header, 0, "SEND COMMAND: [slot ^] ");
+  TU_LOG_CCID_BYTEARRAY(p_ccid, command_header, sizeof(ccid_command_header_t) + command_header->dwLength, 0, "SEND COMMAND: [slot ^] ");
   TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] -------------------------------------------------------", card);
   // advancing:
   p_card->pending_command.response_size = 0;
@@ -286,7 +286,7 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   tu_fifo_peek_n(&p_ccid->stream.rx.ff, &header, sizeof(ccid_response_header_t));
   TU_LOG_CCID(p_ccid, "PROCESS: peeking at CCID response header");
   TU_LOG_CCID(p_ccid, "PROCESS: --- CCID RESPONSE HEADER ------------------------------");
-  TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_response_header_t), &header, 0, "PROCESS: ");
+  TU_LOG_CCID_BYTEARRAY(p_ccid, &header, sizeof(ccid_response_header_t), 0, "PROCESS: ");
   TU_LOG_CCID(p_ccid, "PROCESS:      Ty ^LengthBE^^ Sl Sq St Er");
   TU_LOG_CCID(p_ccid, "PROCESS: -------------------------------------------------------");
 
@@ -381,7 +381,7 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   
   TU_LOG_CCID(p_ccid, "PROCESS: --- CCID RESPONSE -------------------------------------");
   TU_LOG_CCID(p_ccid, "PROCESS:     |           HEADER            |");
-  TU_LOG_CCID_BYTEARRAY(p_ccid, tot_response_size, p_command->response_buf, 0, "PROCESS: ");
+  TU_LOG_CCID_BYTEARRAY(p_ccid, p_command->response_buf, tot_response_size, 0, "PROCESS: ");
   TU_LOG_CCID(p_ccid, "PROCESS: -------------------------------------------------------");
   
   info.command_buffer = (ccid_command_header_t*) p_command->command_buf;
