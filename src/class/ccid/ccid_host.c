@@ -319,16 +319,17 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
 
   info.declared_slot_index = slot_index;
 
-  bool is_initializing_response = (header.bMessageType == CCID_MSG_R2P_PARAMETERS || header.bMessageType == CCID_MSG_R2P_SLOT_STATUS);
-  bool is_slot_already_initialized = (p_ccid->smartcards[slot_index].parameters.bMessageType == CCID_MSG_R2P_PARAMETERS && p_ccid->smartcards[slot_index].status.bMessageType == CCID_MSG_R2P_SLOT_STATUS);
+  // TODO: Move the commented-out code to the command sending method.
+  // bool is_initializing_response = (header.bMessageType == CCID_MSG_R2P_PARAMETERS || header.bMessageType == CCID_MSG_R2P_SLOT_STATUS);
+  // bool is_slot_already_initialized = (p_ccid->smartcards[slot_index].parameters.bMessageType == CCID_MSG_R2P_PARAMETERS && p_ccid->smartcards[slot_index].status.bMessageType == CCID_MSG_R2P_SLOT_STATUS);
   
-  if (!(is_initializing_response || is_slot_already_initialized)) {
-    TU_LOG_CCID(p_ccid, "PROCESS: error: slot with index %u is empty or not initialized, cannot accept 0x%02x responses", slot_index, header.bMessageType);
-    info.declared_slot_index = slot_index;
-    info.process_status = PROCESS_RX_RESPONSE_DRIVER_ERROR;
-    tu_fifo_discard_n(&p_ccid->stream.rx.ff, tot_response_size);
-    return info;
-  }
+  // if (!(is_initializing_response || is_slot_already_initialized)) {
+  //   TU_LOG_CCID(p_ccid, "PROCESS: error: slot with index %u is empty or not initialized, cannot accept 0x%02x responses", slot_index, header.bMessageType);
+  //   info.declared_slot_index = slot_index;
+  //   info.process_status = PROCESS_RX_RESPONSE_DRIVER_ERROR;
+  //   tu_fifo_discard_n(&p_ccid->stream.rx.ff, tot_response_size);
+  //   return info;
+  // }
   ccidh_reader_slot_t* slot = &p_ccid->smartcards[slot_index];
 
   // Check that the bSeq value if the response header corresponds to the bSeq in
