@@ -188,7 +188,10 @@ bool tuh_ccid_request_set_data_rate_and_clock_frequency(uint8_t idx, uint8_t car
 // The command and response pointers point to the buffers of size
 // TUH_CCID_COMMAND_BUFFER_SIZE, which contain the raw data for each (including
 // CCID headers). Implementation should use or copy these buffers, as they will
-// be cleared by the driver after the callback has returned.
+// be overwritten by the next tuh_ccid_request_* method and its response.
+//
+// Implementations may call tuh_ccid_request_* methods from within themselves,
+// but in that case they must read the command buffer before making the request.
 extern void tuh_ccid_r2p_cb(uint8_t itf, ccidh_process_rx_status_t process_status, ccid_command_header_t* command, ccid_response_header_t* response);
 
 // Invoked when a newly received CCID response asks for a time extension.

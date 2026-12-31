@@ -87,8 +87,8 @@ typedef struct {
 // responses that corresponds to the command is received, it will be saved in
 // the response_buf and response_size will be set accordingly.
 //
-// Note that this buffer is not long lived, it will be cleared by the driver
-// after it has called the application's tuh_ccid_r2p_*_cb callback.
+// Note that this buffer is not long lived, it will be overwritten at the
+// next call of tuh_ccid_request_* by the application.
 typedef struct {
   uint8_t command_buf[TUH_CCID_COMMAND_BUFFER_SIZE];
   uint8_t response_buf[TUH_CCID_COMMAND_BUFFER_SIZE];
@@ -210,21 +210,6 @@ static uint8_t get_idx_by_daddr(uint8_t daddr, uint8_t itf_num) {
   return TUSB_INDEX_INVALID_8;
 }
 
-// Resets the pending_command of a given CCID interface and a given card/slot
-// index.
-//
-// The driver uses this method once the application has been notified via
-// callbacks that a response has been received, to clear the pending_command.
-//
-// Note this clears the buffers but also sets the response's bSeq to
-// TUSB_INDEX_INVALID_8.
-static void clear_pending_command(ccidh_interface_t* p_ccid, uint8_t card) {
-  ccidh_reader_slot_t* p_card = &p_ccid->smartcards[card];
-  tu_memclr(&p_card->pending_command, sizeof(ccidh_pending_command_t));
-  ((ccid_response_header_t*) &p_card->pending_command.command_buf)->bSeq = TUSB_INDEX_INVALID_8;
-  TU_LOG_CCID(p_ccid, "CLEAR: [slot %u] cleared pending command", card);
-}
-
 // Sends the pending command to the given CCID card/slot of the given CCID
 // interface. Does nothing if the CCID card/slot is busy or if there is no
 // command pending.
@@ -249,6 +234,7 @@ static void send_pending_command(ccidh_interface_t* p_ccid, uint8_t card) {
   TU_LOG_CCID_BYTEARRAY(p_ccid, sizeof(ccid_command_header_t) + command_header->dwLength, command_header, 0, "SEND COMMAND: [slot ^] ");
   TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] -------------------------------------------------------", card);
   // advancing:
+  p_card->pending_command.response_size = 0;
   tu_edpt_stream_write(&p_ccid->stream.tx, command_header, sizeof(ccid_command_header_t) + command_header->dwLength);
   tu_edpt_stream_write_xfer(&p_ccid->stream.tx);
   TU_LOG_CCID(p_ccid, "SEND COMMAND: [slot %u] sent pending command", card);
@@ -892,9 +878,6 @@ bool ccidh_init(void) {
                                   CFG_TUH_CCID_TX_BUFSIZE, p_epbuf->tx));
     TU_ASSERT(tu_edpt_stream_init(&p_ccid->stream.rx, true, false, false, p_ccid->stream.rx_ff_buf,
                                   CFG_TUH_CCID_RX_BUFSIZE, p_epbuf->rx));
-    for (size_t card = 0; card < CFG_TUH_CCID_MAX_CARDS_PER_READER; card++) {
-      clear_pending_command(p_ccid, card);  // clears but also sets bSeq to TUSB_INDEX_INVALID_8
-    }
   }
   return true;
 }
@@ -986,20 +969,20 @@ bool ccidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t
         TU_LOG_CCID(p_ccid, "RX: response ready; invoking application callback");
         tuh_ccid_r2p_cb(itf, rx_info.process_status, rx_info.command_buffer, rx_info.response_buffer);
         TU_LOG_CCID(p_ccid, "RX: callback executed");
-        // Clear pending command's buffers
-        TU_LOG_CCID(p_ccid, "RX: clearing corresponding command buffer");
-        clear_pending_command(p_ccid, slot_index);
         break;
       case PROCESS_RX_RESPONSE_DRIVER_ERROR:
+        // Invalid CCID responses leave the slot untouched (busy), hopping for a
+        // future valid response.
         // TODO: In case of PROCESS_RX_RESPONSE_DRIVER_ERROR, there may be cases
         // where the command should be left pending as a future CCID response
         // leading to a valid response may arrive.
+        // TODO: In PROCESS_RX_RESPONSE_DRIVER_ERROR case, the command slot stays
+        // busy. The application must have ways to free it: either at the driver
+        // level with a tuh_ccid_clear_slot() and at the CCID level with a 
+        // tuh_ccid_request_abort() on BOTH Bulk-Out and Control pipelines.
         TU_LOG_CCID(p_ccid, "RX: driver error while parsing response; invoking application callback");
         tuh_ccid_r2p_driver_error_cb(itf);
         TU_LOG_CCID(p_ccid, "RX: callback executed");
-        // Clear pending command's buffers
-        TU_LOG_CCID(p_ccid, "RX: clearing corresponding command buffer");
-        clear_pending_command(p_ccid, slot_index);
         break;
       case PROCESS_RX_RESPONSE_INCOMPLETE:
         // Response was not complete, keep the command in the command pending
