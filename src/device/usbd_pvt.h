@@ -64,20 +64,6 @@ uint8_t* usbd_get_ctrl_buf(void);
 // followed by its endpoint companion
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
-// Packets per burst desc_ep's SuperSpeed Endpoint Companion allows (bMaxBurst + 1), before any limit of the DCD. 1 if the
-// link is not SuperSpeed, or if desc_ep is not in the active configuration descriptor with a valid companion next to it.
-// A DCD reads it when it opens the endpoint, so a class that opens one endpoint for several alternate settings needs
-// the same bMaxBurst in each.
-#define USBD_SS_BURST (CFG_TUD_SPEED_SUPER && TUP_DCD_SS_BULK_BURST_PACKETS > 1)
-#if USBD_SS_BURST
-uint8_t usbd_edpt_ss_burst_packets(tusb_desc_endpoint_t const * desc_ep);
-#else
-TU_ATTR_ALWAYS_INLINE static inline uint8_t usbd_edpt_ss_burst_packets(tusb_desc_endpoint_t const * desc_ep) {
-  (void) desc_ep;
-  return 1;
-}
-#endif
-
 // Close an endpoint
 void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr);
 

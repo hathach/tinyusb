@@ -16,14 +16,8 @@ enum { RHPORT = 0, EP = 1, EP_OUT = EP, EP_IN = 0x80 | EP, MPS = 1024 };
 
 USBSS_TypeDef test_usbss;
 static TU_ATTR_ALIGNED(16) uint8_t buffer[5 * MPS + 1];
-static uint8_t desc_burst; // packets per burst the endpoint's companion allows
 static unsigned xfer_events;
 static uint32_t xfer_len;
-
-uint8_t usbd_edpt_ss_burst_packets(const tusb_desc_endpoint_t* desc_ep) {
-  (void) desc_ep;
-  return desc_burst;
-}
 
 void usbd_spin_lock(bool in_isr) { (void) in_isr; }
 void usbd_spin_unlock(bool in_isr) { (void) in_isr; }
@@ -54,14 +48,12 @@ void setUp(void) {
 
 void tearDown(void) {}
 
-static void open_ep(uint8_t ep_addr, uint8_t xfer, uint16_t mps, uint8_t packets) {
-  const tusb_desc_endpoint_t desc = {
-    .bLength = sizeof(desc), .bDescriptorType = TUSB_DESC_ENDPOINT, .bEndpointAddress = ep_addr,
-    .bmAttributes = {.xfer = xfer}, .wMaxPacketSize = mps, .bInterval = 1
+static void open_ep(uint8_t ep_addr, uint8_t xfer, uint16_t mps, uint8_t max_burst) {
+  const uint8_t desc[] = {
+    7, TUSB_DESC_ENDPOINT, ep_addr, xfer, U16_TO_U8S_LE(mps), 1,
+    6, TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION, max_burst, 0, 0, 0
   };
-  desc_burst = packets;
-  TEST_ASSERT_TRUE(dcd_edpt_open(RHPORT, &desc));
-  desc_burst = 16; // the limit is the endpoint's from here on: a later look at the companion fails the test
+  TEST_ASSERT_TRUE(dcd_edpt_open(RHPORT, (const tusb_desc_endpoint_t*) desc));
 }
 
 static void submit(uint8_t ep_addr, uint8_t* buf, uint16_t len) {
@@ -101,8 +93,8 @@ static void host_writes(uint16_t last_len) {
 }
 
 // five full packets per transfer: `expected` lists the packets of each arm
-static void check_bursts(uint8_t ep_addr, uint8_t* buf, uint8_t packets, const uint8_t* expected, size_t count) {
-  open_ep(ep_addr, TUSB_XFER_BULK, MPS, packets);
+static void check_bursts(uint8_t ep_addr, uint8_t* buf, uint8_t max_burst, const uint8_t* expected, size_t count) {
+  open_ep(ep_addr, TUSB_XFER_BULK, MPS, max_burst);
   submit(ep_addr, buf, 5 * MPS);
   uint16_t done = 0;
   for (size_t i = 0; i < count; i++) {
@@ -117,39 +109,41 @@ static void check_bursts(uint8_t ep_addr, uint8_t* buf, uint8_t packets, const u
   expect_complete(5 * MPS);
 }
 
-static void check_both_directions(uint8_t* buf, uint8_t packets, const uint8_t* expected, size_t count) {
-  check_bursts(EP_IN, buf, packets, expected, count);
-  check_bursts(EP_OUT, buf, packets, expected, count);
+static void check_both_directions(uint8_t* buf, uint8_t max_burst, const uint8_t* expected, size_t count) {
+  check_bursts(EP_IN, buf, max_burst, expected, count);
+  check_bursts(EP_OUT, buf, max_burst, expected, count);
 }
 
 void test_no_burst_sends_single_packets(void) {
   const uint8_t expected[] = {1, 1, 1, 1, 1};
-  check_both_directions(buffer, 1, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer, 0, expected, TU_ARRAY_SIZE(expected));
 }
 
 void test_burst_limit_below_the_controller(void) {
   const uint8_t expected[] = {2, 2, 1};
-  check_both_directions(buffer, 2, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer, 1, expected, TU_ARRAY_SIZE(expected));
 }
 
 void test_burst_limit_of_the_controller(void) {
   const uint8_t expected[] = {4, 1};
-  check_both_directions(buffer, 4, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer, 3, expected, TU_ARRAY_SIZE(expected));
 }
 
 void test_burst_limit_above_the_controller_is_capped(void) {
   const uint8_t expected[] = {4, 1};
-  check_both_directions(buffer, 16, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer, 4, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer, 15, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer, 255, expected, TU_ARRAY_SIZE(expected)); // out of range, but usbd does not check it
 }
 
 void test_bounced_arm_is_one_packet(void) {
   const uint8_t expected[] = {1, 1, 1, 1, 1};
-  check_both_directions(buffer + 1, 4, expected, TU_ARRAY_SIZE(expected));
+  check_both_directions(buffer + 1, 3, expected, TU_ARRAY_SIZE(expected));
 }
 
 // #4386: 301-byte packets leave the 16-byte DMA alignment after the first one, so the rest bounce
 void test_interrupt_in_301_bytes_without_burst(void) {
-  open_ep(EP_IN, TUSB_XFER_INTERRUPT, 301, 1);
+  open_ep(EP_IN, TUSB_XFER_INTERRUPT, 301, 0);
   submit(EP_IN, buffer, 1505);
   for (unsigned i = 0; i < 5; i++) {
     expect_arm(EP_IN, 1, i == 0 ? buffer : NULL);
@@ -164,7 +158,7 @@ void test_interrupt_in_301_bytes_without_burst(void) {
 void test_interrupt_out_301_bytes_without_burst(void) {
   uint8_t sent[1505];
   memcpy(sent, buffer, sizeof(sent));
-  open_ep(EP_OUT, TUSB_XFER_INTERRUPT, 301, 1);
+  open_ep(EP_OUT, TUSB_XFER_INTERRUPT, 301, 0);
   submit(EP_OUT, buffer, sizeof(sent));
   memset(buffer + 301, 0, sizeof(sent) - 301);
   for (unsigned i = 0; i < 5; i++) {
@@ -178,8 +172,24 @@ void test_interrupt_out_301_bytes_without_burst(void) {
   TEST_ASSERT_EQUAL_UINT8_ARRAY(sent, buffer, sizeof(sent));
 }
 
+// USB 3.2 Table 9-25: an endpoint that bursts has 1024-byte packets
+void test_packet_size_below_1024_does_not_burst(void) {
+  open_ep(EP_IN, TUSB_XFER_INTERRUPT, 512, 3);
+  submit(EP_IN, buffer, 4 * 512);
+  expect_arm(EP_IN, 1, buffer);
+  open_ep(EP_OUT, TUSB_XFER_INTERRUPT, 512, 3);
+  submit(EP_OUT, buffer, 4 * 512);
+  expect_arm(EP_OUT, 1, buffer);
+}
+
+void test_interrupt_with_1024_byte_packets_bursts(void) {
+  open_ep(EP_IN, TUSB_XFER_INTERRUPT, MPS, 1);
+  submit(EP_IN, buffer, 5 * MPS);
+  expect_arm(EP_IN, 2, buffer);
+}
+
 void test_in_burst_ends_with_a_short_packet(void) {
-  open_ep(EP_IN, TUSB_XFER_BULK, MPS, 4);
+  open_ep(EP_IN, TUSB_XFER_BULK, MPS, 3);
   submit(EP_IN, buffer, 2 * MPS + 10);
   expect_arm(EP_IN, 3, buffer);
   host_reads(10);
@@ -187,7 +197,7 @@ void test_in_burst_ends_with_a_short_packet(void) {
 }
 
 void test_in_zero_length_packet(void) {
-  open_ep(EP_IN, TUSB_XFER_BULK, MPS, 4);
+  open_ep(EP_IN, TUSB_XFER_BULK, MPS, 3);
   submit(EP_IN, NULL, 0);
   TEST_ASSERT_EQUAL_UINT32(1, (USBSS_TX_CTRL(EP) & USBSS_EP_NUMP_MASK) >> USBSS_EP_NUMP_SHIFT);
   TEST_ASSERT_EQUAL_UINT32(1, USBSS->USB_FC_CTRL >> 6);
@@ -196,7 +206,7 @@ void test_in_zero_length_packet(void) {
 }
 
 void test_out_burst_ended_by_a_short_packet(void) {
-  open_ep(EP_OUT, TUSB_XFER_BULK, MPS, 4);
+  open_ep(EP_OUT, TUSB_XFER_BULK, MPS, 3);
   submit(EP_OUT, buffer, 4 * MPS);
   expect_arm(EP_OUT, 4, buffer);
   // two packets of the armed four arrive, the second short
@@ -206,7 +216,7 @@ void test_out_burst_ended_by_a_short_packet(void) {
 }
 
 void test_out_zero_length_packet(void) {
-  open_ep(EP_OUT, TUSB_XFER_BULK, MPS, 4);
+  open_ep(EP_OUT, TUSB_XFER_BULK, MPS, 3);
   submit(EP_OUT, buffer, 4 * MPS);
   expect_arm(EP_OUT, 4, buffer);
   USBSS_RX_CTRL(EP) = 3u << USBSS_EP_NUMP_SHIFT;
@@ -216,7 +226,7 @@ void test_out_zero_length_packet(void) {
 
 // a packet may carry up to its maximum size: whatever does not fit in the buffer is received in the slot
 void test_out_buffer_ending_within_a_packet(void) {
-  open_ep(EP_OUT, TUSB_XFER_BULK, MPS, 2);
+  open_ep(EP_OUT, TUSB_XFER_BULK, MPS, 1);
   submit(EP_OUT, buffer, 2 * MPS + 100);
   expect_arm(EP_OUT, 2, buffer);
   host_writes(MPS);
@@ -228,7 +238,7 @@ void test_out_buffer_ending_within_a_packet(void) {
 }
 
 static void check_reopen(uint8_t ep_addr) {
-  static const uint8_t limits[] = {4, 1, 2, 16};
+  static const uint8_t limits[] = {3, 0, 1, 15};
   static const uint8_t expected[] = {4, 1, 2, 4};
   for (size_t i = 0; i < TU_ARRAY_SIZE(limits); i++) {
     open_ep(ep_addr, TUSB_XFER_BULK, MPS, limits[i]);
@@ -243,18 +253,18 @@ void test_reopen_takes_the_new_limit(void) {
 }
 
 void test_isochronous_reopen_takes_the_new_limit(void) {
-  open_ep(EP_IN, TUSB_XFER_ISOCHRONOUS, MPS, 3);
+  open_ep(EP_IN, TUSB_XFER_ISOCHRONOUS, MPS, 2);
   submit(EP_IN, buffer, 3 * MPS);
   expect_arm(EP_IN, 3, buffer);
   dcd_edpt_close(RHPORT, EP_IN);
-  open_ep(EP_IN, TUSB_XFER_ISOCHRONOUS, 512, 1);
+  open_ep(EP_IN, TUSB_XFER_ISOCHRONOUS, 512, 0);
   submit(EP_IN, buffer, 2 * 512);
   expect_arm(EP_IN, 1, buffer);
 }
 
 // clearing a halt re-arms what is left of the transfer
 void test_clear_stall_rearms_within_the_limit(void) {
-  open_ep(EP_IN, TUSB_XFER_BULK, MPS, 2);
+  open_ep(EP_IN, TUSB_XFER_BULK, MPS, 1);
   submit(EP_IN, buffer, 5 * MPS);
   expect_arm(EP_IN, 2, buffer);
   USBSS_TX_CTRL(EP) = 1u << USBSS_EP_NUMP_SHIFT; // one of the two packets left

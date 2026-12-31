@@ -128,11 +128,6 @@ typedef struct {
   uint8_t          speed;
   volatile uint8_t sof_consumer;
 
-  #if USBD_SS_BURST
-  const uint8_t *desc_cfg; // configuration descriptor of cfg_num, for usbd_edpt_ss_burst_packets()
-  uint16_t       desc_cfg_len;
-  #endif
-
   #if CFG_TUD_SPEED_SUPER
   // Configuration descriptor's REMOTE_WAKEUP attribute, reported as D0 Function Remote Wake
   // Capable (USB 3.2 §9.4.5). Deliberately NOT in dev_state_bm above: GET_STATUS(Device)
@@ -1686,10 +1681,6 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
 
   // Parse configuration descriptor
   _usbd_dev.self_powered = (desc_cfg->bmAttributes & TUSB_DESC_CONFIG_ATT_SELF_POWERED) ? 1u : 0u;
-  #if USBD_SS_BURST
-  _usbd_dev.desc_cfg     = (const uint8_t *)desc_cfg; // before the drivers open their endpoints
-  _usbd_dev.desc_cfg_len = tu_le16toh(desc_cfg->wTotalLength);
-  #endif
   #if CFG_TUD_SPEED_SUPER
   _usbd_dev.remote_wakeup_support = (desc_cfg->bmAttributes & TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP) ? 1u : 0u;
   #endif
@@ -2088,30 +2079,6 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
 
   return dcd_edpt_open(rhport, desc_ep);
 }
-
-#if USBD_SS_BURST
-uint8_t usbd_edpt_ss_burst_packets(tusb_desc_endpoint_t const* desc_ep) {
-  TU_VERIFY(link_is_superspeed() && _usbd_dev.desc_cfg != NULL, 1);
-  const uint8_t* p_desc   = _usbd_dev.desc_cfg;
-  const uint8_t* desc_end = p_desc + _usbd_dev.desc_cfg_len;
-
-  // desc_ep may be a copy, without a companion behind it: read it only once the walk has reached it
-  while (p_desc != (const uint8_t*) desc_ep) {
-    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end), 1);
-    p_desc = tu_desc_next(p_desc);
-  }
-  // USB 3.2 Table 9-25: an endpoint that bursts has 1024-byte packets
-  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
-              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc) && tu_edpt_packet_size(desc_ep) == 1024, 1);
-
-  p_desc = tu_desc_next(p_desc);
-  const tusb_desc_ss_ep_companion_t* desc_comp = (const tusb_desc_ss_ep_companion_t*) p_desc;
-  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_ss_ep_companion_t)) &&
-              TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION == desc_comp->bDescriptorType &&
-              desc_comp->bLength == sizeof(tusb_desc_ss_ep_companion_t) && desc_comp->bMaxBurst <= 15, 1);
-  return (uint8_t) (desc_comp->bMaxBurst + 1);
-}
-#endif
 
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;

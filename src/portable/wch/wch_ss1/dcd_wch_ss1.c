@@ -946,6 +946,15 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
   (void)en; // no frame interrupt at SuperSpeed (ITP is ignored)
 }
 
+// Packets per burst, from the endpoint companion that usbd has checked
+static uint8_t edpt_max_burst(const tusb_desc_endpoint_t *desc_edpt) {
+  if (tu_edpt_packet_size(desc_edpt) != 1024) {
+    return 1; // USB 3.2 Table 9-25: an endpoint that bursts has 1024-byte packets
+  }
+  const uint8_t max_burst = ((const tusb_desc_ss_ep_companion_t *)tu_desc_next(desc_edpt))->bMaxBurst;
+  return (uint8_t)TU_MIN(max_burst + 1u, (unsigned)CFG_TUD_WCH_USB30_MAX_BURST);
+}
+
 bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
   USB2_FORWARD_RET(ch56x_usb2_edpt_open(rhport, desc_edpt));
   (void)rhport;
@@ -963,7 +972,7 @@ bool dcd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *desc_edpt) {
   xfer_ctl_t *xfer = &xfer_status[ep_num][dir];
   xfer->mps = tu_edpt_packet_size(desc_edpt);
   TU_ASSERT(xfer->mps <= BOUNCE_SLOT_SIZE); // RX chain has no length limit: an oversize mps would overrun the slot
-  xfer->max_burst = tu_min8(usbd_edpt_ss_burst_packets(desc_edpt), CFG_TUD_WCH_USB30_MAX_BURST);
+  xfer->max_burst = edpt_max_burst(desc_edpt);
   xfer->active = false;
   xfer->stalled = false; // (re)configuring the endpoint clears any prior halt (USB 2.0 §9.4.5)
 
