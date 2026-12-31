@@ -712,6 +712,7 @@
   // USB3.0 device (USBSS, registers reverse-engineered by the hydrausb3 project) plus a USB2.0 high-speed device
   // (USBHS, CH56x register layout); the shared WCH SuperSpeed block below selects between them
   #define TUP_USBIP_WCH_SS1
+  #define TUP_USBD_XFER_ISR 0 // the USB2 driver does not survive an isochronous re-arm from the completion ISR (#4943)
 
   // Bulk burst size (packets per burst, 1..4): 4 matches the link layer's header-packet buffer count and is
   // hardware-validated; 8 fails to configure
@@ -836,8 +837,6 @@
 // on rhport 0. With CFG_TUD_WCH_USB30_FALLBACK the USB3 dcd owns both and falls back to USB2 at runtime when the
 // SuperSpeed link does not train.
 #if defined(TUP_USBIP_WCH_SS1) || defined(TUP_USBIP_WCH_SS2)
-  #define TUP_USBD_XFER_ISR 0
-
   #ifndef CFG_TUD_WCH_USBIP_USBHS
     #define CFG_TUD_WCH_USBIP_USBHS 0
   #endif
