@@ -127,25 +127,31 @@ static void bus_reset(tusb_speed_t speed) {
   tud_task();
 }
 
-// cdcd_open() steps over each companion to the next endpoint, and the driver length includes the last one
+// cdcd_open() steps over each companion to the next endpoint, and the driver length includes the last one.
+// usbd_edpt_open() needs the companions inside the active configuration: usbd's own walk stops at the one-byte
+// descriptor before the function, so only the test opens it.
 void test_open_ss_interface_with_companions(void) {
   static const uint8_t desc[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 2, 0, TUD_CONFIG_DESC_LEN + TUD_CDC_SS_DESC_LEN, 0, 100),
+    TUD_CONFIG_DESCRIPTOR(1, 2, 0, TUD_CONFIG_DESC_LEN + 1 + TUD_CDC_SS_DESC_LEN, 0, 100),
+    1,
     TUD_CDC_SS_DESCRIPTOR(0, 0, EP_NOTIF, 8, EP_OUT, EP_IN, 0)
   };
   static const tusb_control_request_t req = {.bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1};
-  const uint8_t* itf = desc + TUD_CONFIG_DESC_LEN + 8; // after the IAD
+  const uint8_t* itf = desc + TUD_CONFIG_DESC_LEN + 1 + 8; // after the IAD
+  const uint16_t len = TUD_CDC_SS_DESC_LEN - 8;
 
   bus_reset(TUSB_SPEED_SUPER); // usbd_edpt_open() accepts the 1024-byte bulk endpoints only at SuperSpeed
   desc_configuration = desc;
-  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 28), true);
-  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 50), true);
-  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 63), true);
   dcd_edpt_xfer_IgnoreAndReturn(true);
   dcd_edpt_xfer_fifo_IgnoreAndReturn(true);
   dcd_edpt0_setup_begin_IgnoreAndReturn(true);
   dcd_event_setup_received(RHPORT, (const uint8_t*) &req, false);
   tud_task();
-  TEST_ASSERT_TRUE(tud_mounted()); // the driver claimed the whole function
+  TEST_ASSERT_TRUE(tud_mounted());
+
+  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 28), true);
+  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 50), true);
+  dcd_edpt_open_ExpectAndReturn(RHPORT, (const tusb_desc_endpoint_t*) (itf + 63), true);
+  TEST_ASSERT_EQUAL_UINT16(len, open_itf(itf, len));
   bus_reset(TUSB_SPEED_FULL); // later tests open full-speed descriptors
 }
