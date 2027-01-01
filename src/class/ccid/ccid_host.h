@@ -42,31 +42,16 @@ extern "C" {
   #define CFG_TUH_CCID_MAX_CARDS_PER_READER 1
 #endif
 
-#ifndef CFG_TUH_CCID_MAX_PENDING_COMMANDS
-  // Number of command/response pairs to buffer
-  // while waiting for card/slot to process and
-  // respond.
-  //
-  // See ccidh_reader_slot_t->pending_command in
-  // class/ccid/ccid_host.c for details of how
-  // this works.
-  //
-  // See TUH_CCID_SINGLE_BUFFER_SIZE to adjust the
-  // individual buffer size.
-  #define TUH_CCID_MAX_PENDING_COMMANDS 2
-#endif
-
 #ifndef TUH_CCID_COMMAND_BUFFER_SIZE
   // Buffer size for a single command (and a
   // single response) to (and from) CCID
   // card/slot.
   //
-  // Defaults to 271 (adequate for short APDU
-  // protocol).
-  //
-  // See TUH_CCID_N_BUFFERS to buffer multiple
-  // commands/responses.
-  #define TUH_CCID_BUFFER_SIZE 271
+  // Must be larger than the device's
+  // dwMaxCCIDMessageLength, otherwise some
+  // responses will be discarded. Yubikey 5A
+  // has this value set to 3072.
+  #define TUH_CCID_COMMAND_BUFFER_SIZE 512
 #endif
 
 //--------------------------------------------------------------------+
@@ -75,7 +60,7 @@ extern "C" {
 
 // RX FIFO SIZE
 #ifndef CFG_TUH_CCID_RX_BUFSIZE
-#define CFG_TUH_CCID_RX_BUFSIZE CFG_TUH_CCID_MAX_PENDING_COMMANDS*TUH_CCID_COMMAND_BUFFER_SIZE
+#define CFG_TUH_CCID_RX_BUFSIZE TUH_CCID_COMMAND_BUFFER_SIZE
 #endif
 
 // RX Endpoint size
@@ -85,7 +70,7 @@ extern "C" {
 
 // TX FIFO SIZE
 #ifndef CFG_TUH_CCID_TX_BUFSIZE
-#define CFG_TUH_CCID_TX_BUFSIZE CFG_TUH_CCID_MAX_PENDING_COMMANDS*TUH_CCID_COMMAND_BUFFER_SIZE
+#define CFG_TUH_CCID_TX_BUFSIZE TUH_CCID_COMMAND_BUFFER_SIZE
 #endif
 
 // TX Endpoint size
@@ -147,13 +132,6 @@ bool tuh_ccid_is_reader_sync(uint8_t itf);
 // Whether the command on the given card/slot of the given CCID interface is
 // synchronized (has been sent and has a response).
 bool tuh_ccid_is_card_sync(uint8_t itf, uint8_t card);
-
-#if CFG_TUH_CCID_MAX_PENDING_COMMANDS >= 2
-// Request slot parameters and status on each card attached to the reader
-// (combines tuh_ccid_request_get_slot_status() and
-// tuh_ccid_request_get_parameters())
-bool tuh_ccid_request_init_reader(uint8_t itf);
-#endif
 
 bool tuh_ccid_request_icc_power_on(uint8_t idx, uint8_t card, uint8_t bPowerSelect);
 bool tuh_ccid_request_icc_power_off(uint8_t idx, uint8_t card);

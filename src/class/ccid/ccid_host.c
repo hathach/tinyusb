@@ -340,6 +340,8 @@ static process_rx_info_t process_rx_xfer(ccidh_interface_t* p_ccid) {
   // to contain the complete CCID response (header size + data length declared
   // in dwLength field). If not, return with PROCESS_RX_MESSAGE_INCOMPLETE (and
   // wait for a following Bulk-In to fill up the USB RX buffer).
+  // TODO: Check that tot_response_size is smaller than TUH_CCID_COMMAND_BUFFER_SIZE
+  // otherwise the driver hangs.
   size_t abData_size = header.dwLength;
   size_t tot_response_size = sizeof(ccid_response_header_t) + abData_size;
   if (available < tot_response_size) {
