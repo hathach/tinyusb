@@ -15,6 +15,10 @@ else ()
     dynamic_switch
     )
 
+  if (PICO_PIO_USB_AUDIO)
+    list(APPEND EXAMPLE_LIST audio_host_for_cm108)
+  endif ()
+
   foreach (example ${EXAMPLE_LIST})
     family_add_subdirectory(${example})
   endforeach ()

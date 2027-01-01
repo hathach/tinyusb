@@ -38,6 +38,9 @@ static uint8_t spk_stream_idx = TUSB_INDEX_INVALID_8;
 // True after a stream start request is accepted and until it is stopped or fails.
 static bool mic_enabled;
 static bool spk_enabled;
+static bool continuous_mode;
+static bool mic_started;
+static uint32_t mic_generation;
 
 static int16_t                   audio_samples[AUDIO_BUFFER_SAMPLE_COUNT];
 static tuh_audio_stream_config_t mic_config;
@@ -130,12 +133,41 @@ static const int16_t sine_lut[SINE_LUT_SIZE] = {
 
 static uint32_t sine_phase;
 static uint32_t sine_phase_step;
+static uint16_t sine_peak = 4096;
+
+void audio_app_enable_continuous_mode(void) {
+  continuous_mode = true;
+  sine_peak = 0;
+}
+
+void audio_app_set_tone_peak(uint16_t peak) {
+  sine_peak = TU_MIN(peak, 4096);
+}
+
+audio_app_status_t audio_app_status(void) {
+  return (audio_app_status_t) {
+    .mic_rate = mic_started ? mic_config.sample_rate : 0,
+    .spk_rate = spk_enabled ? spk_config.sample_rate : 0,
+    .mic_packets = mic_cb_count,
+    .spk_packets = spk_cb_count,
+    .mic_generation = mic_generation,
+    .mic_channels = mic_started ? mic_config.channels : 0,
+  };
+}
+
+uint32_t audio_app_capture_available(void) {
+  return mic_started ? tuh_audio_read_available(audio_idx, cap_stream_idx) : 0;
+}
+
+uint32_t audio_app_capture_read(int16_t *samples, uint32_t frames) {
+  return mic_started ? tuh_audio_read(audio_idx, cap_stream_idx, samples, frames) : 0;
+}
 
 // Generate a continuous tone at the selected sample rate and pack each frame
 // according to the actual playback channel count.
 static void spk_fill_sine(uint32_t frames) {
   for (uint32_t i = 0; i < frames; i++) {
-    const int16_t sample = sine_lut[sine_phase >> (32u - SINE_LUT_BITS)];
+    const int16_t sample = (int16_t)((sine_lut[sine_phase >> (32u - SINE_LUT_BITS)] * sine_peak) / 4096);
     sine_phase += sine_phase_step;
     for (uint8_t ch = 0; ch < spk_config.channels; ch++) {
       audio_samples[i * spk_config.channels + ch] = sample;
@@ -277,9 +309,9 @@ static void audio_echo_task(void) {
 }
 
 void audio_app_task(void) {
-  if (mic_enabled && spk_enabled) {
+  if (!continuous_mode && mic_enabled && spk_enabled) {
     audio_echo_task();
-  } else if (mic_enabled) {
+  } else if (!continuous_mode && mic_enabled) {
     const uint32_t frames = audio_half_fifo_frames(&mic_config);
     if (tuh_audio_read_available(audio_idx, cap_stream_idx) >= frames) {
       (void)tuh_audio_read(audio_idx, cap_stream_idx, audio_samples, frames);
@@ -334,12 +366,21 @@ void tuh_audio_event_cb(uint8_t idx, uint8_t stream_idx, tuh_audio_event_t event
   if (event == TUH_AUDIO_EVENT_START_COMPLETE) {
     printf("  %s start %s: result=%u\r\n", stream_name, result == XFER_RESULT_SUCCESS ? "complete" : "failed", result);
     if (result == XFER_RESULT_SUCCESS) {
+      if (stream_idx == cap_stream_idx) {
+        mic_started = true;
+        if (continuous_mode && !spk_enabled && spk_stream_idx != TUSB_INDEX_INVALID_8) {
+          spk_enabled = tuh_audio_start(idx, spk_stream_idx);
+        }
+      }
       return;
     }
   } else if (event == TUH_AUDIO_EVENT_STOP_COMPLETE) {
     printf("  %s stop %s: result=%u\r\n", stream_name, result == XFER_RESULT_SUCCESS ? "complete" : "failed", result);
     if (result != XFER_RESULT_SUCCESS) {
       fail_event_count++;
+    } else if (stream_idx == cap_stream_idx) {
+      mic_started = false;
+      ++mic_generation;
     }
     return;
   } else {
@@ -349,6 +390,8 @@ void tuh_audio_event_cb(uint8_t idx, uint8_t stream_idx, tuh_audio_event_t event
   fail_event_count++;
   if (stream_idx == cap_stream_idx) {
     mic_enabled = false;
+    mic_started = false;
+    ++mic_generation;
   } else if (stream_idx == spk_stream_idx) {
     spk_enabled = false;
   }
@@ -432,6 +475,8 @@ void tuh_audio_umount_cb(uint8_t idx) {
     spk_stream_idx = TUSB_INDEX_INVALID_8;
     mic_enabled    = false;
     spk_enabled    = false;
+    mic_started    = false;
+    ++mic_generation;
   }
 }
 
@@ -451,9 +496,12 @@ static void tuh_audio_mount_async(uintptr_t param) {
   // accessing USB interfaces, alternate settings, or endpoint addresses.
   // Sample rates are tried in SAMPLE_RATES order (44.1 kHz first), stereo is
   // preferred, mono is accepted.
-  static const uint32_t sample_rates[] = SAMPLE_RATES;
+  static const uint32_t demo_rates[] = SAMPLE_RATES;
+  static const uint32_t continuous_rates[] = {48000, 44100};
+  const uint32_t *sample_rates = continuous_mode ? continuous_rates : demo_rates;
+  const size_t rate_count = continuous_mode ? TU_ARRAY_SIZE(continuous_rates) : TU_ARRAY_SIZE(demo_rates);
   bool                  capture_found  = false;
-  for (uint8_t r = 0; r < TU_ARRAY_SIZE(sample_rates) && !capture_found; r++) {
+  for (uint8_t r = 0; r < rate_count && !capture_found; r++) {
     const uint32_t sample_rate = sample_rates[r];
     for (uint8_t stream_idx = 0; stream_idx < tuh_audio_stream_count(idx) && !capture_found; stream_idx++) {
       // Only consider capture streams, ignore playback streams
@@ -476,7 +524,9 @@ static void tuh_audio_mount_async(uintptr_t param) {
             mic_config     = config;
             printf("  Microphone configured\r\n");
             configure_stream_controls(idx, stream_idx, "Microphone");
-            mic_enabled   = tuh_audio_start(idx, stream_idx);
+            if (!continuous_mode) {
+              mic_enabled = tuh_audio_start(idx, stream_idx);
+            }
             capture_found = true;
             break;
           }
@@ -493,7 +543,7 @@ static void tuh_audio_mount_async(uintptr_t param) {
   // Prefer the same channel count as the capture stream (direct echo), then
   // the other one (converted).
   uint8_t playback_config_idx = TUSB_INDEX_INVALID_8;
-  for (uint8_t r = 0; r < TU_ARRAY_SIZE(sample_rates) && playback_config_idx == TUSB_INDEX_INVALID_8; r++) {
+  for (uint8_t r = 0; r < rate_count && playback_config_idx == TUSB_INDEX_INVALID_8; r++) {
     const uint32_t sample_rate = capture_found ? mic_config.sample_rate : sample_rates[r];
     for (uint8_t stream_idx = 0;
          stream_idx < tuh_audio_stream_count(idx) && playback_config_idx == TUSB_INDEX_INVALID_8; stream_idx++) {
@@ -501,7 +551,7 @@ static void tuh_audio_mount_async(uintptr_t param) {
       if (tuh_audio_stream_direction(idx, stream_idx) != TUH_AUDIO_STREAM_PLAYBACK) {
         continue;
       }
-      const uint8_t preferred_channels = capture_found ? mic_config.channels : 2;
+      const uint8_t preferred_channels = capture_found && !continuous_mode ? mic_config.channels : 2;
       for (uint8_t n = 0; n < 2 && playback_config_idx == TUSB_INDEX_INVALID_8; n++) {
         const uint8_t ch = (n == 0) ? preferred_channels : (uint8_t)(preferred_channels == 1 ? 2 : 1);
         for (uint8_t i = 0; i < tuh_audio_config_count(idx, stream_idx); i++) {
@@ -520,11 +570,18 @@ static void tuh_audio_mount_async(uintptr_t param) {
   if (playback_config_idx == TUSB_INDEX_INVALID_8) {
     printf("  No supported %u S16_LE playback configuration, echo disabled\r\n",
            (unsigned)(capture_found ? mic_config.sample_rate : sample_rates[0]));
+    if (continuous_mode && capture_found) {
+      mic_enabled = tuh_audio_start(idx, cap_stream_idx);
+    }
     return;
   }
   printf("  Configuring %u S16_LE playback (%u channels)\r\n", (unsigned)spk_config.sample_rate, spk_config.channels);
   if (!tuh_audio_configure(idx, spk_stream_idx, playback_config_idx)) {
     printf("  Speaker configuration failed\r\n");
+    spk_stream_idx = TUSB_INDEX_INVALID_8;
+    if (continuous_mode && capture_found) {
+      mic_enabled = tuh_audio_start(idx, cap_stream_idx);
+    }
     return;
   }
   audio_idx = idx;
@@ -533,7 +590,15 @@ static void tuh_audio_mount_async(uintptr_t param) {
   sine_phase_step = (uint32_t)(((uint64_t)SINE_TONE_HZ << 32) / spk_config.sample_rate);
   configure_stream_controls(idx, spk_stream_idx, "Speaker");
 
-  if (capture_found) {
+  if (continuous_mode) {
+    if (capture_found) {
+      mic_enabled = tuh_audio_start(idx, cap_stream_idx);
+    }
+    // Start playback after capture's start completes to serialize SET_INTERFACE.
+    if (!mic_enabled) {
+      spk_enabled = tuh_audio_start(idx, spk_stream_idx);
+    }
+  } else if (capture_found) {
     // Start in the mic-only phase without briefly activating playback first.
     app_audio_phase_enter(APP_PHASE_MIC_ONLY);
   } else {

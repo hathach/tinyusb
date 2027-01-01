@@ -21,6 +21,22 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+typedef struct {
+  uint32_t mic_rate;
+  uint32_t spk_rate;
+  uint32_t mic_packets;
+  uint32_t spk_packets;
+  uint32_t mic_generation;
+  uint8_t mic_channels;
+} audio_app_status_t;
+
+// In continuous mode the caller owns the capture FIFO and controls the tone.
+void audio_app_enable_continuous_mode(void);
+void audio_app_set_tone_peak(uint16_t peak);
+audio_app_status_t audio_app_status(void);
+uint32_t audio_app_capture_available(void);
+uint32_t audio_app_capture_read(int16_t *samples, uint32_t frames);
+
 void led_blinking_task(void);
 void audio_app_task(void);
 void defer_queue_task(void);
