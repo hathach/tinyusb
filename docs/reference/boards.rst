@@ -255,6 +255,7 @@ pico2_etm_trace                   Pico 2 ETM Trace Carrier                      
 raspberry_pi_pico                 Pico                                          rp2040          https://www.raspberrypi.com/products/raspberry-pi-pico/
 raspberry_pi_pico2                Pico2                                         rp2040          https://www.raspberrypi.com/products/raspberry-pi-pico-2/
 raspberry_pi_pico_w               Pico                                          rp2040          https://www.raspberrypi.com/products/raspberry-pi-pico/
+waveshare_rp2350_pizero           Waveshare RP2350-PiZero                       rp2040          https://www.waveshare.com/wiki/RP2350-PiZero
 ================================  ============================================  ==============  ================================================================  ======
 
 Renesas
