@@ -120,10 +120,6 @@ typedef struct {
 // response is DATA RATE AND CLOCK FREQUENCY
 #define CCID_MSG_P2R_SET_DATA_RATE_AND_CLOCK_FREQUENCY 0x73
 
-// ABORT
-// response is SLOT STATUS
-#define CCID_MSG_P2R_ABORT 0x72
-
 
 //-----------------------------------------------
 // RESPONSES
