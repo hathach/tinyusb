@@ -1,25 +1,7 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2022 Jerzy Kasenberg
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2022 Jerzy Kasenberg
+ * SPDX-FileCopyrightText: Copyright (c) 2022 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -269,19 +251,26 @@ static void tx_fifo_write(uint8_t endpoint, uint8_t const * buffer, size_t count
   }
 }
 
-static int rx_fifo_read(uint8_t epnum, uint8_t * buffer)
+static int rx_fifo_read(uint8_t epnum, uint8_t * buffer, uint16_t remaining)
 {
   uint32_t i;
   uint32_t count;
+  uint32_t rx_count;
   volatile uint8_t * fifo_reg;
 
   fifo_reg = (volatile uint8_t *) (&USB_REGS->FIFO[epnum]);
 
-  count = USB_REGS->EPCSR[epnum].RXCOUNTbits.RXCNT;
+  rx_count = USB_REGS->EPCSR[epnum].RXCOUNTbits.RXCNT;
+  // A full packet may exceed what the transfer has left: keep that much, drain the rest
+  count = tu_min32(rx_count, remaining);
 
   for (i = 0; i < count; i++)
   {
     buffer[i] = fifo_reg[i & 3];
+  }
+  for (; i < rx_count; i++)
+  {
+    (void) fifo_reg[i & 3];
   }
 
   return count;
@@ -540,7 +529,7 @@ static void ep0_handle_rx(void)
 
   TU_ASSERT(xfer->buffer,);
 
-  transferred = rx_fifo_read(0, xfer->buffer + xfer->transferred);
+  transferred = rx_fifo_read(0, xfer->buffer + xfer->transferred, (uint16_t) (xfer->total_len - xfer->transferred));
   xfer->transferred += transferred;
   TU_ASSERT(xfer->transferred <= xfer->total_len,);
   if (transferred < xfer->max_packet_size || xfer->transferred == xfer->total_len)
@@ -570,7 +559,7 @@ static void epn_handle_rx_int(uint8_t epnum)
   {
     TU_ASSERT(xfer->buffer != NULL,);
 
-    transferred = rx_fifo_read(epnum, xfer->buffer + xfer->transferred);
+    transferred = rx_fifo_read(epnum, xfer->buffer + xfer->transferred, (uint16_t) (xfer->total_len - xfer->transferred));
     USB_REGS->EPCSR[epnum].RXCSRL_HOSTbits.RXPKTRDY = 0;
     xfer->transferred += transferred;
     TU_ASSERT(xfer->transferred <= xfer->total_len,);

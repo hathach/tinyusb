@@ -66,10 +66,11 @@ static uint32_t blink_interval_ms = BLINK_NOT_MOUNTED;
 // Declare for buffer for usb transfer, may need to be in USB/DMA section and
 // multiple of dcache line size if dcache is enabled (for some ports).
 CFG_TUH_MEM_SECTION struct {
-  TUH_EPBUF_TYPE_DEF(tusb_desc_device_t, device);
   TUH_EPBUF_DEF(serial, 64*sizeof(uint16_t));
   TUH_EPBUF_DEF(buf, 128*sizeof(uint16_t));
 } desc;
+
+static tusb_desc_device_t descriptor_device[CFG_TUH_DEVICE_MAX + 1];
 
 void led_blinking_task(void* param);
 void print_devinfo_task(void* param);
@@ -123,7 +124,8 @@ int main(void) {
 // on OS_NONE / dedicated task on RTOS) where the sync helpers are safe.
 void tuh_mount_cb(uint8_t daddr) {
   blink_interval_ms = BLINK_MOUNTED;
-  if (daddr < TU_ARRAY_SIZE(need_devinfo)) {
+  // Copy here: the stack clears the device record on unplug, which the print task could otherwise read
+  if (daddr < TU_ARRAY_SIZE(need_devinfo) && tuh_descriptor_get_device_local(daddr, &descriptor_device[daddr])) {
     need_devinfo[daddr] = true;
   }
 }
@@ -144,18 +146,11 @@ void tuh_umount_cb(uint8_t daddr) {
 // OS_NONE / dedicated FreeRTOS task on RTOS).
 //--------------------------------------------------------------------+
 
-static void print_one_device(uint8_t daddr) {
-  // Get Device Descriptor
-  uint8_t xfer_result = tuh_descriptor_get_device_sync(daddr, &desc.device, 18);
-  if (XFER_RESULT_SUCCESS != xfer_result) {
-    printf("Failed to get device descriptor\r\n");
-    return;
-  }
+static void print_one_device(uint8_t daddr, const tusb_desc_device_t *desc_device) {
+  printf("Device %u: ID %04x:%04x SN ", daddr, desc_device->idVendor, desc_device->idProduct);
 
-  printf("Device %u: ID %04x:%04x SN ", daddr, desc.device.idVendor, desc.device.idProduct);
-
-  xfer_result = XFER_RESULT_FAILED;
-  if (desc.device.iSerialNumber != 0) {
+  uint8_t xfer_result = XFER_RESULT_FAILED;
+  if (desc_device->iSerialNumber != 0) {
     xfer_result = tuh_descriptor_get_serial_string_sync(daddr, LANGUAGE_ID, desc.serial, sizeof(desc.serial));
   }
   if (XFER_RESULT_SUCCESS != xfer_result) {
@@ -168,36 +163,37 @@ static void print_one_device(uint8_t daddr) {
   printf("\r\n");
 
   printf("Device Descriptor:\r\n");
-  printf("  bLength             %u\r\n", desc.device.bLength);
-  printf("  bDescriptorType     %u\r\n", desc.device.bDescriptorType);
-  printf("  bcdUSB              %04x\r\n", desc.device.bcdUSB);
-  printf("  bDeviceClass        %u\r\n", desc.device.bDeviceClass);
-  printf("  bDeviceSubClass     %u\r\n", desc.device.bDeviceSubClass);
-  printf("  bDeviceProtocol     %u\r\n", desc.device.bDeviceProtocol);
-  printf("  bMaxPacketSize0     %u\r\n", desc.device.bMaxPacketSize0);
-  printf("  idVendor            0x%04x\r\n", desc.device.idVendor);
-  printf("  idProduct           0x%04x\r\n", desc.device.idProduct);
-  printf("  bcdDevice           %04x\r\n", desc.device.bcdDevice);
+  printf("  bLength             %u\r\n", desc_device->bLength);
+  printf("  bDescriptorType     %u\r\n", desc_device->bDescriptorType);
+  printf("  bcdUSB              %04x\r\n", desc_device->bcdUSB);
+  printf("  bDeviceClass        %u\r\n", desc_device->bDeviceClass);
+  printf("  bDeviceSubClass     %u\r\n", desc_device->bDeviceSubClass);
+  printf("  bDeviceProtocol     %u\r\n", desc_device->bDeviceProtocol);
+  printf("  bMaxPacketSize0     %u\r\n", desc_device->bMaxPacketSize0);
+  printf("  idVendor            0x%04x\r\n", desc_device->idVendor);
+  printf("  idProduct           0x%04x\r\n", desc_device->idProduct);
+  printf("  bcdDevice           %04x\r\n", desc_device->bcdDevice);
 
-  printf("  iManufacturer       %u     ", desc.device.iManufacturer);
-  if (desc.device.iManufacturer != 0) {
+  printf("  iManufacturer       %u     ", desc_device->iManufacturer);
+  if (desc_device->iManufacturer != 0) {
     if (XFER_RESULT_SUCCESS == tuh_descriptor_get_manufacturer_string_sync(daddr, LANGUAGE_ID, desc.buf, sizeof(desc.buf))) {
       print_utf16((uint16_t*)(uintptr_t) desc.buf, sizeof(desc.buf)/2);
     }
   }
   printf("\r\n");
 
-  printf("  iProduct            %u     ", desc.device.iProduct);
-  if (desc.device.iProduct != 0) {
+  printf("  iProduct            %u     ", desc_device->iProduct);
+  if (desc_device->iProduct != 0) {
     if (XFER_RESULT_SUCCESS == tuh_descriptor_get_product_string_sync(daddr, LANGUAGE_ID, desc.buf, sizeof(desc.buf))) {
       print_utf16((uint16_t*)(uintptr_t) desc.buf, sizeof(desc.buf)/2);
     }
   }
   printf("\r\n");
 
-  printf("  iSerialNumber       %u     ", desc.device.iSerialNumber);
-  printf("%s\r\n", (char*)desc.serial); // serial is already UTF-8
-  printf("  bNumConfigurations  %u\r\n", desc.device.bNumConfigurations);
+  printf("  iSerialNumber       %u     ", desc_device->iSerialNumber);
+  print_utf16((uint16_t*)(uintptr_t) desc.serial, sizeof(desc.serial)/2);
+  printf("\r\n");
+  printf("  bNumConfigurations  %u\r\n", desc_device->bNumConfigurations);
 }
 
 void print_devinfo_task(void* param) {
@@ -209,7 +205,8 @@ void print_devinfo_task(void* param) {
     for (uint8_t daddr = 1; daddr < TU_ARRAY_SIZE(need_devinfo); daddr++) {
       if (need_devinfo[daddr]) {
         need_devinfo[daddr] = false;
-        print_one_device(daddr);
+        tusb_desc_device_t const desc_device = descriptor_device[daddr];
+        print_one_device(daddr, &desc_device);
       }
     }
 #if CFG_TUSB_OS == OPT_OS_FREERTOS
@@ -222,13 +219,18 @@ void print_devinfo_task(void* param) {
 // String Descriptor Helper
 //--------------------------------------------------------------------+
 
-static void _convert_utf16le_to_utf8(const uint16_t* utf16, size_t utf16_len, uint8_t* utf8, size_t utf8_len) {
-  // TODO: Check for runover.
-  (void) utf8_len;
-  // Get the UTF-16 length out of the data itself.
+// Stop before a character that would not fit in utf8_len with the terminator, return bytes written.
+static size_t _convert_utf16le_to_utf8(const uint16_t* utf16, size_t utf16_len, uint8_t* utf8, size_t utf8_len) {
+  size_t nbytes = 0;
 
   for (size_t i = 0; i < utf16_len; i++) {
     uint16_t chr = utf16[i];
+    size_t const chr_len = (chr < 0x80) ? 1u : ((chr < 0x800) ? 2u : 3u);
+    if (nbytes + chr_len >= utf8_len) {
+      break;
+    }
+    nbytes += chr_len;
+
     if (chr < 0x80) {
       *utf8++ = chr & 0xffu;
     } else if (chr < 0x800) {
@@ -242,33 +244,27 @@ static void _convert_utf16le_to_utf8(const uint16_t* utf16, size_t utf16_len, ui
     }
     // TODO: Handle UTF-16 code points that take two entries.
   }
-}
 
-// Count how many bytes a utf-16-le encoded string will take in utf-8.
-static int _count_utf8_bytes(const uint16_t* buf, size_t len) {
-  size_t total_bytes = 0;
-  for (size_t i = 0; i < len; i++) {
-    uint16_t chr = buf[i];
-    if (chr < 0x80) {
-      total_bytes += 1;
-    } else if (chr < 0x800) {
-      total_bytes += 2;
-    } else {
-      total_bytes += 3;
-    }
-    // TODO: Handle UTF-16 code points that take two entries.
-  }
-  return (int) total_bytes;
+  return nbytes;
 }
 
 static void print_utf16(uint16_t* temp_buf, size_t buf_len) {
-  if ((temp_buf[0] & 0xff) == 0) return;  // empty
-  size_t utf16_len = ((temp_buf[0] & 0xff) - 2) / sizeof(uint16_t);
-  size_t utf8_len = (size_t) _count_utf8_bytes(temp_buf + 1, utf16_len);
-  _convert_utf16le_to_utf8(temp_buf + 1, utf16_len, (uint8_t*) temp_buf, sizeof(uint16_t) * buf_len);
-  ((uint8_t*) temp_buf)[utf8_len] = '\0';
+  // bLength comes from the device: below 2 it holds no character, and it may claim more than temp_buf holds
+  size_t const desc_len = (size_t) (temp_buf[0] & 0xffu);
+  size_t utf16_len = (desc_len >= 2) ? (desc_len - 2) / sizeof(uint16_t) : 0;
+  if (utf16_len > buf_len - 1) {
+    utf16_len = buf_len - 1;
+  }
 
-  printf("%s", (char*) temp_buf);
+  // Convert through a separate chunk buffer: UTF-8 written back into temp_buf would overwrite UTF-16 not read yet
+  enum { CHUNK_CHARS = 8 };
+  uint8_t utf8[3 * CHUNK_CHARS + 1];
+  for (size_t i = 0; i < utf16_len; i += CHUNK_CHARS) {
+    size_t const nchars = TU_MIN(utf16_len - i, (size_t) CHUNK_CHARS);
+    size_t const utf8_len = _convert_utf16le_to_utf8(temp_buf + 1 + i, nchars, utf8, sizeof(utf8));
+    utf8[utf8_len] = '\0';
+    printf("%s", (char*) utf8);
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -304,8 +300,8 @@ void led_blinking_task(void* param) {
 #ifdef ESP_PLATFORM
   #define USB_STACK_SIZE     4096
 #else
-  // Increase stack size when debug log is enabled
-  #define USB_STACK_SIZE    (3*configMINIMAL_STACK_SIZE/2) * (CFG_TUSB_DEBUG ? 2 : 1)
+  // Increase stack size when debug log or SYSVIEW instrumentation is enabled
+  #define USB_STACK_SIZE    (3*configMINIMAL_STACK_SIZE/2) * (BOARD_STACK_INSTRUMENTED ? 2 : 1)
 #endif
 
 

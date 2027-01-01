@@ -44,8 +44,8 @@ LDFLAGS += \
 LD_FILE = $(FAMILY_PATH)/linker/${CH32_FAMILY}.ld
 
 SRC_C += \
-	src/portable/wch/dcd_ch32_usbfs.c \
-	src/portable/wch/hcd_ch32_usbfs.c \
+	src/portable/wch/usbfs/dcd_wch_usbfs.c \
+	src/portable/wch/usbfs/hcd_wch_usbfs.c \
 	src/portable/st/stm32_fsdev/dcd_stm32_fsdev.c \
 	src/portable/st/stm32_fsdev/fsdev_common.c \
 	$(SDK_SRC_DIR)/Core/core_riscv.c \
@@ -63,6 +63,6 @@ INC += \
 
 FREERTOS_PORTABLE_SRC = $(FREERTOS_PORTABLE_PATH)/RISC-V
 
-OPENOCD_WCH_OPTION=-f $(TOP)/$(FAMILY_PATH)/wch-riscv.cfg
+OPENOCD_OPTION=-f $(TOP)/$(FAMILY_PATH)/wch-riscv.cfg
 flash: flash-wlink-rs
 #flash: flash-openocd-wch

@@ -33,7 +33,7 @@ LDFLAGS += \
 LIBS += $(TOP)/$(SDK_SRC_DIR)/StdPeriphDriver/libISP583.a
 
 SRC_C += \
-	src/portable/wch/dcd_ch32_usbfs.c \
+	src/portable/wch/usbfs/dcd_wch_usbfs.c \
 	$(SDK_SRC_DIR)/StdPeriphDriver/CH58x_gpio.c \
 	$(SDK_SRC_DIR)/StdPeriphDriver/CH58x_clk.c \
 	$(SDK_SRC_DIR)/StdPeriphDriver/CH58x_uart1.c \
@@ -52,7 +52,7 @@ INC += \
 
 LD_FILE ?= $(FAMILY_PATH)/linker/ch582.ld
 
-OPENOCD_WCH_OPTION=-f $(TOP)/$(FAMILY_PATH)/wch-riscv.cfg
+OPENOCD_OPTION=-f $(TOP)/$(FAMILY_PATH)/wch-riscv.cfg
 flash: flash-openocd-wch
 
 # For freeRTOS port source

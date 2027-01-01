@@ -1,25 +1,6 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 Ha Thach (tinyusb.org)
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -142,7 +123,9 @@ void midih_close(uint8_t daddr) {
     midih_interface_t* p_midi = &_midi_host[idx];
     if (p_midi->daddr == daddr) {
       TU_LOG_DRV("  MIDI close addr = %u index = %u\r\n", daddr, idx);
-      tuh_midi_umount_cb(idx);
+      if (p_midi->mounted) {
+        tuh_midi_umount_cb(idx); // only an interface the application got tuh_midi_mount_cb() for
+      }
 
       p_midi->bInterfaceNumber = 0;
       p_midi->rx_cable_count = 0;
@@ -204,6 +187,11 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
   TU_VERIFY(idx < CFG_TUH_MIDI, 0);
   midih_interface_t *p_midi = &_midi_host[idx];
   p_midi->itf_count = 0;
+  // a failed open leaves daddr 0 but may have opened a stream or counted cables: start the slot without them
+  tu_edpt_stream_close(&p_midi->ep_stream.rx);
+  tu_edpt_stream_close(&p_midi->ep_stream.tx);
+  p_midi->rx_cable_count = 0;
+  p_midi->tx_cable_count = 0;
 
   tuh_midi_descriptor_cb_t desc_cb = { 0 };
   desc_cb.jack_num = 0;
@@ -220,26 +208,27 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
   if (AUDIO_SUBCLASS_CONTROL == desc_itf->bInterfaceSubClass) {
     TU_VERIFY(max_len > 2 * sizeof(tusb_desc_interface_t) + sizeof(midi10_desc_cs_ac_interface_t), 0);
     p_desc = tu_desc_next(p_desc);
-    TU_VERIFY(tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE &&
+    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, 3) &&
+                tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE &&
                 tu_desc_subtype(p_desc) == AUDIO10_CS_AC_INTERFACE_HEADER,
               0);
     desc_cb.desc_audio_control = desc_itf;
 
-    p_desc = tu_desc_next(p_desc);
-    desc_itf = (const tusb_desc_interface_t *)p_desc;
     p_midi->itf_count = 1;
-    // skip non-interface and non-midi streaming descriptors
-    while (tu_desc_in_bounds(p_desc, desc_end) && (desc_itf->bDescriptorType != TUSB_DESC_INTERFACE ||
-                                                   (desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
-                                                    desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING))) {
-      if (desc_itf->bDescriptorType == TUSB_DESC_INTERFACE && desc_itf->bAlternateSetting == 0) {
+    // skip to the MIDI Streaming interface
+    while (true) {
+      p_desc   = tu_desc_interface_next(p_desc, desc_end);
+      desc_itf = (const tusb_desc_interface_t *)p_desc;
+      TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+                  TUSB_DESC_INTERFACE == desc_itf->bDescriptorType && TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass,
+                0);
+      if (desc_itf->bInterfaceSubClass == AUDIO_SUBCLASS_MIDI_STREAMING) {
+        break;
+      }
+      if (desc_itf->bAlternateSetting == 0) {
         p_midi->itf_count++;
       }
-      p_desc = tu_desc_next(p_desc);
-      desc_itf = (const tusb_desc_interface_t *)p_desc;
     }
-    TU_VERIFY(p_desc < desc_end, 0);
-    TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
   }
   TU_VERIFY(AUDIO_SUBCLASS_MIDI_STREAMING == desc_itf->bInterfaceSubClass, 0);
 
@@ -252,7 +241,7 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
   bool found_new_interface = false;
   do {
     p_desc = tu_desc_next(p_desc);
-    if (!tu_desc_in_bounds(p_desc, desc_end)) {
+    if (!tu_desc_len_valid(p_desc, desc_end, 3)) { // up to the subtype
       break;
     }
     switch (tu_desc_type(p_desc)) {
@@ -263,12 +252,20 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
       case TUSB_DESC_CS_INTERFACE:
         switch (tu_desc_subtype(p_desc)) {
           case MIDI_CS_INTERFACE_HEADER:
+            // the application reads bcdMSC and wTotalLength through desc_header
+            if (tu_desc_len(p_desc) < sizeof(midi_desc_header_t)) {
+              break;
+            }
             TU_LOG_DRV("  Interface Header descriptor\r\n");
             desc_cb.desc_header = p_desc;
             break;
 
           case MIDI_CS_INTERFACE_IN_JACK:
           case MIDI_CS_INTERFACE_OUT_JACK: {
+            // the application reads bJackType and bJackID through desc_jack: keep only jacks that have them
+            if (tu_desc_len(p_desc) < sizeof(midi_desc_in_jack_t)) {
+              break;
+            }
             TU_LOG_DRV("  Jack %s %s descriptor \r\n",
                        tu_desc_subtype(p_desc) == MIDI_CS_INTERFACE_IN_JACK ? "IN" : "OUT",
                        p_desc[3] == MIDI_JACK_EXTERNAL ? "External" : "Embedded");
@@ -278,10 +275,19 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
             break;
           }
 
-          case MIDI_CS_INTERFACE_ELEMENT:
+          case MIDI_CS_INTERFACE_ELEMENT: {
+            // 10 + 2*bNrInputPins + bElCapsSize bytes, and bElCapsSize is at least 1
+            if (tu_desc_len(p_desc) < 5 || tu_desc_len(p_desc) < 11 + 2 * p_desc[4]) {
+              break;
+            }
+            const uint8_t el_caps_size = p_desc[8 + 2 * p_desc[4]];
+            if (el_caps_size == 0 || tu_desc_len(p_desc) < 10 + 2 * p_desc[4] + el_caps_size) {
+              break;
+            }
             TU_LOG_DRV("  Element descriptor\r\n");
             desc_cb.desc_element = p_desc;
             break;
+          }
 
           default:
             TU_LOG_DRV("  Unknown CS Interface sub-type %u\r\n", tu_desc_subtype(p_desc));
@@ -291,9 +297,10 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
 
       case TUSB_DESC_ENDPOINT: {
         const tusb_desc_endpoint_t *p_ep = (const tusb_desc_endpoint_t *) p_desc;
+        TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), 0);
 
         p_desc = tu_desc_next(p_desc); // next to CS endpoint
-        TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end), 0);
+        TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(midi_desc_cs_endpoint_t)), 0);
         const midi_desc_cs_endpoint_t *p_csep = (const midi_desc_cs_endpoint_t *) p_desc;
 
         TU_LOG_DRV("  Endpoint and CS_Endpoint descriptor %02x\r\n", p_ep->bEndpointAddress);
@@ -307,6 +314,11 @@ uint16_t midih_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_
           desc_cb.desc_epin      = p_ep;
           ep_stream              = &p_midi->ep_stream.rx;
         }
+        // tuh_edpt_open() bounds bulk to TUH_EPSIZE_BULK_MAX, interrupt and isochronous can still exceed _midi_epbuf,
+        // or not be the power of 2 the stream needs
+        TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK || (tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX &&
+                                                                 tu_is_power_of_two(tu_edpt_packet_size(p_ep))),
+                  0);
         TU_ASSERT(tuh_edpt_open(dev_addr, p_ep), 0);
         tu_edpt_stream_open(ep_stream, dev_addr, p_ep, tu_edpt_packet_size(p_ep));
         tu_edpt_stream_clear(ep_stream);
@@ -549,7 +561,8 @@ uint32_t tuh_midi_stream_write(uint8_t idx, uint8_t cable_num, uint8_t const *bu
 }
 
 uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buffer, uint16_t bufsize) {
-  TU_VERIFY(idx < CFG_TUH_MIDI && p_cable_num && p_buffer && bufsize > 0);
+  // an event packet carries up to 3 MIDI bytes, only take a packet from the FIFO when there is room for it
+  TU_VERIFY(idx < CFG_TUH_MIDI && p_cable_num && p_buffer && bufsize >= 3);
   midih_interface_t *p_midi = &_midi_host[idx];
   uint32_t bytes_buffered = 0;
   uint8_t one_byte;
@@ -584,9 +597,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
           }
         }
         else {
-          // bad packet discard
-          nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
-          continue;
+          // bad packet: discarded by adding no byte; must fall through so the room and cable checks below still run
         }
       } else if (status < MIDI_STATUS_SYSEX_START) {
         // then it is a channel message either three bytes or two
@@ -631,9 +642,7 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
       }
     }
     else {
-      // bad packet discard
-      nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
-      continue;
+      // cable out of range: discarded the same way
     }
 
     for (uint8_t i = 1; i <= bytes_to_add_to_stream; i++) {
@@ -641,9 +650,10 @@ uint32_t tuh_midi_stream_read(uint8_t idx, uint8_t *p_cable_num, uint8_t *p_buff
     }
     bytes_buffered += bytes_to_add_to_stream;
     nread = 0;
-    if (tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) {
+    if (bufsize - bytes_buffered >= 3 && tu_edpt_stream_peek(&p_midi->ep_stream.rx, &one_byte)) {
       uint8_t new_cable = (one_byte >> 4) & 0xf;
-      if (new_cable == *p_cable_num) {
+      // nothing buffered yet (only discarded packets): the next packet picks the cable
+      if (new_cable == *p_cable_num || bytes_buffered == 0) {
         // still on the same cable. Continue reading the stream
         nread = tu_edpt_stream_read(&p_midi->ep_stream.rx, p_midi->stream_read.buffer, 4);
       }

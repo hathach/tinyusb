@@ -55,16 +55,56 @@
 #define ETH_PAD_SIZE                    0
 #define LWIP_IP_ACCEPT_UDP_PORT(p)      ((p) == PP_NTOHS(67))
 
+// The only link is USB, whose CRC already protects every packet, so received frames are not re-verified: that
+// checksum costs about a quarter of the CPU at HS throughput. Outgoing checksums are still generated for the host.
+// DISCLAIMER: the USB CRC covers only the USB hop. Data corrupted before it (a frame the host routes or bridges from
+// another network) or in memory is then accepted. Set these back to 1 (lwIP default) in any design that forwards
+// traffic, adds another network interface or needs end-to-end integrity.
+#define CHECKSUM_CHECK_IP               0
+#define CHECKSUM_CHECK_UDP              0
+#define CHECKSUM_CHECK_TCP              0
+#define CHECKSUM_CHECK_ICMP             0
+
 #define TCP_MSS                         (1500 /*mtu*/ - 20 /*iphdr*/ - 20 /*tcphhr*/)
 #define TCP_SND_BUF                     (4 * TCP_MSS)
+// CH569 lwIP in RAMX (arch/cc.h): SS reuses the USB2-fallback bounce RAM for a larger window; iperf is window-bound
+#if CFG_TUSB_MCU == OPT_MCU_CH569
+  #if CFG_TUD_WCH_USBIP_USB30
+    #define PBUF_POOL_SIZE                9
+    #define TCP_WND                       (9 * TCP_MSS)
+  #elif CFG_TUD_WCH_USBIP_USBHS
+    #define PBUF_POOL_SIZE                6
+    #define TCP_WND                       (6 * TCP_MSS)
+  #endif
+  // the 32K RAMX has no room for the larger TX heap below: iperf as client stalls, as a server it runs
+  #define MEM_SIZE                        1600
+#endif
+
 #if LWIP_HIGH_THROUGHPUT
-  #define TCP_WND                       (8 * TCP_MSS)
-  #define PBUF_POOL_SIZE                8
+  #ifndef TCP_WND
+    #define TCP_WND                     (8 * TCP_MSS)
+  #endif
+  #ifndef PBUF_POOL_SIZE
+    #define PBUF_POOL_SIZE              8
+  #endif
   // Must grow in step with TCP_SND_BUF (default MEMP_NUM_TCP_SEG=16 caps TCP_SND_BUF at 4*MSS).
   #define MEMP_NUM_TCP_SEG              16
+  // TCP TX segments are allocated from the heap: the 1600 default cannot hold one full MSS segment
+  // next to lwiperf's state, so iperf as client sends its header and then stalls.
+  #ifndef MEM_SIZE
+    #define MEM_SIZE                    (TCP_SND_BUF + 2 * TCP_MSS)
+  #endif
+  // 32-bit word checksum, the default 16-bit one costs about a quarter of the CPU at HS throughput
+  #define LWIP_CHKSUM_ALGORITHM         3
+  // NCM hands received frames to lwIP in place (PBUF_REF custom pbufs) instead of copying them
+  #define LWIP_SUPPORT_CUSTOM_PBUF      1
 #else
-  #define TCP_WND                       (4 * TCP_MSS)
-  #define PBUF_POOL_SIZE                4
+  #ifndef TCP_WND
+    #define TCP_WND                     (4 * TCP_MSS)
+  #endif
+  #ifndef PBUF_POOL_SIZE
+    #define PBUF_POOL_SIZE              4
+  #endif
 #endif
 
 #define ETHARP_SUPPORT_STATIC_ENTRIES   1

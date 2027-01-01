@@ -1,25 +1,7 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 N Conrad
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Nathan Conrad
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -43,10 +25,9 @@
 // * tud_usbtmc_open_cb
 // * tud_usbtmc_msg_data_cb
 // * tud_usbtmc_msgBulkIn_complete_cb
-// * tud_usbtmc_msg_trigger_cb
 // * (successful) tud_usbtmc_check_abort_bulk_out_cb
 // * (successful) tud_usbtmc_check_abort_bulk_in_cb
-// * (successful) tud_usmtmc_bulkOut_clearFeature_cb
+// * (successful) tud_usbtmc_bulkOut_clearFeature_cb
 
 #if (CFG_TUD_USBTMC_ENABLE_488)
 usbtmc_response_capabilities_488_t const * tud_usbtmc_get_capabilities_cb(void);
@@ -81,6 +62,10 @@ bool tud_usbtmc_notification_complete_cb(void);
 bool tud_usbtmc_indicator_pulse_cb(tusb_control_request_t const * msg, uint8_t *tmcResult);
 
 #if (CFG_TUD_USBTMC_ENABLE_488)
+// With an interrupt endpoint, invoked after READ_STATUS_BYTE has claimed it and before the status byte is queued
+// on it; if the endpoint is busy the callback is not invoked and the request answers STATUS_INTERRUPT_IN_BUSY.
+// Queueing can still fail after the callback returns: the request then answers STATUS_INTERRUPT_IN_BUSY and the
+// byte is not sent, so an RQS cleared here (USB488 3.4.1) is lost.
 uint8_t tud_usbtmc_get_stb_cb(uint8_t *tmcResult);
 bool tud_usbtmc_msg_trigger_cb(usbtmc_msg_generic_t* msg);
 #endif

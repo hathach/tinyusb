@@ -1,25 +1,7 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2022 Rafael Silva (@perigoso)
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2022 Rafael Silva (@perigoso)
+ * SPDX-FileCopyrightText: Copyright (c) 2022 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -1692,7 +1674,13 @@ TU_ATTR_BIT_FIELD_ORDER_END
 #define RUSB2_FIFOSEL_MBW_16BIT         (1U << RUSB2_CFIFOSEL_MBW_Pos)    /* 16-bit width */
 #define RUSB2_FIFOSEL_MBW_32BIT         (2U << RUSB2_CFIFOSEL_MBW_Pos)    /* 32-bit width */
 
-#define RUSB2_INTSTS0_CTSQ_CTRL_RDATA   (1U << RUSB2_INTSTS0_CTSQ_Pos)
+#define RUSB2_INTSTS0_CTSQ_CTRL_IDLE           (0U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control setup/idle stage */
+#define RUSB2_INTSTS0_CTSQ_CTRL_RDATA          (1U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control read data stage */
+#define RUSB2_INTSTS0_CTSQ_CTRL_RSTATUS        (2U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control read status stage */
+#define RUSB2_INTSTS0_CTSQ_CTRL_WDATA          (3U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control write data stage */
+#define RUSB2_INTSTS0_CTSQ_CTRL_WSTATUS        (4U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control write status stage */
+#define RUSB2_INTSTS0_CTSQ_CTRL_WSTATUS_NODATA (5U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control write status no data stage */
+#define RUSB2_INTSTS0_CTSQ_CTRL_ERROR          (6U << RUSB2_INTSTS0_CTSQ_Pos)    /* Control error stage */
 
 #define RUSB2_INTSTS0_DVSQ_STATE_DEF    (1U << RUSB2_INTSTS0_DVSQ_Pos)    /* Default state */
 #define RUSB2_INTSTS0_DVSQ_STATE_ADDR   (2U << RUSB2_INTSTS0_DVSQ_Pos)    /* Address state */

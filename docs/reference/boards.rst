@@ -61,25 +61,40 @@ mm900evxb  MM900EVxB  ft9xx     https://brtchip.com/product/mm900ev1b
 Espressif
 ---------
 
-=========================  ==============================  =========  ========================================================================================================  ======
-Board                      Name                            Family     URL                                                                                                       Note
-=========================  ==============================  =========  ========================================================================================================  ======
-adafruit_feather_esp32_v2  Adafruit Feather ESP32 v2       espressif  https://www.adafruit.com/product/5400
-adafruit_feather_esp32c6   Adafruit Feather EPS32-C6       espressif  https://www.adafruit.com/product/5933
-adafruit_feather_esp32s2   Adafruit Feather ESP32S2        espressif  https://www.adafruit.com/product/5000
-adafruit_feather_esp32s3   Adafruit Feather ESP32S3        espressif  https://www.adafruit.com/product/5323
-adafruit_magtag_29gray     Adafruit MagTag 2.9" Grayscale  espressif  https://www.adafruit.com/product/4800
-adafruit_metro_esp32s2     Adafruit Metro ESP32-S2         espressif  https://www.adafruit.com/product/4775
-espressif_addax_1          Espresif Addax-1                espressif  n/a
-espressif_c3_devkitc       Espresif C3 DevKitC             espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c3/esp32-c3-devkitc-02/index.html
-espressif_c6_devkitc       Espresif C6 DevKitC             espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c6/esp32-c6-devkitc-1/index.html
-espressif_kaluga_1         Espresif Kaluga 1               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/esp32-s2-kaluga-1/index.html
-espressif_p4_function_ev   Espresif P4 Function EV         espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32p4/esp32-p4-function-ev-board/index.html
-espressif_s2_devkitc       Espresif S2 DevKitC             espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/esp32-s2-devkitc-1/index.html
-espressif_s3_devkitc       Espresif S3 DevKitC             espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/index.html
-espressif_s3_devkitm       Espresif S3 DevKitM             espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitm-1/index.html
-espressif_saola_1          Espresif S2 Saola 1             espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/esp32-s2-saola-1/index.html
-=========================  ==============================  =========  ========================================================================================================  ======
+===========================  ================================  =========  =============================================================================================================  =============================================================================================================
+Board                        Name                              Family     URL                                                                                                            Note
+===========================  ================================  =========  =============================================================================================================  =============================================================================================================
+adafruit_feather_esp32_v2    Adafruit Feather ESP32 v2         espressif  https://www.adafruit.com/product/5400
+adafruit_feather_esp32c6     Adafruit Feather EPS32-C6         espressif  https://www.adafruit.com/product/5933
+adafruit_feather_esp32s2     Adafruit Feather ESP32S2          espressif  https://www.adafruit.com/product/5000
+adafruit_feather_esp32s3     Adafruit Feather ESP32S3          espressif  https://www.adafruit.com/product/5323
+adafruit_magtag_29gray       Adafruit MagTag 2.9" Grayscale    espressif  https://www.adafruit.com/product/4800
+adafruit_metro_esp32p4       Adafruit Metro ESP32-P4           espressif
+adafruit_metro_esp32s2       Adafruit Metro ESP32-S2           espressif  https://www.adafruit.com/product/4775
+adafruit_metro_esp32s3       Adafruit Metro ESP32-S3           espressif  https://www.adafruit.com/product/5500
+espressif_addax_1            Espresif Addax-1                  espressif  n/a
+espressif_c3_devkitc         Espresif C3 DevKitC               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c3/esp32-c3-devkitc-02/index.html
+espressif_c6_devkitc         Espresif C6 DevKitC               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c6/esp32-c6-devkitc-1/index.html
+espressif_kaluga_1           Espresif Kaluga 1                 espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/esp32-s2-kaluga-1/index.html
+espressif_p4_function_ev     Espresif P4 Function EV           espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32p4/esp32-p4-function-ev-board/index.html       device on the HS port, host on OTG FS (GPIO26/27); console on USB Serial/JTAG (GPIO24/25)
+espressif_s2_devkitc         Espresif S2 DevKitC               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/esp32-s2-devkitc-1/index.html
+espressif_s31_function_core  Espressif S31 Function CoreBoard  espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp32-s31-function-coreboard-1/index.html  J4 is a host-wired Type-A port that always supplies VBUS; device role needs an A-to-A cable with VBUS cut
+espressif_s31_korvo_1        Espressif ESP32-S31-Korvo-1       espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s31/esp32-s31-korvo-1/index.html               J2 is a host-only Type-A port that always supplies VBUS; USB Serial/JTAG (GPIO33/34) is reachable only on J14
+espressif_s3_devkitc         Espresif S3 DevKitC               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/index.html
+espressif_s3_devkitm         Espresif S3 DevKitM               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitm-1/index.html
+espressif_saola_1            Espresif S2 Saola 1               espressif  https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s2/esp32-s2-saola-1/index.html
+===========================  ================================  =========  =============================================================================================================  =============================================================================================================
+
+Geehy
+-----
+
+===================  ===================  =========  =====================  ======
+Board                Name                 Family     URL                    Note
+===================  ===================  =========  =====================  ======
+apm32f072_dev_board  APM32F072 Dev Board  apm32f0xx  https://www.geehy.com
+apm32f103_dev_board  APM32F103 Dev Board  apm32f10x  https://www.geehy.com
+apm32f107_dev_board  APM32F107 Dev Board  apm32f10x  https://www.geehy.com
+===================  ===================  =========  =====================  ======
 
 GigaDevice
 ----------
@@ -227,19 +242,20 @@ nrf54lm20dk                  Nordic nRF54LM20 DK                    nrf       ht
 Raspberry Pi
 ------------
 
-================================  ============================================  ==============  ==========================================================  ======
-Board                             Name                                          Family          URL                                                         Note
-================================  ============================================  ==============  ==========================================================  ======
+================================  ============================================  ==============  ================================================================  ======
+Board                             Name                                          Family          URL                                                               Note
+================================  ============================================  ==============  ================================================================  ======
 raspberrypi_zero                  Raspberry Pi Zero                             broadcom_32bit  https://www.raspberrypi.org/products/raspberry-pi-zero/
 raspberrypi_cm4                   Raspberry CM4                                 broadcom_64bit  https://www.raspberrypi.org/products/compute-module-4
 raspberrypi_zero2                 Raspberry Zero2                               broadcom_64bit  https://www.raspberrypi.org/products/raspberry-pi-zero-2-w
 adafruit_feather_rp2040_usb_host  Adafruit Feather RP2040 with USB Type A Host  rp2040          https://www.adafruit.com/product/5723
 adafruit_fruit_jam                Adafruit Fruit Jam - Mini RP2350              rp2040          https://www.adafruit.com/product/6200
 adafruit_metro_rp2350             Adafruit Metro RP2350                         rp2040          https://www.adafruit.com/product/6003
+pico2_etm_trace                   Pico 2 ETM Trace Carrier                      rp2040          https://github.com/hathach/pcb/tree/main/pico2_trace_motherboard
 raspberry_pi_pico                 Pico                                          rp2040          https://www.raspberrypi.com/products/raspberry-pi-pico/
 raspberry_pi_pico2                Pico2                                         rp2040          https://www.raspberrypi.com/products/raspberry-pi-pico-2/
 raspberry_pi_pico_w               Pico                                          rp2040          https://www.raspberrypi.com/products/raspberry-pi-pico/
-================================  ============================================  ==============  ==========================================================  ======
+================================  ============================================  ==============  ================================================================  ======
 
 Renesas
 -------
@@ -252,11 +268,13 @@ da1469x_dk_pro  DA1469x Development Kit Pro  da1469x   https://lpccs-docs.renesa
 portenta_c33    Arduino Portenta C33         ra        https://www.arduino.cc/pro/hardware-product-portenta-c33/
 ra2a1_ek        RA2A1 EK                     ra        https://www.renesas.com/en/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ek-ra2a1-evaluation-kit-ra2a1-mcu-group
 ra4m1_ek        RA4M1 EK                     ra        https://www.renesas.com/en/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ek-ra4m1-evaluation-kit-ra4m1-mcu-group
+ra4m2_ek        RA4M2 EK                     ra        https://www.renesas.com/en/design-resources/boards-kits/ek-ra4m2
 ra4m3_ek        RA4M3 EK                     ra        https://www.renesas.com/en/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ek-ra4m3-evaluation-kit-ra4m3-mcu-group
 ra6m1_ek        RA6M1 EK                     ra        https://www.renesas.com/en/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ek-ra6m1-evaluation-kit-ra6m1-mcu-group
 ra6m5_ek        RA6M5 EK                     ra        https://www.renesas.com/en/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ek-ra6m5-evaluation-kit-ra6m5-mcu-group
 ra8m1_ek        RA8M1 EK                     ra        https://www.renesas.com/en/products/microcontrollers-microprocessors/ra-cortex-m-mcus/ek-ra8m1-evaluation-kit-ra8m1-mcu-group
 uno_r4          Arduino UNO R4               ra        https://store-usa.arduino.cc/pages/uno-r4
+dk_s124         S124 Development Kit         synergy   https://www.renesas.com/en/design-resources/boards-kits/rtk7dks124s00002bu
 ==============  ===========================  ========  ================================================================================================================================================================  ======
 
 STMicroelectronics
@@ -267,6 +285,7 @@ Board                Name                               Family     URL          
 ===================  =================================  =========  =================================================================  ======
 stm32c071nucleo      STM32C071 Nucleo                   stm32c0    https://www.st.com/en/evaluation-tools/nucleo-c071rb.html
 stm32c542nucleo      STM32C542 Nucleo                   stm32c5    https://www.st.com/en/evaluation-tools/nucleo-c542rc.html
+stm32c5a3nucleo      STM32C5A3 Nucleo                   stm32c5    https://www.st.com/en/evaluation-tools/nucleo-c5a3zg.html
 stm32f070rbnucleo    STM32 F070 Nucleo                  stm32f0    https://www.st.com/en/evaluation-tools/nucleo-f070rb.html
 stm32f072disco       STM32 F072 Discovery               stm32f0    https://www.st.com/en/evaluation-tools/32f072bdiscovery.html
 stm32f072eval        STM32 F072 Eval                    stm32f0    https://www.st.com/en/evaluation-tools/stm32072b-eval.html
@@ -363,17 +382,22 @@ fomu     fomu    fomu      https://tomu.im/fomu.html
 WCH
 ---
 
-==================  =============================  ========  =====================================================================  ======
-Board               Name                           Family    URL                                                                    Note
-==================  =============================  ========  =====================================================================  ======
-ch32f205r-r0        CH32F205r-r0                   ch32f20x  https://github.com/openwch/ch32f20x
-ch32v103c_bluepill  CH32V103C8T6-Bluepill          ch32v10x  https://stm32-base.org/boards/STM32F103C8T6-Blue-Pill
-ch32v103r_r1_1v0    CH32V103R-R1-1v1               ch32v10x  https://github.com/openwch/ch32v103/tree/main/SCHPCB/CH32V103R-R1-1v1
-ch32v203c_r0_1v0    CH32V203C-R0-1v0               ch32v20x  https://github.com/openwch/ch32v20x/tree/main/SCHPCB/CH32V203C-R0
-ch32v203g_r0_1v0    CH32V203G-R0-1v0               ch32v20x  https://github.com/openwch/ch32v20x/tree/main/SCHPCB/CH32V203C-R0
-nanoch32v203        nanoCH32V203                   ch32v20x  https://github.com/wuxx/nanoCH32V203
-ch32v307v_r1_1v0    CH32V307V-R1-1v0               ch32v30x  https://github.com/openwch/ch32v307/tree/main/SCHPCB/CH32V307V-R1-1v0
-nanoch32v305        nanoCH32V305                   ch32v30x  https://github.com/wuxx/nanoCH32V305
-ch582m_evt          CH582M-EVT evaluation board    ch583     https://www.wch-ic.com/products/CH582.html
-yd-ch582m           yd-ch582m from vcc-gnd studio  ch583     http://vcc-gnd.com/
-==================  =============================  ========  =====================================================================  ======
+=========================  =============================  ========  =====================================================================  ======
+Board                      Name                           Family    URL                                                                    Note
+=========================  =============================  ========  =====================================================================  ======
+ch32f205r-r0               CH32F205r-r0                   ch32f20x  https://github.com/openwch/ch32f20x
+ch32h417_r0                CH32H417QEU6-R0 EVT            ch32h417  https://www.wch-ic.com/products/CH32H417.html
+nanoch32h417               nanoCH32H417                   ch32h417  https://github.com/wuxx/nanoCH32H417
+ch32v103c_bluepill         CH32V103C8T6-Bluepill          ch32v10x  https://stm32-base.org/boards/STM32F103C8T6-Blue-Pill
+ch32v103r_r1_1v0           CH32V103R-R1-1v1               ch32v10x  https://github.com/openwch/ch32v103/tree/main/SCHPCB/CH32V103R-R1-1v1
+ch32v203c_r0_1v0           CH32V203C-R0-1v0               ch32v20x  https://github.com/openwch/ch32v20x/tree/main/SCHPCB/CH32V203C-R0
+ch32v203g_r0_1v0           CH32V203G-R0-1v0               ch32v20x  https://github.com/openwch/ch32v20x/tree/main/SCHPCB/CH32V203C-R0
+nanoch32v203               nanoCH32V203                   ch32v20x  https://github.com/wuxx/nanoCH32V203
+ch32v307v_r1_1v0           CH32V307V-R1-1v0               ch32v30x  https://github.com/openwch/ch32v307/tree/main/SCHPCB/CH32V307V-R1-1v0
+nanoch32v305               nanoCH32V305                   ch32v30x  https://github.com/wuxx/nanoCH32V305
+ch32v407_r0                CH32V407VET6-EVT-R0            ch32v4x7  https://www.wch-ic.com/products/CH32V407.html
+weact_ch32x035_core_board  WeAct CH32X035 Core Board      ch32x035  https://github.com/WeActStudio/WeActStudio.CH32X035CoreBoard
+hydrausb3_v1               HydraUSB3 v1                   ch569     https://github.com/hydrausb3/hydrausb3_hw
+ch582m_evt                 CH582M-EVT evaluation board    ch583     https://www.wch-ic.com/products/CH582.html
+yd-ch582m                  yd-ch582m from vcc-gnd studio  ch583     http://vcc-gnd.com/
+=========================  =============================  ========  =====================================================================  ======

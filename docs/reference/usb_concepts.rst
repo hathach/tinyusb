@@ -58,12 +58,12 @@ Used for device configuration and control commands.
 **Characteristics**:
 - Bidirectional (uses both IN and OUT)
 - Guaranteed delivery with error detection
-- Limited data size (8-64 bytes per packet)
+- Limited data size per packet: 8 bytes at Low Speed, 8, 16, 32 or 64 at Full Speed, 64 at High Speed, 512 at SuperSpeed
 - All devices must support control transfers on endpoint 0
 
 **Usage**: Device enumeration, configuration changes, class-specific commands
 
-**TinyUSB Context**: Handled automatically by the core stack for standard requests; class drivers handle class-specific requests. Endpoint 0 is managed by ``src/device/usbd.c`` and ``src/host/usbh.c``. Configure buffer size with ``CFG_TUD_ENDPOINT0_SIZE`` (typically 64 bytes).
+**TinyUSB Context**: Handled automatically by the core stack for standard requests; class drivers handle class-specific requests. Endpoint 0 is managed by ``src/device/usbd.c`` and ``src/host/usbh.c``. Configure the full/high-speed packet size with ``CFG_TUD_ENDPOINT0_SIZE`` (typically 64 bytes) and the buffer size with ``CFG_TUD_ENDPOINT0_BUFSIZE``.
 
 Bulk Transfers
 --------------
@@ -73,7 +73,7 @@ Used for large amounts of data that don't require guaranteed timing.
 **Characteristics**:
 - Unidirectional (separate IN and OUT endpoints)
 - Guaranteed delivery with error detection
-- Large packet sizes (up to 512 bytes for High Speed)
+- Large packet sizes (up to 64 bytes at Full Speed, 512 at High Speed, 1024 at SuperSpeed)
 - Uses available bandwidth when no other transfers are active
 
 **Usage**: File transfers, large data communication, CDC serial data
@@ -252,7 +252,7 @@ USB supports multiple speed modes:
 
 **Super Speed (5 Gbps)**:
 - USB 3.0 and later
-- Not supported by TinyUSB
+- Supported in device mode on WCH CH569 and CH32H417 (see the SuperSpeed section of :doc:`../porting`)
 
 **TinyUSB Speed Support**: Most TinyUSB ports support Full Speed and High Speed. Speed is typically auto-detected by hardware. Configure speed requirements in board configuration (``hw/bsp/FAMILY/boards/BOARD/board.mk``) and ensure your MCU supports the desired speed.
 
@@ -341,7 +341,7 @@ TinyUSB Event System & Thread Safety
 Deferred Interrupt Processing
 -----------------------------
 
-**Core Architectural Principle**: TinyUSB uses a deferred interrupt processing model where all USB hardware events are captured in interrupt service routines (ISRs) but processed later in non-interrupt context.
+**Core Architectural Principle**: TinyUSB defers most USB event processing from interrupt service routines (ISRs) to non-interrupt context in ``tud_task()`` or ``tuh_task()``. Device class ``sof`` handlers run in interrupt context; ``xfer_isr`` handlers and callbacks named ``*_isr`` usually do; see :doc:`class/device`.
 
 **Event Flow**:
 
@@ -350,7 +350,7 @@ Deferred Interrupt Processing
 3. **Deferred Processing**: Application calls ``tud_task()`` or ``tuh_task()`` to process queued events
 4. **Class Driver Callbacks**: Events trigger appropriate class driver functions and user callbacks
 
-**Buffer Integration**: The deferred processing model works seamlessly with TinyUSB's buffer/FIFO design. Since callbacks run in task context (not ISR), it's safe and straightforward to enqueue TX data directly in RX callbacks - for example, processing incoming CDC data and immediately sending a response.
+**Buffer Integration**: The deferred processing model works seamlessly with TinyUSB's buffer/FIFO design. Since most callbacks run in task context (not ISR), it's safe and straightforward to enqueue TX data directly in RX callbacks - for example, processing incoming CDC data and immediately sending a response.
 
 Controller Event Flow
 ---------------------

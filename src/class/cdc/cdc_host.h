@@ -1,25 +1,6 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 Ha Thach (tinyusb.org)
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -151,17 +132,17 @@ bool tuh_cdc_set_control_line_state(uint8_t idx, uint16_t line_state, tuh_xfer_c
 // Request to Set DTR
 TU_ATTR_ALWAYS_INLINE static inline bool tuh_cdc_set_dtr(uint8_t idx, bool dtr_state, tuh_xfer_cb_t complete_cb,
                                                          uintptr_t user_data) {
-  cdc_line_control_state_t line_state = {.dtr = dtr_state};
-  line_state.rts                      = tuh_cdc_get_rts(idx);
-  return tuh_cdc_set_control_line_state(idx, line_state.value, complete_cb, user_data);
+  const uint16_t line_state =
+    (uint16_t)((dtr_state ? CDC_CONTROL_LINE_STATE_DTR : 0) | (tuh_cdc_get_rts(idx) ? CDC_CONTROL_LINE_STATE_RTS : 0));
+  return tuh_cdc_set_control_line_state(idx, line_state, complete_cb, user_data);
 }
 
 // Request to Set RTS
 TU_ATTR_ALWAYS_INLINE static inline bool tuh_cdc_set_rts(uint8_t idx, bool rts_state, tuh_xfer_cb_t complete_cb,
                                                          uintptr_t user_data) {
-  cdc_line_control_state_t line_state = {.rts = rts_state};
-  line_state.dtr                      = tuh_cdc_get_dtr(idx);
-  return tuh_cdc_set_control_line_state(idx, line_state.value, complete_cb, user_data);
+  const uint16_t line_state =
+    (uint16_t)((rts_state ? CDC_CONTROL_LINE_STATE_RTS : 0) | (tuh_cdc_get_dtr(idx) ? CDC_CONTROL_LINE_STATE_DTR : 0));
+  return tuh_cdc_set_control_line_state(idx, line_state, complete_cb, user_data);
 }
 
 // Request to set baudrate
@@ -172,7 +153,7 @@ bool tuh_cdc_set_data_format(uint8_t idx, uint8_t stop_bits, uint8_t parity, uin
                              tuh_xfer_cb_t complete_cb, uintptr_t user_data);
 
 // Request to Set Line Coding = baudrate + data format
-// Note: only implemented by ACM and CH34x, not supported by FTDI and CP210x yet
+// Note: ACM and PL2303 send one request; FTDI, CP210x and CH34x set baudrate then data format
 bool tuh_cdc_set_line_coding(uint8_t idx, const cdc_line_coding_t *line_coding, tuh_xfer_cb_t complete_cb,
                              uintptr_t user_data);
 

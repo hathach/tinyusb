@@ -63,6 +63,8 @@ static inline void board_vbus_set(uint8_t rhport, bool state) TU_ATTR_UNUSED;
 // Forward USB interrupt events to TinyUSB IRQ Handler
 //--------------------------------------------------------------------+
 TU_ATTR_ALWAYS_INLINE static inline void USB_Any_Handler(void) {
+  // one SystemView span for both roles' self-wrapped handlers (tu_sysview_isr_enter)
+  TU_SYSVIEW_ISR_ENTER();
 #if CFG_TUD_ENABLED
   tud_int_handler(0);
 #endif
@@ -70,6 +72,7 @@ TU_ATTR_ALWAYS_INLINE static inline void USB_Any_Handler(void) {
 #if CFG_TUH_ENABLED && !CFG_TUH_MAX3421
   tuh_int_handler(0);
 #endif
+  TU_SYSVIEW_ISR_EXIT();
 }
 
 void USB_0_Handler(void) { USB_Any_Handler(); }
@@ -85,6 +88,31 @@ void USB_3_Handler(void) { USB_Any_Handler(); }
 #define MAX3421_SERCOM TU_XSTRCAT(SERCOM, MAX3421_SERCOM_ID)
 #define MAX3421_EIC_Handler TU_XSTRCAT3(EIC_, MAX3421_INTR_EIC_ID, _Handler)
 static void max3421_init(void);
+#endif
+
+#if defined(TRACE_ETM)
+// same54_xplained routes 4-bit trace to its 20-pin Cortex Debug+ETM header:
+// TRACECLK=PC27, D0=PC28, D1=PC26, D2=PC25, D3=PC24 - all peripheral
+// function H (CM4 trace). TPIU/ETM are ROM-table-discoverable; the debugger
+// arms them, firmware only muxes the pins.
+static void trace_etm_init(void) {
+  // the CM4 trace unit runs from its own GCLK channel (47): feed it GCLK0
+  // (CPU clock) - without this the pins mux fine but the port stays silent
+  GCLK->PCHCTRL[47].reg = GCLK_PCHCTRL_GEN_GCLK0 | GCLK_PCHCTRL_CHEN;
+  while (!(GCLK->PCHCTRL[47].reg & GCLK_PCHCTRL_CHEN)) {}
+
+  const uint8_t pin[] = {24, 25, 26, 27, 28};
+  for (unsigned i = 0; i < 5; i++) {
+    PORT->Group[2].PINCFG[pin[i]].reg = PORT_PINCFG_PMUXEN | PORT_PINCFG_DRVSTR;
+    if (pin[i] & 1) {
+      PORT->Group[2].PMUX[pin[i] >> 1].bit.PMUXO = 7; // function H
+    } else {
+      PORT->Group[2].PMUX[pin[i] >> 1].bit.PMUXE = 7;
+    }
+  }
+}
+#else
+  #define trace_etm_init()
 #endif
 
 void board_init(void) {
@@ -103,6 +131,8 @@ void board_init(void) {
   // Update SystemCoreClock since it is hard coded with asf4 and not correct
   // Init 1ms tick timer (samd SystemCoreClock may not correct)
   SystemCoreClock = CONF_CPU_FREQUENCY;
+
+  trace_etm_init();
 
 #if CFG_TUSB_OS == OPT_OS_NONE
   SysTick_Config(CONF_CPU_FREQUENCY / 1000);

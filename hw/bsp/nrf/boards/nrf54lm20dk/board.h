@@ -51,6 +51,11 @@
 #define UART_TX_PIN           _PINNUM(1, 16)
 #define UART_RX_PIN           _PINNUM(1, 17)
 
+// For CI hardware test, to test both device and host on the same HS port with help of TS3USB30
+// https://www.adafruit.com/product/5871
+#define HIL_TS3USB30_MODE_PIN    _PINNUM(1, 0)
+#define HIL_TS3USB30_MODE_DEVICE 1
+
 #ifdef __cplusplus
  }
 #endif

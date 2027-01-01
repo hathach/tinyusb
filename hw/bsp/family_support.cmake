@@ -1,6 +1,8 @@
 include_guard(GLOBAL)
 
 include(CMakePrintHelpers)
+include(${CMAKE_CURRENT_LIST_DIR}/sysview_manifest.cmake)
+sysview_record_command_line()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 #set(CMAKE_C_STANDARD 11)
 
@@ -10,7 +12,6 @@ get_filename_component(TOP ${TOP} ABSOLUTE)
 
 set(UF2CONV_PY ${TOP}/tools/uf2/utils/uf2conv.py)
 set(LINKERMAP_PY ${TOP}/tools/linkermap/linkermap.py)
-set(METRICS_PY ${TOP}/tools/metrics.py)
 
 function(family_resolve_board BOARD_NAME BOARD_PATH_OUT)
   if ("${BOARD_NAME}" STREQUAL "")
@@ -224,6 +225,21 @@ function(family_initialize_project PROJECT DIR)
     get_filename_component(SHORT_NAME ${DIR} NAME)
     message(FATAL_ERROR "${SHORT_NAME} is not supported on FAMILY=${FAMILY}")
   endif()
+
+  # espressif builds through ESP-IDF's own project.cmake, never through
+  # family_configure_common (family_add_membrowse's normal call site) - every
+  # espressif example's CMakeLists.txt returns right after this function, so hook
+  # it here instead, now that project() has created the ${PROJECT}.elf target.
+  if (FAMILY STREQUAL "espressif")
+    # IDF links its generated scripts by bare name via -L, which ninja extraction cannot resolve
+    set(MEMBROWSE_LD_OVERRIDE
+      $<TARGET_FILE_DIR:${PROJECT}.elf>/esp-idf/esp_system/ld/memory.ld
+      $<TARGET_FILE_DIR:${PROJECT}.elf>/esp-idf/esp_system/ld/sections.ld)
+    # TARGET=PROJECT (no .elf) keeps the custom target/upload name matching every
+    # other family's <board>/<example>; ELF_TARGET=PROJECT.elf is the real CMake
+    # target the .elf/.map/ninja lookups need to resolve.
+    family_add_membrowse(${PROJECT} ${PROJECT}.elf)
+  endif()
 endfunction()
 
 # Add bloaty (https://github.com/google/bloaty/) target, required compile with -g (debug)
@@ -243,114 +259,72 @@ function(family_add_bloaty TARGET)
     DEPENDS ${TARGET}
     COMMAND ${BLOATY_EXE} ${OPTION_LIST} $<TARGET_FILE:${TARGET}>
     VERBATIM)
-
-  #set_property(TARGET ${TARGET}-bloaty PROPERTY FOLDER ${TARGET}-group)
-  # post build
-  #  add_custom_command(TARGET ${TARGET} POST_BUILD
-  #    COMMAND ${BLOATY_EXE} --csv ${OPTION_LIST} $<TARGET_FILE:${TARGET}> > ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_bloaty.csv
-  #    VERBATIM
-  #    )
 endfunction()
 
 # Add linkermap target (https://github.com/hathach/linkermap)
 function(family_add_linkermap TARGET)
-  set(OPTION "-j")
-  if (DEFINED LINKERMAP_OPTION)
-    string(APPEND OPTION " ${LINKERMAP_OPTION}")
+  # local-only tool: skip silently when get_deps.py has not fetched it
+  if (NOT EXISTS ${LINKERMAP_PY})
+    return()
   endif ()
-  separate_arguments(OPTION_LIST UNIX_COMMAND ${OPTION})
+
+  separate_arguments(OPTION_LIST UNIX_COMMAND "${LINKERMAP_OPTION}")
 
   add_custom_target(${TARGET}-linkermap
+    DEPENDS ${TARGET}
     COMMAND python ${LINKERMAP_PY} ${OPTION_LIST} $<TARGET_FILE:${TARGET}>.map
     VERBATIM
     )
-
-  #set_property(TARGET ${TARGET}-linkermap PROPERTY FOLDER ${TARGET}-group)
-
-  # post build
-  add_custom_command(TARGET ${TARGET} POST_BUILD
-    COMMAND python ${LINKERMAP_PY} ${OPTION_LIST} $<TARGET_FILE:${TARGET}>.map
-    VERBATIM)
 endfunction()
 
-# Add membrowse target (installed with pip install membrowse)
+# Add membrowse target (installed with pip install membrowse). TARGET names the
+# custom target and the uploaded <board>/<example> report; an optional second
+# argument is the actual CMake executable target to read the ELF/linker info from,
+# for espressif where that differs from TARGET (see family_initialize_project).
 function(family_add_membrowse TARGET)
-  find_program(MEMBROWSE_EXE membrowse)
-  if (MEMBROWSE_EXE STREQUAL MEMBROWSE_EXE-NOTFOUND)
-    # force anyway, bash login shell will find it from pip install path
-    set(MEMBROWSE_EXE membrowse)
+  if (ARGC GREATER 1)
+    set(ELF_TARGET ${ARGV1})
+  else ()
+    set(ELF_TARGET ${TARGET})
+  endif ()
+  # a variant build (build.py --build-name) reports as a board of its own
+  if (NOT DEFINED MEMBROWSE_BOARD)
+    set(MEMBROWSE_BOARD ${BOARD})
   endif ()
 
-  set(OPTION "")
-  if (DEFINED MEMBROWSE_OPTION)
-    string(APPEND OPTION " ${MEMBROWSE_OPTION}")
-  endif ()
-
-  # For Ninja generator, extract all linker scripts from Ninja commands (with INCLUDE) and pass them to membrowse.
+  # For Ninja generator, `tools/membrowse_cli.py report` extracts linker scripts (with
+  # INCLUDE resolution) and --defsym symbols from the ninja build graph, then runs
+  # `membrowse report` (looked up on PATH, see the script). It also handles
+  # MEMBROWSE_API_KEY at build time (not here at configure time) so the key is never
+  # baked into build.ninja or printed.
   if (CMAKE_GENERATOR MATCHES "Ninja")
-    set(TARGET_ELF_PATH "$<TARGET_FILE_DIR:${TARGET}>/$<TARGET_FILE_NAME:${TARGET}>")
-    set(MEMBROWSE_LD_SCRIPTS_CMD
-      "ld_scripts=\"$(${CMAKE_MAKE_PROGRAM} -C ${CMAKE_BINARY_DIR} -t commands ${TARGET} | grep -oP '(?:-Wl,--script=|-T\\s*)\\K[A-Za-z0-9_./-]+\\.ld' | xargs)\"; \
-all_ld_scripts=\"\"; \
-pending_ld_scripts=\"$ld_scripts\"; \
-while [ -n \"$pending_ld_scripts\" ]; do \
-  next_pending=\"\"; \
-  for script in $pending_ld_scripts; do \
-    case \" $all_ld_scripts \" in *\" $script \"*) continue ;; esac; \
-    all_ld_scripts=\"$all_ld_scripts $script\"; \
-    script_dir=$(dirname \"$script\"); \
-    include_scripts=$(grep -hoP '^\\s*INCLUDE\\s+[<\"]?\\K[^\">[:space:]]+\\.ld' \"$script\" 2>/dev/null | xargs); \
-    for include_script in $include_scripts; do \
-      resolved_script=\"\"; \
-      if [ -f \"$include_script\" ]; then \
-        resolved_script=\"$include_script\"; \
-      elif [ -f \"$script_dir/$include_script\" ]; then \
-        resolved_script=\"$script_dir/$include_script\"; \
-      fi; \
-      if [ -n \"$resolved_script\" ]; then \
-        case \" $all_ld_scripts $next_pending \" in *\" $resolved_script \"*) ;; *) next_pending=\"$next_pending $resolved_script\" ;; esac; \
-      fi; \
-    done; \
-  done; \
-  pending_ld_scripts=\"$(echo \"$next_pending\" | xargs)\"; \
-done; \
-ld_scripts=\"$(echo \"$all_ld_scripts\" | xargs)\"")
-    set(MEMBROWSE_LD_DEFS_CMD
-      "ld_symbols=\"$(${CMAKE_MAKE_PROGRAM} -C ${CMAKE_BINARY_DIR} -t commands ${TARGET} | grep -oP '(?<=--defsym[=,])[^[:space:]]+' | xargs)\"; \
-ld_defs=\"\"; \
-for symbol in $ld_symbols; do \
-  ld_defs=\"$ld_defs --def $symbol\"; \
-done; \
-ld_defs=\"$(echo \"$ld_defs\" | xargs)\"")
-    set(MEMBROWSE_PREPARE_CMD
-      "if [ -f \"${TARGET_ELF_PATH}\" ]; then \
-  ${MEMBROWSE_LD_SCRIPTS_CMD}; \
-  ${MEMBROWSE_LD_DEFS_CMD}; \
-  map_arg=\"\"; \
-  if [ -f \"${TARGET_ELF_PATH}.map\" ]; then map_arg=\"--map-file \\\"${TARGET_ELF_PATH}.map\\\"\"; fi; \
-  if [ \"$MEMBROWSE_UPLOAD\" = \"1\" ]; then \
-    MEMBROWSE_CMD=\"${MEMBROWSE_EXE} report ${OPTION} \\\"${TARGET_ELF_PATH}\\\" \\\"$ld_scripts\\\" $ld_defs $map_arg --upload --github --target-name ${BOARD}/${TARGET} --api-key $ENV{MEMBROWSE_API_KEY}\"; \
-  else \
-    MEMBROWSE_CMD=\"${MEMBROWSE_EXE} report ${OPTION} \\\"${TARGET_ELF_PATH}\\\" \\\"$ld_scripts\\\" $ld_defs $map_arg\"; \
-  fi; \
-else \
-  if [ \"$MEMBROWSE_UPLOAD\" = \"1\" ]; then \
-    MEMBROWSE_CMD=\"${MEMBROWSE_EXE} report ${OPTION} --identical --upload --github --target-name ${BOARD}/${TARGET} --api-key $ENV{MEMBROWSE_API_KEY}\"; \
-  else \
-    MEMBROWSE_CMD=\"${MEMBROWSE_EXE} report ${OPTION} --identical\"; \
-  fi; \
-fi; \
-echo \"$MEMBROWSE_CMD\"")
+    set(TARGET_ELF_PATH "$<TARGET_FILE_DIR:${ELF_TARGET}>/$<TARGET_FILE_NAME:${ELF_TARGET}>")
+
+    set(MEMBROWSE_ARGS
+      --build-dir ${CMAKE_BINARY_DIR}
+      --ninja ${CMAKE_MAKE_PROGRAM}
+      --elf ${TARGET_ELF_PATH}
+      # membrowse history is keyed on this name (pinned by test_membrowse_cli): never rename
+      --target-name ${MEMBROWSE_BOARD}/${TARGET}
+      )
+    if (DEFINED MEMBROWSE_OPTION)
+      list(APPEND MEMBROWSE_ARGS "--option=${MEMBROWSE_OPTION}")
+    endif ()
+    if (DEFINED MEMBROWSE_LD_OVERRIDE)
+      list(APPEND MEMBROWSE_ARGS --ld ${MEMBROWSE_LD_OVERRIDE})
+    endif ()
 
     add_custom_target(${TARGET}-membrowse
-      DEPENDS ${TARGET}
-      COMMAND ${CMAKE_COMMAND} -E env MEMBROWSE_UPLOAD=0 bash -lc "${MEMBROWSE_PREPARE_CMD}; eval \"$MEMBROWSE_CMD\""
+      DEPENDS ${ELF_TARGET}
+      COMMAND python ${TOP}/tools/membrowse_cli.py report ${MEMBROWSE_ARGS}
       VERBATIM
       )
-    #set_property(TARGET ${TARGET}-membrowse PROPERTY FOLDER ${TARGET}-group)
 
+    # No DEPENDS on ELF_TARGET here: CI's upload path must still run (as an
+    # --identical metadata-only upload) for a commit that never rebuilt this elf,
+    # so this target must never force a rebuild.
     add_custom_target(${TARGET}-membrowse-upload
-      COMMAND ${CMAKE_COMMAND} -E env MEMBROWSE_UPLOAD=1 bash -lc "${MEMBROWSE_PREPARE_CMD}; eval \"$MEMBROWSE_CMD\""
+      COMMAND python ${TOP}/tools/membrowse_cli.py report ${MEMBROWSE_ARGS} --upload
       VERBATIM
       )
 
@@ -358,8 +332,6 @@ echo \"$MEMBROWSE_CMD\"")
       add_custom_target(examples-membrowse-upload)
     endif ()
     add_dependencies(examples-membrowse-upload ${TARGET}-membrowse-upload)
-
-    #set_property(TARGET ${TARGET}-membrowse-upload PROPERTY FOLDER ${TARGET}-group)
   endif ()
 endfunction()
 
@@ -439,7 +411,8 @@ function(family_configure_common TARGET RTOS)
         SKIP_LINTING ON # need cmake 4.2
         )
       if (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang")
-        set_target_properties(${BOARD_TARGET} PROPERTIES COMPILE_OPTIONS -w)
+        # append, not set: keep family_add_board() flags on BSP sources (matches Make); -w last
+        set_property(TARGET ${BOARD_TARGET} APPEND PROPERTY COMPILE_OPTIONS -w)
       endif ()
     endif ()
     target_link_libraries(${TARGET} PUBLIC ${BOARD_TARGET})
@@ -454,12 +427,6 @@ function(family_configure_common TARGET RTOS)
     BOARD_${BOARD_UPPER}
   )
 
-  # CI_BUILD marks firmware built in CI (GitHub Actions sets CI). Examples can use
-  # it to alter behavior under test, e.g. board_test idles to park HIL boards.
-  if(DEFINED ENV{CI})
-    target_compile_definitions(${TARGET} PUBLIC CI_BUILD=1)
-  endif()
-
   # compile define from command line
   if(DEFINED CFLAGS_CLI)
     separate_arguments(CFLAGS_CLI)
@@ -471,6 +438,14 @@ function(family_configure_common TARGET RTOS)
     target_compile_definitions(${TARGET} PUBLIC TRACE_ETM)
   endif ()
 
+  # SWO Trace option: keeps the SWO pin and the trace clock for a debug probe's SWO capture
+  if (TRACE_SWO STREQUAL "1")
+    if (TRACE_ETM STREQUAL "1")
+      message(FATAL_ERROR "TRACE_SWO and TRACE_ETM select different trace port modes: choose one")
+    endif ()
+    target_compile_definitions(${TARGET} PUBLIC TRACE_SWO)
+  endif ()
+
   # LOGGER option
   if (DEFINED LOGGER)
     string(TOUPPER ${LOGGER} LOGGER)
@@ -478,12 +453,106 @@ function(family_configure_common TARGET RTOS)
     # Add segger rtt to example
     if(LOGGER STREQUAL "RTT")
       target_sources(${TARGET} PUBLIC ${TOP}/lib/SEGGER_RTT/RTT/SEGGER_RTT.c)
-      target_include_directories(${TARGET}  PUBLIC ${TOP}/lib/SEGGER_RTT/RTT)
+      target_include_directories(${TARGET}  PUBLIC ${TOP}/lib/SEGGER_RTT/RTT ${TOP}/lib/SEGGER_RTT/Config)
 #      target_compile_definitions(${TARGET}  PUBLIC SEGGER_RTT_MODE_DEFAULT=SEGGER_RTT_MODE_BLOCK_IF_FIFO_FULL)
       set_source_files_properties(${TOP}/lib/SEGGER_RTT/RTT/SEGGER_RTT.c PROPERTIES SKIP_LINTING ON)
     endif ()
   else ()
     target_compile_definitions(${TARGET} PUBLIC LOGGER_UART)
+  endif ()
+
+  # SEGGER SystemView instrumentation option
+  if (SYSVIEW)
+    if (SYSVIEW STREQUAL "ON")
+      set(SYSVIEW 4)               # bare -DSYSVIEW=ON = full instrumentation
+    endif ()
+    if (NOT SYSVIEW MATCHES "^[1-4]$")
+      message(FATAL_ERROR "SYSVIEW must be 1..4 (1=ISR 2=+usbd/usbh 3=+dcd/hcd 4=+class)")
+    endif ()
+    set(SYSVIEW_SRC ${TOP}/lib/SystemView)
+    if (NOT EXISTS ${SYSVIEW_SRC}/SYSVIEW/SEGGER_SYSVIEW.c)
+      message(FATAL_ERROR "SYSVIEW needs lib/SystemView: run python3 tools/get_deps.py lib/SystemView")
+    endif ()
+    if (NOT DEFINED SYSVIEW_FREERTOS_MAX_NOF_TASKS)
+      set(SYSVIEW_FREERTOS_MAX_NOF_TASKS 16)
+    endif ()
+    if (NOT DEFINED SYSVIEW_BUFFER_SIZE)
+      # a family's SYSVIEW_BUFFER_SIZE_DEFAULT: RAM-rich ones set 65536, as at 4096 mimxrt1064_evk lost
+      # 96.7% of ISR exit contexts at ~109 Hz
+      if (DEFINED SYSVIEW_BUFFER_SIZE_DEFAULT)
+        set(SYSVIEW_BUFFER_SIZE ${SYSVIEW_BUFFER_SIZE_DEFAULT})
+      else ()
+        set(SYSVIEW_BUFFER_SIZE 4096)
+      endif ()
+    endif ()
+    if (NOT DEFINED SYSVIEW_RAM_BASE)
+      # a family whose SRAM is not at 0x20000000 sets SYSVIEW_RAM_BASE_DEFAULT, or SEGGER's RAM-pointer
+      # id shrink underflows and every task/mutex id comes out garbage
+      if (DEFINED SYSVIEW_RAM_BASE_DEFAULT)
+        set(SYSVIEW_RAM_BASE ${SYSVIEW_RAM_BASE_DEFAULT})
+      else ()
+        set(SYSVIEW_RAM_BASE 0x20000000)
+      endif ()
+    endif ()
+    # vendored lib/SEGGER_RTT predates SEGGER_RTT_ConfDefaults.h; bridge it. file(CONFIGURE) writes
+    # only on a content change, so this per-target call does not rebuild every TU as file(WRITE) would.
+    file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/sysview_shim/SEGGER_RTT_ConfDefaults.h
+         CONTENT "#include \"SEGGER_RTT_Conf.h\"\n" @ONLY)
+    target_sources(${TARGET} PUBLIC
+      ${SYSVIEW_SRC}/SYSVIEW/SEGGER_SYSVIEW.c)
+    # RTT's portable C writer: RTT_USE_ASM picks the ARMv7-M .S from the core, which no source-list
+    # condition tracks (rp2040 sets no CMAKE_SYSTEM_CPU) and which fails to assemble on RISC-V
+    target_compile_definitions(${TARGET} PUBLIC RTT_USE_ASM=0)
+    if (NOT LOGGER STREQUAL "RTT")
+      target_sources(${TARGET} PUBLIC ${TOP}/lib/SEGGER_RTT/RTT/SEGGER_RTT.c)
+    endif ()
+    set(SYSVIEW_INC
+      ${SYSVIEW_SRC}/SEGGER ${SYSVIEW_SRC}/SYSVIEW ${SYSVIEW_SRC}/Config
+      ${CMAKE_BINARY_DIR}/sysview_shim
+      ${TOP}/lib/SEGGER_RTT/RTT ${TOP}/lib/SEGGER_RTT/Config)
+    set(SYSVIEW_DEFS CFG_TUSB_SYSVIEW=${SYSVIEW}
+      SYSVIEW_FREERTOS_MAX_NOF_TASKS=${SYSVIEW_FREERTOS_MAX_NOF_TASKS})
+    target_include_directories(${TARGET} PUBLIC ${SYSVIEW_INC})
+    # vendor sources are not expected to pass TinyUSB's -Werror set
+    set_source_files_properties(
+      ${SYSVIEW_SRC}/SYSVIEW/SEGGER_SYSVIEW.c
+      ${SYSVIEW_SRC}/Sample/FreeRTOSV11/SEGGER_SYSVIEW_FreeRTOS.c
+      ${TOP}/lib/SEGGER_RTT/RTT/SEGGER_RTT.c
+      TARGET_DIRECTORY ${TARGET} PROPERTIES COMPILE_OPTIONS "-w")
+    target_compile_definitions(${TARGET} PUBLIC ${SYSVIEW_DEFS}
+      SYSVIEW_APP_NAME="${TARGET}"
+      SYSVIEW_DEVICE_NAME="${BOARD}"
+      SYSVIEW_RAM_BASE=${SYSVIEW_RAM_BASE}
+      SEGGER_SYSVIEW_RTT_BUFFER_SIZE=${SYSVIEW_BUFFER_SIZE}
+      SYSVIEW_MANIFEST_BUILD)
+    # Gate on this example's own RTOS, not "TARGET freertos_kernel": that target is global to an
+    # examples/-level configure (the first FreeRTOS example creates it), and rp2040 never creates it.
+    if (RTOS STREQUAL "freertos")
+      target_sources(${TARGET} PUBLIC ${SYSVIEW_SRC}/Sample/FreeRTOSV11/SEGGER_SYSVIEW_FreeRTOS.c)
+      # the kernel sees FreeRTOSConfig.h through freertos_config; rp2040 has no such target, as its
+      # kernel sources compile as part of ${TARGET}
+      if (TARGET freertos_config)
+        target_compile_definitions(freertos_config INTERFACE ${SYSVIEW_DEFS})
+        target_include_directories(freertos_config INTERFACE ${SYSVIEW_INC} ${SYSVIEW_SRC}/Sample/FreeRTOSV11)
+      endif ()
+    endif ()
+    if (DEFINED SYSVIEW_DISABLE_EVENTS)
+      # its only way into a manifest build (tusb.c refuses any other), so the manifest's eventMask is the filter
+      target_compile_definitions(${TARGET} PUBLIC SYSVIEW_DISABLE_EVENTS=${SYSVIEW_DISABLE_EVENTS}
+        SYSVIEW_DISABLE_EVENTS_FROM_BUILD)
+    endif ()
+    if (SYSVIEW_POST_MORTEM)
+      target_compile_definitions(${TARGET} PUBLIC SEGGER_SYSVIEW_POST_MORTEM_MODE=1)
+      # SEGGER_SYSVIEW_SYNC_PERIOD_SHIFT stays at its source default (8)
+    endif ()
+    file(RELATIVE_PATH _sv_example ${TOP}/examples ${CMAKE_CURRENT_SOURCE_DIR})
+    sysview_manifest(${TARGET} ${BOARD} ${_sv_example})
+    message(STATUS "SYSVIEW instrumentation enabled (buffer=${SYSVIEW_BUFFER_SIZE})")
+  endif ()
+
+  if ((LOGGER STREQUAL "RTT" OR SYSVIEW) AND (CMAKE_C_COMPILER_ID STREQUAL "GNU" OR CMAKE_C_COMPILER_ID STREQUAL "Clang"))
+    # Cortex-M: SystemView and RTT lock with PRIMASK, see the header (a no-op on other cores)
+    target_compile_options(${TARGET} PUBLIC "SHELL:-include \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rtt_conf_cortexm.h\"")
   endif ()
 
   if (FAMILY STREQUAL "rp2040")
@@ -518,19 +587,10 @@ function(family_configure_common TARGET RTOS)
   endif ()
 
   if (NOT RTOS STREQUAL zephyr)
-    # Analyze size with bloaty and linkermap
     family_add_bloaty(${TARGET})
     family_add_linkermap(${TARGET})
     family_add_membrowse(${TARGET})
   endif ()
-
-  # run size after build
-#  find_program(SIZE_EXE ${CMAKE_SIZE})
-#  if(NOT ${SIZE_EXE} STREQUAL SIZE_EXE-NOTFOUND)
-#    add_custom_command(TARGET ${TARGET} POST_BUILD
-#      COMMAND ${SIZE_EXE} $<TARGET_FILE:${TARGET}>
-#      )
-#  endif ()
 endfunction()
 
 # Add tinyusb to target
@@ -604,6 +664,12 @@ function(family_configure_dual_usb_example TARGET RTOS)
   family_configure_example(${TARGET} ${RTOS})
 endfunction()
 
+# Device and host on the same port, switched at run time (examples/dual/dynamic_switch). A family whose
+# examples put the two roles on different controllers overrides this to give both roles one controller.
+function(family_configure_dual_role_example TARGET RTOS)
+  family_configure_dual_usb_example(${TARGET} ${RTOS})
+endfunction()
+
 function(family_example_missing_dependency TARGET DEPENDENCY)
   message(WARNING "${DEPENDENCY} submodule needed by ${TARGET} not found, please run 'python tools/get_deps.py ${DEPENDENCY}' to fetch it")
 endfunction()
@@ -664,10 +730,33 @@ function(family_flash_stlink TARGET)
     set(STM32_PROGRAMMER_CLI STM32_Programmer_CLI)
   endif ()
 
-  add_custom_target(${TARGET}-stlink
-    DEPENDS ${TARGET}
-    COMMAND ${STM32_PROGRAMMER_CLI} --connect port=swd --write $<TARGET_FILE:${TARGET}> --go
-    )
+  if (STM32_PROGRAMMER_EXTLOADER)
+    # external memory loader: a name resolves to the ExternalLoader directory of the programmer
+    # the target runs. Reset instead of --go: the loader leaves clocks and interrupts configured
+    set(EXTLOADER "${STM32_PROGRAMMER_EXTLOADER}")
+    set(CLI "${STM32_PROGRAMMER_CLI}")
+    if (NOT IS_ABSOLUTE "${CLI}")
+      unset(STM32_PROGRAMMER_CLI_PATH CACHE) # resolve again: STM32_PROGRAMMER_CLI may have changed
+      find_program(STM32_PROGRAMMER_CLI_PATH "${CLI}")
+      if (STM32_PROGRAMMER_CLI_PATH)
+        set(CLI "${STM32_PROGRAMMER_CLI_PATH}")
+      endif ()
+    endif ()
+    if (NOT IS_ABSOLUTE "${EXTLOADER}" AND IS_ABSOLUTE "${CLI}")
+      get_filename_component(CLI_DIR "${CLI}" DIRECTORY)
+      set(EXTLOADER "${CLI_DIR}/ExternalLoader/${EXTLOADER}")
+    endif ()
+    add_custom_target(${TARGET}-stlink
+      DEPENDS ${TARGET}
+      COMMAND ${CLI} --connect port=swd -el ${EXTLOADER} --write $<TARGET_FILE:${TARGET}> -rst
+      VERBATIM
+      )
+  else ()
+    add_custom_target(${TARGET}-stlink
+      DEPENDS ${TARGET}
+      COMMAND ${STM32_PROGRAMMER_CLI} --connect port=swd --write $<TARGET_FILE:${TARGET}> --go
+      )
+  endif ()
 
   #set_property(TARGET ${TARGET}-stlink PROPERTY FOLDER ${TARGET}-group)
 endfunction()
@@ -688,7 +777,9 @@ function(family_flash_stflash TARGET)
 endfunction()
 
 
-# Add flash openocd target
+# Add flash openocd target.
+# The default 'openocd' should be https://github.com/hathach/openocd (branch tinyusb): which is mainline plus
+# every config the rig needs (RP2350, MAX32/MAX78, WCH) and a drop-in superset of the vendor (downstream) forks
 function(family_flash_openocd TARGET)
   if (NOT DEFINED OPENOCD)
     set(OPENOCD openocd)
@@ -715,38 +806,20 @@ function(family_flash_openocd TARGET)
   #set_property(TARGET ${TARGET}-openocd PROPERTY FOLDER ${TARGET}-group)
 endfunction()
 
-
-# Add flash openocd-wch target
-# compiled from https://github.com/hathach/riscv-openocd-wch or https://github.com/dragonlock2/miscboards/blob/main/wch/SDK/riscv-openocd.tar.xz
-function(family_flash_openocd_wch TARGET)
-  if (NOT DEFINED OPENOCD)
-    set(OPENOCD $ENV{HOME}/app/riscv-openocd-wch/src/openocd)
+# Add flash openocd adi (Analog Devices) target using the openocd included
+# with msdk (MAXIM_PATH), otherwise the default openocd
+function(family_flash_openocd_adi TARGET)
+  # use openocd from msdk if MAXIM_PATH is set, as cmake variable or in the
+  # environment. Normalize the latter since msdk can be Windows (MinGW) or Linux
+  if (NOT DEFINED MAXIM_PATH AND DEFINED ENV{MAXIM_PATH})
+    file(TO_CMAKE_PATH "$ENV{MAXIM_PATH}" MAXIM_PATH)
   endif ()
 
-  family_flash_openocd(${TARGET})
-endfunction()
-
-
-# Add flash openocd adi (Analog Devices) target
-# included with msdk or compiled from release branch of https://github.com/analogdevicesinc/openocd
-function(family_flash_openocd_adi TARGET)
-  if (DEFINED MAXIM_PATH)
-    # use openocd from msdk with MAXIM_PATH cmake variable first if the user specified it
-    set(OPENOCD ${MAXIM_PATH}/Tools/OpenOCD/openocd)
-    set(OPENOCD_OPTION2 "-s ${MAXIM_PATH}/Tools/OpenOCD/scripts")
-  elseif (DEFINED ENV{MAXIM_PATH})
-    # use openocd from msdk with MAXIM_PATH environment variable. Normalize
-    # since msdk can be Windows (MinGW) or Linux
-    file(TO_CMAKE_PATH "$ENV{MAXIM_PATH}" MAXIM_PATH_NORM)
-    set(OPENOCD ${MAXIM_PATH_NORM}/Tools/OpenOCD/openocd)
-    set(OPENOCD_OPTION2 "-s ${MAXIM_PATH_NORM}/Tools/OpenOCD/scripts")
-  else()
-    # compiled from source
-    if (NOT DEFINED OPENOCD_ADI_PATH)
-      set(OPENOCD_ADI_PATH $ENV{HOME}/app/openocd_adi)
+  if (MAXIM_PATH)
+    if (NOT DEFINED OPENOCD)
+      set(OPENOCD ${MAXIM_PATH}/Tools/OpenOCD/openocd)
     endif ()
-    set(OPENOCD ${OPENOCD_ADI_PATH}/src/openocd)
-    set(OPENOCD_OPTION2 "-s ${OPENOCD_ADI_PATH}/tcl")
+    set(OPENOCD_OPTION2 "-s ${MAXIM_PATH}/Tools/OpenOCD/scripts")
   endif ()
 
   family_flash_openocd(${TARGET})
@@ -791,6 +864,24 @@ function(family_flash_pyocd TARGET)
     )
 
   #set_property(TARGET ${TARGET}-pyocd PROPERTY FOLDER ${TARGET}-group)
+endfunction()
+
+
+# Add flash with https://probe.rs
+function(family_flash_probe_rs TARGET)
+  if (NOT DEFINED PROBE_RS)
+    set(PROBE_RS probe-rs)
+  endif ()
+
+  separate_arguments(OPTION_LIST UNIX_COMMAND ${PROBE_RS_OPTION})
+
+  add_custom_target(${TARGET}-probe-rs
+    DEPENDS ${TARGET}
+    COMMAND ${PROBE_RS} download --chip ${PROBE_RS_CHIP} ${OPTION_LIST} --verify --reset $<TARGET_FILE:${TARGET}>
+    VERBATIM
+    )
+
+  #set_property(TARGET ${TARGET}-probe-rs PROPERTY FOLDER ${TARGET}-group)
 endfunction()
 
 
@@ -880,9 +971,8 @@ function(family_flash_rfp TARGET)
     DEPENDS ${TARGET}
     COMMAND ${CMAKE_OBJCOPY} -O srec -I elf32-rx-be-ns $<TARGET_FILE:${TARGET}> $<TARGET_FILE_DIR:${TARGET}>/${TARGET}.mot
     COMMAND ${RFP_CLI} -device ${RFP_DEVICE} -tool ${RFP_TOOL} -if fine
-      -fo id FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
       -auth id FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
-      -auto $<TARGET_FILE_DIR:${TARGET}>/${TARGET}.mot
+      -a $<TARGET_FILE_DIR:${TARGET}>/${TARGET}.mot
     VERBATIM
     )
 
@@ -956,6 +1046,25 @@ endif()
 if (MAX3421_HOST STREQUAL "1")
   set(FAMILY_MCUS ${FAMILY_MCUS} MAX3421)
 endif ()
+
+# What this configure selected, for tools/family_json.py to join with the compile
+# database into the board's hw/bsp/family.json row. Written on every configure;
+# tools/build.py decides whether the configure was the board's default one.
+set(_FJ_MCUS "")
+foreach(_FJ_M ${FAMILY_MCUS})
+  string(REPLACE "\\" "\\\\" _FJ_M "${_FJ_M}")
+  string(REPLACE "\"" "\\\"" _FJ_M "${_FJ_M}")
+  list(APPEND _FJ_MCUS "\"${_FJ_M}\"")
+endforeach()
+list(JOIN _FJ_MCUS ", " _FJ_MCUS)
+set(_FJ_OPTIONS "")
+if (DEFINED MAX3421_HOST)
+  string(REPLACE "\\" "\\\\" _FJ_V "${MAX3421_HOST}")
+  string(REPLACE "\"" "\\\"" _FJ_V "${_FJ_V}")
+  set(_FJ_OPTIONS "\"MAX3421_HOST\": \"${_FJ_V}\"")
+endif ()
+file(WRITE ${CMAKE_BINARY_DIR}/family.json.part
+  "{\"board\": \"${BOARD}\", \"family\": \"${FAMILY}\", \"family_mcus\": [${_FJ_MCUS}], \"options\": {${_FJ_OPTIONS}}}\n")
 
 # save it in case of re-inclusion
 set(FAMILY_MCUS ${FAMILY_MCUS} CACHE INTERNAL "")

@@ -83,10 +83,6 @@ extern "C" {
 #define CFG_TUSB_MEM_SECTION
 #endif
 
-#ifndef CFG_TUSB_MEM_ALIGN
-#define CFG_TUSB_MEM_ALIGN        __attribute__ ((aligned(4)))
-#endif
-
 //--------------------------------------------------------------------
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
@@ -94,10 +90,6 @@ extern "C" {
 // Expose audio class debug information via HID interface
 #ifndef CFG_AUDIO_DEBUG
 #define CFG_AUDIO_DEBUG           1
-#endif
-
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-#define CFG_TUD_ENDPOINT0_SIZE    64
 #endif
 
 #define CFG_TUD_HID_EP_BUFSIZE    64

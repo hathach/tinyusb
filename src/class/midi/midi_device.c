@@ -1,25 +1,6 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 Ha Thach (tinyusb.org)
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -456,10 +437,12 @@ void midid_reset(uint8_t rhport) {
   }
 }
 
+// ep_addr 0 finds a free slot: both directions closed, since an interface may have a single one
 TU_ATTR_ALWAYS_INLINE static inline uint8_t find_midi_itf(uint8_t ep_addr) {
   for (uint8_t idx = 0; idx < CFG_TUD_MIDI; idx++) {
-    const midid_interface_t *p_midi = &_midid_itf[idx];
-    if (ep_addr == p_midi->ep_stream.rx.ep_addr || ep_addr == p_midi->ep_stream.tx.ep_addr) {
+    const uint8_t ep_rx = _midid_itf[idx].ep_stream.rx.ep_addr;
+    const uint8_t ep_tx = _midid_itf[idx].ep_stream.tx.ep_addr;
+    if ((ep_addr == 0) ? (ep_rx == 0 && ep_tx == 0) : (ep_addr == ep_rx || ep_addr == ep_tx)) {
       return idx;
     }
   }
@@ -474,15 +457,13 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
   if (TUSB_CLASS_AUDIO               == desc_itf->bInterfaceClass    &&
       AUDIO_SUBCLASS_CONTROL         == desc_itf->bInterfaceSubClass &&
       AUDIO_FUNC_PROTOCOL_CODE_UNDEF == desc_itf->bInterfaceProtocol) {
-    p_desc = tu_desc_next(desc_itf);
-    // Skip Class Specific descriptors
-    while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
-      p_desc = tu_desc_next(p_desc);
-    }
+    p_desc = tu_desc_interface_next(p_desc, desc_end);
   }
 
   // 2nd Interface is MIDI Streaming
-  TU_VERIFY(TUSB_DESC_INTERFACE == tu_desc_type(p_desc), 0);
+  TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+              TUSB_DESC_INTERFACE == tu_desc_type(p_desc),
+            0);
   const tusb_desc_interface_t* desc_midi = (const tusb_desc_interface_t*) p_desc;
 
   TU_VERIFY(TUSB_CLASS_AUDIO == desc_midi->bInterfaceClass &&
@@ -490,7 +471,7 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
               AUDIO_FUNC_PROTOCOL_CODE_UNDEF == desc_midi->bInterfaceProtocol,
             0);
 
-  uint8_t idx = find_midi_itf(0); // find unused interface
+  uint8_t idx = find_midi_itf(0);
   TU_ASSERT(idx < CFG_TUD_MIDI, 0);
   midid_interface_t *p_midi = &_midid_itf[idx];
 
@@ -498,32 +479,32 @@ uint16_t midid_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint1
   p_midi->itf_num = desc_midi->bInterfaceNumber;
   (void) p_midi->itf_num;
 
-  p_desc = tu_desc_next(p_desc);
+  p_desc = tu_desc_edpt_next(p_desc, desc_end);
 
-  // Find and open endpoint descriptors
-  uint8_t found_ep = 0;
-  while ((found_ep < desc_midi->bNumEndpoints) && tu_desc_in_bounds(p_desc, desc_end)) {
-    if (TUSB_DESC_ENDPOINT == tu_desc_type(p_desc)) {
-      const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-      TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
-      const uint8_t ep_addr = ((const tusb_desc_endpoint_t *)p_desc)->bEndpointAddress;
+  const tusb_desc_endpoint_t *ep_out;
+  const tusb_desc_endpoint_t *ep_in;
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, desc_midi->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
+  TU_VERIFY(p_desc, 0); // the parser asserted
 
-      if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
-        tu_edpt_stream_t *stream_tx = &p_midi->ep_stream.tx;
-        tu_edpt_stream_open(stream_tx, rhport, desc_ep, CFG_TUD_MIDI_TX_EPSIZE);
-        tu_edpt_stream_clear(stream_tx);
-      } else {
-        tu_edpt_stream_t *stream_rx = &p_midi->ep_stream.rx;
-        tu_edpt_stream_open(stream_rx, rhport, desc_ep, tu_edpt_packet_size(desc_ep));
-        tu_edpt_stream_clear(stream_rx);
-        TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0);         // prepare to receive data
-      }
+  if (ep_out != NULL) {
+    tu_edpt_stream_t *stream_rx = &p_midi->ep_stream.rx;
+    // The rx stream arms one packet into its buffer, CFG_TUD_MIDI_RX_EPSIZE, which must hold it (512 bytes for
+    // bulk at high speed): else a full packet writes past it. Failing here fails the open, so SET_CONFIGURATION
+    // stalls. A dedicated hw FIFO has no RAM buffer
+    TU_ASSERT(TUD_VALIDATE_BASIC(stream_rx->ep_buf == NULL ||
+                                 tu_edpt_rx_buf_fits(ep_out, CFG_TUD_MIDI_RX_EPSIZE, false)),
+              0);
+    TU_ASSERT(usbd_edpt_open(rhport, ep_out), 0);
+    tu_edpt_stream_open(stream_rx, rhport, ep_out, tu_edpt_packet_size(ep_out));
+    tu_edpt_stream_clear(stream_rx);
+    TU_ASSERT(tu_edpt_stream_read_xfer(stream_rx) > 0, 0); // prepare to receive data
+  }
 
-      p_desc = tu_desc_next(p_desc);                                   // skip CS Endpoint descriptor
-      found_ep++;
-    }
-
-    p_desc = tu_desc_next(p_desc);
+  if (ep_in != NULL) {
+    tu_edpt_stream_t *stream_tx = &p_midi->ep_stream.tx;
+    TU_ASSERT(usbd_edpt_open(rhport, ep_in), 0);
+    tu_edpt_stream_open(stream_tx, rhport, ep_in, CFG_TUD_MIDI_TX_EPSIZE);
+    tu_edpt_stream_clear(stream_tx);
   }
 
   return (uint16_t)(p_desc - (const uint8_t *)desc_itf);
@@ -553,6 +534,8 @@ bool midid_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32
     if (result == XFER_RESULT_SUCCESS) {
       tu_edpt_stream_read_xfer_complete(ep_st_rx, xferred_bytes);
       tud_midi_rx_cb(idx);                      // invoke callback
+    } else {
+      tu_edpt_stream_read_xfer_complete(ep_st_rx, 0); // release ep_buf for the re-arm below
     }
     tu_edpt_stream_read_xfer(ep_st_rx);         // prepare for next data
   } else if (ep_addr == ep_st_tx->ep_addr && result == XFER_RESULT_SUCCESS) {

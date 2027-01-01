@@ -72,6 +72,11 @@ static uint32_t blink_interval_ms = BLINK_NOT_MOUNTED;
 static bool               is_printable[CFG_TUH_DEVICE_MAX + 1] = {0};
 static tusb_desc_device_t descriptor_device[CFG_TUH_DEVICE_MAX+1];
 
+CFG_TUH_MEM_SECTION struct {
+  TUH_EPBUF_DEF(serial, 64*sizeof(uint16_t));
+  TUH_EPBUF_DEF(buf, 128*sizeof(uint16_t));
+} desc;
+
 static void print_utf16(uint16_t *temp_buf, size_t buf_len);
 static void print_device_info(uint8_t daddr, const tusb_desc_device_t* desc_device);
 
@@ -234,19 +239,18 @@ void cdc_task(void) {
 // Host Get device information
 //--------------------------------------------------------------------+
 static void print_device_info(uint8_t daddr, const tusb_desc_device_t* desc_device) {
-  // Get String descriptor using Sync API
-  uint16_t serial[64];
-  uint16_t buf[128];
-  (void) buf;
-
   cdc_printf("Device %u: ID %04x:%04x SN ", daddr, desc_device->idVendor, desc_device->idProduct);
-  uint8_t xfer_result = tuh_descriptor_get_serial_string_sync(daddr, LANGUAGE_ID, serial, sizeof(serial));
+  uint8_t xfer_result = XFER_RESULT_FAILED;
+  if (desc_device->iSerialNumber != 0) {
+    xfer_result = tuh_descriptor_get_serial_string_sync(daddr, LANGUAGE_ID, desc.serial, sizeof(desc.serial));
+  }
   if (XFER_RESULT_SUCCESS != xfer_result) {
+    uint16_t *serial = (uint16_t *)(uintptr_t)desc.serial;
     serial[0] = (uint16_t)((TUSB_DESC_STRING << 8) | (2 * 1 + 2));
     serial[1] = '0';
     serial[2] = 0;
   }
-  print_utf16(serial, TU_ARRAY_SIZE(serial));
+  print_utf16((uint16_t *)(uintptr_t)desc.serial, sizeof(desc.serial) / 2);
   cdc_printf("\r\n");
 
   cdc_printf("Device Descriptor:\r\n");
@@ -262,27 +266,32 @@ static void print_device_info(uint8_t daddr, const tusb_desc_device_t* desc_devi
   cdc_printf("  bcdDevice           %04x\r\n"   , desc_device->bcdDevice);
 
   cdc_printf("  iManufacturer       %u     "     , desc_device->iManufacturer);
-  xfer_result = tuh_descriptor_get_manufacturer_string_sync(daddr, LANGUAGE_ID, buf, sizeof(buf));
-  if (XFER_RESULT_SUCCESS == xfer_result) {
-    print_utf16(buf, TU_ARRAY_SIZE(buf));
+  if (desc_device->iManufacturer != 0) {
+    if (XFER_RESULT_SUCCESS ==
+        tuh_descriptor_get_manufacturer_string_sync(daddr, LANGUAGE_ID, desc.buf, sizeof(desc.buf))) {
+      print_utf16((uint16_t *)(uintptr_t)desc.buf, sizeof(desc.buf) / 2);
+    }
   }
   cdc_printf("\r\n");
 
   cdc_printf("  iProduct            %u     "     , desc_device->iProduct);
-  xfer_result = tuh_descriptor_get_product_string_sync(daddr, LANGUAGE_ID, buf, sizeof(buf));
-  if (XFER_RESULT_SUCCESS == xfer_result) {
-    print_utf16(buf, TU_ARRAY_SIZE(buf));
+  if (desc_device->iProduct != 0) {
+    if (XFER_RESULT_SUCCESS == tuh_descriptor_get_product_string_sync(daddr, LANGUAGE_ID, desc.buf, sizeof(desc.buf))) {
+      print_utf16((uint16_t *)(uintptr_t)desc.buf, sizeof(desc.buf) / 2);
+    }
   }
   cdc_printf("\r\n");
 
   cdc_printf("  iSerialNumber       %u     "     , desc_device->iSerialNumber);
-  cdc_printf("%s \r\n", (char*)serial); // serial is already to UTF-8
+  print_utf16((uint16_t *)(uintptr_t)desc.serial, sizeof(desc.serial) / 2);
+  cdc_printf(" \r\n");
   cdc_printf("  bNumConfigurations  %u\r\n"     , desc_device->bNumConfigurations);
 }
 
 void tuh_enum_descriptor_device_cb(uint8_t daddr, tusb_desc_device_t const* desc_device) {
-  (void) daddr;
-  descriptor_device[daddr] = *desc_device; // save device descriptor
+  if (daddr <= CFG_TUH_DEVICE_MAX) {
+    descriptor_device[daddr] = *desc_device; // save device descriptor
+  }
 }
 
 void tuh_mount_cb(uint8_t daddr) {
@@ -317,13 +326,18 @@ void led_blinking_task(void) {
 //--------------------------------------------------------------------+
 // String Descriptor Helper
 //--------------------------------------------------------------------+
-static void _convert_utf16le_to_utf8(const uint16_t *utf16, size_t utf16_len, uint8_t *utf8, size_t utf8_len) {
-  // TODO: Check for runover.
-  (void)utf8_len;
-  // Get the UTF-16 length out of the data itself.
+// Stop before a character that would not fit in utf8_len with the terminator, return bytes written.
+static size_t _convert_utf16le_to_utf8(const uint16_t *utf16, size_t utf16_len, uint8_t *utf8, size_t utf8_len) {
+  size_t nbytes = 0;
 
   for (size_t i = 0; i < utf16_len; i++) {
     uint16_t chr = utf16[i];
+    size_t const chr_len = (chr < 0x80) ? 1u : ((chr < 0x800) ? 2u : 3u);
+    if (nbytes + chr_len >= utf8_len) {
+      break;
+    }
+    nbytes += chr_len;
+
     if (chr < 0x80) {
       *utf8++ = chr & 0xffu;
     } else if (chr < 0x800) {
@@ -337,35 +351,27 @@ static void _convert_utf16le_to_utf8(const uint16_t *utf16, size_t utf16_len, ui
     }
     // TODO: Handle UTF-16 code points that take two entries.
   }
-}
 
-// Count how many bytes a utf-16-le encoded string will take in utf-8.
-static int _count_utf8_bytes(const uint16_t *buf, size_t len) {
-  size_t total_bytes = 0;
-  for (size_t i = 0; i < len; i++) {
-    uint16_t chr = buf[i];
-    if (chr < 0x80) {
-      total_bytes += 1;
-    } else if (chr < 0x800) {
-      total_bytes += 2;
-    } else {
-      total_bytes += 3;
-    }
-    // TODO: Handle UTF-16 code points that take two entries.
-  }
-  return (int) total_bytes;
+  return nbytes;
 }
 
 static void print_utf16(uint16_t *temp_buf, size_t buf_len) {
-  if ((temp_buf[0] & 0xff) == 0) {
-    return;// empty
+  // bLength comes from the device: below 2 it holds no character, and it may claim more than temp_buf holds
+  size_t const desc_len = (size_t) (temp_buf[0] & 0xffu);
+  size_t utf16_len = (desc_len >= 2) ? (desc_len - 2) / sizeof(uint16_t) : 0;
+  if (utf16_len > buf_len - 1) {
+    utf16_len = buf_len - 1;
   }
-  size_t utf16_len = ((temp_buf[0] & 0xff) - 2) / sizeof(uint16_t);
-  size_t utf8_len = (size_t) _count_utf8_bytes(temp_buf + 1, utf16_len);
-  _convert_utf16le_to_utf8(temp_buf + 1, utf16_len, (uint8_t *) temp_buf, sizeof(uint16_t) * buf_len);
-  ((uint8_t*) temp_buf)[utf8_len] = '\0';
 
-  cdc_printf("%s", (char*) temp_buf);
+  // Convert through a separate chunk buffer: UTF-8 written back into temp_buf would overwrite UTF-16 not read yet
+  enum { CHUNK_CHARS = 8 };
+  uint8_t utf8[3 * CHUNK_CHARS + 1];
+  for (size_t i = 0; i < utf16_len; i += CHUNK_CHARS) {
+    size_t const nchars = TU_MIN(utf16_len - i, (size_t) CHUNK_CHARS);
+    size_t const utf8_len = _convert_utf16le_to_utf8(temp_buf + 1 + i, nchars, utf8, sizeof(utf8));
+    utf8[utf8_len] = '\0';
+    cdc_printf("%s", (char *) utf8);
+  }
 }
 
 //--------------------------------------------------------------------+
@@ -380,9 +386,9 @@ static void print_utf16(uint16_t *temp_buf, size_t buf_len) {
     main();
   }
 #else
-  // Increase stack size when debug log is enabled
-  #define USBD_STACK_SIZE    (configMINIMAL_STACK_SIZE * (CFG_TUSB_DEBUG ? 4 : 2))
-  #define USBH_STACK_SIZE    (configMINIMAL_STACK_SIZE * (CFG_TUSB_DEBUG ? 4 : 2))
+  // Increase stack size when debug log or SYSVIEW instrumentation is enabled
+  #define USBD_STACK_SIZE    (configMINIMAL_STACK_SIZE * (BOARD_STACK_INSTRUMENTED ? 4 : 2))
+  #define USBH_STACK_SIZE    (configMINIMAL_STACK_SIZE * (BOARD_STACK_INSTRUMENTED ? 4 : 2))
 #endif
 
 #define MAIN_STACK_SIZE    (configMINIMAL_STACK_SIZE*4)

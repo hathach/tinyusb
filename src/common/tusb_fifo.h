@@ -1,26 +1,7 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 Ha Thach (tinyusb.org)
- * Copyright (c) 2020 Reinhard Panhuber - rework to unmasked pointers
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-FileCopyrightText: Copyright (c) 2020 Reinhard Panhuber
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -41,7 +22,15 @@ extern "C" {
 // mutex is only needed for RTOS. For OS None, we don't get preempted
 #define CFG_FIFO_MUTEX      OSAL_MUTEX_REQUIRED
 
-#define CFG_TUSB_FIFO_HWFIFO_API (CFG_TUD_EDPT_DEDICATED_HWFIFO || CFG_TUH_EDPT_DEDICATED_HWFIFO)
+#ifndef CFG_TUSB_FIFO_HWFIFO_API
+  #define CFG_TUSB_FIFO_HWFIFO_API (CFG_TUD_EDPT_DEDICATED_HWFIFO || CFG_TUH_EDPT_DEDICATED_HWFIFO)
+#endif
+
+// tu_fifo <-> hardware FIFO copies (tu_hwfifo_write_from_fifo/tu_hwfifo_read_to_fifo): only device FIFO
+// transfers make them, the host stack moves linear buffers (tu_hwfifo_read/tu_hwfifo_write). Derived from the two
+// options above, not an option itself: overriding it would drop the access mode while FIFO transfers are in use,
+// or ask for a hardware FIFO API that is not built
+#define CFG_TUSB_FIFO_HWFIFO_XFER (CFG_TUSB_FIFO_HWFIFO_API && CFG_TUD_EDPT_XFER_FIFO)
 
 #ifndef CFG_TUSB_FIFO_HWFIFO_DATA_STRIDE
   #define CFG_TUSB_FIFO_HWFIFO_DATA_STRIDE 0
@@ -99,22 +88,17 @@ extern "C" {
  *    This occurs when we continue to write after 1st overflowed to 2nd overflowed. e.g:
  *      write(3), write(1), write(2)
  *    This must be prevented since it will cause unrecoverable state, in above example
- *    if not handled the fifo will be empty instead of continue-to-be full. Since we must not modify
- *    read index in write() function, which cause race condition. We will re-position write index so that
- *    after data is written it is a full fifo i.e W = depth - R
+ *    if not handled the write index catches up with the read index and the fifo reads as empty instead of
+ *    continue-to-be full. Since we must not modify read index in write() function, which cause race condition,
+ *    the data is written at the write index as usual, then the write index is moved back by one depth i.e it
+ *    still points to the same location. The fifo is full and holds the last depth items in order.
  *
- *      re-position W = 1 before write(2)
- *      Note: we should also move data from mem[3] to read index as well, but deliberately skipped here
- *      since it is an expensive operation !!!
- *                  |
- *      -------------------------
- *      | R | W | 2 | 3 | 4 | 5 |
- *
- *      perform write(2), result is still a full fifo.
- *
- *                  |
- *      -------------------------
- *      | R | 1 | 2 | W | 4 | 5 |
+ * Overwritable mode and concurrency: an overwriting write() only holds the write mutex, and it may overwrite items
+ * that a concurrent read()/peek() (holding the read mutex or running in another context e.g. ISR) is copying out.
+ * The data read in that case can be torn i.e a mix of old and new items. The write index is also derived from a
+ * snapshot of the read index, so if read()/peek() re-positions the read index meanwhile, the item count can end up
+ * wrong and some items may be skipped or replayed. A write that does not overflow is not affected.
+ * Use overwritable mode only when losing/tearing the oldest data on overflow is acceptable.
  */
 typedef struct {
   uint8_t *buffer;              // buffer pointer

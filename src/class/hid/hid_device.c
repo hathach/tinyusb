@@ -1,25 +1,6 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 Ha Thach (tinyusb.org)
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -45,6 +26,7 @@ typedef struct {
   uint8_t ep_out;       // optional Out endpoint
   uint8_t itf_protocol; // Boot mouse or keyboard
 
+  uint16_t out_xfer_len; // OUT arm length: the whole packets that fit CFG_TUD_HID_EP_BUFSIZE
   uint16_t report_desc_len;
   uint8_t protocol_mode; // Boot (0) or Report protocol (1)
   uint8_t idle_rate;     // up to application to handle idle rate
@@ -223,10 +205,7 @@ void hidd_reset(uint8_t rhport) {
 uint16_t hidd_open(uint8_t rhport, tusb_desc_interface_t const *desc_itf, uint16_t max_len) {
   TU_VERIFY(TUSB_CLASS_HID == desc_itf->bInterfaceClass, 0);
 
-  // len = interface + hid + n*endpoints
-  uint16_t const drv_len = (uint16_t) (sizeof(tusb_desc_interface_t) + sizeof(tusb_hid_descriptor_hid_t) +
-                                       desc_itf->bNumEndpoints * sizeof(tusb_desc_endpoint_t));
-  TU_ASSERT(max_len >= drv_len, 0);
+  const uint8_t *desc_end = (const uint8_t *)desc_itf + max_len;
 
   // Find available interface
   hidd_interface_t *p_hid;
@@ -240,16 +219,40 @@ uint16_t hidd_open(uint8_t rhport, tusb_desc_interface_t const *desc_itf, uint16
   TU_ASSERT(hid_id < CFG_TUD_HID, 0);
   hidd_epbuf_t *p_epbuf = &_hidd_epbuf[hid_id];
 
-  uint8_t const *p_desc = (uint8_t const *)desc_itf;
-
   //------------- HID descriptor -------------//
-  p_desc = tu_desc_next(p_desc);
-  TU_ASSERT(HID_DESC_TYPE_HID == tu_desc_type(p_desc), 0);
+  const uint8_t *p_desc = tu_desc_next(desc_itf);
+  TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_hid_descriptor_hid_t)) &&
+              HID_DESC_TYPE_HID == tu_desc_type(p_desc),
+            0);
   p_hid->hid_descriptor = (tusb_hid_descriptor_hid_t const *)p_desc;
 
   //------------- Endpoint Descriptor -------------//
-  p_desc = tu_desc_next(p_desc);
-  TU_ASSERT(usbd_open_edpt_pair(rhport, p_desc, desc_itf->bNumEndpoints, TUSB_XFER_INTERRUPT, &p_hid->ep_out, &p_hid->ep_in), 0);
+  const tusb_desc_endpoint_t *desc_epout;
+  const tusb_desc_endpoint_t *desc_epin;
+  p_desc = tu_desc_edpt_pair_parse(tu_desc_next(p_desc), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_INTERRUPT,
+                                   &desc_epout, &desc_epin);
+  TU_VERIFY(p_desc, 0);    // the parser asserted
+  TU_ASSERT(desc_epin, 0); // Interrupt IN is required, Interrupt OUT is optional (HID 1.11 4.4)
+
+  if (desc_epout != NULL) {
+    // The OUT transfer is armed as the whole buffer, CFG_TUD_HID_EP_BUFSIZE, which must hold a packet of the endpoint:
+    // else a full packet writes past it on a controller that stores whole packets (TUP_DCD_EDPT_OUT_WHOLE_PACKET, e.g.
+    // dwc2 DMA), and is cut short, losing the end of the report, on the others. Failing here fails the open, so
+    // SET_CONFIGURATION stalls. A whole-packet controller is armed with the whole packets that fit the buffer: with a
+    // buffer that is not a multiple of the packet size, a report longer than those arrives in two callbacks
+    TU_ASSERT(TUD_VALIDATE_BASIC(tu_edpt_rx_buf_fits(desc_epout, CFG_TUD_HID_EP_BUFSIZE, false)), 0);
+    p_hid->out_xfer_len = CFG_TUD_HID_EP_BUFSIZE;
+  #if TUP_DCD_EDPT_OUT_WHOLE_PACKET
+    uint16_t const ep_mps = tu_edpt_packet_size(desc_epout);
+    TU_ASSERT(ep_mps > 0, 0); // divides below
+    p_hid->out_xfer_len = (uint16_t) (CFG_TUD_HID_EP_BUFSIZE - (CFG_TUD_HID_EP_BUFSIZE % ep_mps));
+  #endif
+    TU_ASSERT(usbd_edpt_open(rhport, desc_epout), 0);
+    p_hid->ep_out = desc_epout->bEndpointAddress;
+  }
+
+  TU_ASSERT(usbd_edpt_open(rhport, desc_epin), 0);
+  p_hid->ep_in = desc_epin->bEndpointAddress;
 
   if (desc_itf->bInterfaceSubClass == HID_SUBCLASS_BOOT) {
     p_hid->itf_protocol = desc_itf->bInterfaceProtocol;
@@ -261,9 +264,11 @@ uint16_t hidd_open(uint8_t rhport, tusb_desc_interface_t const *desc_itf, uint16
   // Use offsetof to avoid pointer to the odd/misaligned address
   p_hid->report_desc_len = tu_unaligned_read16((uint8_t const *)p_hid->hid_descriptor + offsetof(tusb_hid_descriptor_hid_t, wReportLength));
 
+  const uint16_t drv_len = (uint16_t)(p_desc - (const uint8_t *)desc_itf);
+
   // Prepare for output endpoint
   if (p_hid->ep_out) {
-    TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, CFG_TUD_HID_EP_BUFSIZE, false), drv_len);
+    TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, p_hid->out_xfer_len, false), drv_len);
   }
 
   return drv_len;
@@ -315,8 +320,10 @@ bool hidd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
             xferlen++;
           }
 
-          xferlen += tud_hid_get_report_cb(hid_itf, report_id, (hid_report_type_t) report_type, report_buf, req_len);
-          TU_ASSERT(xferlen > 0);
+          const uint16_t report_len =
+            tud_hid_get_report_cb(hid_itf, report_id, (hid_report_type_t) report_type, report_buf, req_len);
+          TU_VERIFY(report_len > 0); // 0 stalls the request, report ID prefix or not
+          xferlen += report_len;
 
           tud_control_xfer(rhport, request, p_epbuf->ctrl, xferlen);
         }
@@ -413,7 +420,7 @@ bool hidd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_
     }
 
     // prepare for new transfer
-    TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, CFG_TUD_HID_EP_BUFSIZE, false));
+    TU_ASSERT(usbd_edpt_xfer(rhport, p_hid->ep_out, p_epbuf->epout, p_hid->out_xfer_len, false));
   }
 
   return true;

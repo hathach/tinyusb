@@ -24,22 +24,37 @@ jobs:
 
     - name: Get Dependencies
       run: |
-        gem install ceedling
+        # pinned: 1.1.0 breaks mock preprocessing on this project ("Failed to read
+        # _build/test/preprocess/.../raw/*.h for comment stripping"); revisit on next release
+        gem install ceedling -v 1.0.1
         #cd test/unit-test
         #ceedling test:all
 
+    # the hil-test, change-impact-test and claude-scripts hooks import test/hil/helper/hil_lock.py,
+    # which refuses to load without agentrc at the commit test/hil/agentrc.json pins
+    - name: Get the board-lock dependency
+      run: python3 test/hil/helper/agentrc.py fetch
+
+    # runs --all-files, so the hil-test hook fires here regardless of its `files:` scope
     - name: Run pre-commit
       uses: pre-commit/action@v3.0.1
 
-    - name: Build Fuzzer
+    - name: Fuzz
       run: |
-        sudo apt install libc++-dev libc++abi-dev
-        clang --version
-        export CC=clang
-        export CXX=clang++
-        fuzz_harness=$(ls -d test/fuzz/device/*/)
-        for h in $fuzz_harness
-        do
-          make -C $h get-deps
-          make -C $h all
+        # lwIP headers are the harnesses' only external source dependency
+        python3 tools/get_deps.py lib/lwip
+        cmake -S test/fuzz -B test/fuzz/_build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+        cmake --build test/fuzz/_build --parallel
+        ctest --test-dir test/fuzz/_build --output-on-failure
+        # each configured harness has a <name>_seed_replay test; a directory can build several (msch_open_none)
+        targets=$(ctest --test-dir test/fuzz/_build -N | sed -n 's/^ *Test *#[0-9]*: \(.*\)_seed_replay$/\1/p')
+        [ -n "$targets" ] || { echo "no fuzz targets configured"; exit 1; }
+        pids=""
+        for h in $targets; do
+          test/fuzz/_build/$h -max_total_time=10 test/fuzz/_build/corpus/$h > fuzz-$h.log 2>&1 &
+          pids="$pids $!"
         done
+        rc=0
+        for p in $pids; do wait $p || rc=1; done
+        if [ $rc -ne 0 ]; then cat fuzz-*.log; else tail -n 3 fuzz-*.log; fi
+        exit $rc

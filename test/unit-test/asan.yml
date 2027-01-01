@@ -1,0 +1,13 @@
+# Opt-in AddressSanitizer build for the unit tests. Some descriptor parser tests only fail
+# under a sanitizer when a bounds check regresses. MinGW gcc has no ASan runtime, so this is
+# not on by default. Run it with:
+#   ceedling --mixin=asan.yml test:all
+---
+:flags:
+  :test:
+    :compile:
+      "*":
+        - -fsanitize=address
+    :link:
+      "*":
+        - -fsanitize=address

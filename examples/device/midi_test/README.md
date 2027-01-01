@@ -20,8 +20,8 @@ Notable `tusb_config.h` settings:
 
 ```c
 #define CFG_TUD_MIDI              1
-#define CFG_TUD_MIDI_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
-#define CFG_TUD_MIDI_TX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#define CFG_TUD_MIDI_RX_BUFSIZE   TUD_EPSIZE_BULK_MAX
+#define CFG_TUD_MIDI_TX_BUFSIZE   TUD_EPSIZE_BULK_MAX
 ```
 
 ## Building

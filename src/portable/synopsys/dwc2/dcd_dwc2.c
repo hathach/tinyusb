@@ -1,28 +1,9 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2019 William D. Jones
- * Copyright (c) 2019 Ha Thach (tinyusb.org)
- * Copyright (c) 2020 Jan Duempelmann
- * Copyright (c) 2020 Reinhard Panhuber
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2019 William D. Jones
+ * SPDX-FileCopyrightText: Copyright (c) 2019 Ha Thach (tinyusb.org)
+ * SPDX-FileCopyrightText: Copyright (c) 2020 Jan Duempelmann
+ * SPDX-FileCopyrightText: Copyright (c) 2020 Reinhard Panhuber
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -33,6 +14,10 @@
 
 #if !(CFG_TUD_DWC2_SLAVE_ENABLE || CFG_TUD_DWC2_DMA_ENABLE)
 #error DWC2 require either CFG_TUD_DWC2_SLAVE_ENABLE or CFG_TUD_DWC2_DMA_ENABLE to be enabled
+#endif
+
+#if CFG_TUD_DWC2_PTI_ENABLE && !CFG_TUD_DWC2_DMA_ENABLE
+#error CFG_TUD_DWC2_PTI_ENABLE requires CFG_TUD_DWC2_DMA_ENABLE (Buffer DMA)
 #endif
 
 // Debug level for DWC2
@@ -51,6 +36,7 @@ typedef struct {
   tu_fifo_t* ff;
   uint16_t total_len;
   uint16_t max_size;
+  uint16_t rx_remaining; // slave OUT: bytes the transfer has left, a longer packet is cut to it
   uint8_t interval;
   uint8_t iso_retry; // ISO retry counter
 } xfer_ctl_t;
@@ -59,13 +45,30 @@ typedef struct {
 static xfer_ctl_t xfer_status[DWC2_EP_MAX][2];
 #define XFER_CTL_BASE(_ep, _dir) (&xfer_status[_ep][_dir])
 
+// Allocated OUT packets that size the shared RX FIFO, in words
 typedef struct {
+  uint16_t largest;      // largest OUT packet of any endpoint, EP0 included
+  uint16_t bulk;         // largest bulk OUT packet
+  uint16_t periodic[2];  // 2 largest periodic (isochronous, interrupt) OUT packets
+  uint16_t periodic_sum; // sum of (packet + 1) of all periodic OUT endpoints
+} dfifo_rx_t;
+
+// Opt-in SETUP DMA guard, see CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE and the setup buffer layout below
+#define DWC2_SETUP_GUARD_ENABLE (CFG_TUD_DWC2_DMA_ENABLE && CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE > 0)
+
+typedef struct {
+  #if DWC2_SETUP_GUARD_ENABLE
+  tusb_rhport_init_t rh_init;
+  bool setup_dma_recovery_pending;
+  #endif
+
   // EP0 transfers are limited to 1 packet - larger sizes has to be split
   uint16_t ep0_pending[2];  // Index determines direction as tusb_dir_t type
   uint16_t dfifo_top;      // top free location in DFIFO in words
-
-  // Number of IN endpoints active
-  uint8_t allocated_epin_count;
+  uint16_t tx_allocated;   // bitmap of IN endpoints holding a TX FIFO in this configuration
+  uint16_t rx_periodic;    // bitmap of periodic OUT endpoints counted in rx.periodic_sum
+  uint8_t  tx_fifo_count;  // implemented TX FIFOs, 0 = not limited
+  dfifo_rx_t rx;
 
   // SOF enabling flag - required for SOF to not get disabled in ISR when SOF was enabled by
   bool sof_en;
@@ -73,16 +76,35 @@ typedef struct {
 
 static dcd_data_t _dcd_data;
 
-// DMA receives up to 3 back-to-back SETUP packets (3 x 8 bytes), Slave mode only needs 1 packet (8 bytes)
+/*
+ * DMA receives up to 3 back-to-back SETUP packets (3 x 8 bytes), Slave mode only needs 1 packet (8 bytes).
+ *
+ * Opt-in workaround (CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE > 0) for the Synopsys DWC2 Buffer-DMA erratum
+ * "Device Controller does not drop short SETUP packets": more than three back-to-back SETUP packets, with at least
+ * one malformed packet shorter than 5 bytes, can rewind DOEPDMA0 below the address programmed by software, so the
+ * next SETUP is written before the DMA area, corrupting unrelated memory. A guard is reserved before the normal
+ * three-packet area and DOEPDMA0 is programmed at setup_buffer_data:
+ *
+ *   setup_buffer:      [ GUARD_SIZE guard ][ 3 x 8-byte SETUP packets ]
+ *                                            ^
+ *                                            setup_buffer_data / DOEPDMA0
+ *
+ * The guard only absorbs the rewind until the Back2BackSETup interrupt is serviced: a finite guard cannot contain an
+ * unbounded stream of malicious SETUP packets while the interrupt is blocked. Size it from the worst interrupt latency.
+ */
 #if CFG_TUD_DWC2_DMA_ENABLE
-  #define DWC2_SETUP_BUFFER_SIZE 24
+  #define DWC2_SETUP_BUFFER_OFFSET CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE
+  #define DWC2_SETUP_BUFFER_SIZE   (DWC2_SETUP_BUFFER_OFFSET + 24)
+  TU_VERIFY_STATIC(CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE % 8 == 0, "CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE must be a multiple of 8");
 #else
-  #define DWC2_SETUP_BUFFER_SIZE 8
+  #define DWC2_SETUP_BUFFER_OFFSET 0
+  #define DWC2_SETUP_BUFFER_SIZE   8
 #endif
 
 CFG_TUD_MEM_SECTION static struct {
   TUD_EPBUF_DEF(setup_buffer, DWC2_SETUP_BUFFER_SIZE);
 } _dcd_usbbuf;
+static uint8_t * const setup_buffer_data = _dcd_usbbuf.setup_buffer + DWC2_SETUP_BUFFER_OFFSET;
 
 static tud_configure_dwc2_t _tud_cfg = CFG_TUD_CONFIGURE_DWC2_DEFAULT;
 
@@ -134,6 +156,32 @@ TU_ATTR_ALWAYS_INLINE static inline bool dma_device_enabled(const dwc2_regs_t* d
   return CFG_TUD_DWC2_DMA_ENABLE && ghwcfg2.arch == GHWCFG2_ARCH_INTERNAL_DMA;
 }
 
+// Periodic Transfer Interrupt: DCTL.IgnrFrmNum in Buffer DMA only (not Slave, not thresholding)
+TU_ATTR_ALWAYS_INLINE static inline bool pti_device_enabled(const dwc2_regs_t* dwc2) {
+#if CFG_TUD_DWC2_PTI_ENABLE
+  return dma_device_enabled(dwc2);
+#else
+  (void) dwc2;
+  return false;
+#endif
+}
+
+static void pti_configure(dwc2_regs_t* dwc2) {
+#if CFG_TUD_DWC2_PTI_ENABLE
+  if (!dma_device_enabled(dwc2)) {
+    return;
+  }
+  dwc2->dctl |= DCTL_IGNRFRMNUM;
+  const dwc2_ghwcfg4_t ghwcfg4 = {.value = dwc2->ghwcfg4};
+  // Explicitly disable AHB thresholding (defensive programming only)
+  if (ghwcfg4.dedicated_fifos) {
+    dwc2->dthrctl &= (uint32_t) ~(DTHRCTL_NONISOTHREN | DTHRCTL_ISOTHREN | DTHRCTL_RXTHREN);
+  }
+#else
+  (void) dwc2;
+#endif
+}
+
 static void dma_setup_prepare(uint8_t rhport) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
 
@@ -145,7 +193,7 @@ static void dma_setup_prepare(uint8_t rhport) {
 
   // Receive back-to-back setup packets
   dwc2->epout[0].doeptsiz = (3 << DOEPTSIZ_STUPCNT_Pos);
-  dwc2->epout[0].doepdma = (uintptr_t) _dcd_usbbuf.setup_buffer;
+  dwc2->epout[0].doepdma = (uintptr_t) setup_buffer_data;
   dwc2->epout[0].doepctl |= DOEPCTL_EPENA | DOEPCTL_USBAEP;
 }
 
@@ -164,7 +212,8 @@ static void dma_setup_prepare(uint8_t rhport) {
       - Buffer DMA mode: 1 word per endpoint direction
       - Scatter/Gather DMA mode: 4 words per endpoint direction
   - TX FIFO: one fifo for each IN endpoint. Size is dynamic depending on packet size, starting from top with EP0 IN.
-  - Shared RX FIFO: a shared fifo for all OUT endpoints. Typically, can hold up to 2 packets of the largest EP size.
+  - Shared RX FIFO: a shared fifo for all OUT endpoints. Holds the largest packet, or the 2 largest bulk/periodic packets;
+    in high-speed Slave mode also one packet of every periodic endpoint.
 
   We allocate TX FIFOs from top to bottom (using a top pointer), this to allow the RX FIFO to grow dynamically, which is
   possible since the free space is located between the RX and TX FIFOs.
@@ -192,16 +241,80 @@ static void dma_setup_prepare(uint8_t rhport) {
     - 13 for setup packets + control words (up to 3 setup packets).
     - 1 for global NAK (not required/used here).
     - Largest-EPsize/4 + 1. (FS: 64 bytes, HS: 512 bytes). Recommended is  "2 x (Largest-EPsize/4 + 1)"
-    - 2 for each used OUT endpoint.
+      and required with a high-bandwidth endpoint or multiple isochronous endpoints.
+    - 2 for each OUT endpoint of the hardware configuration including EP0, not only the active ones.
 
-    Therefore, GRXFSIZ = 13 + 1 + 2 x (Largest-EPsize/4 + 1) + 2 x EPOUTnum
+  The core accepts an OUT packet only while the free space can hold that endpoint's max packet size, so the RX FIFO must
+  hold at least the largest packet. 2 x Largest-EPsize is not always needed: a second packet is only reserved for
+  packets that can arrive back-to-back. Periodic (isochronous, interrupt) endpoints are scheduled first in each
+  (micro)frame so 2 of them can arrive back-to-back, and an isochronous packet refused for lack of space is lost. A bulk
+  endpoint can receive back-to-back packets and counts twice for throughput. EP0 only needs to fit: control packets are
+  scheduled after periodic ones and are assumed to be drained before the next (micro)frame, i.e. the USB interrupt is
+  not blocked for that long. High-bandwidth OUT endpoints are not supported.
+
+  In high-speed Slave mode the CPU pops the RX FIFO about as fast as the bus fills it (measured on STM32U5A5: 1024 bytes
+  take ~18 us vs a ~21 us transaction), so 2 packets leave almost no margin when more periodic packets follow in the
+  same microframe: a refused periodic packet is lost (isochronous) or only retried next interval (interrupt). It
+  therefore reserves one packet of every periodic endpoint. At full speed a packet takes much longer on the bus than to
+  pop, and 2 packets leave ~50 us for the USB interrupt (measured on STM32F407 OTG_FS), enough when its priority is
+  right. With Buffer DMA, 2 packets measured as good as master.
+
+  Therefore, in words with each packet = max packet size / 4 rounded up:
+
+    GRXFSIZ = 13 + 1 + max(L + 1, (P1 + 1) + (P2 + 1), HS Slave mode ? S : 0) + 2 x EPOUTnum
+
+    - L: largest OUT packet of any endpoint, EP0 included
+    - P1, P2: the 2 largest of {B, B, I1, I2}, with B the largest bulk packet (counted twice) and I1, I2 the 2 largest
+      periodic packets
+    - S: sum of (packet + 1) over all periodic OUT endpoints
+    - EPOUTnum: OUT endpoints of the hardware configuration (ep_count)
+
+  As for TX FIFOs, each endpoint is allocated once per configuration: isochronous endpoints with alternate settings
+  preallocate their largest packet with dcd_edpt_iso_alloc() and are switched with dcd_edpt_iso_activate().
 */
 
-TU_ATTR_ALWAYS_INLINE static inline uint16_t calc_device_grxfsiz(uint16_t largest_ep_size, uint8_t ep_count) {
-  return (uint16_t)(13 + 1 + 2 * ((largest_ep_size / 4) + 1) + 2 * ep_count);
+static uint16_t calc_device_grxfsiz(const dfifo_rx_t* rx, uint8_t ep_count, bool sum_periodic) {
+  // 2 largest of {B, B, I1, I2}
+  uint16_t p1 = rx->bulk;
+  uint16_t p2 = rx->bulk;
+  if (rx->periodic[0] > rx->bulk) {
+    p1 = rx->periodic[0];
+    p2 = tu_max16(rx->bulk, rx->periodic[1]);
+  }
+  const uint16_t pair = (uint16_t) ((p1 != 0 ? p1 + 1 : 0) + (p2 != 0 ? p2 + 1 : 0));
+
+  uint16_t pkt_sz = tu_max16((uint16_t) (rx->largest + 1), pair);
+  if (sum_periodic) {
+    pkt_sz = tu_max16(pkt_sz, rx->periodic_sum);
+  }
+  return (uint16_t) (13 + 1 + pkt_sz + 2 * ep_count);
 }
 
-static bool dfifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, bool is_bulk) {
+// Number of TX FIFOs, 0 = not limited. With dedicated TX FIFOs there is one per IN endpoint of the hardware
+// configuration, GHWCFG4.INEps + 1 (DIEPTXFn exists for n = 1..INEps, Databook v4.20a), e.g. nRF54H20 has 8 IN of
+// 16 endpoints. ep_in_count overrides a register that overstates it (ESP32-S2/S3: 5 FIFOs). GD32VF103 has no usable
+// GHWCFG registers, and shared-FIFO cores (AT32F415) do not index a FIFO per endpoint.
+static uint8_t dfifo_tx_count(uint8_t rhport) {
+  uint8_t count = _dwc2_controller[rhport].ep_in_count;
+  #if !TU_CHECK_MCU(OPT_MCU_GD32VF103)
+  const dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  const dwc2_ghwcfg4_t ghwcfg4 = {.value = dwc2->ghwcfg4};
+  if (ghwcfg4.dedicated_fifos) {
+    const uint8_t in_eps = (uint8_t) (ghwcfg4.num_dev_in_eps + 1);
+    if (count == 0 || in_eps < count) {
+      count = in_eps;
+    }
+  }
+  #endif
+  return count;
+}
+
+// TX FIFO number is the IN endpoint number
+TU_ATTR_ALWAYS_INLINE static inline bool dfifo_tx_exists(uint8_t fnum) {
+  return _dcd_data.tx_fifo_count == 0 || fnum < _dcd_data.tx_fifo_count;
+}
+
+static bool dfifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, uint8_t xfer_type) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
   const dwc2_controller_t* dwc2_controller = &_dwc2_controller[rhport];
   const uint8_t ep_count = dwc2_controller->ep_count;
@@ -213,38 +326,74 @@ static bool dfifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, b
   uint16_t fifo_size = (uint16_t)tu_div_ceil(packet_size, 4);
   if (dir == TUSB_DIR_OUT) {
     // Calculate required size of RX FIFO
-    const uint16_t new_sz = calc_device_grxfsiz(4 * fifo_size, ep_count);
+    dfifo_rx_t rx = _dcd_data.rx;
+    rx.largest = tu_max16(rx.largest, fifo_size);
+    if (xfer_type == TUSB_XFER_BULK) {
+      rx.bulk = tu_max16(rx.bulk, fifo_size);
+    } else if (xfer_type == TUSB_XFER_ISOCHRONOUS || xfer_type == TUSB_XFER_INTERRUPT) {
+      // An endpoint re-opened without close (SET_INTERFACE) is counted once per configuration. Re-opening it with a
+      // larger packet is not supported: an isochronous one reserves its largest with dcd_edpt_iso_alloc().
+      if (!tu_bit_test(_dcd_data.rx_periodic, epnum)) {
+        rx.periodic_sum = (uint16_t) (rx.periodic_sum + fifo_size + 1);
+      }
+      if (fifo_size > rx.periodic[0]) {
+        rx.periodic[1] = rx.periodic[0];
+        rx.periodic[0] = fifo_size;
+      } else if (fifo_size > rx.periodic[1]) {
+        rx.periodic[1] = fifo_size;
+      }
+    }
+    const dwc2_dsts_t dsts = {.value = dwc2->dsts};
+    const bool sum_periodic = !dma_device_enabled(dwc2) && dsts.enum_speed == DCFG_SPEED_HIGH;
+    const uint16_t new_sz = calc_device_grxfsiz(&rx, ep_count, sum_periodic);
 
     // If size_rx needs to be extended check if there is enough free space
     if (dwc2->grxfsiz < new_sz) {
+      if (new_sz > _dcd_data.dfifo_top) {
+        // HS Slave mode reserves a packet of every periodic OUT endpoint, Buffer DMA only the 2 largest
+        const dwc2_ghwcfg2_t ghwcfg2 = {.value = dwc2->ghwcfg2};
+        const bool dma_hint = !dma_device_enabled(dwc2) && ghwcfg2.arch == GHWCFG2_ARCH_INTERNAL_DMA;
+        TU_LOG1("DWC2: EP %02X needs %u words of RX FIFO, only %u free%s\r\n", ep_addr, new_sz, _dcd_data.dfifo_top,
+                dma_hint ? ", try CFG_TUD_DWC2_DMA_ENABLE" : "");
+        (void) dma_hint;
+      }
       TU_ASSERT(new_sz <= _dcd_data.dfifo_top);
       dwc2->grxfsiz = new_sz; // Enlarge RX FIFO
     }
+    _dcd_data.rx = rx;
+    if (xfer_type == TUSB_XFER_ISOCHRONOUS || xfer_type == TUSB_XFER_INTERRUPT) {
+      _dcd_data.rx_periodic |= (uint16_t) TU_BIT(epnum);
+    }
   } else {
-    // Check IN endpoints concurrently active limit
-    if(0 != dwc2_controller->ep_in_count) {
-      TU_ASSERT(_dcd_data.allocated_epin_count < dwc2_controller->ep_in_count);
-      _dcd_data.allocated_epin_count++;
+    if (!dfifo_tx_exists(epnum)) {
+      // Only interrupt IN may open without one, e.g. arduino-esp32's never-sent CDC notification 0x85 on ESP32-S2/S3;
+      // a bulk/iso data endpoint would accept bytes it can never send
+      TU_ASSERT(xfer_type == TUSB_XFER_INTERRUPT);
+      TU_LOG1("DWC2: EP %02X has no TX FIFO, transfers will be refused\r\n", ep_addr);
+      return true;
     }
 
     // Enable double buffering if configured, only effective for non-periodic endpoints
     // Since we queue only 1 control transfer at a time, it's only applicable for bulk IN endpoints
-    if (((_tud_cfg.bm_double_buffered & (1 << epnum)) != 0) && epnum > 0 && is_bulk) {
+    if (((_tud_cfg.bm_double_buffered & (1 << epnum)) != 0) && epnum > 0 && xfer_type == TUSB_XFER_BULK) {
       fifo_size *= 2;
+    }
+
+    // Both TXFD and TXSA are in unit of 32-bit words. DIEPTXF starts at FIFO #1.
+    volatile uint32_t* txf = (epnum == 0) ? &dwc2->dieptxf0 : &dwc2->dieptxf[epnum - 1];
+
+    // An endpoint re-opened without close (e.g. video SET_INTERFACE on a bulk endpoint) keeps its FIFO. Re-opening it
+    // with a larger packet is not supported.
+    if (tu_bit_test(_dcd_data.tx_allocated, epnum)) {
+      TU_ASSERT(fifo_size <= (uint16_t) (*txf >> DIEPTXF_INEPTXFD_Pos));
+      return true;
     }
 
     // Check if free space is available
     TU_ASSERT(_dcd_data.dfifo_top >= fifo_size + dwc2->grxfsiz);
     _dcd_data.dfifo_top -= fifo_size;
-    // TU_LOG(DWC2_DEBUG, "    TX FIFO %u: allocated %u words at offset %u\r\n", epnum, fifo_size, dfifo_top);
-
-    // Both TXFD and TXSA are in unit of 32-bit words.
-    if (epnum == 0) {
-      dwc2->dieptxf0 = ((uint32_t) fifo_size << DIEPTXF0_TX0FD_Pos) | _dcd_data.dfifo_top;
-    } else {
-      // DIEPTXF starts at FIFO #1.
-      dwc2->dieptxf[epnum - 1] = ((uint32_t) fifo_size << DIEPTXF_INEPTXFD_Pos) | _dcd_data.dfifo_top;
-    }
+    _dcd_data.tx_allocated |= (uint16_t) TU_BIT(epnum);
+    *txf = ((uint32_t) fifo_size << DIEPTXF_INEPTXFD_Pos) | _dcd_data.dfifo_top;
   }
 
   return true;
@@ -253,10 +402,15 @@ static bool dfifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size, b
 static void dfifo_device_init(uint8_t rhport) {
   const dwc2_controller_t* dwc2_controller = &_dwc2_controller[rhport];
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
-  dwc2->grxfsiz = calc_device_grxfsiz(CFG_TUD_ENDPOINT0_SIZE, dwc2_controller->ep_count);
+  tu_memclr(&_dcd_data.rx, sizeof(_dcd_data.rx));
+  _dcd_data.rx.largest = CFG_TUD_ENDPOINT0_SIZE / 4;
+  _dcd_data.rx_periodic = 0;
+  _dcd_data.tx_allocated = 0;
+  _dcd_data.tx_fifo_count = dfifo_tx_count(rhport);
 
   // Scatter/Gather DMA mode is not yet supported. Buffer DMA only need 1 words per endpoint direction
   const bool is_dma = dma_device_enabled(dwc2);
+  dwc2->grxfsiz = calc_device_grxfsiz(&_dcd_data.rx, dwc2_controller->ep_count, false);
   _dcd_data.dfifo_top = dwc2_controller->otg_dfifo_depth;
   if (is_dma) {
     _dcd_data.dfifo_top -= 2 * dwc2_controller->ep_count;
@@ -264,7 +418,7 @@ static void dfifo_device_init(uint8_t rhport) {
   dwc2->gdfifocfg = ((uint32_t) _dcd_data.dfifo_top << GDFIFOCFG_EPINFOBASE_SHIFT) | _dcd_data.dfifo_top;
 
   // Allocate FIFO for EP0 IN
-  (void) dfifo_alloc(rhport, 0x80, CFG_TUD_ENDPOINT0_SIZE, false);
+  (void) dfifo_alloc(rhport, 0x80, CFG_TUD_ENDPOINT0_SIZE, TUSB_XFER_CONTROL);
 }
 
 
@@ -300,10 +454,12 @@ static void edpt_activate(uint8_t rhport, const tusb_desc_endpoint_t* p_endpoint
 
   dwc2_dep_t* dep = &dwc2->ep[dir == TUSB_DIR_IN ? 0 : 1][epnum];
   dep->ctl = depctl.value;
+  usbd_spin_lock(false);
   dwc2->daintmsk |= TU_BIT(epnum + DAINT_SHIFT(dir));
+  usbd_spin_unlock(false);
 }
 
-static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
+static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_isr) {
   (void) rhport;
 
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
@@ -329,7 +485,12 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
     }
 
     // Flush the FIFO, and wait until we have confirmed it cleared.
-    dfifo_flush_tx(dwc2, epnum);
+    // TxFFlsh must not overlap another core's TX FIFO write (Databook v4.20a GRSTCTL.TxFFlsh)
+    if (dfifo_tx_exists(epnum)) {
+      usbd_spin_lock(is_isr);
+      dfifo_flush_tx(dwc2, epnum);
+      usbd_spin_unlock(is_isr);
+    }
   } else {
     if (!edpt_is_enabled(dep) || epnum == 0) {
       // non-control not-enabled: stall if set
@@ -389,6 +550,9 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
   deptsiz.xfer_size = total_bytes;
   deptsiz.packet_count = num_packets;
   dep->tsiz = deptsiz.value;
+  if (dir == TUSB_DIR_OUT) {
+    xfer->rx_remaining = total_bytes;
+  }
 
   // control
   dwc2_depctl_t depctl = {.value = dep->ctl};
@@ -407,15 +571,22 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
   #if CFG_TUD_DWC2_DMA_ENABLE
   const bool is_dma = dma_device_enabled(dwc2);
   if(is_dma) {
-    if (dir == TUSB_DIR_IN && total_bytes != 0) {
-      dcd_dcache_clean(xfer->buffer, total_bytes);
+    if (total_bytes != 0) {
+      if (dir == TUSB_DIR_IN) {
+        dcd_dcache_clean(xfer->buffer, total_bytes);
+      } else {
+        // a dirty line evicted while DMA is active would overwrite the received data
+        dcd_dcache_invalidate(xfer->buffer, total_bytes);
+      }
     }
-    dep->diepdma = (uintptr_t) xfer->buffer;
+    uintptr_t dma_addr = (uintptr_t) xfer->buffer;
+    // EP0 OUT status stage has no buffer, but a SETUP received while it is armed is still DMA-written to DOEPDMA0,
+    // which must always point to memory for SETUP packets (Programming Guide v4.20a): use the setup buffer
+    if (epnum == 0 && dir == TUSB_DIR_OUT && total_bytes == 0) {
+      dma_addr = (uintptr_t) setup_buffer_data;
+    }
+    dep->diepdma = dma_addr;
     dep->diepctl = depctl.value; // enable endpoint
-    // Advance buffer pointer for EP0
-    if (epnum == 0) {
-      xfer->buffer += total_bytes;
-    }
   } else
   #endif
   {
@@ -428,7 +599,8 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
       // Enable TXFE interrupt if there are still data to be sent
       // EP0 only sends one packet at a time, so no need to check for EP0
       if ((epnum != 0) && (xfer->total_len - xferred_bytes > 0)) {
-         dwc2->diepempmsk |= (1u << epnum);
+        // callers hold usbd_spin_lock, pairs with the clear in handle_epin_slave()
+        dwc2->diepempmsk |= (1u << epnum);
       }
     }
   #endif
@@ -449,9 +621,12 @@ bool dcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 }
 
 bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
-  dwc2_clock_init(rhport, rh_init->role);
+  TU_ASSERT(dwc2_clock_init(rhport, rh_init->role));
 
   tu_memclr(&_dcd_data, sizeof(_dcd_data));
+  #if DWC2_SETUP_GUARD_ENABLE
+  _dcd_data.rh_init = *rh_init; // kept for re-initialization after a SETUP DMA rewind
+  #endif
 
   // Core Initialization
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
@@ -463,7 +638,10 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // Set device max speed
   uint32_t dcfg = dwc2->dcfg & ~DCFG_DSPD_Msk;
   if (is_hs_phy) {
-    // dcfg Highspeed's mask is 0
+    // dcfg Highspeed's mask is 0, full speed is forced on HS PHY if requested (e.g. HS-only core with UTMI)
+    if (rh_init->speed == TUSB_SPEED_FULL || !TUD_OPT_HIGH_SPEED) {
+      dcfg |= DCFG_DSPD_FS_HSPHY << DCFG_DSPD_Pos;
+    }
 
     // XCVRDLY: transceiver delay between xcvr_sel and txvalid during device chirp is required
     // when using with some PHYs such as USB334x (USB3341, USB3343, USB3346, USB3347)
@@ -478,6 +656,8 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   dcfg |= DCFG_NZLSOHSK; // send STALL back and discard if host send non-zlp during control status
   dwc2->dcfg = dcfg;
 
+  pti_configure(dwc2); // No operation if !CFG_TUD_DWC2_PTI_ENABLE
+
   dcd_disconnect(rhport);
 
   // Force device mode
@@ -490,7 +670,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   }
   dwc2->gotgctl = gotgctl;
 
-  #ifdef TUP_USBIP_DWC2_STM32
+  #if defined(TUP_USBIP_DWC2_STM32) || defined(TUP_USBIP_DWC2_APM32)
   dwc2_stm32_gccfg_cfg(dwc2, _tud_cfg.vbus_sensing, false);
   #endif
 
@@ -511,12 +691,61 @@ bool dcd_deinit(uint8_t rhport) {
   return true;
 }
 
+#if DWC2_SETUP_GUARD_ENABLE
+TU_ATTR_WEAK void tud_dwc2_setup_dma_error_cb(uint8_t rhport) {
+  (void) rhport;
+}
+
+static void dma_setup_recover(void* param) {
+  const uint8_t rhport = (uint8_t) (uintptr_t) param;
+  const tusb_rhport_init_t rh_init = _dcd_data.rh_init;
+
+  // Queued from task context so the ISR needs a single event slot (this deferred call) to start recovery
+  dcd_event_bus_signal(rhport, DCD_EVENT_UNPLUGGED, false);
+  tud_dwc2_setup_dma_error_cb(rhport);
+
+  // let the host observe the disconnect, then reset and re-initialize the core, which reconnects for enumeration
+  tusb_time_delay_ms_api(10);
+  if (!dcd_deinit(rhport) || !dcd_init(rhport, &rh_init)) {
+    TU_LOG1("DWC2: SETUP DMA recovery failed\r\n");
+    return;
+  }
+  dcd_int_enable(rhport);
+}
+
+static void dma_setup_error(uint8_t rhport) {
+  if (_dcd_data.setup_dma_recovery_pending) {
+    return;
+  }
+  _dcd_data.setup_dma_recovery_pending = true;
+  TU_LOG1("DWC2: SETUP DMA address rewind\r\n");
+
+  // Fail closed in the ISR so no further host traffic can extend the memory corruption; defer the blocking recovery.
+  // Mask the core's global interrupt as well: queue and spinlock operations re-enable the port interrupt
+  // (dcd_int_enable), but GAHBCFG.GINT stays cleared until dcd_init() sets it, so no stale interrupt, IN or OUT,
+  // is serviced and an uncleared one cannot storm while recovery is pending. A failed dcd_init() leaves it masked.
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  dwc2->gahbcfg &= ~GAHBCFG_GINT;
+  dcd_int_disable(rhport);
+  dcd_disconnect(rhport);
+  usbd_defer_func(dma_setup_recover, (void*) (uintptr_t) rhport, true);
+}
+
+// DOEPDMA0 inside the guard can only come from a rewind: the guard is never programmed as a DMA target. An address
+// below setup_buffer_data alone is not enough, a SETUP received during a control OUT data stage advances DOEPDMA0
+// from the data buffer, which may sit at a lower address.
+TU_ATTR_ALWAYS_INLINE static inline bool dma_setup_rewound(const dwc2_regs_t* dwc2) {
+  const uintptr_t doepdma = (uintptr_t) dwc2->epout[0].doepdma;
+  return doepdma >= (uintptr_t) _dcd_usbbuf.setup_buffer && doepdma < (uintptr_t) setup_buffer_data;
+}
+#endif
+
 void dcd_int_enable(uint8_t rhport) {
-  dwc2_dcd_int_enable(rhport);
+  dwc2_int_set(rhport, TUSB_ROLE_DEVICE, true);
 }
 
 void dcd_int_disable(uint8_t rhport) {
-  dwc2_dcd_int_disable(rhport);
+  dwc2_int_set(rhport, TUSB_ROLE_DEVICE, false);
 }
 
 void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
@@ -536,8 +765,10 @@ void dcd_remote_wakeup(uint8_t rhport) {
   dwc2->dctl |= DCTL_RWUSIG;
 
   // enable SOF to detect bus resume
+  usbd_spin_lock(false);
   dwc2->gintsts = GINTSTS_SOF;
   dwc2->gintmsk |= GINTMSK_SOFM;
+  usbd_spin_unlock(false);
 
   // Per specs: remote wakeup signal bit must be clear within 1-15ms
   dwc2_remote_wakeup_delay();
@@ -590,6 +821,7 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
   (void) rhport;
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
 
+  usbd_spin_lock(false);
   _dcd_data.sof_en = en;
 
   if (en) {
@@ -598,6 +830,7 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
   } else {
     dwc2->gintmsk &= ~GINTMSK_SOFM;
   }
+  usbd_spin_unlock(false);
 }
 
 /*------------------------------------------------------------------*/
@@ -606,7 +839,7 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
 
 bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_edpt) {
   TU_ASSERT(dfifo_alloc(rhport, desc_edpt->bEndpointAddress, tu_edpt_packet_size(desc_edpt),
-                       desc_edpt->bmAttributes.xfer == TUSB_XFER_BULK));
+                       desc_edpt->bmAttributes.xfer));
   edpt_activate(rhport, desc_edpt);
   return true;
 }
@@ -618,16 +851,18 @@ void dcd_edpt_close_all(uint8_t rhport) {
 
   usbd_spin_lock(false);
 
-  _dcd_data.allocated_epin_count = 0;
-
   // Disable non-control interrupt
   dwc2->daintmsk = (1 << DAINTMSK_OEPM_Pos) | (1 << DAINTMSK_IEPM_Pos);
+  dwc2->diepempmsk = 0;
 
   for (uint8_t n = 1; n < ep_count; n++) {
     for (uint8_t d = 0; d < 2; d++) {
       dwc2_dep_t* dep = &dwc2->ep[d][n];
       if (edpt_is_enabled(dep)) {
         dep->ctl |= EPCTL_SNAK | EPCTL_EPDIS;
+      } else if (d == 0 && !dfifo_tx_exists(n)) {
+        // No TX FIFO, so never enabled and never disabled above; deactivate it as edpt_disable() does
+        dep->ctl &= ~EPCTL_USBAEP;
       }
       xfer_status[n][1-d].max_size = 0;
     }
@@ -641,13 +876,13 @@ void dcd_edpt_close_all(uint8_t rhport) {
 }
 
 bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet_size) {
-  TU_ASSERT(dfifo_alloc(rhport, ep_addr, largest_packet_size, false));
+  TU_ASSERT(dfifo_alloc(rhport, ep_addr, largest_packet_size, TUSB_XFER_ISOCHRONOUS));
   return true;
 }
 
 bool dcd_edpt_iso_activate(uint8_t rhport,  tusb_desc_endpoint_t const * p_endpoint_desc) {
   // Disable EP to clear potential incomplete transfers
-  edpt_disable(rhport, p_endpoint_desc->bEndpointAddress, false);
+  edpt_disable(rhport, p_endpoint_desc->bEndpointAddress, false, false);
   edpt_activate(rhport, p_endpoint_desc);
   return true;
 }
@@ -661,8 +896,8 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
 
   usbd_spin_lock(is_isr);
 
-  if (xfer->max_size == 0) {
-    ret = false;  // Endpoint is closed
+  if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
+    ret = false;  // Endpoint is closed or has no TX FIFO
   } else {
     xfer->buffer = buffer;
     xfer->ff = NULL;
@@ -695,10 +930,15 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
   xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, dir);
   bool ret;
 
+#if CFG_TUD_DWC2_DMA_ENABLE
+  // Slave mode only: Buffer DMA needs a linear buffer, a NULL one would make the core DMA to address 0 (AHB error)
+  TU_ASSERT(!dma_device_enabled(DWC2_REG(rhport)));
+#endif
+
   usbd_spin_lock(is_isr);
 
-  if (xfer->max_size == 0) {
-    ret = false;  // Endpoint is closed
+  if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
+    ret = false;  // Endpoint is closed or has no TX FIFO
   } else {
     xfer->buffer = NULL;
     xfer->ff = ff;
@@ -706,7 +946,6 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
     xfer->iso_retry = xfer->interval; // Reset ISO retry counter to interval value
 
     // Schedule packets to be sent within interrupt
-    // TODO xfer fifo may only available for slave mode
     edpt_schedule_packets(rhport, epnum, dir);
     ret = true;
   }
@@ -718,7 +957,7 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
 
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
-  edpt_disable(rhport, ep_addr, true);
+  edpt_disable(rhport, ep_addr, true, false);
 
   // For control endpoint, prepare to receive SETUP packet
   if (tu_edpt_number(ep_addr) == 0) {
@@ -749,10 +988,12 @@ static void handle_bus_reset(uint8_t rhport) {
   dwc2_regs_t *dwc2 = DWC2_REG(rhport);
   const uint8_t ep_count =  dwc2_ep_count(dwc2);
 
+  dwc2->diepempmsk = 0;
   tu_memclr(xfer_status, sizeof(xfer_status));
 
+  _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
+  _dcd_data.ep0_pending[TUSB_DIR_IN] = 0;
   _dcd_data.sof_en = false;
-  _dcd_data.allocated_epin_count = 0;
 
   // 1. NAK for all OUT endpoints
   for (uint8_t n = 0; n < ep_count; n++) {
@@ -782,6 +1023,8 @@ static void handle_bus_reset(uint8_t rhport) {
   dcfg.address = 0;
   dwc2->dcfg = dcfg.value;
 
+  pti_configure(dwc2); // No operation if !CFG_TUD_DWC2_PTI_ENABLE
+
   // 6. Configure maximum packet size for EP0
   uint8_t mps = 0;
   switch (CFG_TUD_ENDPOINT0_SIZE) {
@@ -800,8 +1043,16 @@ static void handle_bus_reset(uint8_t rhport) {
   xfer_status[0][TUSB_DIR_OUT].max_size = CFG_TUD_ENDPOINT0_SIZE;
   xfer_status[0][TUSB_DIR_IN].max_size = CFG_TUD_ENDPOINT0_SIZE;
 
-  uint32_t gintmsk = GINTMSK_OTGINT | GINTMSK_IEPINT | GINTMSK_IISOIXFRM;
+  uint32_t gintmsk = GINTMSK_OTGINT | GINTMSK_IEPINT;
+  // PTI carries missed ISOC IN data to the next frame; IncompISOCIN must stay masked
+  if (!pti_device_enabled(dwc2)) {
+    gintmsk |= GINTMSK_IISOIXFRM;
+  }
   if(dma_device_enabled(dwc2)) {
+    #if DWC2_SETUP_GUARD_ENABLE
+    // Do not rely on Setup Phase Done to detect a SETUP DMA rewind: the same short-packet erratum can suppress it
+    dwc2->doepmsk |= DOEPMSK_B2BSTUP;
+    #endif
     gintmsk |= GINTMSK_OEPINT;
     dma_setup_prepare(rhport);
   } else {
@@ -875,14 +1126,17 @@ static uint16_t epin_write_tx_fifo(dwc2_regs_t *dwc2, uint8_t epnum) {
 
     // Push packet to Tx-FIFO
     volatile uint32_t *tx_fifo = dwc2->fifo[epnum];
+    // #if, not if (CFG_TUD_EDPT_XFER_FIFO && ...): clang's -Wunreachable-code rejects the constant-false branch
+  #if CFG_TUD_EDPT_XFER_FIFO
     if (xfer->ff) {
       tu_hwfifo_write_from_fifo(tx_fifo, xfer->ff, xact_bytes, NULL);
-      total_bytes_written += xact_bytes;
-    } else {
+    } else
+  #endif
+    {
       tu_hwfifo_write(tx_fifo, xfer->buffer, xact_bytes, NULL);
       xfer->buffer += xact_bytes;
-      total_bytes_written += xact_bytes;
     }
+    total_bytes_written += xact_bytes;
   }
   return total_bytes_written;
 }
@@ -916,7 +1170,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
 
     case GRXSTS_PKTSTS_SETUP_RX: {
       // Setup packet received
-      uint32_t * setup = (uint32_t*)(uintptr_t) _dcd_usbbuf.setup_buffer;
+      uint32_t * setup = (uint32_t*)(uintptr_t) setup_buffer_data;
       // We can receive up to three setup packets in succession, but only the last one is valid.
       setup[0] = (*rx_fifo);
       setup[1] = (*rx_fifo);
@@ -928,9 +1182,9 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       epout->doeptsiz |= (3 << DOEPTSIZ_STUPCNT_Pos);
       epout->doepint = DOEPINT_SETUP | DOEPINT_STPKTRX; // Clear SETUP interrupt, required for core to re-write this control word
       if (edpt_is_enabled(&dwc2->epin[0])) {
-        edpt_disable(rhport, 0x80, false);
+        edpt_disable(rhport, 0x80, false, true);
       }
-      dcd_event_setup_received(rhport, _dcd_usbbuf.setup_buffer, true);
+      dcd_event_setup_received(rhport, setup_buffer_data, true);
       break;
     }
 
@@ -940,20 +1194,34 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_OUT);
 
       if (byte_count != 0) {
-        // Read packet off RxFIFO
-        if (xfer->ff != NULL) {
-          tu_hwfifo_read_to_fifo(rx_fifo, xfer->ff, byte_count, NULL);
-        } else {
-          tu_hwfifo_read(rx_fifo, xfer->buffer, byte_count, NULL);
-          xfer->buffer += byte_count;
+        // Read packet off RxFIFO. The core takes a full packet whatever the transfer has left: keep what fits, drain
+        // the rest
+        const uint16_t xact_len = tu_min16(byte_count, xfer->rx_remaining);
+        if (xact_len > 0) {
+        #if CFG_TUD_EDPT_XFER_FIFO
+          if (xfer->ff != NULL) {
+            tu_hwfifo_read_to_fifo(rx_fifo, xfer->ff, xact_len, NULL);
+          } else
+        #endif
+          {
+            tu_hwfifo_read(rx_fifo, xfer->buffer, xact_len, NULL);
+            xfer->buffer += xact_len;
+          }
+          xfer->rx_remaining -= xact_len;
+        }
+        for (uint16_t count = (uint16_t) tu_round_up(xact_len, sizeof(uint32_t)); count < byte_count;
+             count += sizeof(uint32_t)) {
+          (void) *rx_fifo;
         }
       }
 
-      // short packet (including ZLP when byte_count == 0), minus remaining bytes (xfer_size)
+      // short packet (including ZLP when byte_count == 0) ends the transfer: report what was stored, not
+      // total_len - XFRSIZ, which wraps on a packet longer than the transfer has left. EP0 also never armed its pending
+      // bytes
       if (byte_count < xfer->max_size) {
-        const dwc2_ep_tsize_t tsiz = {.value = epout->tsiz};
-        xfer->total_len -= tsiz.xfer_size;
+        xfer->total_len -= xfer->rx_remaining;
         if (epnum == 0) {
+          xfer->total_len -= _dcd_data.ep0_pending[TUSB_DIR_OUT];
           _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
         }
       }
@@ -996,7 +1264,9 @@ static void handle_epin_slave(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diep
   if (diepint_bm.xfer_complete) {
     if ((epnum == 0) && (0 != _dcd_data.ep0_pending[TUSB_DIR_IN])) {
       // EP0 can only handle one packet. Schedule another packet to be transmitted.
+      usbd_spin_lock(true);
       edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
+      usbd_spin_unlock(true);
     } else {
       dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
     }
@@ -1006,13 +1276,16 @@ static void handle_epin_slave(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diep
   // - 64 bytes or
   // - Half/Empty of TX FIFO size (configured by GAHBCFG.TXFELVL)
   if (diepint_bm.txfifo_empty && tu_bit_test(dwc2->diepempmsk, epnum)) {
+    // No interleaving with another core's TX FIFO write (Programming Guide v4.20a 1.1.2.1); also guards tsiz vs re-arm
+    usbd_spin_lock(true);
     epin_write_tx_fifo(dwc2, epnum);
 
-    // Turn off TXFE if all bytes are written.
+    // Turn off TXFE if all bytes are written
     dwc2_ep_tsize_t tsiz = {.value = epin->tsiz};
     if (tsiz.xfer_size == 0) {
       dwc2->diepempmsk &= ~(1u << epnum);
     }
+    usbd_spin_unlock(true);
   }
 }
 #endif
@@ -1021,13 +1294,27 @@ static void handle_epin_slave(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diep
 static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepint_bm) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
 
+  dwc2_dep_t* epout0 = &dwc2->epout[0];
+
+  #if DWC2_SETUP_GUARD_ENABLE
+  // Check on Back2BackSETup itself because a malformed SETUP can suppress the later Setup Phase Done interrupt,
+  // and keep Setup Phase Done as a fallback for an already-latched rewind
+  if (epnum == 0 && (doepint_bm.setup_b2b || doepint_bm.setup_phase_done) && dma_setup_rewound(dwc2)) {
+    dma_setup_error(rhport);
+    return;
+  }
+  #endif
+
   if (doepint_bm.setup_phase_done) {
     // Cleanup previous pending EP0 IN transfer if any
     dwc2_dep_t* epin0 = &dwc2->epin[0];
-    dwc2_dep_t* epout0 = &dwc2->epout[0];
     if (edpt_is_enabled(epin0)) {
-      edpt_disable(rhport, 0x80, false);
+      edpt_disable(rhport, 0x80, false, true);
     }
+    // a new SETUP aborts any in-progress control transfer: drop leftover EP0 chunking state so a
+    // stale latched completion cannot re-arm from it
+    _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
+    _dcd_data.ep0_pending[TUSB_DIR_IN] = 0;
 
     dcd_dcache_invalidate(_dcd_usbbuf.setup_buffer, sizeof(_dcd_usbbuf.setup_buffer));
 
@@ -1048,24 +1335,49 @@ static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepi
     // only handle data skip if it is setup or status related
     // Normal OUT transfer complete
     if (!doepint_bm.status_phase_rx && !doepint_bm.setup_packet_rx) {
+      xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_OUT);
+      dwc2_dep_t* epout = &dwc2->epout[epnum];
+
+#if CFG_TUD_DWC2_PTI_ENABLE
+      // PTI: XferCompl can mean a dropped ISOC OUT packet (CRC/RxFIFO), not a good payload
+      if (doepint_bm.iso_packet_drop) {
+        const dwc2_depctl_t depctl = {.value = epout->doepctl};
+        if (depctl.type == DEPCTL_EPTYPE_ISOCHRONOUS) {
+          dcd_event_xfer_complete(rhport, epnum, 0, XFER_RESULT_FAILED, true);
+          return;
+        }
+      }
+#endif
+
       if ((epnum == 0) && _dcd_data.ep0_pending[TUSB_DIR_OUT]) {
-        // EP0 can only handle one packet Schedule another packet to be received.
+        // EP0 can only handle one packet: invalidate and advance past the received bytes, then
+        // schedule the next.
+        if (xfer->buffer != NULL) {
+          dcd_dcache_invalidate(xfer->buffer, CFG_TUD_ENDPOINT0_SIZE);
+          xfer->buffer += CFG_TUD_ENDPOINT0_SIZE;
+        }
         edpt_schedule_packets(rhport, epnum, TUSB_DIR_OUT);
       } else {
-        dwc2_dep_t* epout = &dwc2->epout[epnum];
-        xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_OUT);
-
         // determine actual received bytes
         const dwc2_ep_tsize_t tsiz = {.value = epout->tsiz};
         const uint16_t remain = tsiz.xfer_size;
         xfer->total_len -= remain;
+
+        // EP0 invalidates only this (final) chunk's DMA-written bytes: DOEPDMA "is incremented on
+        // every AHB transaction" (databook 7.1.83), i.e. it points past the last word written.
+        // Read it before dma_setup_prepare() re-targets it at the setup buffer. A zero-length xfer was armed
+        // at the setup buffer instead (edpt_schedule_packets), nothing to invalidate
+        uint16_t inval_len = xfer->total_len;
+        if (epnum == 0 && xfer->total_len != 0) {
+          inval_len = (uint16_t)(epout->doepdma - (uintptr_t)xfer->buffer);
+        }
 
         // prepare EP0 for next setup
         if(epnum == 0) {
           dma_setup_prepare(rhport);
         }
 
-        dcd_dcache_invalidate(xfer->buffer, xfer->total_len);
+        dcd_dcache_invalidate(xfer->buffer, inval_len);
         dcd_event_xfer_complete(rhport, epnum, xfer->total_len, XFER_RESULT_SUCCESS, true);
       }
     }
@@ -1077,7 +1389,10 @@ static void handle_epin_dma(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diepin
 
   if (diepint_bm.xfer_complete) {
     if ((epnum == 0) && _dcd_data.ep0_pending[TUSB_DIR_IN]) {
-      // EP0 can only handle one packet. Schedule another packet to be transmitted.
+      // EP0 can only handle one packet: advance past the sent bytes, then schedule the next.
+      if (xfer->buffer != NULL) {
+        xfer->buffer += CFG_TUD_ENDPOINT0_SIZE;
+      }
       edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
     } else {
       dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
@@ -1113,6 +1428,11 @@ static void handle_ep_irq(uint8_t rhport, uint8_t dir) {
           handle_epin_dma(rhport, epnum, intr.diepint_bm);
         } else {
           handle_epout_dma(rhport, epnum, intr.doepint_bm);
+          #if DWC2_SETUP_GUARD_ENABLE
+          if (_dcd_data.setup_dma_recovery_pending) {
+            return; // stale completions must not reach usbd before the core is reset
+          }
+          #endif
         }
         #endif
       } else {
@@ -1144,7 +1464,12 @@ static void handle_incomplete_iso_in(uint8_t rhport) {
       xfer_ctl_t *xfer = XFER_CTL_BASE(epnum, TUSB_DIR_IN);
       if (xfer->iso_retry > 0) {
         xfer->iso_retry--;
-        // Restart ISO transfe: re-write TSIZ and CTL
+        // Restart ISO transfer: re-write DMA address, TSIZ, and CTL
+        #if CFG_TUD_DWC2_DMA_ENABLE
+        if (dma_device_enabled(dwc2)) {
+          epin->diepdma = (uintptr_t) xfer->buffer;
+        }
+        #endif
         dwc2_ep_tsize_t deptsiz = {.value = 0};
         deptsiz.xfer_size       = xfer->total_len;
         deptsiz.packet_count    = tu_div_ceil(xfer->total_len, xfer->max_size);
@@ -1158,7 +1483,7 @@ static void handle_incomplete_iso_in(uint8_t rhport) {
         epin->diepctl = depctl.value;
       } else {
         // too many retries, give up, but keep endpoint activated
-        edpt_disable(rhport, epnum | TUSB_DIR_IN_MASK, false);
+        edpt_disable(rhport, epnum | TUSB_DIR_IN_MASK, false, true);
         epin->diepctl |= DIEPCTL_USBAEP;
         dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, 0, XFER_RESULT_FAILED, true);
       }
@@ -1197,19 +1522,28 @@ void dcd_int_handler(uint8_t rhport) {
     dwc2->gintsts = GINTSTS_ENUMDNE;
     // There may be a pending suspend event, so we clear it first
     dwc2->gintsts = GINTSTS_USBSUSP;
+    usbd_spin_lock(true);
     dwc2->gintmsk |= GINTMSK_USBSUSPM;
+    usbd_spin_unlock(true);
     handle_enum_done(rhport);
   }
 
   if (gintsts & GINTSTS_USBSUSP) {
     dwc2->gintsts = GINTSTS_USBSUSP;
-    dwc2->gintmsk &= ~GINTMSK_USBSUSPM;
-    dcd_event_bus_signal(rhport, DCD_EVENT_SUSPEND, true);
+    // A pending suspend interrupt can outlive the bus suspend condition.
+    if (dwc2->dsts & DSTS_SUSPSTS) {
+      usbd_spin_lock(true);
+      dwc2->gintmsk &= ~GINTMSK_USBSUSPM;
+      usbd_spin_unlock(true);
+      dcd_event_bus_signal(rhport, DCD_EVENT_SUSPEND, true);
+    }
   }
 
   if (gintsts & GINTSTS_WKUINT) {
     dwc2->gintsts = GINTSTS_WKUINT;
+    usbd_spin_lock(true);
     dwc2->gintmsk |= GINTMSK_USBSUSPM;
+    usbd_spin_unlock(true);
     dcd_event_bus_signal(rhport, DCD_EVENT_RESUME, true);
   }
 
@@ -1221,7 +1555,9 @@ void dcd_int_handler(uint8_t rhport) {
     const uint32_t otg_int = dwc2->gotgint;
 
     if (otg_int & GOTGINT_SEDET) {
+      usbd_spin_lock(true);
       dwc2->gintmsk &= ~GINTMSK_OTGINT;
+      usbd_spin_unlock(true);
       dcd_event_bus_signal(rhport, DCD_EVENT_UNPLUGGED, true);
     }
 
@@ -1230,6 +1566,7 @@ void dcd_int_handler(uint8_t rhport) {
 
   if(gintsts & GINTSTS_SOF && dwc2->gintmsk & GINTMSK_SOFM) {
     dwc2->gintsts = GINTSTS_SOF;
+    usbd_spin_lock(true);
     dwc2->gintmsk |= GINTMSK_USBSUSPM;
     const uint32_t frame = (dwc2->dsts & DSTS_FNSOF) >> DSTS_FNSOF_Pos;
 
@@ -1237,6 +1574,7 @@ void dcd_int_handler(uint8_t rhport) {
     if (!_dcd_data.sof_en) {
       dwc2->gintmsk &= ~GINTMSK_SOFM;
     }
+    usbd_spin_unlock(true);
 
     dcd_event_sof(rhport, frame, true);
   }
@@ -1251,13 +1589,17 @@ void dcd_int_handler(uint8_t rhport) {
   // RxFIFO non-empty interrupt handling.
   if (gintsts & GINTSTS_RXFLVL) {
     // RXFLVL bit is read-only
+    usbd_spin_lock(true);
     dwc2->gintmsk &= ~GINTMSK_RXFLVLM; // disable RXFLVL interrupt while reading
+    usbd_spin_unlock(true);
 
     do {
       handle_rxflvl_irq(rhport); // read all packets
     } while(dwc2->gintsts & GINTSTS_RXFLVL);
 
+    usbd_spin_lock(true);
     dwc2->gintmsk |= GINTMSK_RXFLVLM;
+    usbd_spin_unlock(true);
   }
 #endif
 
@@ -1267,12 +1609,20 @@ void dcd_int_handler(uint8_t rhport) {
     // OEPINT is read-only, clear using DOEPINTn
     handle_ep_irq(rhport, TUSB_DIR_OUT);
   }
+
+  #if DWC2_SETUP_GUARD_ENABLE
+  if (_dcd_data.setup_dma_recovery_pending) {
+    return; // core is reset by the deferred recovery
+  }
+  #endif
 #endif
 
-  // Incomplete isochronous IN transfer interrupt handling.
+  // Incomplete isochronous IN transfer interrupt handling (masked when PTI is enabled).
   if (gintsts & GINTSTS_IISOIXFR) {
     dwc2->gintsts = GINTSTS_IISOIXFR;
-    handle_incomplete_iso_in(rhport);
+    if (!pti_device_enabled(dwc2)) {
+      handle_incomplete_iso_in(rhport);
+    }
   }
 }
 

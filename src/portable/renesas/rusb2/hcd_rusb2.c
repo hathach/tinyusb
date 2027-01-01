@@ -1,26 +1,8 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2021 Koji Kitayama
- * Portions copyrighted (c) 2021 Roland Winistoerfer
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2021 Koji Kitayama
+ * SPDX-FileCopyrightText: Portions copyrighted (c) 2021 Roland Winistoerfer
+ * SPDX-FileCopyrightText: Copyright (c) 2021 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -32,6 +14,10 @@
 #include "host/hcd.h"
 #include "host/usbh.h"
 #include "rusb2_common.h"
+
+#ifdef RUSB2_USBFS_DEVICE_ONLY
+  #error "Host mode not supported for this device"
+#endif
 
   #define TU_RUSB2_HCD_DBG 2
 
@@ -123,20 +109,6 @@ static volatile reg_pipetre_t* get_pipetre(rusb2_reg_t *rusb, unsigned num)
     tre = (volatile reg_pipetre_t*)&(rusb->PIPE_TR[num - 1].E);
   }
   return tre;
-}
-
-static volatile uint16_t* addr_to_pipectr(uint8_t rhport, uint8_t dev_addr, unsigned ep_addr)
-{
-  rusb2_reg_t* rusb = RUSB2_REG(rhport);
-  const unsigned epn = tu_edpt_number(ep_addr);
-
-  if (epn) {
-    const unsigned dir_in = tu_edpt_dir(ep_addr);
-    const unsigned num = _hcd.ep[dev_addr][dir_in][epn - 1];
-    return get_pipectr(rusb, num);
-  } else {
-    return get_pipectr(rusb, 0);
-  }
 }
 
 static uint16_t edpt0_max_packet_size(rusb2_reg_t* rusb)
@@ -472,11 +444,9 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   if (rusb2_is_highspeed_rhport(rhport) ) {
     rusb->SYSCFG_b.HSE = 1;
     rusb->PHYSET_b.HSEB = 0;
-    rusb->PHYSET_b.DIRPD = 0;
-    R_BSP_SoftwareDelay((uint32_t) 1, BSP_DELAY_UNITS_MILLISECONDS);
-    rusb->PHYSET_b.PLLRESET = 0;
-    rusb->LPSTS_b.SUSPENDM = 1;
-    while ( !rusb->PLLSTA_b.PLLLOCK );
+    // same PHY reference-clock + power-up requirements as dcd_init: without CLKSEL matching the
+    // board XTAL the PLL never locks and the wait below would spin forever (e.g. EK-RA8M1, 20 MHz)
+    TU_ASSERT(rusb2_utmi_phy_powerup(rusb));
     rusb->SYSCFG_b.DRPD = 1;
     rusb->SYSCFG_b.DCFM = 1;
     rusb->SYSCFG_b.DPRPU = 0;
@@ -721,22 +691,10 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
 }
 
 bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr) {
-  uint16_t volatile *ctr = addr_to_pipectr(rhport, dev_addr, ep_addr);
-  TU_ASSERT(ctr);
-
-  const uint32_t pid = *ctr & 0x3;
-  if (pid & 2) {
-    *ctr = pid & 2;
-    *ctr = 0;
-  }
-  *ctr = RUSB2_PIPE_CTR_SQCLR_Msk;
-  unsigned const epn = tu_edpt_number(ep_addr);
-  if (!epn) return true;
-
-  if (!tu_edpt_dir(ep_addr)) { /* OUT */
-    *ctr = RUSB2_PIPE_CTR_PID_BUF;
-  }
-  return true;
+  (void) rhport;
+  (void) dev_addr;
+  (void) ep_addr;
+  return false; // data toggle reset not implemented
 }
 
 //--------------------------------------------------------------------+

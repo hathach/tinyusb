@@ -1,5 +1,7 @@
+mcu:APM32F0XX
 mcu:CH32V103
 mcu:CH32V20X
+mcu:CH32X035
 mcu:LPC11UXX
 mcu:LPC13XX
 mcu:LPC15XX
@@ -10,7 +12,7 @@ mcu:SAMD11
 mcu:STM32L0
 mcu:STM32F0
 mcu:KINETIS_KL
-mcu:STM32H7RS
+mcu:PY32F0
 mcu:STM32N6
 family:broadcom_64bit
 family:broadcom_32bit
@@ -18,6 +20,7 @@ family:espressif
 board:at_start_f425
 board:curiosity_nano
 board:frdm_kl25z
+board:dk_s124
 # lpc55 has weird error 'ncm_interface' causes a section type conflict with 'ntb_parameters'
 #family:lpc55
 family:nuc126

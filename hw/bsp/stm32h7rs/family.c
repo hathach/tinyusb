@@ -98,17 +98,24 @@ void OTG_HS_IRQHandler(void) {
 
 #ifdef TRACE_ETM
 void trace_etm_init(void) {
-  // H7 trace pin is PE2 to PE6
-  GPIO_InitTypeDef  gpio_init;
-  gpio_init.Pin       = GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6;
+  // Nucleo-H7S3L8 routes 4-bit trace to the CN1 MIPI20: TRACE_CLK/D0 on
+  // PE2/PE3, TRACE_D1/D2/D3 on the PG14/PD2/PC12 alternates (MB1737 Table 7).
+  // No pull: pull-ups degrade the edges at the 100 MHz trace clock (= cpu/3/2)
+  GPIO_InitTypeDef gpio_init;
   gpio_init.Mode      = GPIO_MODE_AF_PP;
-  gpio_init.Pull      = GPIO_PULLUP;
+  gpio_init.Pull      = GPIO_NOPULL;
   gpio_init.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
   gpio_init.Alternate = GPIO_AF0_TRACE;
+  gpio_init.Pin = GPIO_PIN_2 | GPIO_PIN_3;
   HAL_GPIO_Init(GPIOE, &gpio_init);
+  gpio_init.Pin = GPIO_PIN_14;
+  HAL_GPIO_Init(GPIOG, &gpio_init);
+  gpio_init.Pin = GPIO_PIN_2;
+  HAL_GPIO_Init(GPIOD, &gpio_init);
+  gpio_init.Pin = GPIO_PIN_12;
+  HAL_GPIO_Init(GPIOC, &gpio_init);
 
-  // Enable trace clk, also in D1 and D3 domain
-  DBGMCU->CR |= DBGMCU_CR_DBG_TRACECKEN | DBGMCU_CR_DBG_CKD1EN | DBGMCU_CR_DBG_CKD3EN;
+  DBGMCU->CR |= DBGMCU_CR_DBGCKEN | DBGMCU_CR_TRACECLKEN;
 }
 #else
   #define trace_etm_init()
@@ -280,7 +287,31 @@ static void MPU_AdjustRegionAddressSize(uint32_t Address, uint32_t Size, MPU_Reg
   }
 }
 
+#ifdef XSPI_BOOT
+void xspi_boot_deinit(void);
+#endif
+
+#ifndef USB33_REGULATOR
+  #define USB33_REGULATOR 0
+#endif
+
+// PWR_CSR2 is reset by power-on only: set the USB regulator state explicitly, a regulator left
+// enabled by an earlier firmware keeps USB33RDY low when VDD33USB is supplied externally
+TU_ATTR_UNUSED static void usb_power_init(void) {
+#if USB33_REGULATOR
+  HAL_PWREx_EnableUSBReg();
+#else
+  HAL_PWREx_DisableUSBReg();
+#endif
+  HAL_PWREx_EnableUSBVoltageDetector();
+}
+
 void board_init(void) {
+#ifdef XSPI_BOOT
+  // image is in RAM now: stop the XSPI2 flash before the clocks are raised
+  xspi_boot_deinit();
+#endif
+
   HAL_Init();
 
   MPU_Config();
@@ -340,8 +371,7 @@ void board_init(void) {
 #if (CFG_TUD_ENABLED && BOARD_TUD_RHPORT == 0) || (CFG_TUH_ENABLED && BOARD_TUH_RHPORT == 0)
   // OTG_FS is marked as RHPort0 by TinyUSB to be consistent across stm32 port
 
-  HAL_PWREx_EnableUSBVoltageDetector();
-  HAL_PWREx_EnableUSBReg();
+  usb_power_init();
 
   __HAL_RCC_USB_OTG_FS_CLK_ENABLE();
 
@@ -388,7 +418,7 @@ void board_init(void) {
   __HAL_RCC_USBPHYC_CLK_ENABLE();
 
   // Enable USB power
-  HAL_PWREx_EnableUSBVoltageDetector();
+  usb_power_init();
   HAL_PWREx_EnableUSBHSregulator();
 
 #if OTG_HS_VBUS_SENSE

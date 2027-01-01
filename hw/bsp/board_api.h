@@ -39,6 +39,10 @@ extern "C" {
 
 #include "tusb.h"
 
+#if defined(LOGGER_RTT)
+#include "SEGGER_RTT.h"
+#endif
+
 #if CFG_TUSB_OS == OPT_OS_ZEPHYR
   #include <zephyr/kernel.h>
 #elif CFG_TUSB_OS == OPT_OS_FREERTOS
@@ -63,6 +67,9 @@ extern "C" {
 #ifndef CFG_BOARD_UART_BAUDRATE
 #define CFG_BOARD_UART_BAUDRATE 115200   ///< Default baud rate
 #endif
+
+// Example task stacks get extra room when the debug log or SystemView instrumentation is built in
+#define BOARD_STACK_INSTRUMENTED (CFG_TUSB_DEBUG || CFG_TUSB_SYSVIEW)
 
 //--------------------------------------------------------------------+
 // Board Porting API

@@ -1,4 +1,5 @@
 MCU_VARIANT = nrf54lm20a_enga
+CFLAGS += -DCFG_TUSB_MCU=OPT_MCU_NRF54
 CFLAGS += -DNRF54LM20A_ENGA_XXAA
 
 # flash using jlink

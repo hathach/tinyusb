@@ -54,6 +54,11 @@ extern "C" {
   #define CFG_TUSB_OS           OPT_OS_NONE
 #endif
 
+// Espressif IDF requires "freertos/" prefix in include path
+#ifdef ESP_PLATFORM
+  #define CFG_TUSB_OS_INC_PATH  freertos/
+#endif
+
 #ifndef CFG_TUSB_DEBUG
   #define CFG_TUSB_DEBUG        0
 #endif
@@ -66,17 +71,9 @@ extern "C" {
   #define CFG_TUSB_MEM_SECTION
 #endif
 
-#ifndef CFG_TUSB_MEM_ALIGN
-  #define CFG_TUSB_MEM_ALIGN   __attribute__ ((aligned(4)))
-#endif
-
 //--------------------------------------------------------------------
 // DEVICE CONFIGURATION
 //--------------------------------------------------------------------
-
-#ifndef CFG_TUD_ENDPOINT0_SIZE
-  #define CFG_TUD_ENDPOINT0_SIZE 64
-#endif
 
 //------------- CLASS -------------//
 #define CFG_TUD_CDC              1
@@ -85,15 +82,16 @@ extern "C" {
 // Large MSC bulk buffer: host transfers big CBW payloads (e.g. dd bs=1M does 64KiB
 // chunks). A 4K per-bulk-IO buffer lets the class driver amortise the per-CBW
 // overhead across many USB packets, approximating the maximum USB bulk throughput.
-#define CFG_TUD_MSC_EP_BUFSIZE   (TUD_OPT_HIGH_SPEED  ? 4096 : 1024)
+// SuperSpeed: at least one full burst.
+#define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? TU_MAX(8192, (TUD_OPT_SS_BULK_MAXBURST + 1) * 1024) : (TUD_OPT_HIGH_SPEED ? 4096 : 1024))
 
 // #define CFG_TUD_CDC_TX_PERSISTENT 1
 
 // CDC throughput: size for HS; tinyusb will auto-scale for FS via TUD_OPT_HIGH_SPEED.
-#define CFG_TUD_CDC_RX_EPSIZE    (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64)
+#define CFG_TUD_CDC_RX_EPSIZE    (CFG_TUD_SPEED_SUPER ? 2*1024 : (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64))
 #define CFG_TUD_CDC_TX_EPSIZE    CFG_TUD_CDC_RX_EPSIZE
 
-#define CFG_TUD_CDC_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64)
+#define CFG_TUD_CDC_RX_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 2*1024 : (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64))
 #define CFG_TUD_CDC_TX_BUFSIZE   CFG_TUD_CDC_RX_BUFSIZE
 
 #ifdef __cplusplus

@@ -1,25 +1,7 @@
 /*
- * The MIT License (MIT)
- *
- * Copyright (c) 2024 ChrisDeadman
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
- * THE SOFTWARE.
+ * SPDX-FileCopyrightText: Copyright (c) 2024 ChrisDeadman
+ * SPDX-FileCopyrightText: Copyright (c) 2024 Ha Thach (tinyusb.org)
+ * SPDX-License-Identifier: MIT
  *
  * This file is part of the TinyUSB stack.
  */
@@ -30,18 +12,11 @@
     TU_CHECK_MCU(OPT_MCU_SAMD11, OPT_MCU_SAMD21, OPT_MCU_SAML2X, OPT_MCU_SAMD51, OPT_MCU_SAME5X)
 
 #include "host/hcd.h"
-#include "sam.h"
+#include "samd_common.h"
 
 /*------------------------------------------------------------------*/
 /* MACRO TYPEDEF CONSTANT ENUM
  *------------------------------------------------------------------*/
-#define USB_HOST_PTYPE_DIS         0x0
-#define USB_HOST_PTYPE_CTRL        0x1
-#define USB_HOST_PTYPE_ISO         0x2
-#define USB_HOST_PTYPE_BULK        0x3
-#define USB_HOST_PTYPE_INT         0x4
-#define USB_HOST_PTYPE_EXT         0x5
-
 #define USB_HOST_PCFG_PTOKEN_SETUP 0x0
 #define USB_HOST_PCFG_PTOKEN_IN    0x1
 #define USB_HOST_PCFG_PTOKEN_OUT   0x2
@@ -425,49 +400,19 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   return true;
 }
 
-#if TU_CHECK_MCU(OPT_MCU_SAMD51, OPT_MCU_SAME5X)
-
 // Enable USB interrupt
 void hcd_int_enable(uint8_t rhport)
 {
   (void) rhport;
-  NVIC_EnableIRQ(USB_0_IRQn);
-  NVIC_EnableIRQ(USB_1_IRQn);
-  NVIC_EnableIRQ(USB_2_IRQn);
-  NVIC_EnableIRQ(USB_3_IRQn);
+  samd_usb_int_enable();
 }
 
 // Disable USB interrupt
 void hcd_int_disable(uint8_t rhport)
 {
   (void) rhport;
-  NVIC_DisableIRQ(USB_3_IRQn);
-  NVIC_DisableIRQ(USB_2_IRQn);
-  NVIC_DisableIRQ(USB_1_IRQn);
-  NVIC_DisableIRQ(USB_0_IRQn);
+  samd_usb_int_disable();
 }
-
-#elif TU_CHECK_MCU(OPT_MCU_SAMD11, OPT_MCU_SAMD21, OPT_MCU_SAML2X)
-
-// Enable USB interrupt
-void hcd_int_enable(uint8_t rhport)
-{
-  (void) rhport;
-  NVIC_EnableIRQ(USB_IRQn);
-}
-
-// Disable USB interrupt
-void hcd_int_disable(uint8_t rhport)
-{
-  (void) rhport;
-  NVIC_DisableIRQ(USB_IRQn);
-}
-
-#else
-
-#error "No implementation available for hcd_int_enable / hcd_int_disable"
-
-#endif
 
 // Get frame number (1ms)
 uint32_t hcd_frame_number(uint8_t rhport)
@@ -655,6 +600,15 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t* b
 
   // prepare transfer
   pipe_status = &usb_pipe_status_table[pipe];
+  // an IN packet is written in full: a transfer that is not whole packets is not guaranteed, a device answering more
+  // than asked writes past the buffer (TUP_HCD_EDPT_IN_WHOLE_PACKET). A control IN cannot be checked here: its buffer
+  // must hold wLength rounded up to 64 bytes (TUH_CTRL_BUFSIZE)
+#if CFG_TUSB_DEBUG
+  if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN && tu_edpt_number(ep_addr) != 0 && pipe_status->max_packet_size != 0 &&
+      (buflen % pipe_status->max_packet_size) != 0) {
+    TU_LOG1("  WARN: EP %02X IN transfer of %u bytes is not whole packets\r\n", ep_addr, buflen);
+  }
+#endif
   usb_pipe_table[pipe].HostDescBank[0].ADDR.reg = (uint32_t) buffer;
   pipe_status->xfer_remaining = buflen;
   pipe_status->xfer_length = 0;

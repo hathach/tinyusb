@@ -16,6 +16,10 @@ set(CMAKE_TOOLCHAIN_FILE ${TOP}/examples/build_system/cmake/toolchain/arm_${TOOL
 
 set(FAMILY_MCUS KINETIS_KL CACHE INTERNAL "")
 
+# SRAM_L puts .data/.bss at 0x1FFFF000 (MKL25Z m_data in the SDK linker script), below the Cortex-M-canonical
+# 0x20000000 -- see hw/bsp/family_support.cmake's SYSVIEW_RAM_BASE_DEFAULT handling.
+set(SYSVIEW_RAM_BASE_DEFAULT 0x1FFFF000)
+
 
 #------------------------------------
 # Startup & Linker script
@@ -62,7 +66,7 @@ function(family_configure_example TARGET RTOS)
     ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/family.c
     ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../board.c
     ${TOP}/src/portable/chipidea/ci_fs/dcd_ci_fs.c
-    ${TOP}/src/portable/nxp/khci/hcd_khci.c
+    ${TOP}/src/portable/chipidea/ci_fs/hcd_ci_fs.c
     ${STARTUP_FILE_${CMAKE_C_COMPILER_ID}}
     )
   target_include_directories(${TARGET} PUBLIC

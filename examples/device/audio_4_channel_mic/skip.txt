@@ -1,6 +1,9 @@
 mcu:SAMD11
-mcu:SAME5X
 mcu:SAMG
 family:broadcom_64bit
 family:espressif
 mcu:CH583
+mcu:CH32X035
+mcu:APM32F103
+mcu:CH569
+mcu:CH32H417

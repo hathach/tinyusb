@@ -5,8 +5,10 @@ endianess
 fro
 hsi
 inout
+linke
 mot
 ore
+pres
 pris
 ptd
 ser

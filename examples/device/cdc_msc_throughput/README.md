@@ -29,10 +29,10 @@ Notable `tusb_config.h` settings (tuned for throughput):
 ```c
 #define CFG_TUD_CDC              1
 #define CFG_TUD_MSC              1
-#define CFG_TUD_MSC_EP_BUFSIZE   (TUD_OPT_HIGH_SPEED  ? 4096 : 1024)  // large MSC bulk buffer
-#define CFG_TUD_CDC_RX_EPSIZE    (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64)
+#define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? TU_MAX(8192, (TUD_OPT_SS_BULK_MAXBURST + 1) * 1024) : (TUD_OPT_HIGH_SPEED ? 4096 : 1024))  // large MSC bulk buffer
+#define CFG_TUD_CDC_RX_EPSIZE    (CFG_TUD_SPEED_SUPER ? 2*1024 : (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64))
 #define CFG_TUD_CDC_TX_EPSIZE    CFG_TUD_CDC_RX_EPSIZE
-#define CFG_TUD_CDC_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64)
+#define CFG_TUD_CDC_RX_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 2*1024 : (TUD_OPT_HIGH_SPEED ? 2*512 : 2*64))
 #define CFG_TUD_CDC_TX_BUFSIZE   CFG_TUD_CDC_RX_BUFSIZE
 ```
 
@@ -50,6 +50,13 @@ Make:
 
 ```bash
 make BOARD=raspberry_pi_pico all
+```
+
+FreeRTOS: add `-DRTOS=freertos` (CMake) or `RTOS=freertos` (Make). ESP-IDF builds
+always use FreeRTOS (from the repository root, with ESP-IDF exported):
+
+```bash
+python3 tools/build.py -b espressif_s3_devkitm -e device/cdc_msc_throughput
 ```
 
 ## Measuring throughput (Linux)

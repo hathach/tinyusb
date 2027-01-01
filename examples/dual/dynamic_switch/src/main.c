@@ -41,13 +41,14 @@
     #define USBD_STACK_SIZE     4096
     #define USBH_STACK_SIZE     4096
   #else
-    // Increase stack size when debug log is enabled
-    #define USBD_STACK_SIZE    (3*configMINIMAL_STACK_SIZE/2) * (CFG_TUSB_DEBUG ? 2 : 1)
-    #define USBH_STACK_SIZE    (3*configMINIMAL_STACK_SIZE/2) * (CFG_TUSB_DEBUG ? 2 : 1)
+    // Increase stack size when debug log or SYSVIEW instrumentation is enabled
+    #define USBD_STACK_SIZE    (3*configMINIMAL_STACK_SIZE/2) * (BOARD_STACK_INSTRUMENTED ? 2 : 1)
+    #define USBH_STACK_SIZE    (3*configMINIMAL_STACK_SIZE/2) * (BOARD_STACK_INSTRUMENTED ? 2 : 1)
   #endif
 
-  #define CDC_STACK_SIZE      (configMINIMAL_STACK_SIZE * (CFG_TUSB_DEBUG ? 2 : 1))
+  #define CDC_STACK_SIZE      (configMINIMAL_STACK_SIZE * (BOARD_STACK_INSTRUMENTED ? 2 : 1))
   #define BLINKY_STACK_SIZE   configMINIMAL_STACK_SIZE
+  #define BUTTON_STACK_SIZE   (configMINIMAL_STACK_SIZE * (BOARD_STACK_INSTRUMENTED ? 2 : 1))
 #endif
 
 //--------------------------------------------------------------------+
@@ -82,6 +83,9 @@ StaticTask_t cdc_taskdef;
 
 StackType_t devinfo_stack[USBH_STACK_SIZE];
 StaticTask_t devinfo_taskdef;
+
+StackType_t button_stack[BUTTON_STACK_SIZE];
+StaticTask_t button_taskdef;
 #endif
 #endif
 
@@ -90,6 +94,7 @@ static tusb_role_t current_role = TUSB_ROLE_DEVICE;
 
 #if CFG_TUSB_OS == OPT_OS_FREERTOS
 static void usb_task(void *param);
+static void button_task(void *param);
 #endif
 void led_blinking_task(void *param);
 void cdc_task(void *param);
@@ -99,11 +104,18 @@ void usb_mode_switch(void);
 static void print_one_device(uint8_t daddr);
 static void print_utf16(uint16_t* temp_buf, size_t buf_len);
 
-// Declare buffer for USB transfer
+// Device descriptor and serial string, copied out of the transfer buffer
+static tusb_desc_device_t desc_device;
+static uint16_t desc_serial[64];
+
+// Declare buffer for USB transfer: a control IN buffer holds whole 64-byte packets (TUH_CTRL_BUFSIZE)
+typedef union {
+  tusb_desc_device_t device;
+  uint16_t str[128];
+} desc_buf_t;
+
 CFG_TUH_MEM_SECTION struct {
-  TUH_EPBUF_TYPE_DEF(tusb_desc_device_t, device);
-  TUH_EPBUF_DEF(serial, 64*sizeof(uint16_t));
-  TUH_EPBUF_DEF(buf, 128*sizeof(uint16_t));
+  TUH_EPBUF_TYPE_DEF(desc_buf_t, buf);
 } desc;
 
 //--------------------------------------------------------------------+
@@ -127,12 +139,14 @@ int main(void) {
                     NULL, configMAX_PRIORITIES-1, usb_stack, &usb_taskdef);
   xTaskCreateStatic(cdc_task, "cdc", CDC_STACK_SIZE, NULL, configMAX_PRIORITIES - 2, cdc_stack, &cdc_taskdef);
   xTaskCreateStatic(print_devinfo_task, "devinfo", USBH_STACK_SIZE, NULL, configMAX_PRIORITIES - 2, devinfo_stack, &devinfo_taskdef);
+  xTaskCreateStatic(button_task, "button", BUTTON_STACK_SIZE, NULL, configMAX_PRIORITIES - 2, button_stack, &button_taskdef);
 #else
   xTaskCreate(led_blinking_task, "blinky", BLINKY_STACK_SIZE, NULL, 1, NULL);
   xTaskCreate(usb_task, "usb", USBD_STACK_SIZE > USBH_STACK_SIZE ? USBD_STACK_SIZE : USBH_STACK_SIZE,
               NULL, configMAX_PRIORITIES - 1, NULL);
   xTaskCreate(cdc_task, "cdc", CDC_STACK_SIZE, NULL, configMAX_PRIORITIES - 2, NULL);
   xTaskCreate(print_devinfo_task, "devinfo", USBH_STACK_SIZE, NULL, configMAX_PRIORITIES - 2, NULL);
+  xTaskCreate(button_task, "button", BUTTON_STACK_SIZE, NULL, configMAX_PRIORITIES - 2, NULL);
 #endif
 
 #ifndef ESP_PLATFORM
@@ -196,31 +210,51 @@ static void usb_task(void *param) {
     .role = TUSB_ROLE_DEVICE,
     .speed = TUSB_SPEED_AUTO
   };
-  tusb_init(BOARD_RHPORT, &dev_init);
-  current_role = TUSB_ROLE_DEVICE;
+  if (tusb_init(BOARD_RHPORT, &dev_init)) {
+    current_role = TUSB_ROLE_DEVICE;
+  } else {
+    printf("Failed to start DEVICE mode\r\n");
+    current_role = TUSB_ROLE_INVALID;
+  }
 
   board_init_after_tusb();
 
-  // RTOS forever loop
+  // RTOS forever loop: block until there are events. True means button_task() asked to stop: switch
+  // here, since deinit must run in the task that runs tud_task()/tuh_task()
   while (1) {
-    // Check for button press to switch modes
-    static bool pending_switch = false;
+    if (current_role == TUSB_ROLE_INVALID) {
+      // tusb_init() failed: tud_task()/tuh_task() would return true at once, so idle instead of switching
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    const bool stopped = (current_role == TUSB_ROLE_DEVICE) ? tud_task() : tuh_task();
+    if (stopped) {
+      usb_mode_switch();
+    }
+  }
+}
+
+// Button Task for FreeRTOS: wakes the usb task to switch modes on a button press
+static void button_task(void *param) {
+  (void) param;
+  bool pending_switch = false;
+
+  while (1) {
     if (board_button_read()) {
       if (!pending_switch) {
         pending_switch = true;
-        usb_mode_switch();
+        // ignored during a switch (role INVALID), or if the stack is already deinitialized
+        if (current_role == TUSB_ROLE_DEVICE) {
+          (void) tud_task_stop();
+        } else if (current_role == TUSB_ROLE_HOST) {
+          (void) tuh_task_stop();
+        }
       }
     } else {
       pending_switch = false;
     }
 
-    // Process USB tasks based on current mode
-    // Use _ext version to allow return and read button state
-    if (current_role == TUSB_ROLE_DEVICE) {
-      tud_task_ext(10, false);
-    } else {
-      tuh_task_ext(10, false);
-    }
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 #endif
@@ -259,7 +293,10 @@ void usb_mode_switch(void) {
       .role = TUSB_ROLE_HOST,
       .speed = TUSB_SPEED_AUTO
     };
-    tusb_init(BOARD_RHPORT, &host_init);
+    if (!tusb_init(BOARD_RHPORT, &host_init)) {
+      printf("Failed to start HOST mode\r\n");
+      return; // current_role stays INVALID
+    }
     current_role = TUSB_ROLE_HOST;
   } else {
     printf("Starting DEVICE mode...\r\n");
@@ -267,7 +304,10 @@ void usb_mode_switch(void) {
       .role = TUSB_ROLE_DEVICE,
       .speed = TUSB_SPEED_AUTO
     };
-    tusb_init(BOARD_RHPORT, &dev_init);
+    if (!tusb_init(BOARD_RHPORT, &dev_init)) {
+      printf("Failed to start DEVICE mode\r\n");
+      return; // current_role stays INVALID
+    }
     current_role = TUSB_ROLE_DEVICE;
   }
 
@@ -387,69 +427,71 @@ void print_devinfo_task(void *param) {
 
 static void print_one_device(uint8_t daddr) {
   // Get Device Descriptor
-  uint8_t xfer_result = tuh_descriptor_get_device_sync(daddr, &desc.device, 18);
+  uint8_t xfer_result = tuh_descriptor_get_device_sync(daddr, &desc.buf.device, 18);
   if (XFER_RESULT_SUCCESS != xfer_result) {
     printf("Failed to get device descriptor\r\n");
     return;
   }
+  desc_device = desc.buf.device;
 
-  printf("Device %u: ID %04x:%04x SN ", daddr, desc.device.idVendor, desc.device.idProduct);
+  printf("Device %u: ID %04x:%04x SN ", daddr, desc_device.idVendor, desc_device.idProduct);
 
   xfer_result = XFER_RESULT_FAILED;
-  if (desc.device.iSerialNumber != 0) {
-    xfer_result = tuh_descriptor_get_serial_string_sync(daddr, LANGUAGE_ID, desc.serial, sizeof(desc.serial));
+  if (desc_device.iSerialNumber != 0) {
+    xfer_result = tuh_descriptor_get_serial_string_sync(daddr, LANGUAGE_ID, desc.buf.str, sizeof(desc_serial));
   }
-  if (XFER_RESULT_SUCCESS != xfer_result) {
-    uint16_t* serial = (uint16_t*)(uintptr_t) desc.serial;
-    serial[0] = (uint16_t) ((TUSB_DESC_STRING << 8) | (2 * 3 + 2));
-    serial[1] = 'n';
-    serial[2] = '/';
-    serial[3] = 'a';
-    serial[4] = 0;
+  if (XFER_RESULT_SUCCESS == xfer_result) {
+    memcpy(desc_serial, desc.buf.str, sizeof(desc_serial));
+  } else {
+    desc_serial[0] = (uint16_t) ((TUSB_DESC_STRING << 8) | (2 * 3 + 2));
+    desc_serial[1] = 'n';
+    desc_serial[2] = '/';
+    desc_serial[3] = 'a';
+    desc_serial[4] = 0;
   }
-  print_utf16((uint16_t*)(uintptr_t) desc.serial, sizeof(desc.serial)/2);
+  print_utf16(desc_serial, TU_ARRAY_SIZE(desc_serial));
   printf("\r\n");
 
   printf("Device Descriptor:\r\n");
-  printf("  bLength             %u\r\n", desc.device.bLength);
-  printf("  bDescriptorType     %u\r\n", desc.device.bDescriptorType);
-  printf("  bcdUSB              %04x\r\n", desc.device.bcdUSB);
-  printf("  bDeviceClass        %u\r\n", desc.device.bDeviceClass);
-  printf("  bDeviceSubClass     %u\r\n", desc.device.bDeviceSubClass);
-  printf("  bDeviceProtocol     %u\r\n", desc.device.bDeviceProtocol);
-  printf("  bMaxPacketSize0     %u\r\n", desc.device.bMaxPacketSize0);
-  printf("  idVendor            0x%04x\r\n", desc.device.idVendor);
-  printf("  idProduct           0x%04x\r\n", desc.device.idProduct);
-  printf("  bcdDevice           %04x\r\n", desc.device.bcdDevice);
+  printf("  bLength             %u\r\n", desc_device.bLength);
+  printf("  bDescriptorType     %u\r\n", desc_device.bDescriptorType);
+  printf("  bcdUSB              %04x\r\n", desc_device.bcdUSB);
+  printf("  bDeviceClass        %u\r\n", desc_device.bDeviceClass);
+  printf("  bDeviceSubClass     %u\r\n", desc_device.bDeviceSubClass);
+  printf("  bDeviceProtocol     %u\r\n", desc_device.bDeviceProtocol);
+  printf("  bMaxPacketSize0     %u\r\n", desc_device.bMaxPacketSize0);
+  printf("  idVendor            0x%04x\r\n", desc_device.idVendor);
+  printf("  idProduct           0x%04x\r\n", desc_device.idProduct);
+  printf("  bcdDevice           %04x\r\n", desc_device.bcdDevice);
 
   // Get Manufacturer string
-  if (desc.device.iManufacturer) {
-    if (XFER_RESULT_SUCCESS == tuh_descriptor_get_manufacturer_string_sync(daddr, LANGUAGE_ID, desc.buf, sizeof(desc.buf))) {
-      printf("  iManufacturer       %u     ", desc.device.iManufacturer);
-      print_utf16((uint16_t*)(uintptr_t) desc.buf, sizeof(desc.buf)/2);
+  if (desc_device.iManufacturer) {
+    if (XFER_RESULT_SUCCESS == tuh_descriptor_get_manufacturer_string_sync(daddr, LANGUAGE_ID, desc.buf.str, sizeof(desc.buf.str))) {
+      printf("  iManufacturer       %u     ", desc_device.iManufacturer);
+      print_utf16(desc.buf.str, TU_ARRAY_SIZE(desc.buf.str));
       printf("\r\n");
     }
   }
 
   // Get Product string
-  if (desc.device.iProduct) {
-    if (XFER_RESULT_SUCCESS == tuh_descriptor_get_product_string_sync(daddr, LANGUAGE_ID, desc.buf, sizeof(desc.buf))) {
-      printf("  iProduct            %u     ", desc.device.iProduct);
-      print_utf16((uint16_t*)(uintptr_t) desc.buf, sizeof(desc.buf)/2);
+  if (desc_device.iProduct) {
+    if (XFER_RESULT_SUCCESS == tuh_descriptor_get_product_string_sync(daddr, LANGUAGE_ID, desc.buf.str, sizeof(desc.buf.str))) {
+      printf("  iProduct            %u     ", desc_device.iProduct);
+      print_utf16(desc.buf.str, TU_ARRAY_SIZE(desc.buf.str));
       printf("\r\n");
     }
   }
 
   // Get Serial string
-  if (desc.device.iSerialNumber) {
-    printf("  iSerialNumber       %u     ", desc.device.iSerialNumber);
-    print_utf16((uint16_t*)(uintptr_t) desc.serial, sizeof(desc.serial)/2);
+  if (desc_device.iSerialNumber) {
+    printf("  iSerialNumber       %u     ", desc_device.iSerialNumber);
+    print_utf16(desc_serial, TU_ARRAY_SIZE(desc_serial));
     printf("\r\n");
   } else {
     printf("  iSerialNumber       0\r\n");
   }
 
-  printf("  bNumConfigurations  %u\r\n", desc.device.bNumConfigurations);
+  printf("  bNumConfigurations  %u\r\n", desc_device.bNumConfigurations);
   printf("\r\n");
 }
 
