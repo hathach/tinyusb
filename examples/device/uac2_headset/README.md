@@ -1,10 +1,10 @@
 # USB Audio Headset
 
-A USB audio headset that combines a stereo speaker output and a mono microphone input, adapting its descriptors to the negotiated bus speed — UAC1 at Full-Speed and UAC2 at High-Speed.
+A USB audio headset that combines a stereo speaker output and a mono microphone input, adapting its descriptors to the negotiated bus speed — UAC1 at Full-Speed and UAC2 at High-Speed and SuperSpeed.
 
 ## What it does
 
-- Enumerates as a headset with a stereo speaker (host → device) and a mono microphone (device → host). The configuration returned depends on link speed: a UAC1 configuration at Full-Speed and a UAC2 configuration at High-Speed, with a device-qualifier and other-speed-configuration descriptor so it works at either speed.
+- Enumerates as a headset with a stereo speaker (host → device) and a mono microphone (device → host). The configuration returned depends on link speed: a UAC1 configuration at Full-Speed and a UAC2 configuration at High-Speed and SuperSpeed, with a device-qualifier and other-speed-configuration descriptor so it works at any speed.
 - Loops audio back: the audio task reads the speaker stream, mixes the two channels down to one, and writes it to the microphone IN endpoint, so whatever is played to the headset is heard back on its microphone.
 - Supports 44.1 kHz and 48 kHz, with a 16-bit format and (UAC2) a 24-bit-in-32-bit format selected by the streaming interface's alternate setting.
 - Handles UAC1 and UAC2 control requests (mute, volume, sample frequency) dispatched on the active audio version.
@@ -19,7 +19,7 @@ A USB audio headset that combines a stereo speaker output and a mono microphone 
 | 1 | Audio streaming — speaker output (OUT) |
 | 2 | Audio streaming — microphone input (IN) |
 
-(UAC1 at Full-Speed, UAC2 at High-Speed.)
+(UAC1 at Full-Speed, UAC2 at High-Speed and SuperSpeed.)
 
 ## Configuration
 

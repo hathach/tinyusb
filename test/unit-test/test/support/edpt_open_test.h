@@ -19,11 +19,11 @@
 
 enum { IAD_LEN = 8 }; // a template's association descriptor: usbd hands the driver the interface past it
 
-// once per test file: the open function is called directly, so usbd asks for no descriptor
+// once per test file
 #define EDPT_OPEN_TEST_CALLBACKS                                                                              \
   uint32_t tusb_time_millis_api(void) { return 0; }                                                           \
   const uint8_t* tud_descriptor_device_cb(void) { return NULL; }                                              \
-  const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return NULL; }                \
+  const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return desc_config_holding; } \
   const uint16_t* tud_descriptor_string_cb(uint8_t index, uint16_t langid) {                                  \
     (void) index; (void) langid;                                                                              \
     return NULL;                                                                                              \
@@ -81,11 +81,11 @@ static inline void expect_open(const uint8_t* desc, uint16_t len) {
   TEST_ASSERT_LESS_OR_EQUAL(sizeof(with_next), len + sizeof(next));
   memcpy(with_next, desc, len);
   memcpy(with_next + len, next, sizeof(next));
-  TEST_ASSERT_EQUAL(len, driver_open(RHPORT, (const tusb_desc_interface_t*) desc, len));
+  TEST_ASSERT_EQUAL(len, driver_open(RHPORT, configure_holding(desc, len), len));
   const unsigned count = opened_count;
   edpt_open_test_reset(tud_speed_get());
   const uint16_t max_len = (uint16_t) (len + sizeof(next));
-  TEST_ASSERT_EQUAL(len, driver_open(RHPORT, (const tusb_desc_interface_t*) with_next, max_len));
+  TEST_ASSERT_EQUAL(len, driver_open(RHPORT, configure_holding(with_next, max_len), max_len));
   TEST_ASSERT_EQUAL(count, opened_count);
 }
 

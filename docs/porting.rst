@@ -170,6 +170,9 @@ Opening an endpoint is done for all non-control endpoints once the host picks a 
 
 Also make sure to enable endpoint specific interrupts.
 
+At SuperSpeed the endpoint companion immediately follows the endpoint descriptor: ``usbd`` has checked it, so a DCD can
+read ``bMaxBurst`` from ``tu_desc_next(desc_ep)``. There is none on a USB 2.0 link.
+
 ``dcd_edpt_close()``
 """"""""""""""""""""
 

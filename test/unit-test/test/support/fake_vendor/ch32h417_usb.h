@@ -89,5 +89,8 @@
 #define USBSS_EP_RX_FC_ST      0x40
 #define USBSS_EP_RX_ERDY_REQ   0x20
 #define USBSS_EP_RX_CHAIN_IF   0x40
+#define USBSS_EP_RX_INT_FLAG   0x80
+#define USBSS_EP_RX_CUR_USE    0xC0
+#define USBSS_EP_RX_FORCE_RET  0x04
 
 #endif

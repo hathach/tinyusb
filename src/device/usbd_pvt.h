@@ -60,7 +60,8 @@ uint8_t* usbd_get_ctrl_buf(void);
 // Note: rhport should be 0 since device stack only support 1 rhport for now
 //--------------------------------------------------------------------+
 
-// Open an endpoint
+// Open an endpoint. At SuperSpeed desc_ep must point into the active configuration descriptor, not to a copy, and be
+// followed by its endpoint companion
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
 // Close an endpoint
