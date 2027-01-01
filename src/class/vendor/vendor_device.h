@@ -130,6 +130,11 @@ extern "C" {
 bool tud_vendor_n_mounted(uint8_t idx);
 
 //------------- RX -------------//
+// Re-arm rule of every OUT endpoint without a FIFO (non-buffered bulk, interrupt, isochronous): call its _read_xfer()
+// from the receive callback, or from any task after it. While the callback runs its buffer is not overwritten: true
+// then means accepted, and the transfer is submitted when the callback returns. If the controller refuses it there, a
+// later call can arm it.
+
 #if CFG_TUD_VENDOR_TXRX_BUFFERED
 // Return number of available bytes for reading
 uint32_t tud_vendor_n_available(uint8_t idx);
@@ -145,7 +150,8 @@ void tud_vendor_n_read_flush(uint8_t idx);
 #endif
 
 #if CFG_TUD_VENDOR_RX_MANUAL_XFER
-// Start a new RX transfer to fill the RX FIFO, return false if previous transfer is still ongoing
+// Start a new RX transfer to fill the RX FIFO (non-buffered: the endpoint buffer, by the rule above), return false if
+// previous transfer is still ongoing
 bool tud_vendor_n_read_xfer(uint8_t idx);
 #endif
 
@@ -172,7 +178,7 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t tud_vendor_n_write_str(uint8_t idx,
 //------------- Interrupt endpoints -------------//
 #if CFG_TUD_VENDOR_EP_INT_OUT
 // Arm the interrupt OUT endpoint for one packet, return false if a transfer is still ongoing.
-// Received data is delivered via tud_vendor_int_rx_cb(); re-arm from the callback or by polling.
+// Received data is delivered via tud_vendor_int_rx_cb(); re-arm by the rule under RX.
 bool tud_vendor_n_int_read_xfer(uint8_t idx);
 #endif
 
@@ -188,7 +194,7 @@ uint32_t tud_vendor_n_int_write_available(uint8_t idx);
 //------------- Isochronous endpoints -------------//
 #if CFG_TUD_VENDOR_EP_ISO_OUT
 // Arm the isochronous OUT endpoint for one packet, return false if a transfer is still ongoing.
-// Received data is delivered via tud_vendor_iso_rx_cb(); re-arm from the callback or by polling.
+// Received data is delivered via tud_vendor_iso_rx_cb(); re-arm by the rule under RX.
 bool tud_vendor_n_iso_read_xfer(uint8_t idx);
 #endif
 
