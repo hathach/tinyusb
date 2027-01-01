@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c. Declares exactly the surface
-// portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c references, with the SDK's offsets and bit values: the USB2 device
-// registers, as RAM the test defines.
+// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c and test_dcd_wch_ss1_*.c.
+// Declares exactly the surface portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c and portable/wch/wch_ss1/dcd_wch_ss1.c
+// reference, with the SDK's offsets and bit values: the USB2 and USB3 device registers and the USB2 fallback's TMR0, as
+// RAM the test defines.
 #ifndef CH56XSFR_H
 #define CH56XSFR_H
 
@@ -86,5 +87,37 @@ extern uint32_t test_usb_regs[0x90 / 4];
 #define UIS_TOKEN_IN       0x20
 #define UIS_TOKEN_OUT      0x00
 #define UIS_TOKEN_SOF      0x10
+
+extern uint32_t test_tmr0_regs[0x10 / 4];
+#define TMR0_BASE_ADDR ((uintptr_t) test_tmr0_regs)
+
+#define R8_TMR0_CTRL_MOD (*(volatile uint8_t*) (TMR0_BASE_ADDR + 0x00))
+#define R8_TMR0_INTER_EN (*(volatile uint8_t*) (TMR0_BASE_ADDR + 0x02))
+#define R8_TMR0_INT_FLAG (*(volatile uint8_t*) (TMR0_BASE_ADDR + 0x06))
+#define R32_TMR0_CNT_END (*(volatile uint32_t*) (TMR0_BASE_ADDR + 0x0c))
+
+#define RB_TMR_ALL_CLEAR  0x02
+#define RB_TMR_COUNT_EN   0x04
+#define RB_TMR_IE_CYC_END 0x01
+#define RB_TMR_IF_CYC_END 0x01
+
+typedef struct {
+  volatile uint32_t LINK_CFG, LINK_CTRL, LINK_INT_CTRL, LINK_INT_FLAG, LINK_STATUS, LINK_HP_BUF_CTRL, LINK_ERR_STATUS,
+    LINK_ERR_CNT, USB_CONTROL, USB_STATUS, HOST_STATUS, USB_RX_LEN, USB_ITP, USB_ITP_ADJ, LINK_ISO_DLY, LINK_STREAM_ID,
+    LINK_ROUTE_STRING, USB_FC_CTRL, LMP_TX_DATA0, LMP_TX_DATA1, LMP_TX_DATA2, LMP_PORT_CAP, LMP_RX_DATA0, LMP_RX_DATA1,
+    LMP_RX_DATA2, TP_RX_DATA0, TP_RX_DATA1, TP_RX_DATA2, UEP_CFG, UEP0_DMA, UEP0_RX_CTRL, UEP0_TX_CTRL;
+  volatile uint32_t UEP1_TX_DMA, UEP1_RX_DMA, UEP1_RX_CTRL, UEP1_TX_CTRL;
+  volatile uint32_t UEP2_RX_DMA, UEP2_TX_DMA, UEP2_RX_CTRL, UEP2_TX_CTRL;
+  volatile uint32_t UEP3_TX_DMA, UEP3_RX_DMA, UEP3_RX_CTRL, UEP3_TX_CTRL;
+  volatile uint32_t UEP4_TX_DMA, UEP4_RX_DMA, UEP4_RX_CTRL, UEP4_TX_CTRL;
+  volatile uint32_t UEP5_TX_DMA, UEP5_RX_DMA, UEP5_RX_CTRL, UEP5_TX_CTRL;
+  volatile uint32_t UEP6_TX_DMA, UEP6_RX_DMA, UEP6_RX_CTRL, UEP6_TX_CTRL;
+  volatile uint32_t UEP7_TX_DMA, UEP7_RX_DMA, UEP7_RX_CTRL, UEP7_TX_CTRL;
+  volatile uint32_t UX_EXIT_TIMER;
+} USBSS_TypeDef;
+
+// a call per register access, for a test to act between two of them
+USBSS_TypeDef* test_usbss(void);
+#define USBSS test_usbss()
 
 #endif

@@ -57,6 +57,7 @@ TU_VERIFY_STATIC(offsetof(USBSS_TypeDef, UEP7_TX_CTRL) == 0xEC, "usbss layout");
 #define USBSS_LINK_CTRL_TX_UX_EXIT  (1u << 9)
 #define USBSS_LINK_CTRL_POLLING_EN  (1u << 12)
 #define USBSS_LINK_CTRL_TX_HOT_RST  (1u << 16)
+#define USBSS_LINK_CTRL_INIT        0x12u      // GO_DISABLED | U2 (init value)
 
 // R32_LINK_STATUS
 #define USBSS_LINK_STATUS_PRESENT   (1u << 0)  // RX terminations detected (partner present)
