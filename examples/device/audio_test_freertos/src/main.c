@@ -165,14 +165,18 @@ void usb_device_task(void *param) {
   tusb_rhport_init_t dev_init = {
       .role = TUSB_ROLE_DEVICE,
       .speed = TUSB_SPEED_AUTO};
-  tusb_init(BOARD_TUD_RHPORT, &dev_init);
+  if (!tusb_init(BOARD_TUD_RHPORT, &dev_init)) {
+    vTaskSuspend(NULL);
+  }
 
   board_init_after_tusb();
 
   // RTOS forever loop
   while (1) {
     // tinyusb device task
-    tud_task();
+    if (tud_task()) {
+      vTaskSuspend(NULL); // device stack is stopped or not initialized
+    }
   }
 }
 

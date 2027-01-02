@@ -95,8 +95,9 @@ bool tusb_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   _tusb_rhport_role[rhport] = rh_init->role;
 
   #if CFG_TUD_ENABLED
-  if (rh_init->role == TUSB_ROLE_DEVICE) {
-    TU_ASSERT(tud_rhport_init(rhport, rh_init));
+  if (rh_init->role == TUSB_ROLE_DEVICE && !tud_rhport_init(rhport, rh_init)) { // asserts on its own failures
+    _tusb_rhport_role[rhport] = TUSB_ROLE_INVALID; // or tusb_deinit() here would stop a device started on another port
+    return false;
   }
   #endif
 
