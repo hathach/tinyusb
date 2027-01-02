@@ -104,6 +104,13 @@ typedef struct {
 static xfer_ctl_t xfer_status[CFG_TUD_ENDPPOINT_MAX][2];
 static ep_alloc_t ep_alloc_status[FSDEV_EP_COUNT];
 static uint8_t    remoteWakeCountdown; // When wake is requested
+
+// Tag bumped by every SETUP and bus reset, and the tag of the SETUP usbd is serving (dcd_edpt0_setup_begin()).
+// While they differ, EP0 arms and stalls belong to a superseded request and are dropped. A uint8_t wrap (256 SETUPs
+// while one is served) is accepted.
+static volatile uint8_t setup_rcv_tagid;
+static uint8_t          setup_served_tagid;
+
 #if defined(TUP_USBIP_FSDEV_CH32)
 static bool       ep0_ctrl_dir_in;
 static bool       ep0_ctrl_has_data;
@@ -137,20 +144,20 @@ TU_ATTR_ALWAYS_INLINE static inline xfer_ctl_t *xfer_ctl_ptr(uint8_t epnum, uint
   return &xfer_status[epnum][dir];
 }
 
+// Whether an EP0 arm or stall now would belong to a SETUP that a newer one superseded, including one received but
+// not yet handled by the ISR: SETUP is frozen while CTR_RX is set (RM0091 USB_EPnR). The caller keeps the IRQ masked.
+static bool ep0_superseded(void) {
+  return (setup_served_tagid != setup_rcv_tagid) ||
+         ((ep_read(0) & (U_EP_CTR_RX | U_EP_SETUP)) == (U_EP_CTR_RX | U_EP_SETUP));
+}
+
 #if defined(TUP_USBIP_FSDEV_CH32)
-// CH32 EP0 workaround: gate handshakes by switching EP0 type CONTROL<->BULK.
-// need_exclusive brackets the read-modify-write so the USB ISR can't race it.
-TU_ATTR_ALWAYS_INLINE static inline void ep0_set_type(uint32_t ep_type, bool need_exclusive) {
-  if (need_exclusive) {
-    fsdev_int_disable(0);
-  }
+// CH32 EP0 workaround: gate handshakes by switching EP0 type CONTROL<->BULK. The caller keeps the IRQ masked.
+TU_ATTR_ALWAYS_INLINE static inline void ep0_set_type(uint32_t ep_type) {
   uint32_t ep_reg = ep_read(0) | U_EP_CTR_TX | U_EP_CTR_RX;
   ep_reg &= U_EPREG_MASK;
   ep_reg = (ep_reg & ~U_EP_T_FIELD) | ep_type;
   ep_write(0, ep_reg, false);
-  if (need_exclusive) {
-    fsdev_int_enable(0);
-  }
 }
 #endif
 
@@ -218,6 +225,7 @@ void dcd_remote_wakeup(uint8_t rhport) {
 }
 
 static void handle_bus_reset(uint8_t rhport) {
+  setup_rcv_tagid++; // a reset supersedes any control transfer usbd is still on
   FSDEV_REG->DADDR = 0u; // disable USB Function
 
   for (uint32_t i = 0; i < FSDEV_EP_COUNT; i++) {
@@ -265,12 +273,15 @@ static void handle_ctr_tx(uint32_t ep_id) {
   }
 
   if (xfer->total_len != xfer->queued_len) {
+    if (ep_num == 0u && ep0_superseded()) {
+      return; // the SETUP latched with this IN ended the data stage
+    }
     dcd_transmit_packet(xfer, (uint16_t)ep_id);
   } else {
 #if defined(TUP_USBIP_FSDEV_CH32)
     // Control read: block unsolicited EP0 OUT ACK.
     if ((ep_num == 0u) && ep0_ctrl_dir_in && ep0_ctrl_has_data) {
-      ep0_set_type(U_EP_BULK, false);
+      ep0_set_type(U_EP_BULK);
     }
 #endif
     dcd_event_xfer_complete(0, ep_num | TUSB_DIR_IN_MASK, xfer->queued_len, XFER_RESULT_SUCCESS, true);
@@ -278,6 +289,7 @@ static void handle_ctr_tx(uint32_t ep_id) {
 }
 
 static void handle_ctr_setup(uint32_t ep_id) {
+  setup_rcv_tagid++;
   uint16_t rx_count = btable_get_count(ep_id, BTABLE_BUF_RX);
   uint16_t rx_addr  = (uint16_t)btable_get_addr(ep_id, BTABLE_BUF_RX);
   uint8_t  setup_packet[8] TU_ATTR_ALIGNED(4);
@@ -298,10 +310,10 @@ static void handle_ctr_setup(uint32_t ep_id) {
 
     // For control write, block unsolicited EP0 OUT ACK until transfer is armed in edpt_xfer().
     if (!ep0_ctrl_dir_in && ep0_ctrl_has_data) {
-      ep0_set_type(U_EP_BULK, false);
+      ep0_set_type(U_EP_BULK);
     }
 #endif
-    dcd_event_setup_received(0, (uint8_t *)setup_packet, true);
+    dcd_event_setup_received_tagid(0, (uint8_t *)setup_packet, setup_rcv_tagid, true);
     // Hardware should reset EP0 RX/TX to NAK and both toggle to 1
   } else {
     // Missed setup packet !!!
@@ -320,7 +332,7 @@ static void handle_ctr_rx(uint32_t ep_id) {
 #if defined(TUP_USBIP_FSDEV_CH32)
   // Control write: re-lock EP0 OUT after each DATA OUT packet until next edpt_xfer().
   if ((ep_num == 0u) && !ep0_ctrl_dir_in && ep0_ctrl_has_data) {
-    ep0_set_type(U_EP_BULK, false);
+    ep0_set_type(U_EP_BULK);
     ep_reg = (ep_reg & ~U_EP_T_FIELD) | U_EP_BULK;
   }
 #endif
@@ -465,12 +477,14 @@ void dcd_int_handler(uint8_t rhport) {
 // Invoked when a control transfer's status stage is complete.
 // May help DCD to prepare for next control transfer, this API is optional.
 void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
-  (void)rhport;
-
   if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
       request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && request->bRequest == TUSB_REQ_SET_ADDRESS) {
     const uint8_t dev_addr = (uint8_t)request->wValue;
-    FSDEV_REG->DADDR       = (U_DADDR_EF | dev_addr);
+    fsdev_int_disable(rhport);
+    if (!ep0_superseded()) { // a bus reset since this request left the device at address 0: keep it there
+      FSDEV_REG->DADDR = (U_DADDR_EF | dev_addr);
+    }
+    fsdev_int_enable(rhport);
   }
 }
 
@@ -755,7 +769,7 @@ static bool edpt_xfer(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir) {
 #if defined(TUP_USBIP_FSDEV_CH32)
     // Safe to restore CONTROL before arming IN: no pending OUT for the errata to blind-ACK.
     if (ep_num == 0u) {
-      ep0_set_type(U_EP_CONTROL, true);
+      ep0_set_type(U_EP_CONTROL);
     }
 #endif
     dcd_transmit_packet(xfer, ep_idx);
@@ -791,18 +805,35 @@ static bool edpt_xfer(uint8_t rhport, uint8_t ep_num, tusb_dir_t dir) {
   return true;
 }
 
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  (void)rhport;
+  setup_served_tagid = setup_tagid;
+  return !ep0_superseded();
+}
+
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
   (void)is_isr;
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
   xfer_ctl_t      *xfer   = xfer_ctl_ptr(ep_num, dir);
+  bool             ret    = true;
 
-  xfer->buffer     = buffer;
-  xfer->ff         = NULL;
-  xfer->total_len  = total_bytes;
-  xfer->queued_len = 0;
+  if (ep_num == 0u) {
+    fsdev_int_disable(rhport);
+  }
+  // A superseded stage is dropped, not refused: the newer SETUP resets EP0 in usbd
+  if (ep_num != 0u || !ep0_superseded()) {
+    xfer->buffer     = buffer;
+    xfer->ff         = NULL;
+    xfer->total_len  = total_bytes;
+    xfer->queued_len = 0;
 
-  return edpt_xfer(rhport, ep_num, dir);
+    ret = edpt_xfer(rhport, ep_num, dir);
+  }
+  if (ep_num == 0u) {
+    fsdev_int_enable(rhport);
+  }
+  return ret;
 }
 
 bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t *ff, uint16_t total_bytes, bool is_isr) {
@@ -820,7 +851,6 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t *ff, uint16_t
 }
 
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
-  (void)rhport;
   const uint8_t    ep_num = tu_edpt_number(ep_addr);
   const tusb_dir_t dir    = tu_edpt_dir(ep_addr);
   xfer_ctl_t      *xfer   = xfer_ctl_ptr(ep_num, dir);
@@ -830,19 +860,23 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   }
   const uint8_t    ep_idx = xfer->ep_idx;
 
-  uint32_t ep_reg = ep_read(ep_idx) | U_EP_CTR_TX | U_EP_CTR_RX; // reserve CTR bits
-  ep_reg &= U_EPREG_MASK | EP_STAT_MASK(dir);
-  ep_change_status(&ep_reg, dir, EP_STAT_STALL);
+  fsdev_int_disable(rhport);
+  if (ep_num != 0u || !ep0_superseded()) { // a stall for an abandoned control transfer must not stall the newer one
+    uint32_t ep_reg = ep_read(ep_idx) | U_EP_CTR_TX | U_EP_CTR_RX; // reserve CTR bits
+    ep_reg &= U_EPREG_MASK | EP_STAT_MASK(dir);
+    ep_change_status(&ep_reg, dir, EP_STAT_STALL);
 
 #if defined(TUP_USBIP_FSDEV_CH32)
-  // Stall ends the transfer without edpt_xfer() (the only other CONTROL restore); else a rejected
-  // control-write leaves EP0 typed BULK and the host's recovery SETUP is ignored until bus reset.
-  if (ep_num == 0u) {
-    ep_reg = (ep_reg & ~U_EP_T_FIELD) | U_EP_CONTROL;
-  }
+    // Stall ends the transfer without edpt_xfer() (the only other CONTROL restore); else a rejected
+    // control-write leaves EP0 typed BULK and the host's recovery SETUP is ignored until bus reset.
+    if (ep_num == 0u) {
+      ep_reg = (ep_reg & ~U_EP_T_FIELD) | U_EP_CONTROL;
+    }
 #endif
 
-  ep_write(ep_idx, ep_reg, true);
+    ep_write(ep_idx, ep_reg, false);
+  }
+  fsdev_int_enable(rhport);
 }
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
