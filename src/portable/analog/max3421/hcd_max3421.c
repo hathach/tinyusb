@@ -949,7 +949,9 @@ static void handle_connect_irq(uint8_t rhport, bool in_isr) {
       }else {
         TU_LOG3("Full speed\r\n");
       }
-      new_mode |= MODE_SOFKAENAB;
+      // DELAYISO: an isochronous packet launched too late in the frame waits for the next SOF. Without it, one that
+      // meets the SOF has no HXFRDN (Programming Guide p23-24).
+      new_mode |= MODE_SOFKAENAB | MODE_DELAYISO;
       mode_write(rhport, new_mode, in_isr);
 
       // FIXME multiple MAX3421 rootdevice address is not 1
