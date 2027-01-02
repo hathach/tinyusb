@@ -181,8 +181,8 @@ typedef struct {
   uint8_t* buffer;
   uint16_t buflen;
   uint16_t periodic_frame; // frame/microframe number of the last scheduled periodic transaction
-  uint16_t periodic_xferred; // bytes a periodic OUT transfer sent, or a split interrupt IN one received, before its
-                             // retry in a later service interval
+  uint16_t periodic_xferred; // bytes a periodic OUT transfer sent, or an interrupt IN one received, before its retry in
+                             // a later service interval
 } hcd_endpoint_t;
 
 // Additional info for each channel when it is active
@@ -1871,10 +1871,10 @@ static bool channel_xfer_start(dwc2_regs_t* dwc2, uint8_t ch_id, bool defer_peri
   // hctsiz: zero length packet still count as 1
   uint16_t packet_count = channel_packet_count(edpt, hcchar_bm->ep_size);
   uint16_t xfer_len     = edpt->buflen;
-#if HCD_SPLIT && CFG_TUH_DWC2_SLAVE_ENABLE
-  // A slave split interrupt IN reads into buffer + xferred_bytes: resumed after the packets it already received (see
+#if CFG_TUH_DWC2_SLAVE_ENABLE
+  // A slave interrupt IN reads into buffer + xferred_bytes: resumed after the packets it already received (see
   // channel_xfer_in_retry()), it is programmed for the rest of the buffer
-  if (!dma_host_enabled(dwc2) && edpt->hcsplt_bm.split_en && !split_iso && hcchar_bm->ep_dir == TUSB_DIR_IN) {
+  if (!dma_host_enabled(dwc2) && hcchar_bm->ep_dir == TUSB_DIR_IN) {
     xfer_len     = (uint16_t) (edpt->buflen - xfer->xferred_bytes);
     packet_count = cal_packet_count(xfer_len, hcchar_bm->ep_size);
   }
@@ -2323,14 +2323,16 @@ static bool channel_xfer_in_retry(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t hci
       const dwc2_channel_tsize_t hctsiz = {.value = channel->hctsiz};
       if (hcchar.ep_type != HCCHAR_EPTYPE_ISOCHRONOUS) {
         edpt->next_pid = hctsiz.pid; // save PID
-      }
-      edpt->periodic_err = xfer->err_count;
-      if (HCD_SPLIT && hcsplt.split_en) {
-        // A split interrupt IN releases its channel between the packets of its transfer too: keep the packets received
-        // so far, the tentative MDATA part of one dropped above. A DMA one moved its buffer past them already, a slave
-        // one resumes at buffer + xferred_bytes (channel_xfer_start()).
+        // A native DMA transfer moves its buffer past the packets received: whole ones, as a short one completes it.
+        // Not when a packet is no multiple of 4: HCDMA must be DWORD aligned, and it starts over.
+        if (dma_host_enabled(dwc2) && !hcsplt.split_en && 0 == (hcchar.ep_size & 3u)) {
+          channel_xfer_out_wrapup(dwc2, ch_id);
+        }
+        // Keep the packets received so far, the tentative MDATA part of a split one dropped above. A DMA split moved
+        // its buffer past them already, a slave transfer resumes at buffer + xferred_bytes (channel_xfer_start()).
         edpt->periodic_xferred = xfer->xferred_bytes;
       }
+      edpt->periodic_err = xfer->err_count;
       periodic_xfer_defer(dwc2, edpt, true);
       // already halted, de-allocate channel (called from DMA isr)
       channel_dealloc(dwc2, ch_id);

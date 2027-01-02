@@ -1814,3 +1814,84 @@ void test_edpt_open_raises_a_short_low_speed_interrupt_interval(void) {
   TEST_ASSERT_TRUE(hcd_edpt_open(0, 1, &desc));
   TEST_ASSERT_EQUAL(80, _hcd_data.edpt[0].uframe_interval);
 }
+
+//--------------------------------------------------------------------+
+// Periodic IN retry
+//--------------------------------------------------------------------+
+
+// A 64-byte receive on a native low-speed interrupt endpoint of mps bytes polled every 8 frames, started with DATA0
+static void int_in_native_start(uint16_t mps) {
+  endpoint(0, true, 64, false);
+  hcd_endpoint_t* ep          = &_hcd_data.edpt[0];
+  ep->hcchar_bm.enable        = 1;
+  ep->hcchar_bm.ep_size       = mps;
+  ep->hcsplt_bm.split_en      = 0;
+  ep->uframe_interval         = 64;
+  _hcd_data.xfer[0].allocated = false;
+  test_regs.hprt              = (uint32_t) HPRT_SPEED_LOW << HPRT_SPEED_Pos;
+  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 0));
+}
+
+// The core counted off the packet received before the NAK, and halted
+static void int_in_native_received(uint16_t mps) {
+  dwc2_channel_tsize_t ts = {.value = test_regs.channel[0].hctsiz};
+  ts.xfer_size -= mps;
+  ts.packet_count--;
+  ts.pid                      = HCTSIZ_PID_DATA1;
+  test_regs.channel[0].hctsiz = ts.value;
+  test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
+}
+
+// The transfer waits for its next service interval, then asks for the rest with the toggle of the packet NAKed
+static void int_in_native_resumes(uint16_t left, uint16_t packets) {
+  TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
+  TEST_ASSERT_EQUAL(1, _hcd_data.edpt[0].xfer_pending);
+  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 0));
+  const dwc2_channel_tsize_t ts = {.value = test_regs.channel[0].hctsiz};
+  TEST_ASSERT_EQUAL(HCTSIZ_PID_DATA1, ts.pid);
+  TEST_ASSERT_EQUAL(left, ts.xfer_size);
+  TEST_ASSERT_EQUAL(packets, ts.packet_count);
+}
+
+void test_slave_interrupt_in_keeps_the_packets_received_before_a_nak(void) {
+  tu_hwfifo_read_Stub(fifo_read_record);
+  int_in_native_start(8);
+  rx_packet(8, HCTSIZ_PID_DATA0);
+  TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, HCINT_NAK));
+  int_in_native_received(8);
+  TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED));
+  int_in_native_resumes(56, 7);
+
+  rx_packet(5, HCTSIZ_PID_DATA1);
+  TEST_ASSERT_EQUAL_PTR(payload + 8, fifo_read_dest);
+  TEST_ASSERT_FALSE(int_in_xfer_complete_left(51, 6));
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, _hcd_data.xfer[0].result);
+  TEST_ASSERT_EQUAL(13, _hcd_data.xfer[0].xferred_bytes);
+}
+
+void test_dma_interrupt_in_keeps_the_packets_received_before_a_nak(void) {
+  set_dma();
+  int_in_native_start(8);
+  int_in_native_received(8);
+  TEST_ASSERT_FALSE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK));
+  int_in_native_resumes(56, 7);
+  TEST_ASSERT_EQUAL_HEX32((uint32_t) (uintptr_t) (payload + 8), test_regs.channel[0].hcdma);
+
+  dwc2_channel_tsize_t ts     = {.value = test_regs.channel[0].hctsiz};
+  ts.xfer_size                = 51;
+  ts.packet_count             = 6;
+  test_regs.channel[0].hctsiz = ts.value;
+  TEST_ASSERT_TRUE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_XFER_COMPLETE));
+  TEST_ASSERT_EQUAL(XFER_RESULT_SUCCESS, _hcd_data.xfer[0].result);
+  TEST_ASSERT_EQUAL(13, _hcd_data.xfer[0].xferred_bytes);
+}
+
+// HCDMA must stay DWORD aligned: a transfer of 6-byte packets starts over instead
+void test_dma_interrupt_in_with_an_unaligned_packet_size_starts_over_after_a_nak(void) {
+  set_dma();
+  int_in_native_start(6);
+  int_in_native_received(6);
+  TEST_ASSERT_FALSE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK));
+  int_in_native_resumes(64, 11);
+  TEST_ASSERT_EQUAL_HEX32((uint32_t) (uintptr_t) payload, test_regs.channel[0].hcdma);
+}
