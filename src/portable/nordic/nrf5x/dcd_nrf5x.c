@@ -785,7 +785,7 @@ static void handle_usbevent_isr(void) {
   }
 }
 
-static void handle_setup_isr(void) {
+static void handle_setup_isr(uint32_t int_status) {
   // a SETUP supersedes an EP0 transfer the host abandoned, e.g. a data stage it stopped reading
   for (uint8_t dir = 0; dir < 2; dir++) {
     retire_xfer(0, dir);
@@ -798,6 +798,12 @@ static void handle_setup_isr(void) {
       NRF_USBD->BMREQUESTTYPE, NRF_USBD->BREQUEST, NRF_USBD->WVALUEL, NRF_USBD->WVALUEH,
       NRF_USBD->WINDEXL, NRF_USBD->WINDEXH, NRF_USBD->WLENGTHL, NRF_USBD->WLENGTHH
   };
+  // Captured with a bus reset, a SETUP may predate it (ISR held off, e.g. by a flash erase). Reset clears USBADDR, and
+  // an unaddressed device only answers GET_DESCRIPTOR (USB 2.0 9.4), so anything else at address 0 is stale.
+  if ((int_status & USBD_INTEN_USBRESET_Msk) && NRF_USBD->USBADDR == 0 &&
+      !(setup[0] == TUSB_DIR_IN_MASK && setup[1] == TUSB_REQ_GET_DESCRIPTOR)) {
+    return;
+  }
   _dcd.setup_dir = tu_edpt_dir(setup[0]);
 
   // nrf5x hw auto handle set address, there is no need to inform usb stack
@@ -955,8 +961,8 @@ void dcd_int_handler(uint8_t rhport) {
   }
 
   if (int_status & USBD_INTEN_USBRESET_Msk) {
-    // transfer events captured with the reset belong to transfers it discards; an END still releases below
-    int_status &= ~(USBD_INTEN_EPDATA_Msk | USBD_INTEN_EP0DATADONE_Msk);
+    // transfer events and SOF captured with the reset belong to transfers it discards; an END still releases below
+    int_status &= ~(USBD_INTEN_EPDATA_Msk | USBD_INTEN_EP0DATADONE_Msk | USBD_INTEN_SOF_Msk);
     bus_reset_isr();
     dcd_event_bus_reset(0, TUSB_SPEED_FULL, true);
   }
@@ -986,7 +992,7 @@ void dcd_int_handler(uint8_t rhport) {
   }
 
   if (int_status & USBD_INTEN_EP0SETUP_Msk) {
-    handle_setup_isr();
+    handle_setup_isr(int_status);
   }
 
   // OUT END first: EPDATA may already report the next packet
