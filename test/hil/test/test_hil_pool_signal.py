@@ -91,8 +91,8 @@ with hil_test._sigterm_as_interrupt():
 
 # main() itself over two fake boards, run at once: 'done' finishes while 'cut' is mid-battery, and cut's
 # cleanup outlasts the stop grace. The run's SIGTERM lands as done's row is taken ('taken'), or the test
-# sends it while done's process is stopped after writing only its result's header ('partial'). In 'spec'
-# and 'report' both boards finish, cut failed, and the SIGTERM lands as that file is written.
+# sends it while done is stopped mid-frame or just before/after closing the pipe. In 'spec' and
+# 'report' both boards finish, cut failed, and the SIGTERM lands as that file is written.
 MAIN = r'''
 import json, os, signal, struct, sys, time
 from pathlib import Path
@@ -107,6 +107,21 @@ hil_test.hil_flash.probe_busy = lambda board: []
 hil_test._load_controller_hints = lambda: {}
 hil_test._save_controller_hints = lambda *a: None
 signal.signal(signal.SIGINT, signal.default_int_handler)
+
+def pause():
+    (out / 'paused').write_text(str(os.getpid()))
+    os.kill(os.getpid(), signal.SIGSTOP)
+
+if mode in ('written', 'closed'):
+    process = hil_test._board_process
+    def linger(board, rfd, wfd, *args):
+        # Hold the writer open in one case so the complete frame arrives without EOF.
+        if mode == 'written' and board['name'] == 'done':
+            os.dup(wfd)   # released on process exit
+        process(board, rfd, wfd, *args)
+        if board['name'] == 'done':
+            pause()
+    hil_test._board_process = linger
 
 def battery(board, parked):
     publishing = mode in ('spec', 'report')
@@ -123,8 +138,7 @@ def battery(board, parked):
             if bytes(data[:8]) == struct.pack('!Q', len(data) - 8):   # the result frame
                 os.write = write
                 n = write(fd, data[:8])
-                (out / 'paused').write_text(str(os.getpid()))
-                os.kill(os.getpid(), signal.SIGSTOP)
+                pause()
                 return n
             return write(fd, data)
         os.write = header_then_stop
@@ -173,9 +187,9 @@ hil_test.main()
 '''
 
 
-def alive(pid: int) -> bool:
+def stopped(pid: int) -> bool:
     try:
-        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'T'
     except (FileNotFoundError, ProcessLookupError):
         return False
 
@@ -400,8 +414,9 @@ class AnInterruptedMain(unittest.TestCase):
         self.out = out = Path(tmp.name)
         script = out / 'main.py'
         script.write_text(MAIN)
-        run = subprocess.Popen([sys.executable, str(script), str(out), TEST_DIR, mode],
-                               start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with (out / 'stdout').open('w') as log:
+            run = subprocess.Popen([sys.executable, str(script), str(out), TEST_DIR, mode],
+                                   start_new_session=True, stdout=log, stderr=subprocess.DEVNULL)
         self.addCleanup(BoardProcessSignals._kill_group, run)
         return run
 
@@ -413,7 +428,13 @@ class AnInterruptedMain(unittest.TestCase):
         self.assertLess(exited - float((out / 'signalled').read_text()), 1.5, 'the run waited on a board')
         doc = json.loads((out / hil_report.REPORT_JSON).read_text())
         self.assertEqual([r['board'] for r in doc['rows']], rows)
+        if rows:
+            cells = doc['rows'][0]['cells']
+            self.assertEqual(cells['device/cdc_msc'], 'pass')
+            self.assertEqual(len(cells['log']), 200000)
         self.assertIn('interrupted by SIGTERM', doc['caveat'])
+        # The table merges duplicate rows for one board. The count must agree with it.
+        self.assertIn(f'{len(rows)} board(s) below finished', doc['caveat'])
         self.assertEqual((out / 'rig.json.failed').read_text(), rerun)
         self.assertFalse((out / 'cleaned').exists())
 
@@ -426,14 +447,26 @@ class AnInterruptedMain(unittest.TestCase):
         self.assert_reported(run, ['done'], '--accumulate -b cut')
         self.assert_boards_end_on_their_own(run)
 
-    def test_a_board_stopped_mid_result_never_holds_up_the_runs_report(self):
-        run = self.main('partial')
-        self.assertTrue(wait_for(lambda: (self.out / 'paused').exists()), 'the board never wrote its header')
+    def check_stopped_board(self, mode, rows, rerun):
+        run = self.main(mode)
+        marker = self.out / 'paused'
+        self.assertTrue(wait_for(lambda: marker.exists() and marker.read_text()), 'the board never wrote its marker')
+        pid = int(marker.read_text())
+        self.assertTrue(wait_for(lambda: stopped(pid)), 'the board never stopped')
         (self.out / 'signalled').write_text(str(time.monotonic()))
         os.kill(run.pid, signal.SIGTERM)
-        self.assert_reported(run, [], '--accumulate -b done -b cut')
-        os.kill(int((self.out / 'paused').read_text()), signal.SIGCONT)
+        self.assert_reported(run, rows, rerun)
+        self.assertIn(f'done (pid {pid})', (self.out / 'stdout').read_text())
+        os.kill(pid, signal.SIGCONT)
         self.assert_boards_end_on_their_own(run)
+
+    def test_a_board_stopped_mid_result_never_holds_up_the_runs_report(self):
+        self.check_stopped_board('partial', [], '--accumulate -b done -b cut')
+
+    def test_a_complete_row_survives_a_board_outliving_the_stop_grace(self):
+        for mode in ('closed', 'written'):
+            with self.subTest(mode=mode):
+                self.check_stopped_board(mode, ['done'], '--accumulate -b cut')
 
     def test_a_sigterm_as_the_run_publishes_ends_it_once_the_spec_and_report_are_written(self):
         # a fresh run unlinked the previous pair: the signal waits for their replacements, then ends the run
