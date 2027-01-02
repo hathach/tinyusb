@@ -78,6 +78,13 @@ def family_boards(family):
     return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
 
 
+def is_make_only(family):
+    """In the tree without the family.cmake that family_support.cmake needs: pic32mz."""
+    d = ROOT / 'hw' / 'bsp' / family
+    # no listing: the scope can name a family whose boards/ is unreadable
+    return os.path.isdir(d / 'boards') and not os.path.isfile(d / 'family.cmake')
+
+
 def expand_scope(scope):
     """The files of every directory in the scope, new ones included. change_impact and the
     changed-board rule both classify file paths: a bare directory matches neither, so a
@@ -339,15 +346,20 @@ def boards_for(manifest):
     needs, that none of those selects (representatives).
     The representative pair for the full matrix, plus boards for every family a scope
     path names (a port, bsp or mcu path): the pair stands in for the matrix on core
-    code, not on a port it does not contain. No family is not a verdict on its own:
-    see coverage() for what the scope's unbuilt paths mean."""
+    code, not on a port it does not contain. A Make-only family, which change_impact
+    keeps because Make can build it though no CI leg does, is named in the resolution and
+    gets no board. No family is not a verdict on its own: see coverage() for what the
+    scope's unbuilt paths mean."""
     build = manifest['build']
     records = build.get('paths', [])
     # required_boards holds only boards still in the tree: one the change deletes falls
     # through to the rig-roster/first-board pick instead of failing family_of()
-    changed = {b: family_of(b) for b in build['required_boards']}
+    changed = {b: f for b in build['required_boards'] if not is_make_only(f := family_of(b))}
     rig = {b: family_of(b) for b in manifest.get('hil', {}).get('boards', {})}
-    changed_note = f', changed boards {sorted(changed)}' if changed else ''
+    named = set().union(*(set(r['families'] or ()) for r in records))
+    make_only = sorted(filter(is_make_only, named | set(build['families'])))
+    note = (f', changed boards {sorted(changed)}' if changed else '') + \
+        (f', Make-only families not built {make_only}' if make_only else '')
     drivers = family_drivers(records)
     if build['full']:
         boards = list(dict.fromkeys(FULL_MATRIX_BOARDS + sorted(changed)))
@@ -355,7 +367,7 @@ def boards_for(manifest):
         for b in boards:
             have.setdefault(family_of(b), []).append(b)
         added = []
-        for fam in sorted(set().union(*(set(r['families'] or ()) for r in records))):
+        for fam in sorted(named - set(make_only)):
             # the whole family, not the rig roster alone: the roster hides the one board
             # that selects the changed IP (stm32l4 is stm32l476disco on the rig, DWC2,
             # while only stm32l412nucleo is fsdev), and a family already in the pair still
@@ -370,11 +382,12 @@ def boards_for(manifest):
             boards += picked
             if picked:
                 added.append(fam)
-        return boards, 'full matrix' + changed_note + (f', named families {added}' if added else '')
+        return boards, 'full matrix' + note + (f', named families {added}' if added else '')
     if not build['families']:
-        return [], 'no build family'
+        return [], 'no build family' + note
     boards = []
-    for fam, sel in build['families'].items():
+    families = {f: sel for f, sel in build['families'].items() if f not in make_only}
+    for fam, sel in families.items():
         own = sorted(b for b, f in changed.items() if f == fam)
         on_rig = sorted(b for b, f in rig.items() if f == fam)
         candidates = list(dict.fromkeys(own + on_rig + family_boards(fam)))
@@ -382,7 +395,7 @@ def boards_for(manifest):
             fail(f'family {fam} has no boards under hw/bsp/{fam}/boards')
         exs = None if sel['examples'] == 'all' else sel['examples']
         boards.extend(representatives(candidates, exs, drivers.get(fam, ()), own))
-    return boards, f'one board per family {list(build["families"])}' + changed_note
+    return boards, f'one board per family {list(families)}' + note
 
 
 def family_drivers(records):

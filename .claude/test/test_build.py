@@ -269,6 +269,37 @@ class ResolveTest(unittest.TestCase):
             self.assertEqual(build.representatives(pool, ['device/cdc_msc'], [driver]),
                              ['nrf52840dk', 'nrf52833dk', 'nrf5340dk'])
 
+    def test_a_make_only_family_is_never_picked_and_its_own_path_stays_a_gap(self):
+        # change_impact keeps pic32mz because Make can build it; it has no family.cmake
+        boards, how = build.boards_for(manifest(families=['pic32mz', 'stm32f4'], rig=['stm32f407disco']))
+        self.assertEqual(boards, ['stm32f407disco'])
+        self.assertIn("Make-only families not built ['pic32mz']", how)
+        path = 'hw/bsp/pic32mz/boards/olimex_emz64/board.mk'
+        own = rec(f'{path}: bsp pic32mz', 'bsp', families=['pic32mz'])
+        for full in (False, True):
+            m = manifest(full=full, families=['pic32mz'], required=['olimex_emz64'], records=[own])
+            self.assertEqual(build.boards_for(m)[0], build.FULL_MATRIX_BOARDS if full else [])
+        rc, printed, b1 = self._main_scope([path])
+        b1.assert_not_called()
+        self.assertEqual((rc, len(printed['uncovered'])), (3, 1), printed)
+
+    def test_a_family_whose_boards_dir_cannot_be_listed_stays_a_gap(self):
+        # _prune_buildable drops it, but the path records still name it
+        denied = PermissionError(13, 'Permission denied')
+        for fam in ('lpc18', 'pic32mz'):
+            path = f'hw/bsp/{fam}/family.c'
+            with mock.patch.object(build.change_impact.build_py, 'get_family_boards', side_effect=denied):
+                m = build.change_impact.manifest([path], str(build.ROOT), [], None, {})[0]
+            self.assertEqual(m['build']['families'], {})
+            with mock.patch.object(build, 'select', return_value=m), \
+                 mock.patch.object(Path, 'iterdir', side_effect=denied):
+                rc, printed, b1 = self._main_scope([path])
+            b1.assert_not_called()
+            self.assertEqual((rc, printed['pass'], len(printed['uncovered'])), (3, False, 2), printed)
+            self.assertIn('boards unreadable', printed['uncovered'][0])
+            if fam == 'pic32mz':
+                self.assertIn("Make-only families not built ['pic32mz']", printed['resolution'])
+
     def test_boards_without_mcu_variant_share_one_group(self):
         pool = build.family_boards('rp2040')
         self.assertEqual(build.representatives(pool, None, ['raspberrypi/rp2040/dcd_rp2040.c']), [pool[0]])
