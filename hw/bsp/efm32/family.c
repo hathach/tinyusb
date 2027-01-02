@@ -433,6 +433,7 @@ static void cmu_init(void)
     CMU->LFECLKSEL = CMU_LFECLKSEL_LFE_ULFRCO;
 }
 
+#if CFG_TUSB_OS == OPT_OS_NONE
 static void systick_init(void)
 {
     SysTick->LOAD = (72000000 / 1000) - 1;
@@ -441,6 +442,7 @@ static void systick_init(void)
 
     SCB->SHP[11] = 7 << (8 - __NVIC_PRIO_BITS); // Set priority 3,1 (min)
 }
+#endif
 
 static void gpio_init(void)
 {
@@ -649,7 +651,12 @@ void board_init(void)
 
   CMU->HFBUSCLKEN0 |= CMU_HFBUSCLKEN0_USB;  // enable USB peripheral clock
 
+#if CFG_TUSB_OS == OPT_OS_NONE
   systick_init(); // Init system tick
+#elif CFG_TUSB_OS == OPT_OS_FREERTOS
+  // Explicitly disable systick to prevent its ISR from running before scheduler start
+  SysTick->CTRL &= ~1U;
+#endif
 
   gpio_init(); // Init IOs
 

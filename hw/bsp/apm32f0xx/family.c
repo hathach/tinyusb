@@ -64,8 +64,13 @@ void board_init(void) {
   // Enable USB peripheral clock
   RCM_EnableAPB1PeriphClock(RCM_APB1_PERIPH_USB);
 
-  // SysTick 1ms tick
+#if CFG_TUSB_OS == OPT_OS_NONE
+  // 1ms tick timer
   SysTick_Config(SystemCoreClock / 1000);
+#elif CFG_TUSB_OS == OPT_OS_FREERTOS
+  // Explicitly disable systick to prevent its ISR from running before scheduler start
+  SysTick->CTRL &= ~1U;
+#endif
 
   // LED
   LED_GPIO_CLK_EN();
