@@ -502,7 +502,7 @@ class VerdictTest(unittest.TestCase):
                + row('dk_s124', 'all', FAILED))
         r = self.build(1, out)
         self.assertEqual(r['status'], 'unverifiable')
-        self.assertIn('RENESAS_SSP_PATH', r['firstError'])
+        self.assertIn('-D RENESAS_SSP_PATH=/path/to/ssp', r['firstError'])
         out = "FileNotFoundError: [Errno 2] No such file or directory: 'idf.py'\n"
         r = self.build(1, out)
         self.assertEqual(r['status'], 'unverifiable')
@@ -516,11 +516,30 @@ class VerdictTest(unittest.TestCase):
         r = self.build(1, out)
         self.assertEqual(r['status'], 'unverifiable')
         self.assertIn('export.sh', r['firstError'])
+        # the same diagnostic naming another missing import is still the host
+        # prerequisite, not a broken build
+        out = ('Cannot import module "idf_component_manager". This usually means '
+               'that "idf.py" was not spawned within an ESP-IDF shell environment '
+               'or the python environment used by "idf.py" is corrupted.\n'
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('export.sh', r['firstError'])
         # a generic missing module without the ESP-IDF shell text stays failed
         out = ("ModuleNotFoundError: No module named 'click'\n"
                + row('stm32f407disco', 'all', FAILED))
         r = self.build(1, out)
         self.assertEqual(r['status'], 'failed')
+        # CMake naming a compiler that is not on PATH is the host lacking the
+        # toolchain, not a broken build
+        out = ('CMake Error at CMakeLists.txt:1 (project):\n'
+               '  The CMAKE_C_COMPILER:\n'
+               '    arm-none-eabi-gcc\n'
+               '  is not a full path and was not found in the PATH.\n'
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('cross compiler not found', r['firstError'])
 
     def test_no_rows_surfaces_the_tool_message(self):
         r = self.build(2, "build.py: error: -e/--example 'device/nope': no such example\n")

@@ -666,16 +666,21 @@ def stale_options(build_dir, supplied):
 # prints stays failed/error as before.
 MISSING_HOST_SDK = (
     (re.compile(r'Renesas Synergy SSP was not found or is incomplete'),
-     'Renesas Synergy SSP not found or incomplete: install the licensed SSP and set '
-     'RENESAS_SSP_PATH to its root (the directory containing inc/ and src/)'),
+     'Renesas Synergy SSP not found or incomplete: install the licensed SSP, then pass '
+     '-D RENESAS_SSP_PATH=/path/to/ssp to check_build.py or place it at '
+     'hw/mcu/renesas/synergy/ssp (the directory containing inc/ and src/)'),
     (re.compile(r"(?:FileNotFoundError.*'idf\.py'|No such file or directory: 'idf\.py')"),
      'idf.py not found: source the ESP-IDF environment first (. "$IDF_PATH/export.sh")'),
-    (re.compile(r"(?:No module named 'click'|Cannot import module \"click\")"
+    # ESP-IDF's own startup diagnostic names whichever import its Python env
+    # lacks (click, idf_component_manager, ...); the shell-environment text is
+    # what marks it a host prerequisite, a bare missing module stays failed
+    (re.compile(r"(?:No module named '[\w.]+'|Cannot import module \"[\w.]+\")"
                 r"[\s\S]*?not spawned within an ESP-IDF shell environment"),
      'idf.py cannot load its Python environment: source the ESP-IDF environment first '
      '(. "$IDF_PATH/export.sh") or repair the ESP-IDF Python environment'),
     (re.compile(r'No CMAKE_(?:C|CXX)_COMPILER could be found|'
-                r'is not a full path to an existing compiler tool'),
+                r'is not a full path to an existing compiler tool|'
+                r'is not a full path and was not found in the PATH'),
      'cross compiler not found: install the family toolchain or put it on PATH'),
 )
 

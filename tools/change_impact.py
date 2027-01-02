@@ -1169,8 +1169,9 @@ _BOARD_DIR_RE = re.compile(r'hw/bsp/([^/]+)/boards/([^/]+)/')
 FAMILY_HOST_NEEDS = {
     'espressif': ['ESP-IDF environment: IDF_PATH set and $IDF_PATH/export.sh sourced '
                   '(idf.py on PATH)'],
-    'synergy': ['Renesas Synergy SSP (licensed): RENESAS_SSP_PATH, default '
-                'hw/mcu/renesas/synergy/ssp, holding inc/ and src/'],
+    'synergy': ['Renesas Synergy SSP (licensed): pass -D RENESAS_SSP_PATH=/path/to/ssp '
+                'to check_build.py, or place it at hw/mcu/renesas/synergy/ssp, '
+                'holding inc/ and src/'],
 }
 
 
