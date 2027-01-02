@@ -169,6 +169,27 @@ static void test_dma_and_round_robin(void) {
   receive(7, 3); done(USBHS_TOGGLE_OK | 3, 3);
   assert(event.xfer_complete.len == 3 && buffer[3] == 0xa5);
 }
+static void test_rx_dma_alignment_refusal(void) {
+  // HOST_RX_DMA truncates the low 2 bits, so a second IN packet at buffer + mps would corrupt
+  // data when mps is not a multiple of 4: refuse the multi-packet IN, keep the rest working.
+  reset(TUSB_SPEED_FULL);
+  assert(open_ep(1, 0x81, TUSB_XFER_INTERRUPT, 6, 1));
+  assert(!hcd_edpt_xfer(0, 1, 0x81, buffer, 12));
+  assert(!ep_find(1, 0x81)->pending && _hcd.active == -1);
+  assert(hcd_edpt_xfer(0, 1, 0x81, buffer, 6)); // one packet at the aligned buffer start
+  receive(7, 6); done(USBHS_TOGGLE_OK | 3, 6);
+  assert(event.xfer_complete.len == 6 && buffer[6] == 0xa5);
+
+  assert(open_ep(1, 1, TUSB_XFER_INTERRUPT, 6, 1));
+  assert(hcd_edpt_xfer(0, 1, 1, buffer, 12)); // OUT: TX address needs no alignment
+  assert(hcd_edpt_abort_xfer(0, 1, 1));
+
+  // A non-compliant EP0 size reaches the same path through the control IN data stage.
+  assert(open_ep(0, 0, TUSB_XFER_CONTROL, 10, 0));
+  assert(!hcd_edpt_xfer(0, 0, 0x80, buffer, 18));
+  assert(hcd_edpt_xfer(0, 0, 0x80, buffer, 10));
+  assert(hcd_edpt_abort_xfer(0, 0, 0x80));
+}
 static void test_native_ping_and_rx_failure(void) {
   reset(TUSB_SPEED_HIGH);
   assert(open_ep(1, 1, TUSB_XFER_BULK, 512, 0));
@@ -902,6 +923,7 @@ static void test_split_tt_behind_fs_hub(void) {
 int main(void) {
   assert(host_speed_bits(TUSB_SPEED_AUTO) == (TUH_OPT_HIGH_SPEED ? USBHS_HIGH_SPEED : USBHS_FULL_SPEED));
   test_dma_and_round_robin();
+  test_rx_dma_alignment_refusal();
   test_setup_zlp_cancel();
   test_native_ping_and_rx_failure();
   test_native_iso(TUSB_SPEED_FULL);

@@ -992,6 +992,11 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t *buff
   hcd_ep_t *ep = ep_find(daddr, ep_addr);
   TU_VERIFY(ep != NULL);
   TU_VERIFY(ep->type != TUSB_XFER_ISOCHRONOUS || len <= ep->mps);
+  // HOST_RX_DMA's low 2 bits are fixed to 0 (RM 22.2.3.4), and engine_kick() programs it with
+  // buffer + done for each packet: a multi-packet IN on an endpoint whose packet size is not a
+  // multiple of 4 would land the second packet at a truncated address and corrupt the data.
+  // Refuse it instead, as the device drivers do (#4561). OUT needs no TX alignment (22.2.3.5).
+  TU_VERIFY(tu_edpt_dir(ep_addr) == TUSB_DIR_OUT || len <= ep->mps || (ep->mps & 3u) == 0);
   hcd_int_disable(rhport);
   if (ep->pending || EP_SPLIT_BUSY(ep) || EP_TOGGLE_UNKNOWN(ep)) {
     hcd_int_enable(rhport);
