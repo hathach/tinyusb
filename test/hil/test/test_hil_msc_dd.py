@@ -7,6 +7,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -72,6 +73,34 @@ class CheckDdReport(unittest.TestCase):
     def test_no_speed_report_fails(self):
         with self.assertRaisesRegex(AssertionError, 'no speed report'):
             hil_test.check_dd_report(None, 1024)
+
+
+class ConsoleReadUntil(unittest.TestCase):
+    """The clock advances by the console's 0.1 s read timeout and the loop's sleep."""
+    in_waiting = 0
+
+    def setUp(self):
+        self.now, self.chunks = 0.0, []
+        for name, fn in (('monotonic', lambda: self.now), ('sleep', self.advance)):
+            patcher = mock.patch.object(hil_test.time, name, fn)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def read(self, _size):
+        self.advance(0.1)
+        return self.chunks.pop(0) if self.chunks else b''
+
+    def test_a_silent_console_ends_at_the_timeout(self):
+        self.assertEqual(hil_test.console_read_until(self, lambda r: False, 10), b'')
+        self.assertAlmostEqual(self.now, 10, delta=0.2)
+
+    def test_a_split_answer_ends_the_wait(self):
+        self.chunks = [b'12 K', b'B/s\r\n', b'> ', b'late']
+        self.assertEqual(hil_test.console_read_until(self, lambda r: b'KB/s' in r and b'>' in r, 30), b'12 KB/s\r\n> ')
+        self.assertLess(self.now, 1)
 
 
 if __name__ == '__main__':
