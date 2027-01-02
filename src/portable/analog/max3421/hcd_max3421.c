@@ -404,7 +404,8 @@ TU_ATTR_ALWAYS_INLINE static inline void hwfifo_setup(uint8_t rhport, const uint
   hwfifo_write(rhport, SUDFIFO_ADDR, buffer, 8, in_isr);
 }
 
-static void hwfifo_receive(uint8_t rhport, uint8_t * buffer, uint16_t len, bool in_isr) {
+// Read len bytes of RCVFIFO into buffer, then read and drop drop_len more
+static void hwfifo_receive(uint8_t rhport, uint8_t *buffer, uint8_t len, uint8_t drop_len, bool in_isr) {
   uint8_t hirq;
   const uint8_t reg = RCVVFIFO_ADDR;
 
@@ -412,7 +413,15 @@ static void hwfifo_receive(uint8_t rhport, uint8_t * buffer, uint16_t len, bool 
 
   tuh_max3421_spi_xfer_api(rhport, &reg, &hirq, 1);
   _hcd_data.hirq = hirq;
-  tuh_max3421_spi_xfer_api(rhport, NULL, buffer, len);
+  if (len > 0) {
+    tuh_max3421_spi_xfer_api(rhport, NULL, buffer, len);
+  }
+  while (drop_len > 0) {
+    uint8_t drop[4]; // small chunks to keep the stack small
+    const uint8_t n = tu_min8(drop_len, sizeof(drop));
+    tuh_max3421_spi_xfer_api(rhport, NULL, drop, n);
+    drop_len -= n;
+  }
 
   max3421_spi_unlock(rhport, in_isr);
 }
@@ -1171,10 +1180,13 @@ static void handle_int(uint8_t rhport, bool in_isr) {
       // RCVDAV_IRQ can trigger 2 times (dual buffered)
       while (hirq & HIRQ_RCVDAV_IRQ) {
         const uint8_t rcvbc = reg_read(rhport, RCVBC_ADDR, in_isr);
-        // ep is NULL if closed or aborted while its IN was in flight: release the FIFO unread
+        // ep is NULL if closed or aborted while its IN was in flight: drop the whole packet
         xact_len = (ep != NULL) ? (uint8_t) tu_min16(rcvbc, ep->total_len - ep->xferred_len) : 0;
+        if (rcvbc > 0) {
+          // the Programming Guide (RCVBC) has all RCVBC bytes read before RCVDAVIRQ is cleared
+          hwfifo_receive(rhport, (ep != NULL) ? ep->buf : NULL, xact_len, (uint8_t) (rcvbc - xact_len), in_isr);
+        }
         if (xact_len) {
-          hwfifo_receive(rhport, ep->buf, xact_len, in_isr);
           ep->buf += xact_len;
           ep->xferred_len += xact_len;
         }
