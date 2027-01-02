@@ -94,6 +94,11 @@ foreach (mode IN ITEMS default capped off override)
 endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
+foreach (dbuf IN ITEMS 0 1)
+  set(name test_stm32_fsdev_pma_dbuf${dbuf})
+  add_host_test(${name} ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_pma.c)
+  target_compile_definitions(${name} PRIVATE CFG_TUD_FSDEV_DOUBLE_BUFFERED_ISO_EP=${dbuf})
+endforeach ()
 
 add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)
 # the driver stores DMA addresses in 32 bits; the test arms no transfer
