@@ -88,6 +88,8 @@ bool tud_mtp_data_receive(mtp_container_info_t* p_container);
 // Send response. Normally called from tud_mtp_command_received_cb() (command without a data
 // phase) or tud_mtp_data_complete_cb(). May also be called from a data callback to end the
 // transaction early; the terminating ZLP the host still owes is then absorbed by the driver.
+// Called there before all data was transferred, it cancels the transaction instead: the bulk
+// endpoints are halted and the response is not sent. Do not call it elsewhere during a data phase.
 // Returns false if the response could not be queued, leaving the phase unchanged.
 bool tud_mtp_response_send(mtp_container_info_t* p_container);
 

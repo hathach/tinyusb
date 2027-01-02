@@ -89,8 +89,8 @@ Application flow
        Returns ``false`` without changing phase if the response cannot be
        queued.  May also be called from ``tud_mtp_data_xfer_cb()`` before the
        data-complete notification; the driver absorbs a pending terminating
-       OUT ZLP.  Responding before all OUT payload arrives stalls both bulk
-       endpoints and discards the queued response.
+       OUT ZLP.  Responding before all data is transferred, in either
+       direction, stalls both bulk endpoints and the response is not sent.
    * - ``tud_mtp_event_send()``
      - Copies and queues one asynchronous event.  Returns ``false`` while the
        previous event is still in flight; retry later.
