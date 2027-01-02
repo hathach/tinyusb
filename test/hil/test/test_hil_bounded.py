@@ -295,6 +295,71 @@ class BuildBoardContract(unittest.TestCase):
         self.assertIn('was configured with CFLAGS_CLI', printed)
         self.assertEqual(self.build(1, 'Traceback')[0], (1, False))
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux /proc')
+    def test_an_interrupted_build_leaves_no_child(self):
+        """Ctrl-C or a SIGTERM as Popen returns, before build_board's cleanup is armed, later as it waits, or then the
+        other one as the cleanup kills. In a process of its own: unhandled, the SIGTERM ends it."""
+        run = '''
+import os, pathlib, signal, subprocess, sys, threading
+sys.path[:0] = [sys.argv[1], os.path.dirname(sys.argv[1])]
+import usbtest_harness
+import hil_test
+d, sig, window = pathlib.Path(sys.argv[2]), signal.Signals[sys.argv[3]], sys.argv[4]
+popen, killpg = subprocess.Popen, os.killpg
+def signal_once_descended():
+    usbtest_harness.wait_for((d / 'descendant').exists)
+    os.kill(os.getpid(), sig)
+def started(*args, **kw):
+    p = popen(*args, **kw)
+    (d / 'pid').write_text(str(p.pid))
+    if window == 'fork':
+        signal.raise_signal(sig)
+    else:
+        threading.Thread(target=signal_once_descended, daemon=True).start()
+    return p
+def interrupted_killpg(*args):
+    signal.raise_signal(signal.SIGTERM if sig == signal.SIGINT else signal.SIGINT)
+    killpg(*args)
+if window == 'cleanup':
+    os.killpg = interrupted_killpg
+hil_test.CHECK_BUILD = d / 'build.py'
+hil_test.subprocess.Popen = started
+signal.signal(signal.SIGINT, signal.default_int_handler)
+hil_test.build_board({'name': 'b'}, d / 'rig.json')
+'''
+        # both sleeps are shorter than the run's timeout: a runner that ignores the signal ends with its build
+        build = '''
+import pathlib, subprocess, sys, time
+d = pathlib.Path(__file__).parent
+p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+(d / 'descendant.tmp').write_text(str(p.pid))
+(d / 'descendant.tmp').rename(d / 'descendant')
+time.sleep(30)
+'''
+        def ended(pid):
+            state = session_child.proc_state_start(f'/proc/{pid}/stat')
+            return state is None or state[0] == 'Z'
+        for sig in ('SIGINT', 'SIGTERM'):
+            for window in ('fork', 'wait', 'cleanup'):
+                with self.subTest(sig, window=window), TemporaryDirectory() as td:
+                    d = Path(td)
+                    (d / 'build.py').write_text(build)
+                    r = subprocess.run([sys.executable, '-c', run, TEST_DIR, td, sig, window],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=50)
+                    leader = int((d / 'pid').read_text())
+                    try:
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertTrue(usbtest_harness.wait_for(lambda: ended(leader), 5), 'the build outlived its run')
+                        if window != 'fork':   # signalled before build.py runs: it may have no descendant
+                            descendant = int((d / 'descendant').read_text())
+                            self.assertTrue(usbtest_harness.wait_for(lambda: ended(descendant), 5),
+                                            "the build's descendant outlived its run")
+                    finally:
+                        try:
+                            os.killpg(leader, signal.SIGKILL)   # the group can outlive its leader
+                        except ProcessLookupError:
+                            pass
+
     def run_main(self, cfg, prior_rows, argv, refuse, results=(), interrupt=None, raises=SystemExit):
         """main() over a fake rig in a temp report dir: (exit code, or what main raised other than
         SystemExit, report dir, run_boards, hints)."""
