@@ -72,6 +72,12 @@ typedef struct {
 
   // SOF enabling flag - required for SOF to not get disabled in ISR when SOF was enabled by
   bool sof_en;
+
+  // Tag bumped by every SETUP (up to twice in DMA mode) and bus reset, and the tag of the SETUP usbd is
+  // serving (dcd_edpt0_setup_begin()). While they differ, EP0 arms and stalls belong to a superseded request and are
+  // dropped. A uint8_t wrap (128 or more SETUPs while one is served) is accepted.
+  volatile uint8_t setup_rcv_tagid;
+  uint8_t          setup_served_tagid;
 } dcd_data_t;
 
 static dcd_data_t _dcd_data;
@@ -182,7 +188,39 @@ static void pti_configure(dwc2_regs_t* dwc2) {
 #endif
 }
 
-static void dma_setup_prepare(uint8_t rhport) {
+// DMA mode: STPKTRX comes when a SETUP is in memory, SETUP only after the next token. The core has set the NAKs of EP0
+// by then: a CNAK for the previous request in between would open the data stage of the new one.
+#define DOEPINT_SETUP_ANY (DOEPINT_STPKTRX | DOEPINT_SETUP)
+
+// Whether an EP0 arm or stall now would belong to a SETUP that a newer one superseded, including one the core has
+// latched but the ISR has not handled yet. Must be called with usbd_spin_lock held.
+static bool ep0_superseded(const dwc2_regs_t* dwc2) {
+  if (_dcd_data.setup_served_tagid != _dcd_data.setup_rcv_tagid) {
+    return true;
+  }
+  if (dma_device_enabled(dwc2)) {
+    return (dwc2->epout[0].doepint & DOEPINT_SETUP_ANY) != 0;
+  }
+  // GRXSTSR shows the top of the RX FIFO without a pop. With an empty FIFO the manuals say it reads 0, but STM32F407
+  // was measured to show an old word, often an earlier SETUP: trust it only while RXFLVL is set. RXFLVL is masked while
+  // the ISR reads the FIFO: the top can then be the data of a packet.
+  const uint32_t gintmsk = dwc2->gintmsk;
+  if (!(dwc2->gintsts & gintmsk & GINTSTS_RXFLVL)) {
+    return false;
+  }
+  const dwc2_grxstsp_t grxstsr = {.value = dwc2->grxstsr};
+  return grxstsr.packet_status == GRXSTS_PKTSTS_SETUP_RX;
+}
+
+static void ep0_supersede(void) {
+  usbd_spin_lock(true);
+  _dcd_data.setup_rcv_tagid++;
+  usbd_spin_unlock(true);
+}
+
+// Enable EP0 OUT to receive SETUPs. With packet_count 1 it also takes the status packet of a control read, once the NAK
+// that the core sets with each SETUP is cleared (edpt_schedule_packets).
+static void dma_setup_prepare(uint8_t rhport, uint8_t packet_count) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
 
   if (dwc2->gsnpsid >= DWC2_CORE_REV_3_00a) {
@@ -192,7 +230,7 @@ static void dma_setup_prepare(uint8_t rhport) {
   }
 
   // Receive back-to-back setup packets
-  dwc2->epout[0].doeptsiz = (3 << DOEPTSIZ_STUPCNT_Pos);
+  dwc2->epout[0].doeptsiz = (3 << DOEPTSIZ_STUPCNT_Pos) | ((uint32_t) packet_count << DOEPTSIZ_PKTCNT_Pos);
   dwc2->epout[0].doepdma = (uintptr_t) setup_buffer_data;
   dwc2->epout[0].doepctl |= DOEPCTL_EPENA | DOEPCTL_USBAEP;
 }
@@ -486,7 +524,9 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall, bool is_is
 
     // Flush the FIFO, and wait until we have confirmed it cleared.
     // TxFFlsh must not overlap another core's TX FIFO write (Databook v4.20a GRSTCTL.TxFFlsh)
-    if (dfifo_tx_exists(epnum)) {
+    if (epnum == 0 && stall) {
+      dfifo_flush_tx(dwc2, epnum); // dcd_edpt_stall() holds the lock
+    } else if (dfifo_tx_exists(epnum)) {
       usbd_spin_lock(is_isr);
       dfifo_flush_tx(dwc2, epnum);
       usbd_spin_unlock(is_isr);
@@ -544,6 +584,15 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
       num_packets = 1; // zero length packet still count as 1
     }
   }
+
+  #if CFG_TUD_DWC2_DMA_ENABLE
+  // Status stage of a control read: EP0 OUT is enabled since the SETUP, only the NAK is left to clear. EPENA is not
+  // written back: a new SETUP can have cleared it since the read.
+  if (epnum == 0 && dir == TUSB_DIR_OUT && total_bytes == 0 && dma_device_enabled(dwc2) && edpt_is_enabled(dep)) {
+    dep->ctl = (dep->ctl & ~EPCTL_EPENA) | EPCTL_CNAK;
+    return;
+  }
+  #endif
 
   // transfer size: A full OUT transfer (multiple packets, possibly) triggers XFRC.
   dwc2_ep_tsize_t deptsiz = {.value = 0};
@@ -750,7 +799,11 @@ void dcd_int_disable(uint8_t rhport) {
 
 void dcd_set_address(uint8_t rhport, uint8_t dev_addr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
-  dwc2->dcfg = (dwc2->dcfg & ~DCFG_DAD_Msk) | (dev_addr << DCFG_DAD_Pos);
+  usbd_spin_lock(false);
+  if (!ep0_superseded(dwc2)) {
+    dwc2->dcfg = (dwc2->dcfg & ~DCFG_DAD_Msk) | (dev_addr << DCFG_DAD_Pos);
+  }
+  usbd_spin_unlock(false);
 
   // Response with status after changing device address
   dcd_edpt_xfer(rhport, tu_edpt_addr(0, TUSB_DIR_IN), NULL, 0, false);
@@ -887,6 +940,14 @@ bool dcd_edpt_iso_activate(uint8_t rhport,  tusb_desc_endpoint_t const * p_endpo
   return true;
 }
 
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  usbd_spin_lock(false);
+  _dcd_data.setup_served_tagid = setup_tagid;
+  const bool current = !ep0_superseded(DWC2_REG(rhport));
+  usbd_spin_unlock(false);
+  return current;
+}
+
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes, bool is_isr) {
   (void) is_isr;
   uint8_t const epnum = tu_edpt_number(ep_addr);
@@ -898,6 +959,8 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
 
   if (xfer->max_size == 0 || (dir == TUSB_DIR_IN && !dfifo_tx_exists(epnum))) {
     ret = false;  // Endpoint is closed or has no TX FIFO
+  } else if (epnum == 0 && ep0_superseded(DWC2_REG(rhport))) {
+    ret = true; // dropped, not refused: the newer SETUP resets EP0 in usbd
   } else {
     xfer->buffer = buffer;
     xfer->ff = NULL;
@@ -957,14 +1020,19 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t
 
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
-  edpt_disable(rhport, ep_addr, true, false);
+  if (tu_edpt_number(ep_addr) != 0) {
+    edpt_disable(rhport, ep_addr, true, false);
+    return;
+  }
 
-  // For control endpoint, prepare to receive SETUP packet
-  if (tu_edpt_number(ep_addr) == 0) {
+  usbd_spin_lock(false);
+  if (!ep0_superseded(dwc2)) { // a stall for an abandoned control transfer must not stall the newer one
+    edpt_disable(rhport, ep_addr, true, false);
     if (dma_device_enabled(dwc2)) {
-      dma_setup_prepare(rhport);
+      dma_setup_prepare(rhport, 0); // prepare to receive the next SETUP
     }
   }
+  usbd_spin_unlock(false);
 }
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
@@ -994,6 +1062,7 @@ static void handle_bus_reset(uint8_t rhport) {
   _dcd_data.ep0_pending[TUSB_DIR_OUT] = 0;
   _dcd_data.ep0_pending[TUSB_DIR_IN] = 0;
   _dcd_data.sof_en = false;
+  _dcd_data.setup_rcv_tagid++; // a reset supersedes any control transfer usbd is still on
 
   // 1. NAK for all OUT endpoints
   for (uint8_t n = 0; n < ep_count; n++) {
@@ -1054,7 +1123,7 @@ static void handle_bus_reset(uint8_t rhport) {
     dwc2->doepmsk |= DOEPMSK_B2BSTUP;
     #endif
     gintmsk |= GINTMSK_OEPINT;
-    dma_setup_prepare(rhport);
+    dma_setup_prepare(rhport, 0);
   } else {
     dwc2->epout[0].doeptsiz |= (3 << DOEPTSIZ_STUPCNT_Pos);
   }
@@ -1170,6 +1239,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
 
     case GRXSTS_PKTSTS_SETUP_RX: {
       // Setup packet received
+      ep0_supersede();
       uint32_t * setup = (uint32_t*)(uintptr_t) setup_buffer_data;
       // We can receive up to three setup packets in succession, but only the last one is valid.
       setup[0] = (*rx_fifo);
@@ -1184,7 +1254,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       if (edpt_is_enabled(&dwc2->epin[0])) {
         edpt_disable(rhport, 0x80, false, true);
       }
-      dcd_event_setup_received(rhport, setup_buffer_data, true);
+      dcd_event_setup_received_tagid(rhport, setup_buffer_data, _dcd_data.setup_rcv_tagid, true);
       break;
     }
 
@@ -1265,7 +1335,9 @@ static void handle_epin_slave(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diep
     if ((epnum == 0) && (0 != _dcd_data.ep0_pending[TUSB_DIR_IN])) {
       // EP0 can only handle one packet. Schedule another packet to be transmitted.
       usbd_spin_lock(true);
-      edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
+      if (!ep0_superseded(dwc2)) {
+        edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
+      }
       usbd_spin_unlock(true);
     } else {
       dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
@@ -1321,11 +1393,16 @@ static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepi
     // DOEPDMA0 has advanced past the last received SETUP packet; back up one packet to the latest valid one
     // (Programming Guide v4.20a section 9.1.2.1: "DOEPDMAn-8 provides the pointer to the last valid SETUP data")
     tusb_control_request_t *setup_packet = (tusb_control_request_t *) (uintptr_t) (epout0->doepdma - sizeof(tusb_control_request_t));
-    dcd_event_setup_received(rhport, (uint8_t*)setup_packet, true);
+    dcd_event_setup_received_tagid(rhport, (uint8_t*)setup_packet, _dcd_data.setup_rcv_tagid, true);
 
-    // Prepare EP0 for next setup if this setup has no data stage
+    // Prepare EP0 for next setup, unless this one has an OUT data stage: that enables EP0 OUT on its own buffer.
+    // With an IN data stage, a SETUP that abandons it would else stay in the RX FIFO (Programming Guide v4.20a
+    // 9.1.2.1). Cores up to 3.00a are left out, as in ST's HAL (PCD_EP_OutSetupPacket_int): they keep that SETUP in the
+    // FIFO too (XMC4500 manual 16.10.2.1), but enabling EP0 OUT here is not verified on them.
     if (setup_packet->wLength == 0) {
-      dma_setup_prepare(rhport);
+      dma_setup_prepare(rhport, 0);
+    } else if (setup_packet->bmRequestType_bit.direction == TUSB_DIR_IN && dwc2->gsnpsid > DWC2_CORE_REV_3_00a) {
+      dma_setup_prepare(rhport, 1);
     }
     return;
   }
@@ -1374,7 +1451,7 @@ static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepi
 
         // prepare EP0 for next setup
         if(epnum == 0) {
-          dma_setup_prepare(rhport);
+          dma_setup_prepare(rhport, 0);
         }
 
         dcd_dcache_invalidate(xfer->buffer, inval_len);
@@ -1393,7 +1470,11 @@ static void handle_epin_dma(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diepin
       if (xfer->buffer != NULL) {
         xfer->buffer += CFG_TUD_ENDPOINT0_SIZE;
       }
-      edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
+      usbd_spin_lock(true);
+      if (!ep0_superseded(DWC2_REG(rhport))) {
+        edpt_schedule_packets(rhport, epnum, TUSB_DIR_IN);
+      }
+      usbd_spin_unlock(true);
     } else {
       dcd_event_xfer_complete(rhport, epnum | TUSB_DIR_IN_MASK, xfer->total_len, XFER_RESULT_SUCCESS, true);
     }
@@ -1420,6 +1501,9 @@ static void handle_ep_irq(uint8_t rhport, uint8_t dir) {
       } intr;
       intr.value = epout->intr;
 
+      if (is_dma && dir == TUSB_DIR_OUT && epnum == 0 && (intr.value & DOEPINT_SETUP_ANY)) {
+        ep0_supersede(); // before the clear, which hides this SETUP from ep0_superseded()
+      }
       epout->intr = intr.value; // Clear interrupt //-V::2584::{otg_int}
 
       if (is_dma) {
