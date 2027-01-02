@@ -46,6 +46,7 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
 }
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) { (void) rhport; (void) ep_addr; return true; }
 bool usbd_edpt_release(uint8_t rhport, uint8_t ep_addr) { (void) rhport; (void) ep_addr; return true; }
+void usbd_edpt_rx_consume(uint8_t rhport, uint8_t ep_addr) { (void) rhport; (void) ep_addr; }
 bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes,
                                   tuh_xfer_cb_t complete_cb, uintptr_t user_data) {
   (void) dev_addr; (void) ep_addr; (void) buffer; (void) total_bytes; (void) complete_cb; (void) user_data;

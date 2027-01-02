@@ -139,6 +139,7 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t idx);
 
 // Invoked when received report from device via interrupt endpoint
 // Note: if there is report ID (composite), it is 1st byte of report
+// report is valid until the next tuh_hid_receive_report() for this interface, from this callback or any other task
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t idx, const uint8_t *report, uint16_t len);
 
 // Invoked instead of tuh_hid_report_received_cb() when the interrupt IN transfer failed, e.g. stalled, a

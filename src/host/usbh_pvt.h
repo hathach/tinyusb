@@ -79,6 +79,10 @@ bool usbh_edpt_xfer(uint8_t dev_addr, uint8_t ep_addr, uint8_t * buffer, uint16_
 
 // Claim an endpoint before submitting a transfer.
 // If caller does not make any transfer, it must release endpoint for others.
+// With an RTOS, an IN endpoint is held while its class driver's xfer_cb() handles the received data: another task's claim
+// is refused until the driver calls usbh_edpt_rx_consume(), submits again or returns. A claim from the usbh task ends the
+// hold, also one from code that runs nested in xfer_cb(), e.g. by tuh_task() or an abort's callback: a driver must not
+// start such code while it still needs the data.
 bool usbh_edpt_claim(uint8_t dev_addr, uint8_t ep_addr);
 
 // Release claimed endpoint without submitting a transfer
