@@ -779,6 +779,25 @@ typedef struct {
   volatile uint32_t fifo[16][0x400];    // 1000..FFFF Endpoint FIFO
 } dwc2_regs_t;
 
+// The narrowest PktCnt has 4 bits: a transfer of up to 15 packets needs no GHWCFG3 check
+enum {
+  DWC2_PACKET_COUNT_ANY = 15
+};
+
+// Packets of a full chunk: what PktCnt of DxEPTSIZ and HCTSIZ can hold, e.g. 127 on ESP32-S2/S3/P4, less 3. A multiple
+// of 4 packets keeps the DMA address of the next chunk DWORD aligned whatever the packet size (Databook HCDMAi,
+// DIEPDMAi).
+// XferSize sets no limit: it has 16 bits or more on every core of dwc2_info.md, enough for the uint16_t length.
+TU_ATTR_ALWAYS_INLINE static inline uint16_t dwc2_chunk_packets(const dwc2_regs_t* dwc2) {
+#if TU_CHECK_MCU(OPT_MCU_GD32VF103)
+  (void) dwc2;
+  return 1020; // GHWCFG3 reads 0, PCNT has 10 bits (USBFS_DIEPxLEN)
+#else
+  const dwc2_ghwcfg3_t ghwcfg3 = {.value = dwc2->ghwcfg3};
+  return (uint16_t) (TU_BIT(4u + ghwcfg3.packet_size_width) - 4u);
+#endif
+}
+
 TU_VERIFY_STATIC(offsetof(dwc2_regs_t, hcfg   ) == 0x0400, "incorrect size");
 TU_VERIFY_STATIC(offsetof(dwc2_regs_t, channel) == 0x0500, "incorrect size");
 TU_VERIFY_STATIC(offsetof(dwc2_regs_t, dcfg   ) == 0x0800, "incorrect size");
