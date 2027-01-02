@@ -137,6 +137,10 @@ extern "C" {
 // Enable feedback EP
 #define CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP            1
 
+// CH32V30x USBHS saves FP state by default with the F extension. Keep it enabled if
+// tud_audio_feedback_interval_isr() uses floating-point feedback.
+// #define CFG_TUD_WCH_USBHS_SAVE_FP                0  // Only for an entirely FP-free interrupt path
+
 #ifdef __cplusplus
 }
 #endif

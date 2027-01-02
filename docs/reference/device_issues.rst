@@ -158,6 +158,16 @@ stream next to them, which stalled on master, ran 5 minutes without a lost packe
 still starve an endpoint or lose isochronous data (:ref:`item 1 <wch-iso-status-overwrite>`). RTOS
 builds get only the fast vector; the other WCH controllers get only the no-RTOS queue.
 
+On CH32V30x, the USBHS device handler saves floating-point state after reading the transaction
+status when compiled with the RISC-V F extension. Enable the FPU before enabling USB interrupts
+as in WCH's startup code. Budget 96 extra bytes of interrupt stack for ``ilp32f`` or 144 for
+``ilp32`` with F. The default ``rv32imac`` BSP needs no extra stack.
+
+To skip this save, define ``CFG_TUD_WCH_USBHS_SAVE_FP`` as ``0`` in ``tusb_config.h`` only if
+the entire interrupt path uses no FP registers. This includes application callbacks such as
+``tud_audio_feedback_interval_isr()``, which runs in the SOF interrupt even when transfer
+completions are deferred.
+
 If starvation remains, force full speed on the USBHS controller when bandwidth permits:
 
 .. code-block:: c

@@ -451,13 +451,15 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
 // 1. snapshots INT_FG and INT_ST in its first instructions, and RX_LEN for an OUT;
 // 2. for a transfer on a non-EP0 endpoint (IN, or OUT with a matching toggle): NAKs the endpoint unless it
 //    is isochronous or its transfer was retired (that response is final: NAK, or a STALL that must stay),
-//    clears the transfer flag (ending INT_BUSY) and tail-calls int_handler_xfer();
-// 3. for everything else (bus reset, SOF, EP0, OUT toggle mismatch, SETUP, suspend): tail-calls
+//    clears the transfer flag (ending INT_BUSY) and calls int_handler_xfer();
+// 3. for everything else (bus reset, SOF, EP0, OUT toggle mismatch, SETUP, suspend): calls
 //    int_handler_other() with the snapshot.
-// It uses only caller-saved registers and returns through the helper it tail-calls, so the same body is the
+// It uses only caller-saved registers and normally tail-calls the helper. The same body is the
 // DCD's C entry (tud_int_handler() calls it) and, through dcd_int_handler_fast(), the interrupt vector:
 // - RISC-V (CH32V30x): dcd_int_handler_fast() points ra at an mret and jumps in. QingKe hardware
-//   prologue/epilogue (HPE), which WCH's startup enables, has stacked the caller-saved registers.
+//   prologue/epilogue (HPE), which WCH's startup enables, has stacked the integer caller-saved registers.
+//   With the F extension, save FP state around the C helpers below. This requires the FPU enabled at
+//   interrupt entry. Set CFG_TUD_WCH_USBHS_SAVE_FP=0 only if the entire ISR, including callbacks, is FP-free.
 // - Thumb-2 (CH32F20x, Cortex-M3): dcd_int_handler_fast() branches in with lr = EXC_RETURN, the core having
 //   stacked r0-r3 and r12, so the helper's return ends the exception.
 // SystemView builds take the same path; the helpers record the interrupt, after the snapshot (recording it
@@ -633,11 +635,42 @@ TU_VERIFY_STATIC(USBHS_EP_T_RES_MASK == USBHS_EP_R_RES_MASK && USBHS_EP_T_RES_NA
     [res_nak] "i"(USBHS_EP_T_RES_NAK), [nak_state] "i"(USBHS_FAST_NAK_STATE), [h_xfer] "i"(int_handler_xfer), \
     [h_other] "i"(int_handler_other)
 
+  #if defined(__riscv)
+    #ifndef CFG_TUD_WCH_USBHS_SAVE_FP
+      #ifdef __riscv_flen
+        #define CFG_TUD_WCH_USBHS_SAVE_FP 1
+      #else
+        #define CFG_TUD_WCH_USBHS_SAVE_FP 0
+      #endif
+    #endif
+
+    #if CFG_TUD_WCH_USBHS_SAVE_FP
+      #if !defined(__riscv_flen) || __riscv_flen != 32
+        #error "CH32V30x USBHS FP save requires the RISC-V single-precision FPU"
+      #endif
+// ILP32F callees preserve fs0-fs11. With -march=rv32imafc -mabi=ilp32 all FP registers are volatile.
+// Include fcsr and ra, then round the stack frame up to 16 bytes.
+      #define USBHS_FP_VOLATILE "ft0,ft1,ft2,ft3,ft4,ft5,ft6,ft7,ft8,ft9,ft10,ft11,fa0,fa1,fa2,fa3,fa4,fa5,fa6,fa7"
+      #ifdef __riscv_float_abi_single
+        #define USBHS_FP_REGS USBHS_FP_VOLATILE
+        #define USBHS_FP_FRAME "96"
+      #else
+        #define USBHS_FP_REGS USBHS_FP_VOLATILE ",fs0,fs1,fs2,fs3,fs4,fs5,fs6,fs7,fs8,fs9,fs10,fs11"
+        #define USBHS_FP_FRAME "144"
+      #endif
+      #define USBHS_FP_STACK(op)                 \
+        ".set .Loff%=, 8\n\t"                    \
+        ".irp reg, " USBHS_FP_REGS "\n\t"        \
+        op " \\reg, .Loff%=(sp)\n\t"              \
+        ".set .Loff%=, .Loff%= + 4\n\t"          \
+        ".endr\n\t"
+    #endif
+  #endif
+
 // The handler (see "Interrupt handler" above). rhport is ignored: the DCD drives one USBHS controller.
 __attribute__((naked, used)) void dcd_int_handler(__attribute__((unused)) uint8_t rhport) {
   #if defined(__riscv)
-  // Registers: t0 base, a1 INT_FG, a2 INT_ST, a3 len, a4 ep_num, t1 token, t2/t3 scratch. `tail` (a jump
-  // through t1) leaves ra alone: the helper returns to the caller, or from the vector into its mret.
+  // Registers: t0 base, a1 INT_FG, a2 INT_ST, a3 len, a4 ep_num, t1 token, t2/t3 scratch.
   __asm volatile(
     "li   t0, %[base]\n\t"
     "lbu  a1, %[o_fg](t0)\n\t"           // snapshot INT_FG
@@ -684,7 +717,12 @@ __attribute__((naked, used)) void dcd_int_handler(__attribute__((unused)) uint8_
     "mv   a0, a4\n\t"
     "mv   a1, a3\n\t"
     "mv   a2, t1\n\t"
+    #if CFG_TUD_WCH_USBHS_SAVE_FP
+    "la   t0, %[h_xfer]\n\t"
+    "j    7f\n\t"
+    #else
     "tail %[h_xfer]\n\t"                 // step 2: int_handler_xfer(ep_num, len, token)
+    #endif
     "9:\n\t"                             // step 3, with RX_LEN read only for a transfer
     "li   a3, 0\n\t"
     "andi t1, a1, %[f_xfer]\n\t"
@@ -692,7 +730,25 @@ __attribute__((naked, used)) void dcd_int_handler(__attribute__((unused)) uint8_
     "lhu  a3, %[o_rxlen](t0)\n\t"
     "8:\n\t"
     "li   a0, 0\n\t"
+    #if CFG_TUD_WCH_USBHS_SAVE_FP
+    "la   t0, %[h_other]\n\t"
+    // Both paths have taken the snapshot. Keep the FP save after the fast path releases INT_BUSY.
+    "7:\n\t"
+    "addi sp, sp, -" USBHS_FP_FRAME "\n\t"
+    "sw   ra, 0(sp)\n\t"
+    "frcsr t1\n\t"
+    "sw   t1, 4(sp)\n\t"
+    USBHS_FP_STACK("fsw")
+    "jalr t0\n\t"
+    USBHS_FP_STACK("flw")
+    "lw   t1, 4(sp)\n\t"
+    "fscsr t1\n\t"
+    "lw   ra, 0(sp)\n\t"
+    "addi sp, sp, " USBHS_FP_FRAME "\n\t"
+    "ret\n\t"                            // return to the caller or the fast vector's mret
+    #else
     "tail %[h_other]\n\t"                // step 3: int_handler_other(0, INT_FG, INT_ST, len)
+    #endif
     :
     : USBHS_FAST_OPERANDS);
   #else
