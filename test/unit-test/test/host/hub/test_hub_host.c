@@ -19,7 +19,7 @@ enum {
   HUB_A    = CFG_TUH_DEVICE_MAX + 1,
   HUB_B    = CFG_TUH_DEVICE_MAX + 2,
   EP_IN    = 0x81,
-  MAX_CTRL = 8,
+  MAX_CTRL = 16,
   MAX_CB   = 8,
 
   HUB_POLL_FAIL_THRESHOLD_TEST = 3, // hub.c HUB_POLL_FAIL_THRESHOLD
@@ -53,6 +53,7 @@ static uint8_t     cb_count;
 // status-change interrupt polls armed, and hub port events raised
 static uint8_t     poll_count;
 static uint8_t    *poll_buf;
+static uint16_t    poll_len;
 static hcd_event_t events[MAX_CB];
 static uint8_t     event_count;
 
@@ -133,11 +134,11 @@ bool usbh_edpt_xfer_with_callback(uint8_t dev_addr, uint8_t ep_addr, uint8_t *bu
                                   tuh_xfer_cb_t complete_cb, uintptr_t user_data) {
   (void) dev_addr;
   (void) ep_addr;
-  (void) total_bytes;
   (void) complete_cb;
   (void) user_data;
   poll_count++;
   poll_buf = buffer;
+  poll_len = total_bytes;
   return true;
 }
 
@@ -245,9 +246,21 @@ static void open_mtt_hub(uint8_t daddr) {
   dev_mtt = false;
 }
 
+// the status endpoint's packet holds the hub's bitmap: a bit per port and one for the hub
+static uint8_t bitmap_len(uint8_t nports) {
+  return (uint8_t) (nports / 8 + 1);
+}
+
+static void open_hub_ports(uint8_t daddr, uint8_t nports) {
+  uint8_t desc[sizeof(desc_hub_itf)];
+  memcpy(desc, &desc_hub_itf, sizeof(desc));
+  desc[sizeof(tusb_desc_interface_t) + offsetof(tusb_desc_endpoint_t, wMaxPacketSize)] = bitmap_len(nports);
+  TEST_ASSERT_EQUAL(sizeof(desc), hub_open(0, daddr, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+}
+
 // open, then run SET_CONFIG: hub descriptor, power every port, arm the status poll
 static void configure_hub(uint8_t daddr, uint8_t nports) {
-  open_hub(daddr);
+  open_hub_ports(daddr, nports);
   uint8_t first = ctrl_count;
   TEST_ASSERT_TRUE(hub_set_config(daddr, 0));
   const hub_desc_cs_t desc_hub = {.bLength = sizeof(hub_desc_cs_t), .bNbrPorts = nports};
@@ -256,6 +269,7 @@ static void configure_hub(uint8_t daddr, uint8_t nports) {
     complete_ctrl(first + i, XFER_RESULT_SUCCESS);
   }
   TEST_ASSERT_EQUAL(first + 1 + nports, ctrl_count);
+  TEST_ASSERT_EQUAL(bitmap_len(nports), poll_len);
   ctrl_count = 0;
   poll_count = 0;
 }
@@ -308,6 +322,7 @@ void setUp(void) {
   cb_count       = 0;
   poll_count     = 0;
   poll_buf       = NULL;
+  poll_len       = 0;
   event_count    = 0;
   dev_mtt        = false;
   config_complete_count = 0;
@@ -580,6 +595,80 @@ void test_poll_on_unplug_does_not_rearm(void) {
 
   TEST_ASSERT_EQUAL(0, poll_count);
   TEST_ASSERT_EQUAL(0, ctrl_count);
+}
+
+//--------------------------------------------------------------------+
+// Status-change bitmap
+//--------------------------------------------------------------------+
+static void poll_reports(uint8_t daddr, const uint8_t *bitmap, uint8_t len) {
+  memcpy(poll_buf, bitmap, len);
+  TEST_ASSERT_TRUE(hub_xfer_cb(daddr, EP_IN, XFER_RESULT_SUCCESS, len));
+}
+
+// bit N is port N, bit 0 the hub, in as many bytes as the ports need (USB 2.0 11.12.4)
+void test_status_change_serves_every_port(void) {
+  configure_hub(HUB_A, 10);
+  for (uint8_t port = 0; port <= 10; port++) {
+    uint8_t bitmap[2] = {0, 0};
+    bitmap[port / 8] = (uint8_t) TU_BIT(port % 8);
+    ctrl_count = 0;
+
+    poll_reports(HUB_A, bitmap, sizeof(bitmap));
+    TEST_ASSERT_EQUAL(1, ctrl_count);
+    assert_get_port_status(0, HUB_A, port);
+
+    poll_len = 0;
+    complete_port_status(0, false, false); // no change latched: the poll is re-armed
+    TEST_ASSERT_EQUAL(2, poll_len);
+  }
+}
+
+void test_status_change_port8_attach(void) {
+  configure_hub(HUB_A, 8);
+  const uint8_t bitmap[2] = {0, TU_BIT(0)};
+
+  poll_reports(HUB_A, bitmap, sizeof(bitmap));
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  complete_port_status(0, true, true);
+  complete_ctrl(1, XFER_RESULT_SUCCESS);
+
+  TEST_ASSERT_EQUAL(1, event_count);
+  TEST_ASSERT_EQUAL(HCD_EVENT_DEVICE_ATTACH, events[0].event_id);
+  TEST_ASSERT_EQUAL(8, events[0].connection.hub_port);
+}
+
+// lowest first, the others stay latched in the hub and are reported by the next poll
+void test_status_change_reads_one_port_per_poll(void) {
+  configure_hub(HUB_A, 10);
+  const uint8_t bitmap[2] = {TU_BIT(7), TU_BIT(1)};
+
+  poll_reports(HUB_A, bitmap, sizeof(bitmap));
+  TEST_ASSERT_EQUAL(1, ctrl_count);
+  assert_get_port_status(0, HUB_A, 7);
+}
+
+// bytes the poll did not receive hold an earlier bitmap
+void test_status_change_ignores_bytes_not_received(void) {
+  configure_hub(HUB_A, 10);
+  const uint8_t stale[2][2] = {{TU_BIT(1), TU_BIT(1)}, {0, TU_BIT(1)}};
+
+  for (uint8_t len = 0; len < TU_ARRAY_SIZE(stale); len++) {
+    const uint8_t polls = poll_count;
+    memcpy(poll_buf, stale[len], sizeof(stale[len]));
+    TEST_ASSERT_TRUE(hub_xfer_cb(HUB_A, EP_IN, XFER_RESULT_SUCCESS, len));
+    TEST_ASSERT_EQUAL(0, ctrl_count);
+    TEST_ASSERT_EQUAL(polls + 1, poll_count);
+  }
+}
+
+void test_status_change_ignores_bits_past_last_port(void) {
+  configure_hub(HUB_A, 8);
+  const uint8_t bitmap[2] = {0, 0xFE};
+  const uint8_t polls     = poll_count;
+
+  poll_reports(HUB_A, bitmap, sizeof(bitmap));
+  TEST_ASSERT_EQUAL(0, ctrl_count);
+  TEST_ASSERT_EQUAL(polls + 1, poll_count);
 }
 
 //--------------------------------------------------------------------+
