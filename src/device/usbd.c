@@ -1100,14 +1100,19 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t ep0_xact_limit(void) {
 // Queue a transaction in Data Stage. This function can also transfer a zero-length packet.
 static bool data_stage_xact(uint8_t rhport) {
   usbd_control_xfer_t* const ctrl_xfer = &_usbd_dev.ctrl_xfer;
-  const uint16_t xact_len = tu_min16(ctrl_xfer->data_len - ctrl_xfer->total_xferred, ep0_xact_limit());
-  uint8_t ep_addr = TU_EP0_OUT;
+  uint8_t ep_addr;
+  uint16_t xact_len;
 
   if (ctrl_xfer->request.bmRequestType_bit.direction == TUSB_DIR_IN) {
     ep_addr = TU_EP0_IN;
+    xact_len = tu_min16(ctrl_xfer->data_len - ctrl_xfer->total_xferred, ep0_xact_limit());
     if (0u != xact_len && ctrl_xfer->buffer != _ctrl_epbuf.buf) {
       TU_VERIFY(0 == tu_memcpy_s(_ctrl_epbuf.buf, CFG_TUD_ENDPOINT0_BUFSIZE, ctrl_xfer->buffer, xact_len));
     }
+  } else {
+    ep_addr = TU_EP0_OUT;
+    // Drain all host OUT packets up to wLength into _ctrl_epbuf.buf even after the caller buffer (data_len) is full
+    xact_len = tu_min16(ctrl_xfer->request.wLength - ctrl_xfer->total_xferred, ep0_xact_limit());
   }
 
   return usbd_edpt_xfer(rhport, ep_addr, xact_len ? _ctrl_epbuf.buf : NULL, xact_len, false);
@@ -1131,6 +1136,13 @@ bool tud_control_xfer(uint8_t rhport, const tusb_control_request_t* request, voi
   if (ctrl_xfer->request.wLength > 0U) {
     if (ctrl_xfer->data_len > 0U) {
       TU_ASSERT(buffer);
+      // A multi-packet OUT transfer cannot drain overflow packets into _ctrl_epbuf.buf without
+      // overwriting retained data when the caller aliased _ctrl_epbuf.buf (e.g. usbd_get_ctrl_buf()).
+      if (ctrl_xfer->request.bmRequestType_bit.direction == TUSB_DIR_OUT &&
+          ctrl_xfer->buffer == _ctrl_epbuf.buf &&
+          ctrl_xfer->request.wLength > ep0_xact_limit()) {
+        return false;
+      }
     }
     TU_VERIFY(data_stage_xact(rhport));
   } else {
@@ -1163,17 +1175,24 @@ static bool usbd_control_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t 
 
   // Data stage progress
   if (ctrl_xfer->request.bmRequestType_bit.direction == TUSB_DIR_OUT) {
-    TU_VERIFY(ctrl_xfer->buffer);
-    // Clamp host overrun to remaining capacity (data_len) so memcpy can't overflow the caller buffer
-    xferred_bytes = tu_min32(xferred_bytes, ctrl_xfer->data_len - ctrl_xfer->total_xferred);
-    if (ctrl_xfer->buffer != _ctrl_epbuf.buf) {
-      memcpy(ctrl_xfer->buffer, _ctrl_epbuf.buf, xferred_bytes);
+    // Clamp host overrun to remaining wLength so total_xferred never overshoots wLength
+    xferred_bytes = tu_min32(xferred_bytes, ctrl_xfer->request.wLength - ctrl_xfer->total_xferred);
+    if (ctrl_xfer->total_xferred < ctrl_xfer->data_len) {
+      TU_VERIFY(ctrl_xfer->buffer);
+      const uint32_t copy_len = tu_min32(xferred_bytes, ctrl_xfer->data_len - ctrl_xfer->total_xferred);
+      if (copy_len > 0u) {
+        if (ctrl_xfer->buffer != _ctrl_epbuf.buf) {
+          memcpy(ctrl_xfer->buffer, _ctrl_epbuf.buf, copy_len);
+        }
+        TU_LOG_MEM(CFG_TUD_LOG_LEVEL, ctrl_xfer->buffer, copy_len, 2);
+        ctrl_xfer->buffer += copy_len;
+      }
     }
-    TU_LOG_MEM(CFG_TUD_LOG_LEVEL, ctrl_xfer->buffer, xferred_bytes, 2);
+  } else if (xferred_bytes > 0u) {
+    ctrl_xfer->buffer += xferred_bytes;
   }
 
   ctrl_xfer->total_xferred += (uint16_t) xferred_bytes;
-  ctrl_xfer->buffer += xferred_bytes;
 
   // Data Stage complete when wLength reached or short packet (incl. ZLP) seen
   if ((ctrl_xfer->request.wLength == ctrl_xfer->total_xferred) ||
