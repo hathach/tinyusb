@@ -677,3 +677,42 @@ void test_correct_read_pointer_cases(void) {
   tu_fifo_correct_read_pointer(ff);
   TEST_ASSERT_EQUAL(FIFO_SIZE + 10, ff->rd_idx);
 }
+
+void test_discard_n(void) {
+  // non-overflowed: discard part, then more than available
+  tu_fifo_write_n(ff, test_data, 10);
+  TEST_ASSERT_EQUAL(4, tu_fifo_discard_n(ff, 4));
+  TEST_ASSERT_EQUAL(6, tu_fifo_count(ff));
+  TEST_ASSERT_EQUAL(6, tu_fifo_discard_n(ff, 100));
+  TEST_ASSERT_EQUAL(0, tu_fifo_count(ff));
+  TEST_ASSERT_TRUE(tu_fifo_empty(ff));
+}
+
+void test_discard_n_overwritable_overflowed(void) {
+  tu_fifo_set_overwritable(ff, true);
+
+  // overflow by 2 (single-byte writes): visible items are the last FIFO_SIZE written
+  for (uint16_t i = 0; i < FIFO_SIZE + 2; i++) {
+    tu_fifo_write(ff, test_data + i);
+  }
+  TEST_ASSERT_EQUAL(FIFO_SIZE, tu_fifo_count(ff));
+
+  // discarding 1 must drop the count to FIFO_SIZE - 1, not leave it full
+  TEST_ASSERT_EQUAL(1, tu_fifo_discard_n(ff, 1));
+  TEST_ASSERT_EQUAL(FIFO_SIZE - 1, tu_fifo_count(ff));
+
+  // next item is the second oldest of the visible window
+  uint8_t c;
+  TEST_ASSERT_TRUE(tu_fifo_read(ff, &c));
+  TEST_ASSERT_EQUAL(test_data[3], c);
+
+  // overflow again, then discard all: nothing may remain behind
+  tu_fifo_clear(ff);
+  for (uint16_t i = 0; i < FIFO_SIZE + 2; i++) {
+    tu_fifo_write(ff, test_data + i);
+  }
+  TEST_ASSERT_EQUAL(FIFO_SIZE, tu_fifo_discard_n(ff, tu_fifo_count(ff)));
+  TEST_ASSERT_EQUAL(0, tu_fifo_count(ff));
+  TEST_ASSERT_TRUE(tu_fifo_empty(ff));
+  TEST_ASSERT_FALSE(tu_fifo_read(ff, &c));
+}
