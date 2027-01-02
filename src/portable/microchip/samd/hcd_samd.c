@@ -21,17 +21,6 @@
 #define USB_HOST_PCFG_PTOKEN_IN    0x1
 #define USB_HOST_PCFG_PTOKEN_OUT   0x2
 
-#define USB_PCKSIZE_ENUM(size) \
-  ((size) >= 1024      ? 7     \
-      : (size) >= 1023 ? 7     \
-      : (size) > 256   ? 6     \
-      : (size) > 128   ? 5     \
-      : (size) > 64    ? 4     \
-      : (size) > 32    ? 3     \
-      : (size) > 16    ? 2     \
-      : (size) > 8     ? 1     \
-                       : 0)
-
 // Uncomment to use fake frame number.
 // Low-Speed devices stall FNUM during enumeration :/
 // #define HCD_SAMD_FAKE_FNUM
@@ -530,6 +519,10 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
   const uint8_t bmAttributes = (ep_desc->bmAttributes.xfer)       |
                               ((ep_desc->bmAttributes.sync) << 2) |
                               ((ep_desc->bmAttributes.usage) << 4);
+  const uint16_t packet_size = tu_edpt_packet_size(ep_desc);
+
+  // unsupported endpoint size
+  TU_VERIFY(packet_size <= 1023);
 
   // configure the pipe
   pipe = samd_configure_pipe(dev_addr, ep_addr);
@@ -544,8 +537,8 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_endpoint_t const*
   USB->HOST.HostPipe[pipe].BINTERVAL.reg = ep_desc->bInterval;
   USB->HOST.HostPipe[pipe].PSTATUSCLR.reg = USB_HOST_PSTATUSCLR_DTGL;
   USB->HOST.HostPipe[pipe].PINTENCLR.reg = USB_HOST_PINTENCLR_MASK;
-  pipe_status->max_packet_size = ep_desc->wMaxPacketSize;
-  usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.SIZE = USB_PCKSIZE_ENUM(pipe_status->max_packet_size);
+  pipe_status->max_packet_size = packet_size;
+  usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.SIZE = samd_pcksize_code(packet_size);
   usb_pipe_table[pipe].HostDescBank[0].PCKSIZE.bit.AUTO_ZLP = 0;
 
   return true;
