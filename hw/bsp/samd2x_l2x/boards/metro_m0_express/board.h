@@ -45,8 +45,9 @@
 #define BUTTON_STATE_ACTIVE   0
 
 // UART
-#define UART_RX_PIN           4
-#define UART_TX_PIN           5
+#define UART_SERCOM           0
+#define UART_RX_PIN           11 // PA11 D0
+#define UART_TX_PIN           10 // PA10 D1
 
 // SPI for USB host shield
 #define MAX3421_SERCOM_ID       4       // SERCOM4
