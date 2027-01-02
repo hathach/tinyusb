@@ -352,11 +352,6 @@ static xmit_ntb_t *xmit_get_next_ready_ntb(void) {
 /**
  * Transmit a ZLP if required
  *
- * \note
- *    Insertion of the ZLPs is a little bit different then described in the spec.
- *    But the below implementation actually works.  Don't know if this is a spec
- *    or TinyUSB issue.
- *
  * \pre
  *    This must be called from netd_xfer_cb() so that ep_in is ready
  */
@@ -365,6 +360,11 @@ static bool xmit_insert_required_zlp(uint8_t rhport, uint32_t xferred_bytes) {
 
   uint16_t const ep_size = ncm_interface.ep_size;
   if (xferred_bytes == 0 || (xferred_bytes & (ep_size-1)) != 0) {
+    return false;
+  }
+
+  // no ZLP after exactly dwNtbInMaxSize bytes (NCM 1.0 Table 3-1)
+  if (xferred_bytes == ncm_interface.xmit_max_ntb_size) {
     return false;
   }
 
