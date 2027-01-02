@@ -933,8 +933,8 @@ static int handle_video_ctl_req(uint8_t rhport, uint8_t stage,
       if (0 == entity_id) {
         return handle_video_ctl_cs_req(rhport, stage, request, ctl_idx);
       } else {
-        TU_VERIFY(_find_desc_entity(_videod_itf[ctl_idx].beg, entity_id), VIDEO_ERROR_INVALID_REQUEST);
-        return VIDEO_ERROR_NONE;
+        TU_VERIFY(_find_desc_entity(_videod_itf[ctl_idx].beg, entity_id), VIDEO_ERROR_INVALID_UNIT);
+        return VIDEO_ERROR_INVALID_CONTROL; // no Unit or Terminal control is implemented
       }
     }
 
