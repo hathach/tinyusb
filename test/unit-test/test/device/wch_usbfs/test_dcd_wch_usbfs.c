@@ -229,6 +229,7 @@ void test_ep0_stall_of_served_setup(void) {
 }
 
 void test_ep0_stall_of_superseded_setup_is_dropped(void) {
+  interrupt(USBFS_INT_FG_BUS_RST, 0, 0); // gives EP0 its packet size
   receive_setup(0xC0, 8);
   TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
   receive_setup(0xC0, 8);
@@ -238,6 +239,7 @@ void test_ep0_stall_of_superseded_setup_is_dropped(void) {
   TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
   TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, 8, false));
   expect_ep0_response(USBFS_EP_R_RES_NAK, USBFS_EP_T_RES_ACK);
+  TEST_ASSERT_EQUAL(8, EP_TX_LEN(0));
 }
 
 // the late status stage of a request without data must not go out as the data of the newer read
