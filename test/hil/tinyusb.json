@@ -30,7 +30,6 @@
                     "device/cdc_msc_freertos",
                     "device/cdc_msc_throughput",
                     "device/dfu_runtime",
-                    "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
                     "device/usbtest"
@@ -82,7 +81,6 @@
                     "device/cdc_msc_freertos",
                     "device/cdc_msc_throughput",
                     "device/dfu_runtime",
-                    "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
                     "device/usbtest",
@@ -105,7 +103,6 @@
                     "device/cdc_msc_freertos",
                     "device/cdc_msc_throughput",
                     "device/dfu_runtime",
-                    "device/hid_composite_freertos",
                     "device/audio_test_freertos",
                     "device/mtp",
                     "device/usbtest"
@@ -308,7 +305,7 @@
         {
             "name": "stm32f723disco",
             "uid": "460029001951373031313335",
-            "probe": "000776606156",
+            "probe": "0664FF504955857567133834",
             "variant": [
                 { "name": "stm32f723disco", "flags": "" },
                 { "name": "stm32f723disco-DMA", "flags": "-DCFG_TUH_DWC2_DMA_ENABLE=1" }

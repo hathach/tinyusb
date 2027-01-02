@@ -84,12 +84,16 @@ static uint16_t open_ep_size[4];
 static uint8_t  open_ep_count;
 static uint8_t  open_count;
 static uint8_t  open_itf_num;
+static bool     open_refuse; // claim nothing
 
 static uint16_t fake_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
   (void) rhport;
   (void) dev_addr;
   open_count++;
   open_itf_num = desc_itf->bInterfaceNumber;
+  if (open_refuse) {
+    return 0;
+  }
   const uint8_t *p_desc   = (const uint8_t *) desc_itf;
   const uint8_t *desc_end = p_desc + max_len;
   for (; tu_desc_in_bounds(p_desc, desc_end); p_desc = tu_desc_next(p_desc)) {
@@ -143,6 +147,7 @@ void setUp(void) {
   close_count      = 0;
   open_count       = 0;
   open_itf_num     = 0xff;
+  open_refuse      = false;
   set_config_hook  = NULL;
   clear_stall_count  = 0;
   clear_stall_rhport = 0xff;
@@ -274,6 +279,22 @@ void test_parse_config_skips_short_interface(void) {
 
   TEST_ASSERT_TRUE(enum_parse_configuration_desc(DADDR, (const tusb_desc_configuration_t *) desc));
   TEST_ASSERT_EQUAL(1, open_count);
+  TEST_ASSERT_EQUAL(1, open_itf_num);
+}
+
+// an interface no driver takes is skipped with its descriptors, up to the next one, and so is an association
+void test_parse_config_skips_refused_interface(void) {
+  const uint8_t desc[] = {
+    9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 8 + 9 + 5 + 9), 2, 1, 0, 0x80, 50,
+    8, TUSB_DESC_INTERFACE_ASSOCIATION, 0, 2, 0xFF, 0, 0, 0,
+    9, TUSB_DESC_INTERFACE, 0, 0, 0, 0xFF, 0, 0, 0,
+    5, TUSB_DESC_CS_INTERFACE, 0, 0, 0,
+    9, TUSB_DESC_INTERFACE, 1, 0, 0, 0xFF, 0, 0, 0,
+  };
+
+  open_refuse = true;
+  TEST_ASSERT_TRUE(enum_parse_configuration_desc(DADDR, (const tusb_desc_configuration_t *) desc));
+  TEST_ASSERT_EQUAL(2, open_count);
   TEST_ASSERT_EQUAL(1, open_itf_num);
 }
 

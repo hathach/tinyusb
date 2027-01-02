@@ -95,6 +95,10 @@ endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
 
+add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)
+# the driver stores DMA addresses in 32 bits; the test arms no transfer
+target_compile_options(test_ci_hs_sof PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
+
 # EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)

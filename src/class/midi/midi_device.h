@@ -43,6 +43,8 @@ void tud_midi_rx_cb(uint8_t itf);
 //--------------------------------------------------------------------+
 // Application API (Multiple Interfaces)
 // CFG_TUD_MIDI > 1
+// Each interface has at most one bulk endpoint per direction (a descriptor with more is refused), and each endpoint
+// carries up to 16 cables.
 //--------------------------------------------------------------------+
 
 // Check if midi interface is mounted

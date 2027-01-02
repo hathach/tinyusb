@@ -157,8 +157,9 @@ void tud_dwc2_setup_dma_error_cb(uint8_t rhport);
 // Application return pointer to descriptor
 uint8_t const * tud_descriptor_device_cb(void);
 
-// Invoked when received GET CONFIGURATION DESCRIPTOR request
-// Application return pointer to descriptor, whose contents must exist long enough for transfer to complete
+// Invoked when received GET CONFIGURATION DESCRIPTOR or SET CONFIGURATION request
+// Application return pointer to descriptor, whose contents must exist long enough for transfer to complete. The one
+// returned for SET CONFIGURATION must stay valid and unchanged while the device is configured: drivers keep pointers to it
 uint8_t const * tud_descriptor_configuration_cb(uint8_t index);
 
 // Invoked when received GET STRING DESCRIPTOR request

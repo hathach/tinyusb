@@ -6,9 +6,9 @@
  */
 
 // Fuzz harness for msch_open() over the production usbh.c: the driver hands its endpoint pair to
-// tu_edpt_pair_parse(), which walks the device-supplied descriptors by bLength. The whole input is the interface span
-// (max_len = input size), copied into a heap buffer of exactly max_len bytes so AddressSanitizer catches any read past
-// it whichever engine supplies the input. Only the controller is stubbed.
+// tu_desc_edpt_pair_parse(), which walks the device-supplied descriptors by bLength. The whole input is the interface
+// span (max_len = input size), copied into a heap buffer of exactly max_len bytes so AddressSanitizer catches any read
+// past it whichever engine supplies the input. Only the controller is stubbed.
 
 #include <stdint.h>
 #include <stdio.h>

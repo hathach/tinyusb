@@ -39,8 +39,9 @@ static msc_csw_t  complete_csw;
 TU_ATTR_ALIGNED(4) static uint8_t enum_buf[64];
 TU_ATTR_ALIGNED(4) static uint8_t data[1 + DATA_LEN + 1]; // the data at + 1, a guard byte on each side
 
-const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
-                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+const uint8_t *tu_desc_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                                       uint8_t xfer_type, const tusb_desc_endpoint_t **ep_out,
+                                       const tusb_desc_endpoint_t **ep_in) {
   (void) ep_count;
   (void) xfer_type;
   *ep_out = (const tusb_desc_endpoint_t *) p_desc;

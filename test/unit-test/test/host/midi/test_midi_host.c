@@ -7,6 +7,7 @@
 
 #include "unity.h"
 #include "midi_host_test.h"
+#include "desc_edpt_next_stub.h"
 
 TEST_SOURCE_FILE("midi_host.c")
 TEST_SOURCE_FILE("tusb_fifo.c")
@@ -195,9 +196,9 @@ void test_open_rejects_short_cs_endpoint(void) {
   TEST_ASSERT_EQUAL(0, edpt_open_count);
 }
 
-// A CS interface descriptor too short for a subtype is skipped, not read past its bLength. It ends the array, so
-// without the check the subtype read is out of bounds, which fails this test in the ASan build (asan.yml).
-void test_open_skips_cs_interface_without_subtype(void) {
+// A CS interface descriptor too short for a subtype ends the walk, and is not counted in the length. It ends the array,
+// so without the check the subtype read is out of bounds, which also fails this test in the ASan build (asan.yml).
+void test_open_stops_at_cs_interface_without_subtype(void) {
   midih_close(MIDI_DEV_ADDR);
 
   static const uint8_t desc[] = {
@@ -205,7 +206,7 @@ void test_open_skips_cs_interface_without_subtype(void) {
     2, TUSB_DESC_CS_INTERFACE};
 
   desc_cb_header = NULL;
-  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(sizeof(desc) - 2, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *)desc, sizeof(desc)));
   TEST_ASSERT_EQUAL_PTR(desc + 9, desc_cb_header);
 }
 
@@ -371,6 +372,32 @@ void test_short_interface_after_audio_control_is_rejected(void) {
   midih_close(MIDI_DEV_ADDR); // free the slot setUp took
   TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR + 1, (const tusb_desc_interface_t *) midi_short_itf_desc,
                                   sizeof(midi_short_itf_desc)));
+}
+
+#define MIDI_AC_DESC \
+  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0, \
+  9, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(9), 1, 1
+#define MIDI_AS_DESC(_alt) 9, TUSB_DESC_INTERFACE, 1, _alt, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, 0, 0
+#define MIDI_MS_DESC \
+  9, TUSB_DESC_INTERFACE, 2, 0, 2, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_MIDI_STREAMING, 0, 0, \
+  TEST_MIDI_HEADER_DESC, TEST_MIDI_EP_DESC(MIDI_EP_OUT, 1), TEST_MIDI_EP_DESC(MIDI_EP_IN, 3)
+
+// Both settings of an Audio Streaming interface are passed over, and it counts once: the function is found by its first
+// interface
+void test_audio_streaming_before_midi_streaming_is_skipped(void) {
+  static const uint8_t desc[] = { MIDI_AC_DESC, MIDI_AS_DESC(0), MIDI_AS_DESC(1), MIDI_MS_DESC };
+  midih_close(MIDI_DEV_ADDR); // free the slot setUp took
+  TEST_ASSERT_EQUAL(sizeof(desc), midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
+  TEST_ASSERT_EQUAL(0, tuh_midi_itf_get_index(MIDI_DEV_ADDR, 0));
+}
+
+// An association starts another function: its MIDI Streaming interface does not belong to this Audio Control
+void test_midi_streaming_of_next_function_is_not_taken(void) {
+  static const uint8_t desc[] = {
+    MIDI_AC_DESC, MIDI_AS_DESC(0), 8, TUSB_DESC_INTERFACE_ASSOCIATION, 2, 1, TUSB_CLASS_AUDIO, 0, 0, 0, MIDI_MS_DESC
+  };
+  midih_close(MIDI_DEV_ADDR); // free the slot setUp took
+  TEST_ASSERT_EQUAL(0, midih_open(0, MIDI_DEV_ADDR, (const tusb_desc_interface_t *) desc, sizeof(desc)));
 }
 
 // An Audio Control interface that ends the span is rejected. Its bLength is past the minimum, so max_len passes the

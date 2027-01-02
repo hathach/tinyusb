@@ -627,7 +627,8 @@ uint16_t msch_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface_t
   const tusb_desc_endpoint_t *ep_in;
   const tusb_desc_endpoint_t *ep_out;
   const uint8_t              *p_desc =
-    tu_edpt_pair_parse(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out, &ep_in);
+    tu_desc_edpt_pair_parse(tu_desc_next(desc_itf), desc_end, desc_itf->bNumEndpoints, TUSB_XFER_BULK, &ep_out,
+                            &ep_in);
   TU_VERIFY(p_desc, 0);
 
   // The endpoint buffer's TUH_EPSIZE_BULK_MAX holds whole packets of either direction; checked before either opens

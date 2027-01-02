@@ -109,4 +109,24 @@ static inline void host_set_config(uint8_t cfg) {
   host_no_data(&req);
 }
 
+// Makes a copy of desc part of the active configuration, where usbd_edpt_open() needs it at SuperSpeed, for a test that
+// calls a driver's open function itself: usbd's own walk stops at the one-byte descriptor before the copy.
+// tud_descriptor_configuration_cb() must return desc_config_holding
+static uint8_t desc_config_holding[TUD_CONFIG_DESC_LEN + 1 + 256];
+
+static inline const tusb_desc_interface_t* configure_holding(const uint8_t* desc, uint16_t len) {
+  const uint16_t total = (uint16_t) (TUD_CONFIG_DESC_LEN + 1 + len);
+  TEST_ASSERT_LESS_OR_EQUAL(sizeof(desc_config_holding), total);
+  const uint8_t head[] = { TUD_CONFIG_DESCRIPTOR(1, 1, 0, total, 0, 100), 1 };
+  memcpy(desc_config_holding, head, sizeof(head));
+  memcpy(desc_config_holding + sizeof(head), desc, len);
+
+  const tusb_control_request_t unset = { .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 0 };
+  const tusb_control_request_t set   = { .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 1 };
+  host_setup_ok(&unset); // the same number again would not be processed
+  host_setup_ok(&set);
+  TEST_ASSERT_TRUE(tud_mounted());
+  return (const tusb_desc_interface_t*) (desc_config_holding + sizeof(head));
+}
+
 #endif

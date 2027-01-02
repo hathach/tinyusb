@@ -151,6 +151,10 @@ def main() -> int:
     if not image:
         print("empty image", file=sys.stderr)
         return 1
+    # The loader writes any bytes over itself: another format leaves the board without one.
+    if not args.firmware.lower().endswith(".bin") or image.startswith(b"\x7fELF"):
+        print(f"{args.firmware}: not a raw .bin image", file=sys.stderr)
+        return 1
 
     fd = open_tty(port)
     try:
