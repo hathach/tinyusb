@@ -174,7 +174,8 @@ Use ``tuh_hid_send_report()`` for an interrupt OUT report and
        <https://github.com/hathach/tinyusb/issues/4315>`__).
    * - ``tuh_hid_send_ready()`` / ``tuh_hid_send_report()``
      - Tests and queues one interrupt OUT report.  The send callback releases
-       the internal endpoint buffer; the source is copied before return.
+       the internal endpoint buffer; the source is copied before return.  It
+       reports zero length on a stall or transfer error.
    * - ``tuh_hid_get_report()`` / ``tuh_hid_set_report()``
      - Starts a control endpoint report request.  Completion callbacks report
        zero length on a stall or transfer error; keep the caller's report

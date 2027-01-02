@@ -476,7 +476,8 @@ bool hidh_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t
       tuh_hid_report_failed_cb(daddr, idx, result);
     }
   } else {
-    tuh_hid_report_sent_cb(daddr, idx, epbuf->epout, (uint16_t) xferred_bytes);
+    tuh_hid_report_sent_cb(daddr, idx, epbuf->epout,
+                           (result == XFER_RESULT_SUCCESS) ? (uint16_t) xferred_bytes : 0);
   }
 
   return true;
