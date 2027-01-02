@@ -121,6 +121,7 @@ static volatile bool ep0_tog;
 // write of a SETUP ISR landing mid-RMW; a plain write sourced from this flag is race-free
 static volatile bool ep0_rx_tog;
 static volatile bool ep_data_tog[EP_MAX][2];
+static bool bus_reset_pending; // bus reset seen, its end is reported once the speed is known
 
 // Tag bumped by every SETUP and bus reset, and the tag of the SETUP usbd is serving
 // (dcd_edpt0_setup_begin()). While they differ, EP0 arms and stalls belong to a superseded request
@@ -306,6 +307,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   xfer_status[0][TUSB_DIR_IN].max_size  = CFG_TUD_ENDPOINT0_SIZE;
 
   R8_USB_DEV_AD = 0;
+  bus_reset_pending = false;
 
   return true;
 }
@@ -569,6 +571,12 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
   }
 }
 
+// The speed in use, valid once the reset has ended: the controller runs UCST_HS and falls back to full speed behind a
+// full-speed host or hub (CH569DS1 13.3)
+static tusb_speed_t link_speed(void) {
+  return ((R8_USB_SPD_TYPE & RB_USBSPEED_MASK) == UST_HS) ? TUSB_SPEED_HIGH : TUSB_SPEED_FULL;
+}
+
 void dcd_int_handler(uint8_t rhport) {
   uint8_t int_flag   = R8_USB_INT_FG;
   uint8_t int_status = R8_USB_INT_ST;
@@ -581,7 +589,10 @@ void dcd_int_handler(uint8_t rhport) {
     if (token == UIS_TOKEN_SOF) {
       // CH569DS1 R16_USB_FRAME_NO: frame [10:0], microframe [15:13]; usbd counts microframes at high speed
       const uint16_t frame_no    = R16_USB_FRAME_NO;
-      const uint32_t frame_count = ((uint32_t) (frame_no & 0x7FF) << 3) | (frame_no >> 13);
+      uint32_t       frame_count = frame_no & 0x7FF;
+      if (link_speed() == TUSB_SPEED_HIGH) {
+        frame_count = (frame_count << 3) | (frame_no >> 13);
+      }
       dcd_event_sof(rhport, frame_count, true);
     } else if (ep_num >= EP_MAX) {
       // RB_DEV_ENDP_MASK is 4-bit but only 8 endpoints exist: discard a reserved id
@@ -598,6 +609,11 @@ void dcd_int_handler(uint8_t rhport) {
     R8_USB_INT_FG = RB_USB_IF_TRANSFER;
   } else if (int_flag & RB_USB_IF_SETUOACT) {
     const tusb_control_request_t *setup = (const tusb_control_request_t *)(uintptr_t)ep0_buffer;
+    if (bus_reset_pending) {
+      // no interrupt marks the end of the reset, but a SETUP came at the negotiated speed
+      bus_reset_pending = false;
+      dcd_event_bus_reset(rhport, link_speed(), true);
+    }
     setup_rcv_tagid++;
     ep0_tog = true;
     ep0_rx_tog = false; // matches the implicit TOG_0 the write below leaves in EP_RX_CTRL(0)
@@ -611,8 +627,8 @@ void dcd_int_handler(uint8_t rhport) {
 
     R8_USB_INT_FG = RB_USB_IF_SETUOACT;
   } else if (int_flag & RB_USB_IF_BUSRST) {
-    // speed is not known yet at bus reset; the controller runs UCST_HS
-    dcd_event_bus_reset(rhport, TUSB_SPEED_HIGH, true);
+    bus_reset_pending = true;
+    dcd_event_bus_signal(rhport, DCD_EVENT_BUS_RESET_START, true);
 
     setup_rcv_tagid++; // a reset supersedes any control transfer usbd is still on
     R8_USB_DEV_AD = 0;
