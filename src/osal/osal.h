@@ -66,7 +66,8 @@ typedef void (*osal_task_func_t)(void* param);
 
     void osal_spin_init(osal_spinlock_t *ctx);
     void osal_spin_deinit(osal_spinlock_t *ctx);
-    void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr);
+    void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr); // task side keeps the port ISR out (_int_set or
+                                                            // a critical section); need not be recursive
     void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr);
 
     osal_semaphore_t osal_semaphore_create(osal_semaphore_def_t* semdef);

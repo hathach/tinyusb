@@ -68,9 +68,9 @@ void SEGGER_SYSVIEW_RecordEndCall(unsigned int Id) { (void) Id; }
 void SEGGER_SYSVIEW_NameResource(U32 ResourceId, const char *sName) { (void) ResourceId; (void) sName; }
 
 // tusb_sysview_cpu_freq()'s weak default (CFG_TUSB_OS != OPT_OS_FREERTOS branch, which is
-// always true for this test suite -- test/support/tusb_config.h hardcodes CFG_TUSB_OS to
-// OPT_OS_NONE) references this CMSIS-style global; never actually called by these tests, but
-// still needs a definition for the link.
+// always true for this test -- test/support/tusb_config.h defaults CFG_TUSB_OS to OPT_OS_NONE)
+// references this CMSIS-style global; never actually called by these tests, but still needs a
+// definition for the link.
 uint32_t SystemCoreClock = 48000000;
 
 //--------------------------------------------------------------------+

@@ -48,11 +48,16 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t msec2wait(uint32_t msec) {
 }
 
 //--------------------------------------------------------------------+
-// Spinlock API, stub not implemented
+// Spinlock API
 //--------------------------------------------------------------------+
-typedef uint8_t osal_spinlock_t;
+// Task-side regions mask the port interrupt, as osal_threadx.h. Non-recursive; overlapping tasks are not serialized.
+// No count, which a task preempted mid-update could leave stale.
+typedef struct {
+  void (* interrupt_set)(bool enabled);
+} osal_spinlock_t;
+
 #define OSAL_SPINLOCK_DEF(_name, _int_set) \
-  osal_spinlock_t _name
+  osal_spinlock_t _name = { .interrupt_set = _int_set }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_init(osal_spinlock_t *ctx) {
   (void) ctx;
@@ -63,11 +68,15 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_deinit(osal_spinlock_t *ctx) 
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bool in_isr) {
-  (void) ctx; (void) in_isr;
+  if (!in_isr) {
+    ctx->interrupt_set(false);
+  }
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
-  (void) ctx; (void) in_isr;
+  if (!in_isr) {
+    ctx->interrupt_set(true);
+  }
 }
 
 //--------------------------------------------------------------------+

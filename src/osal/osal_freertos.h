@@ -104,7 +104,7 @@ TU_ATTR_ALWAYS_INLINE static inline uint32_t osal_time_millis(void) {
   osal_spinlock_t _name
 
 #ifdef ESP_PLATFORM
-// Espressif critical take spinlock as argument and does not use in_isr
+// Espressif critical take spinlock as argument and does not use in_isr: the SAFE variant checks the context itself
 typedef portMUX_TYPE osal_spinlock_t;
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_init(osal_spinlock_t *ctx) {
@@ -119,14 +119,14 @@ TU_ATTR_ALWAYS_INLINE static inline void osal_spin_lock(osal_spinlock_t *ctx, bo
   if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
     return; // single core MCU does not need to lock in ISR
   }
-  portENTER_CRITICAL(ctx);
+  portENTER_CRITICAL_SAFE(ctx);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline void osal_spin_unlock(osal_spinlock_t *ctx, bool in_isr) {
   if (!TUP_MCU_MULTIPLE_CORE && in_isr) {
     return; // single core MCU does not need to lock in ISR
   }
-  portEXIT_CRITICAL(ctx);
+  portEXIT_CRITICAL_SAFE(ctx);
 }
 
 #else

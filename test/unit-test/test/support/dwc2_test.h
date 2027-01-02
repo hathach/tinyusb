@@ -27,6 +27,8 @@ bool hub_tt_multi(uint8_t hub_addr);
 bool hcd_dcache_clean(const void* addr, uint32_t data_size);
 bool hcd_dcache_invalidate(const void* addr, uint32_t data_size);
 void hcd_event_handler(hcd_event_t const* event, bool in_isr);
+void usbh_spin_lock(bool in_isr);
+void usbh_spin_unlock(bool in_isr);
 void tu_hwfifo_read(const volatile void* fifo, uint8_t* dest, uint16_t len,
                     const tu_hwfifo_access_t* access_mode);
 

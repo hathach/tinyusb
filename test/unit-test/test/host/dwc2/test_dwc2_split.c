@@ -13,10 +13,11 @@
 #include "../../../../../src/portable/synopsys/dwc2/hcd_dwc2.c"
 
 static uint8_t payload[512];
-static void (*on_int_enable)(void);
+static void (*on_release)(void);
 static unsigned fifo_writes;
 static uint32_t gahbcfg_at_fifo_write;
 static bool     fifo_write_unmasks; // models another core ending its own masked region meanwhile
+static bool     fifo_write_takes_queue_entry; // the packet's last FIFO word takes the periodic queue's last entry
 
 void tu_hwfifo_write(volatile void* fifo, const uint8_t* src, uint16_t len,
                      const tu_hwfifo_access_t* access_mode) {
@@ -30,6 +31,11 @@ void tu_hwfifo_write(volatile void* fifo, const uint8_t* src, uint16_t len,
   if (fifo_write_unmasks) {
     test_regs.gahbcfg |= GAHBCFG_GINT;
   }
+  if (fifo_write_takes_queue_entry) {
+    dwc2_hptxsts_t tx      = {.value = test_regs.hptxsts};
+    tx.req_queue_available = 0;
+    test_regs.hptxsts      = tx.value;
+  }
 }
 
 // The driver spins on a full request queue, which nothing in the RAM register model drains: fail the running test
@@ -41,6 +47,42 @@ static void spin_watchdog(int sig) {
 
 static int test_variant = -1;
 
+// The ISR the release of the lock lets run, the first release only: on_release models it.
+static unsigned isr_runs;
+
+static void isr_at_release(void) {
+  if (on_release != NULL) {
+    TEST_ASSERT_BITS_HIGH_MESSAGE(GAHBCFG_GINT, test_regs.gahbcfg, "ISR delivered with GINT masked");
+    void (*isr)(void) = on_release;
+    on_release        = NULL;
+    isr_runs++;
+    isr();
+  }
+}
+
+// The driver's lock contract: the usbh spinlock is never taken twice and always released.
+static unsigned spin_depth;
+static unsigned spin_locks, spin_isr_locks;
+static void (*on_unlock)(void); // the other side, which may run once the lock is released
+
+static void spin_lock(bool in_isr, int num_calls) {
+  (void) num_calls;
+  TEST_ASSERT_EQUAL(0, spin_depth);
+  spin_depth = 1;
+  spin_locks++;
+  spin_isr_locks += in_isr ? 1u : 0u;
+}
+
+static void spin_unlock(bool in_isr, int num_calls) {
+  (void) in_isr;
+  (void) num_calls;
+  TEST_ASSERT_EQUAL(1, spin_depth);
+  spin_depth = 0;
+  if (on_unlock != NULL) {
+    on_unlock();
+  }
+}
+
 void setUp(void) {
   test_watchdog_arm(spin_watchdog, 5);
   memset(&test_regs, 0, sizeof(test_regs));
@@ -48,10 +90,16 @@ void setUp(void) {
   _hcd_csplit_behind = _hcd_csplit_pass = _hcd_csplit_late_held = _hcd_split_kicked = false;
   _hcd_nonperiodic_uframe = 0;
   _hcd_port_resetting = false;
-  on_int_enable = NULL;
+  on_release = NULL;
+  on_unlock = isr_at_release;
+  spin_depth = 0;
+  spin_locks = spin_isr_locks = 0;
+  usbh_spin_lock_StubWithCallback(spin_lock);
+  usbh_spin_unlock_StubWithCallback(spin_unlock);
   _tuh_cfg.max_nak = HCD_XFER_NAK_DEFAULT;
   fifo_writes = 0;
   fifo_write_unmasks = false;
+  fifo_write_takes_queue_entry = false;
   dwc2_ghwcfg2_t hw = {.value = 0};
   hw.num_host_ch = TU_ARRAY_SIZE(_hcd_data.xfer) - 1;
   test_regs.ghwcfg2 = hw.value;
@@ -65,6 +113,9 @@ void setUp(void) {
 
 void tearDown(void) {
   test_watchdog_disarm();
+  if (!Unity.CurrentTestFailed) {
+    TEST_ASSERT_EQUAL_MESSAGE(0, spin_depth, "spinlock left held");
+  }
   if (Unity.CurrentTestFailed && test_variant >= 0) {
     UnityPrint(" (variant ");
     UnityPrintNumberUnsigned((UNITY_UINT) test_variant);
@@ -120,7 +171,7 @@ static void endpoint(uint8_t ch, bool in, uint16_t bytes, bool iso) {
 
 static void enable(uint8_t ch) {
   const uint16_t target = (test_regs.hfnum + 1u) & HCD_FRAME_NUMBER_MASK;
-  TEST_ASSERT_EQUAL(target, channel_enable(&test_regs, &test_regs.channel[ch], true, target & 7u));
+  TEST_ASSERT_EQUAL(target, channel_enable(&test_regs, &test_regs.channel[ch], true, target & 7u, HCD_LOCK_ISR));
 }
 
 // After both SS complete, the second one's CS must wait for the first one's CS.
@@ -135,20 +186,20 @@ static void complete_pair(uint8_t first, uint8_t second) {
     _hcd_data.xfer[ch].csplit_wait = 1;
   }
   test_regs.hfnum = (3500u << 16) | ((_hcd_data.xfer[first].split_uframe + 1u) & HCD_FRAME_NUMBER_MASK);
-  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, second));
+  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, second, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[second].hcchar);
-  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, first));
+  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, first, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[first].hcchar);
-  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, second));
+  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, second, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[second].hcchar);
 
   // NYET retries must retain the original SS order.
   test_regs.hfnum = (3500u << 16) | ((_hcd_data.xfer[first].split_uframe + 2u) & HCD_FRAME_NUMBER_MASK);
   test_regs.channel[first].hcchar &= ~HCCHAR_CHENA;
   test_regs.channel[second].hcchar &= ~HCCHAR_CHENA;
-  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, second));
+  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, second, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[second].hcchar);
-  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, first));
+  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, first, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[first].hcchar);
 }
 
@@ -225,7 +276,7 @@ void test_iso_out_reserves_tt_while_its_first_fifo_write_waits(void) {
   enable(0);
   TEST_ASSERT_TRUE(channel_txfifo_write(&test_regs, 0, true));
   TEST_ASSERT_EQUAL(HCD_PERIODIC_FRAME_NOT_STARTED,
-                    channel_enable(&test_regs, &test_regs.channel[1], true, 7));
+                    channel_enable(&test_regs, &test_regs.channel[1], true, 7, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[1].hcchar);
   TEST_ASSERT_EQUAL(0, fifo_writes);
   tx.fifo_available = 236;
@@ -243,13 +294,13 @@ void test_iso_out_end_starts_the_interrupt_split_held_behind_it(void) {
   TEST_ASSERT_TRUE(_hcd_data.xfer[0].iso_open);
 
   // Due in the microframe of the BEGIN, after it: held for the END
-  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 1));
+  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 1, HCD_LOCK_TASK));
   TEST_ASSERT_TRUE(_hcd_data.edpt[1].split_held);
   TEST_ASSERT_TRUE(_hcd_data.edpt[1].xfer_pending);
   TEST_ASSERT_FALSE(_hcd_data.xfer[1].allocated);
 
   // Queueing the END closes the packet and starts the held transfer at once
-  split_iso_out_close(&test_regs, 0);
+  split_iso_out_close(&test_regs, 0, HCD_LOCK_ISR);
   TEST_ASSERT_FALSE(_hcd_data.xfer[0].iso_open);
   TEST_ASSERT_TRUE(_hcd_split_kicked);
   TEST_ASSERT_FALSE(_hcd_data.edpt[1].xfer_pending);
@@ -259,19 +310,52 @@ void test_iso_out_end_starts_the_interrupt_split_held_behind_it(void) {
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[1].hcchar);
 }
 
+void test_fifo_empty_end_closes_in_the_isr_region_and_leaves_a_held_in_split_to_sof(void) {
+  // The END piece of an isochronous OUT, written by the FIFO-empty interrupt, takes the periodic queue's last entry,
+  // so the IN held behind the packet cannot start: the handler, in an ISR or polled, takes the lock once across it all
+  for (unsigned in_isr = 0; in_isr < 2; in_isr++) {
+    variant_setup(in_isr);
+    endpoint(0, false, 300, true);
+    endpoint(1, true, 64, false);
+    _hcd_data.xfer[1].allocated = false; // its transfer has no channel yet
+    enable(0);
+    TEST_ASSERT_FALSE(channel_txfifo_write(&test_regs, 0, true)); // the BEGIN
+    TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 1, HCD_LOCK_TASK));
+    TEST_ASSERT_TRUE(_hcd_data.edpt[1].split_held);
+
+    _hcd_data.xfer[0].xferred_bytes = HCD_SPLIT_ISO_PAYLOAD; // its start-split went: the END piece is next
+    fifo_write_takes_queue_entry    = true;
+    test_regs.gintmsk               = GINTSTS_PTX_FIFO_EMPTY;
+    test_regs.gintsts               = GINTSTS_PTX_FIFO_EMPTY;
+    fifo_writes                     = 0;
+    spin_locks = spin_isr_locks = 0;
+    hcd_int_handler(0, in_isr != 0);
+
+    TEST_ASSERT_EQUAL(1, fifo_writes);
+    TEST_ASSERT_FALSE(_hcd_data.xfer[0].iso_open);
+    TEST_ASSERT_TRUE(_hcd_data.edpt[1].xfer_pending);
+    TEST_ASSERT_TRUE(_hcd_data.edpt[1].split_held);
+    TEST_ASSERT_FALSE(_hcd_data.xfer[1].allocated);
+    TEST_ASSERT_BITS_HIGH(GINTSTS_SOF, test_regs.gintmsk);
+    TEST_ASSERT_BITS_LOW(GINTSTS_PTX_FIFO_EMPTY, test_regs.gintmsk);
+    TEST_ASSERT_EQUAL(1, spin_locks);
+    TEST_ASSERT_EQUAL(in_isr, spin_isr_locks);
+  }
+}
+
 void test_iso_out_end_leaves_a_held_slave_in_split_to_sof_while_the_queue_is_full(void) {
   endpoint(0, false, 400, true);
   endpoint(1, true, 64, false);
   _hcd_data.xfer[1].allocated = false; // its transfer has no channel yet
   enable(0);
   TEST_ASSERT_FALSE(channel_txfifo_write(&test_regs, 0, true));
-  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 1));
+  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 1, HCD_LOCK_TASK));
   TEST_ASSERT_TRUE(_hcd_data.edpt[1].split_held);
   test_regs.gintmsk = 0;
 
   // The END filled the periodic queue: waiting for room in the ISR could need the RxFIFO service behind it
   set_ptx_queue(0);
-  split_iso_out_close(&test_regs, 0);
+  split_iso_out_close(&test_regs, 0, HCD_LOCK_ISR);
   TEST_ASSERT_FALSE(_hcd_data.xfer[0].iso_open);
   TEST_ASSERT_FALSE(_hcd_split_kicked);
   TEST_ASSERT_TRUE(_hcd_data.edpt[1].xfer_pending);
@@ -314,7 +398,7 @@ void test_pending_receive_or_channel_work_precedes_future_complete_split(void) {
     _hcd_data.xfer[b].csplit_wait = 0;
     _hcd_data.xfer[b].halted_nyet = 1;
     test_regs.channel[b].hcintmsk = HCINT_HALTED;
-    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, a));
+    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, a, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[a].hcchar);
 
     if (causes[variant / 4] & GINTSTS_HCINT) {
@@ -330,7 +414,7 @@ void test_pending_receive_or_channel_work_precedes_future_complete_split(void) {
     }
 
     // RX exposed ChHltd: exercise the real slave halt/retry handler.
-    TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, b, HCINT_HALTED));
+    TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, b, HCINT_HALTED, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[b].hcchar);
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[a].hcchar);
     TEST_ASSERT_FALSE(_hcd_data.xfer[b].halted_nyet);
@@ -352,7 +436,7 @@ void test_rx_without_channel_interrupt_releases_future_split_in_irq_tail(void) {
   test_regs.hfnum = (3500u << 16) | 10;
   test_regs.gintmsk = GINTSTS_SOF | GINTSTS_RXFLVL;
   test_regs.gintsts = GINTSTS_RXFLVL;
-  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0));
+  TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
   TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
 
   // Model receive status drained without generating a channel interrupt.
@@ -401,7 +485,7 @@ void test_unrelated_pending_work_does_not_delay_iso_in_continuation(void) {
       test_regs.hfnum = (3500u << 16) | 10u;
       test_regs.gintmsk = GINTSTS_SOF | GINTSTS_RXFLVL | GINTSTS_HCINT;
       test_regs.gintsts = causes[cause];
-      TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0));
+      TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
       TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
       TEST_ASSERT_FALSE(_hcd_data.xfer[0].csplit_wait);
     }
@@ -424,7 +508,7 @@ void test_pending_start_ack_or_iso_payload_preserves_current_split_priority(void
     test_regs.hfnum = (3500u << 16) | now;
     test_regs.gintmsk = GINTSTS_SOF | GINTSTS_RXFLVL | GINTSTS_HCINT;
     test_regs.gintsts = (variant & 4u) ? GINTSTS_HCINT : GINTSTS_RXFLVL;
-    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0));
+    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
 
     if (variant & 4u) {
@@ -447,7 +531,7 @@ void test_pending_start_ack_or_iso_payload_preserves_current_split_priority(void
     test_regs.channel[1].hcsplt |= HCSPLT_COMPLSPLT;
     _hcd_data.xfer[1].csplit_next = start_ack ? 2 : 3;
     _hcd_data.xfer[1].csplit_wait = 1;
-    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 1));
+    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 1, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[1].hcchar);
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     test_regs.gintsts = 0;
@@ -479,13 +563,13 @@ void test_pending_work_keeps_current_iso_and_masked_status_behavior(void) {
     test_regs.hfnum = (3500u << 16) | now;
     test_regs.gintsts = GINTSTS_RXFLVL | GINTSTS_HCINT;
     test_regs.gintmsk = GINTSTS_SOF | (current ? test_regs.gintsts : 0);
-    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0));
+    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     if (iso) {
       // The new guard does not allow an ISO IN continuation to skip its window.
       test_regs.channel[0].hcchar &= ~HCCHAR_CHENA;
       test_regs.hfnum = (3500u << 16) | 13u;
-      TEST_ASSERT_FALSE(channel_csplit_arm(&test_regs, 0));
+      TEST_ASSERT_FALSE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
       TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     }
   }
@@ -496,7 +580,7 @@ void test_late_complete_split_in_the_microframe_tail_goes_in_the_next(void) {
     variant_setup(tail);
     pending_csplit(0, true, 8, 2);
     test_regs.hfnum = ((tail ? 900u : 1000u) << 16) | 10u; // its first complete-split is due now
-    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0));
+    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     TEST_ASSERT_EQUAL(tail ? 4 : 3, _hcd_data.xfer[0].csplit_next);
     TEST_ASSERT_EQUAL(tail ? HCCHAR_ODDFRM : 0, test_regs.channel[0].hcchar & HCCHAR_ODDFRM);
@@ -512,7 +596,7 @@ void test_slave_complete_split_never_spins_on_a_full_periodic_queue(void) {
     _hcd_data.xfer[0].csplit_wait = 0;
     test_regs.hfnum = (3500u << 16) | 10u; // its first complete-split is due now
     set_ptx_queue(0);
-    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0));
+    TEST_ASSERT_TRUE(channel_csplit_arm(&test_regs, 0, HCD_LOCK_ISR));
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     TEST_ASSERT_TRUE(_hcd_data.xfer[0].csplit_wait);
     TEST_ASSERT_BITS_HIGH(GINTMSK_SOFM, test_regs.gintmsk);
@@ -551,7 +635,7 @@ void test_iso_out_piece_for_a_microframe_the_core_no_longer_serves_fails_the_pac
       _hcd_data.edpt[1].hcchar_bm.ep_type = HCCHAR_EPTYPE_BULK;
     }
     test_regs.hfnum = ((uint32_t) cases[i].frrem << 16) | cases[i].uframe;
-    TEST_ASSERT_EQUAL(!cases[i].late, channel_iso_out_next(&test_regs, 0));
+    TEST_ASSERT_EQUAL(!cases[i].late, channel_iso_out_next(&test_regs, 0, HCD_LOCK_ISR));
     if (cases[i].late) {
       TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, _hcd_data.xfer[0].result);
       TEST_ASSERT_FALSE(_hcd_data.xfer[0].iso_open);
@@ -564,23 +648,6 @@ void test_iso_out_piece_for_a_microframe_the_core_no_longer_serves_fails_the_pac
   }
 }
 
-// hcd_int_enable() lets the ISR run: on_int_enable models it, the first time only.
-static unsigned isr_runs;
-static bool     int_enabled;
-
-static void int_set_stub(uint8_t rhport, tusb_role_t role, bool enabled, int cmock_num_calls) {
-  (void) rhport;
-  (void) role;
-  (void) cmock_num_calls;
-  int_enabled = enabled;
-  if (enabled && on_int_enable) {
-    void (*isr)(void) = on_int_enable;
-    on_int_enable = NULL;
-    isr_runs++;
-    isr();
-  }
-}
-
 static void isr_frees_request_queue(void) {
   set_ptx_queue(1);
 }
@@ -588,7 +655,7 @@ static void isr_frees_request_queue(void) {
 // channel 0 halts and is retired, then taken by another endpoint's transfer
 static void isr_retires_and_reallocates_channel(void) {
   isr_frees_request_queue();
-  channel_dealloc(&test_regs, 0);
+  channel_dealloc(&test_regs, 0, HCD_LOCK_ISR);
   TEST_ASSERT_EQUAL(0, channel_alloc(&test_regs));
   _hcd_data.xfer[0].ep_id = 2;
   test_regs.channel[0].hcchar = _hcd_data.edpt[2].hcchar;
@@ -601,16 +668,16 @@ static void abort_setup(void (*isr)(void)) {
   endpoint(2, true, 64, false);
   _hcd_data.xfer[2].allocated = false;
   set_ptx_queue(0); // a disable must wait for an entry
-  isr_runs = 0;
-  on_int_enable = isr;
-  dwc2_int_set_Stub(int_set_stub);
+  test_regs.gahbcfg |= GAHBCFG_GINT;
+  isr_runs   = 0;
+  on_release = isr;
 }
 
 void test_abort_waits_for_request_queue_space_with_the_interrupt_enabled(void) {
   abort_setup(isr_frees_request_queue);
   TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, 0x81));
   TEST_ASSERT_EQUAL(1, isr_runs);
-  TEST_ASSERT_TRUE(int_enabled);
+  TEST_ASSERT_BITS_HIGH(GAHBCFG_GINT, test_regs.gahbcfg);
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHDIS | HCCHAR_CHENA, test_regs.channel[0].hcchar);
   // its halt retires the channel; until then the endpoint takes no replacement transfer
   TEST_ASSERT_TRUE(_hcd_data.xfer[0].aborting);
@@ -622,7 +689,7 @@ void test_abort_does_not_halt_a_channel_reallocated_while_it_waited(void) {
   abort_setup(isr_retires_and_reallocates_channel);
   TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, 0x81));
   TEST_ASSERT_EQUAL(1, isr_runs);
-  TEST_ASSERT_TRUE(int_enabled);
+  TEST_ASSERT_BITS_HIGH(GAHBCFG_GINT, test_regs.gahbcfg);
   TEST_ASSERT_BITS_LOW(HCCHAR_CHDIS, test_regs.channel[0].hcchar);
   TEST_ASSERT_FALSE(_hcd_data.xfer[0].aborting);
   TEST_ASSERT_EQUAL(2, _hcd_data.xfer[0].ep_id);
@@ -649,18 +716,18 @@ static void bulk_nak_endpoint(bool in, bool split) {
 static bool bulk_nak(bool dma, bool in) {
   if (dma) {
     test_regs.channel[0].hcchar &= ~HCCHAR_CHENA;
-    TEST_ASSERT_FALSE(in ? handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK) :
-                           handle_channel_out_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK));
+    TEST_ASSERT_FALSE(in ? handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK, HCD_LOCK_ISR) :
+                           handle_channel_out_dma(&test_regs, 0, HCINT_HALTED | HCINT_NAK, HCD_LOCK_ISR));
     if (in) { // the NAK disabled the channel again, re-arming on that halt
       test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-      TEST_ASSERT_FALSE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED));
+      TEST_ASSERT_FALSE(handle_channel_in_dma(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR));
     }
   } else {
-    TEST_ASSERT_FALSE(in ? handle_channel_in_slave(&test_regs, 0, HCINT_NAK) :
-                           handle_channel_out_slave(&test_regs, 0, HCINT_NAK));
+    TEST_ASSERT_FALSE(in ? handle_channel_in_slave(&test_regs, 0, HCINT_NAK, HCD_LOCK_ISR) :
+                           handle_channel_out_slave(&test_regs, 0, HCINT_NAK, HCD_LOCK_ISR));
     test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-    TEST_ASSERT_FALSE(in ? handle_channel_in_slave(&test_regs, 0, HCINT_HALTED) :
-                           handle_channel_out_slave(&test_regs, 0, HCINT_HALTED));
+    TEST_ASSERT_FALSE(in ? handle_channel_in_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR) :
+                           handle_channel_out_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR));
   }
   return (test_regs.channel[0].hcchar & HCCHAR_CHENA) != 0;
 }
@@ -764,9 +831,9 @@ static void setup_split_endpoint(bool complete_split) {
 
 // One XactErr of the slave OUT channel 0 and the halt its disable brings; return whether the transfer ended
 static bool slave_out_xact_err(void) {
-  TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_XACT_ERR));
+  TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_XACT_ERR, HCD_LOCK_ISR));
   test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-  return handle_channel_out_slave(&test_regs, 0, HCINT_HALTED);
+  return handle_channel_out_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR);
 }
 
 void test_slave_setup_start_split_xact_error_is_the_tt_nak(void) {
@@ -791,9 +858,9 @@ void test_slave_setup_start_split_xact_error_is_the_tt_nak(void) {
       }
       bool done;
       if (variant == 3) {
-        TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_XACT_ERR | HCINT_NAK));
+        TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_XACT_ERR | HCINT_NAK, HCD_LOCK_ISR));
         test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-        done = handle_channel_out_slave(&test_regs, 0, HCINT_HALTED);
+        done = handle_channel_out_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR);
       } else {
         done = slave_out_xact_err();
       }
@@ -810,12 +877,44 @@ void test_slave_setup_start_split_xact_error_is_the_tt_nak(void) {
   }
 }
 
+// Slave mode: a task starting an IN waits for a request queue entry, which the ISR's RxFIFO service may be needed to
+// free, so it leaves GINT unmasked at every release while the queue is full. The ISR frees one after the 8th such
+// release, a delay only: it does not tell setup releases from the wait's own.
+static unsigned unlocks_on_full_queue;
+
+static void isr_frees_a_queue_entry_eventually(void) {
+  dwc2_hnptxsts_t nptx = {.value = test_regs.hnptxsts};
+  if (nptx.req_queue_available == 0) {
+    TEST_ASSERT_BITS_HIGH(GAHBCFG_GINT, test_regs.gahbcfg);
+    TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
+    if (++unlocks_on_full_queue == 8) {
+      nptx.req_queue_available = 1;
+      test_regs.hnptxsts       = nptx.value;
+    }
+  }
+}
+
+void test_task_waits_for_a_request_queue_entry_with_the_lock_released(void) {
+  bulk_nak_endpoint(true, false);
+  _hcd_data.xfer[0].allocated = false; // its transfer has no channel yet
+  test_regs.channel[0].hcchar = 0;
+  test_regs.hnptxsts          = 0; // full
+  test_regs.gahbcfg           = GAHBCFG_GINT;
+  unlocks_on_full_queue       = 0;
+  on_unlock                   = isr_frees_a_queue_entry_eventually;
+  TEST_ASSERT_TRUE(hcd_edpt_xfer(0, 1, 0x81, payload, 64));
+  TEST_ASSERT_EQUAL(8, unlocks_on_full_queue);
+  TEST_ASSERT_TRUE(_hcd_data.xfer[0].allocated);
+  TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
+  TEST_ASSERT_BITS_HIGH(GAHBCFG_GINT, test_regs.gahbcfg);
+}
+
 void test_sof_teardown_of_an_enabled_parked_channel_never_waits_for_the_queue(void) {
   // slave mode: a closing channel parked while still enabled is disabled from SOF, but only with a queue entry free
   dwc2_int_set_Ignore();
   bulk_nak_endpoint(true, true);
   test_regs.hfnum = (3500u << 16) | (8u * 20u + 1u);
-  channel_park(&test_regs, &test_regs.channel[0], PARK_IN_TOKEN);
+  channel_park(&test_regs, &test_regs.channel[0], PARK_IN_TOKEN, HCD_LOCK_ISR);
   test_regs.channel[0].hcchar |= HCCHAR_CHENA;
   _hcd_data.edpt[0].closing = 1;
 
@@ -837,8 +936,10 @@ void test_sof_teardown_of_an_enabled_parked_channel_never_waits_for_the_queue(vo
 void test_sof_never_waits_for_the_periodic_queue_to_start_a_slave_in(void) {
   // a due interrupt IN, split and native: SOF leaves it pending on a full queue, which the RxFIFO service after it in
   // the ISR may be needed to drain
-  for (unsigned split = 0; split < 2; split++) {
-    variant_setup(split);
+  for (unsigned v = 0; v < 4; v++) {
+    variant_setup(v);
+    const unsigned split  = v & 1u;
+    const bool     in_isr = v < 2;
     dwc2_int_set_Ignore();
     endpoint(0, true, 64, false);
     _hcd_data.edpt[0].hcsplt_bm.split_en = split ? 1u : 0u;
@@ -847,16 +948,21 @@ void test_sof_never_waits_for_the_periodic_queue_to_start_a_slave_in(void) {
     _hcd_data.xfer[0].allocated = false; // its transfer has no channel yet
 
     set_ptx_queue(0);
-    TEST_ASSERT_TRUE(handle_sof_irq(0, true));
+    TEST_ASSERT_TRUE(handle_sof_irq(0, in_isr));
     TEST_ASSERT_TRUE(_hcd_data.edpt[0].xfer_pending);
     TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
 
+    // its start inside SOF's own region, which the handler takes in its own context: a nested acquisition fails the
+    // spin stub
     set_ptx_queue(1);
-    (void) handle_sof_irq(0, true);
+    spin_locks = spin_isr_locks = 0;
+    (void) handle_sof_irq(0, in_isr);
     TEST_ASSERT_FALSE(_hcd_data.edpt[0].xfer_pending);
     TEST_ASSERT_TRUE(_hcd_data.xfer[0].allocated);
     TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
+    TEST_ASSERT_NOT_EQUAL(0, spin_locks);
+    TEST_ASSERT_EQUAL(in_isr ? spin_locks : 0u, spin_isr_locks);
   }
 }
 
@@ -914,16 +1020,16 @@ void test_isr_drains_the_rxfifo_after_an_sof_that_leaves_a_slave_in_pending(void
 static void bulk_split_event(bool dma, bool in, uint32_t hcint) {
   test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
   if (dma) {
-    TEST_ASSERT_FALSE(in ? handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | hcint) :
-                           handle_channel_out_dma(&test_regs, 0, HCINT_HALTED | hcint));
+    TEST_ASSERT_FALSE(in ? handle_channel_in_dma(&test_regs, 0, HCINT_HALTED | hcint, HCD_LOCK_ISR) :
+                           handle_channel_out_dma(&test_regs, 0, HCINT_HALTED | hcint, HCD_LOCK_ISR));
   } else if (in) {
-    TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, hcint));
+    TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, hcint, HCD_LOCK_ISR));
     if (hcint & HCINT_NYET) {
       test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-      TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED));
+      TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR));
     }
   } else {
-    TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, hcint));
+    TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, hcint, HCD_LOCK_ISR));
   }
 }
 
@@ -1010,7 +1116,7 @@ void test_dma_iso_out_start_split_ack_sends_the_next_piece_without_a_complete_sp
     _hcd_data.xfer[0].iso_open     = 1;
     test_regs.hfnum                = (3500u << 16) | 10u;
     test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-    TEST_ASSERT_FALSE(handle_channel_out_dma(&test_regs, 0, HCINT_HALTED | acks[i]));
+    TEST_ASSERT_FALSE(handle_channel_out_dma(&test_regs, 0, HCINT_HALTED | acks[i], HCD_LOCK_ISR));
     const dwc2_channel_split_t hcsplt = {.value = test_regs.channel[0].hcsplt};
     TEST_ASSERT_FALSE(hcsplt.split_compl);
     TEST_ASSERT_EQUAL(HCD_SPLIT_XACTPOS_MID, hcsplt.xact_pos);
@@ -1041,7 +1147,7 @@ void test_parked_bulk_channel_closes_only_the_microframe_it_parked_in(void) {
     _hcd_data.xfer[1].split_uframe = (uint16_t) (uframe - 1u);
     _hcd_data.xfer[1].iso_open = 1;
     test_regs.hfnum = (3500u << 16) | uframe;
-    TEST_ASSERT_EQUAL(i == 1, channel_iso_out_next(&test_regs, 1));
+    TEST_ASSERT_EQUAL(i == 1, channel_iso_out_next(&test_regs, 1, HCD_LOCK_ISR));
   }
 }
 
@@ -1086,7 +1192,7 @@ void test_iso_in_split_packet_filling_a_buffer_completes_only_at_mps(void) {
     dwc2_channel_tsize_t ts         = {.value = 0};
     ts.pid                          = HCTSIZ_PID_MDATA;
     test_regs.channel[0].hctsiz     = ts.value;
-    TEST_ASSERT_FALSE(channel_iso_in_more(&test_regs, 0));
+    TEST_ASSERT_FALSE(channel_iso_in_more(&test_regs, 0, HCD_LOCK_ISR));
     TEST_ASSERT_EQUAL(cases[i].result, _hcd_data.xfer[0].result);
   }
 }
@@ -1111,7 +1217,7 @@ static bool int_in_xfer_complete_left(uint16_t remain, uint16_t packets) {
   ts.packet_count             = packets;
   test_regs.channel[0].hctsiz = ts.value;
   test_regs.channel[0].hcchar &= ~HCCHAR_CHENA;
-  return handle_channel_in_slave(&test_regs, 0, HCINT_XFER_COMPLETE);
+  return handle_channel_in_slave(&test_regs, 0, HCINT_XFER_COMPLETE, HCD_LOCK_ISR);
 }
 
 static bool int_in_xfer_complete(uint16_t remain) {
@@ -1210,14 +1316,14 @@ void test_slave_interrupt_split_in_mdata_continues_a_packet_of_a_longer_transfer
 
   // its halt releases the channel until the next service interval, keeping the packet received
   test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-  TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED));
+  TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR));
   TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
   TEST_ASSERT_EQUAL(1, _hcd_data.edpt[0].xfer_pending);
   TEST_ASSERT_EQUAL(64, _hcd_data.edpt[0].periodic_xferred);
 
   // the next interval resumes the transfer after it, for the second packet only
   _hcd_data.xfer[0].xferred_bytes = 0; // nothing left over from the released channel
-  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 0));
+  TEST_ASSERT_TRUE(edpt_xfer_kickoff(&test_regs, 0, HCD_LOCK_TASK));
   TEST_ASSERT_TRUE(_hcd_data.xfer[0].allocated);
   TEST_ASSERT_EQUAL(0, _hcd_data.xfer[0].ep_id);
   TEST_ASSERT_EQUAL(64, _hcd_data.xfer[0].xferred_bytes);
@@ -1271,8 +1377,8 @@ void test_slave_interrupt_split_in_mdata_then_a_failure_reports_no_bytes(void) {
     TEST_ASSERT_EQUAL(14, _hcd_data.xfer[0].xferred_bytes);
 
     _hcd_data.xfer[0].err_count = cases[i].err_count;
-    TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, cases[i].hcint));
-    TEST_ASSERT_TRUE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED));
+    TEST_ASSERT_FALSE(handle_channel_in_slave(&test_regs, 0, cases[i].hcint, HCD_LOCK_ISR));
+    TEST_ASSERT_TRUE(handle_channel_in_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR));
     channel_xfer_done(&test_regs, 0, true);
     TEST_ASSERT_EQUAL(1, xfer_event_count);
     TEST_ASSERT_EQUAL(HCD_EVENT_XFER_COMPLETE, xfer_event.event_id);
@@ -1296,18 +1402,26 @@ void test_sof_starts_a_held_split_in_a_late_slot_once_its_packet_has_ended(void)
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHENA, test_regs.channel[0].hcchar);
 }
 
+// handle_txfifo_empty() runs inside the region hcd_int_handler() holds for it
+static bool txfifo_empty_in_isr_region(bool is_periodic) {
+  hcd_lock(HCD_LOCK_ISR);
+  const bool more = handle_txfifo_empty(&test_regs, is_periodic);
+  hcd_unlock(HCD_LOCK_ISR);
+  return more;
+}
+
 void test_late_split_out_disable_waits_for_a_request_queue_entry_in_its_fifo_empty_interrupt(void) {
   // an interrupt split OUT whose start-split microframe passed before its packet was written
   endpoint(0, false, 64, false);
   test_regs.channel[0].hcchar |= HCCHAR_CHENA;
   _hcd_data.xfer[0].split_uframe = 5; // HFNUM is in microframe 6
   set_ptx_queue(0);
-  TEST_ASSERT_TRUE(handle_txfifo_empty(&test_regs, true));
+  TEST_ASSERT_TRUE(txfifo_empty_in_isr_region(true));
   TEST_ASSERT_BITS_LOW(HCCHAR_CHDIS, test_regs.channel[0].hcchar);
   TEST_ASSERT_EQUAL(0, fifo_writes);
 
   set_ptx_queue(1);
-  TEST_ASSERT_FALSE(handle_txfifo_empty(&test_regs, true));
+  TEST_ASSERT_FALSE(txfifo_empty_in_isr_region(true));
   TEST_ASSERT_BITS_HIGH(HCCHAR_CHDIS | HCCHAR_CHENA, test_regs.channel[0].hcchar);
   TEST_ASSERT_EQUAL(0, fifo_writes);
 }
@@ -1318,13 +1432,13 @@ void test_late_split_out_disable_waits_for_a_request_queue_entry_in_its_fifo_emp
 
 // Channel 0 running a bulk transfer of EP1 (split or native) on the device at address 1; return its endpoint address
 static uint8_t abort_bulk_endpoint(bool dma, bool in, bool split) {
-  dwc2_int_set_Stub(int_set_stub);
   hcd_dcache_clean_IgnoreAndReturn(true);
   hcd_dcache_invalidate_IgnoreAndReturn(true);
   if (dma) {
     set_dma();
   }
   bulk_nak_endpoint(in, split);
+  test_regs.gahbcfg |= GAHBCFG_GINT;
   test_regs.hprt |= HPRT_ENABLE; // the port sends SOF, so a halt wait has a frame counter to go by
   isr_runs = 0;
   return in ? 0x81 : 0x01;
@@ -1366,7 +1480,7 @@ void test_abort_retires_a_native_bulk_channel_at_its_halt_without_a_retry(void) 
     variant_setup(i);
     const bool    dma     = i < 2;
     const uint8_t ep_addr = abort_bulk_endpoint(dma, (i & 1u) == 0, false);
-    on_int_enable         = dma ? isr_halts_aborted_dma_channel : isr_halts_aborted_slave_channel;
+    on_release            = dma ? isr_halts_aborted_dma_channel : isr_halts_aborted_slave_channel;
 
     TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, ep_addr));
     TEST_ASSERT_EQUAL(1, isr_runs);
@@ -1416,7 +1530,7 @@ void test_abort_waits_for_the_halt_of_a_native_bulk_channel_only_while_the_port_
     } else if (c == 3) {
       test_regs.hprt |= HPRT_RESET;
     } else {
-      on_int_enable = isr_halts_aborted_dma_channel;
+      on_release = isr_halts_aborted_dma_channel;
     }
 
     TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, ep_addr));
@@ -1633,7 +1747,7 @@ void test_dma_periodic_abort_is_retired_by_the_halt_at_the_end_of_its_frame(void
     test_regs.channel[0].hcchar = ep->hcchar | HCCHAR_CHENA;
 
     if (halts) {
-      on_int_enable = isr_halts_aborted_dma_channel;
+      on_release = isr_halts_aborted_dma_channel;
       TEST_ASSERT_TRUE(hcd_edpt_abort_xfer(0, 1, ep_addr));
       TEST_ASSERT_EQUAL(1, isr_runs);
     } else {
@@ -1740,9 +1854,9 @@ void test_nak_periodic_out_restarts_in_its_next_service_interval(void) {
     test_regs.channel[0].hcsplt = ep->hcsplt;
     _hcd_data.xfer[0].result    = XFER_RESULT_INVALID;
 
-    TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_NAK));
+    TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_NAK, HCD_LOCK_ISR));
     test_regs.channel[0].hcchar &= ~(HCCHAR_CHENA | HCCHAR_CHDIS);
-    TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_HALTED));
+    TEST_ASSERT_FALSE(handle_channel_out_slave(&test_regs, 0, HCINT_HALTED, HCD_LOCK_ISR));
     TEST_ASSERT_FALSE(_hcd_data.xfer[0].allocated);
     TEST_ASSERT_BITS_LOW(HCCHAR_CHENA, test_regs.channel[0].hcchar);
     TEST_ASSERT_EQUAL(1, ep->xfer_pending);
