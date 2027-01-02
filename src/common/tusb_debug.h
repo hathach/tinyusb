@@ -32,6 +32,7 @@ extern char const* const tu_str_xfer_result[];
 
 void tu_print_mem(void const *buf, uint32_t count, uint8_t indent);
 
+// Called from interrupts too, at every log level: it must be reentrant and must not block
 #ifdef CFG_TUSB_DEBUG_PRINTF
   extern int CFG_TUSB_DEBUG_PRINTF(const char *format, ...);
   #define tu_printf    CFG_TUSB_DEBUG_PRINTF

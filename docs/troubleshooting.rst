@@ -288,6 +288,10 @@ For production debugging, implement custom logging:
      // Send to RTT, SWO, or custom interface
    }
 
+The stack logs from its interrupt handler as well as from tasks, at every enabled log level: ``LOG=1`` covers some
+errors found there.  The function, or the ``printf()`` used without one, must therefore be safe to call from an
+interrupt and while another call to it is in progress, and must not block.  If yours is not, build without logs.
+
 Getting Help
 ============
 
