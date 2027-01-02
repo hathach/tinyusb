@@ -115,8 +115,11 @@ uint8_t const * tud_hid_descriptor_report_cb(uint8_t instance);
 // Return zero will cause the stack to STALL request
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen);
 
-// Invoked when received SET_REPORT control request or
-// received data on OUT endpoint (Report ID = 0, Type = OUTPUT)
+// Invoked when received
+// - a SET_REPORT control request: report_id is the request's. When it is nonzero and
+//   the first of several bytes is the same ID, that byte is left out of buffer.
+// - data on the OUT endpoint: report_id is always 0 and type is OUTPUT. buffer is what the host sent, so its first byte
+//   is the report ID when the report descriptor uses IDs.
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t const* buffer, uint16_t bufsize);
 
 // Invoked when received SET_PROTOCOL request
