@@ -18,9 +18,11 @@
 
 #define DWC2_EP_MAX         8
 
+// GHWCFG3.dfifo_depth reads 0x0FF0 (4080 words) on the BCM2837B0, plus EP_LOC_CNT (8). 4096 put the host
+// channels' DMA words past the FIFO RAM: control transfers timed out and bulk OUT stalled.
 static const dwc2_controller_t _dwc2_controller[] =
 {
-  { .reg_base = USB_OTG_GLOBAL_BASE, .irqnum = USB_IRQn, .ep_count = DWC2_EP_MAX, .otg_dfifo_depth = 4096 }
+  { .reg_base = USB_OTG_GLOBAL_BASE, .irqnum = USB_IRQn, .ep_count = DWC2_EP_MAX, .otg_dfifo_depth = 4088 }
 };
 
 #define dcache_clean(_addr, _size)              data_clean(_addr, _size)
