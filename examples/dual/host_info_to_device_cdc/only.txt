@@ -1,6 +1,7 @@
 board:mimxrt1060_evk
 board:mimxrt1064_evk
 board:mcb1800
+board:espressif_p4_function_ev
 mcu:CH32V20X
 mcu:CH32V307
 mcu:RP2040
@@ -9,5 +10,5 @@ mcu:MAX3421
 mcu:STM32F4
 mcu:STM32F7
 mcu:STM32H7
-mcu:ESP32P4
+mcu:ESP32P4_DUAL
 mcu:LPC40XX

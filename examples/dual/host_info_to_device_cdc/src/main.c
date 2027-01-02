@@ -50,6 +50,10 @@
 #include "bsp/board_api.h"
 #include "tusb.h"
 
+#if CFG_TUSB_MCU == OPT_MCU_ESP32P4 && !CFG_TUH_MAX3421 && (BOARD_TUD_RHPORT == BOARD_TUH_RHPORT)
+  #error "Device and host need a USB controller each: build with RHPORT_DEVICE and RHPORT_HOST set to different ports"
+#endif
+
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF PROTYPES
 //--------------------------------------------------------------------+
