@@ -259,6 +259,51 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_remaining_local(uint16_t dept
 }
 
 //--------------------------------------------------------------------+
+// Index Ordering Helpers
+//--------------------------------------------------------------------+
+// A task and an ISR on the same core still need compiler ordering around
+// the data copy. For cross-core use, TUP_MCU_MULTIPLE_CORE must be set
+// consistently for the FIFO and the OSAL.
+TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_ff_load_acquire(const volatile uint16_t *p) {
+#if !TUP_MCU_MULTIPLE_CORE && defined(__GNUC__) && !defined(__CC_ARM)
+  const uint16_t v = *p;
+  __atomic_signal_fence(__ATOMIC_ACQUIRE);
+  return v;
+#elif defined(__GNUC__) && !defined(__CC_ARM) && \
+      defined(__GCC_ATOMIC_SHORT_LOCK_FREE) && (__GCC_ATOMIC_SHORT_LOCK_FREE == 2)
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+  /* Targets without lock-free 16-bit atomics (e.g., Clang ARMv6-M) or non-GNU
+   * compilers use volatile access. Single-core IAR needs only a compiler fence.
+   * Toolchains without TU_MEMORY_BARRIER (such as CCRX) remain plain volatile. */
+  uint16_t v = *p;
+  #if !TUP_MCU_MULTIPLE_CORE && defined(__ICCARM__)
+  __asm volatile("" ::: "memory");
+  #elif defined(TU_MEMORY_BARRIER)
+  TU_MEMORY_BARRIER();
+  #endif
+  return v;
+#endif
+}
+
+TU_ATTR_ALWAYS_INLINE static inline void tu_ff_store_release(volatile uint16_t *p, uint16_t v) {
+#if !TUP_MCU_MULTIPLE_CORE && defined(__GNUC__) && !defined(__CC_ARM)
+  __atomic_signal_fence(__ATOMIC_RELEASE);
+  *p = v;
+#elif defined(__GNUC__) && !defined(__CC_ARM) && \
+      defined(__GCC_ATOMIC_SHORT_LOCK_FREE) && (__GCC_ATOMIC_SHORT_LOCK_FREE == 2)
+  __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
+  #if !TUP_MCU_MULTIPLE_CORE && defined(__ICCARM__)
+  __asm volatile("" ::: "memory");
+  #elif defined(TU_MEMORY_BARRIER)
+  TU_MEMORY_BARRIER();
+  #endif
+  *p = v;
+#endif
+}
+
+//--------------------------------------------------------------------+
 // State API
 // Following functions are reentrant since they only access read/write indices once, therefore can be used in thread and
 // ISRs context without the need of mutexes
@@ -268,28 +313,28 @@ TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_fifo_depth(const tu_fifo_t *f) {
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool tu_fifo_empty(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return wr_idx == rd_idx;
 }
 
 // return number of items in fifo, capped to fifo's depth
 TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_fifo_count(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return tu_min16(tu_ff_overflow_count(f->depth, wr_idx, rd_idx), f->depth);
 }
 
 // check if fifo is full
 TU_ATTR_ALWAYS_INLINE static inline bool tu_fifo_full(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return tu_ff_overflow_count(f->depth, wr_idx, rd_idx) >= f->depth;
 }
 
 TU_ATTR_ALWAYS_INLINE static inline uint16_t tu_fifo_remaining(const tu_fifo_t *f) {
-  const uint16_t wr_idx = f->wr_idx;
-  const uint16_t rd_idx = f->rd_idx;
+  const uint16_t wr_idx = tu_ff_load_acquire(&f->wr_idx);
+  const uint16_t rd_idx = tu_ff_load_acquire(&f->rd_idx);
   return tu_ff_remaining_local(f->depth, wr_idx, rd_idx);
 }
 
