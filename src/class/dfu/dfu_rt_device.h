@@ -18,7 +18,11 @@
 //--------------------------------------------------------------------+
 // Application Callback API (weak is optional)
 //--------------------------------------------------------------------+
-// Invoked when a DFU_DETACH request is received and bitWillDetach is set
+// Invoked from the device task after DFU_DETACH, for the application to switch to its DFU image:
+// - bitWillDetach set: after the request's status stage, so rebooting here does not fail it.
+// - bitWillDetach clear: on a USB reset, unplug or configuration change before the detach timeout, else never. The
+//   timeout is wDetachTimeOut, or a shorter wTimeout. TinyUSB treats wTimeout 0 as a request to use wDetachTimeOut.
+// Needs tusb_time_millis_api(), which the application implements for OPT_OS_NONE. More in docs/reference/class/dfu.rst.
 void tud_dfu_runtime_reboot_to_dfu_cb(void);
 
 //--------------------------------------------------------------------+
