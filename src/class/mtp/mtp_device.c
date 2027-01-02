@@ -78,8 +78,10 @@ typedef struct {
 
   uint8_t ep_event;
   uint16_t ep_sz_in; // bulk IN max packet size of the live link: up to 64 FS / 512 HS / 1024 SS
+  uint16_t ep_sz_out; // same for bulk OUT
   // Bulk Only Transfer (BOT) Protocol
   uint8_t  phase;
+  bool out_cancelled; // the command read was armed for a data OUT the host cancelled, and may hold packets of it
   bool cmd_waiting; // the saved command waits for a data IN abandoned on Cancel to retire
   bool out_first;   // data OUT: the next packet starts with the container header
   bool out_owed;    // data OUT callback running for a packet that does not end the phase
@@ -191,6 +193,7 @@ static bool prepare_new_command(mtpd_interface_t* p_mtp) {
   if (usbd_edpt_busy(p_mtp->rhport, p_mtp->ep_out)) {
     return true; // a read is already outstanding and will receive the command block
   }
+  p_mtp->out_cancelled = false;
   if (!usbd_edpt_xfer(p_mtp->rhport, p_mtp->ep_out, _mtpd_epbuf.buf, CFG_TUD_MTP_EP_BUFSIZE, false)) {
     p_mtp->phase = MTP_PHASE_ERROR; // nothing armed to receive the next command
     return false;
@@ -435,6 +438,7 @@ uint16_t mtpd_open(uint8_t rhport, tusb_desc_interface_t const* itf_desc, uint16
   p_mtp->ep_in = desc_epin->bEndpointAddress;
   // full-speed bulk IN and OUT may report different wMaxPacketSize; data IN ends against the IN one
   p_mtp->ep_sz_in = tu_edpt_packet_size(desc_epin);
+  p_mtp->ep_sz_out = tu_edpt_packet_size(desc_epout);
 
   TU_ASSERT(prepare_new_command(p_mtp), 0);
 
@@ -484,6 +488,8 @@ bool mtpd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
         // that drains it (libmtp). A host following Still Image CDD 1.0 7.2.1.1 issues no more IN
         // tokens, and the next command retires it.
         if (p_mtp->phase == MTP_PHASE_DATA || p_mtp->phase == MTP_PHASE_DATA_COMPLETE) {
+          // with smaller packets the 12 to 32 byte command block cannot be told from the data ahead of it
+          p_mtp->out_cancelled = (p_mtp->ep_sz_out >= TUSB_EPSIZE_BULK_FS);
           prepare_new_command_or_halt(p_mtp);
         }
         return tud_mtp_request_cancel_cb(&cb_data);
@@ -592,9 +598,17 @@ bool mtpd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
 
   switch (p_mtp->phase) {
     case MTP_PHASE_COMMAND: {
+      if (ep_addr == p_mtp->ep_out && p_mtp->out_cancelled) {
+        // The host can cancel a data OUT with this read partly filled. A short packet ends a read, so what it holds of
+        // the abandoned data is whole packets of 64, 512 or 1024 bytes, and the shorter command block follows them.
+        const uint32_t cmd_bytes = xferred_bytes % TUSB_EPSIZE_BULK_FS;
+        memmove(_mtpd_epbuf.buf, _mtpd_epbuf.buf + (xferred_bytes - cmd_bytes), cmd_bytes);
+        xferred_bytes = cmd_bytes;
+        p_mtp->out_cancelled = false;
+      }
       if (ep_addr == p_mtp->ep_in || xferred_bytes == 0) {
-        // leftover of an abandoned transaction: a data IN the host drained after Cancel, or the
-        // host's terminating ZLP. Absorb it and listen again.
+        // leftover of an abandoned transaction: a data IN the host drained after Cancel, a data OUT
+        // without a command behind it, or the host's terminating ZLP. Absorb it and listen again.
         (void) prepare_new_command(p_mtp);
         break;
       }
