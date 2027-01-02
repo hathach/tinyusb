@@ -927,6 +927,10 @@
       "inherits": "default"
     },
     {
+      "name": "waveshare_rp2350_pizero",
+      "inherits": "default"
+    },
+    {
       "name": "weact_ch32x035_core_board",
       "inherits": "default"
     },
@@ -2244,6 +2248,11 @@
       "name": "waveshare_openh743i",
       "description": "Build preset for the waveshare_openh743i board",
       "configurePreset": "waveshare_openh743i"
+    },
+    {
+      "name": "waveshare_rp2350_pizero",
+      "description": "Build preset for the waveshare_rp2350_pizero board",
+      "configurePreset": "waveshare_rp2350_pizero"
     },
     {
       "name": "weact_ch32x035_core_board",
@@ -5449,6 +5458,19 @@
         {
           "type": "build",
           "name": "waveshare_openh743i"
+        }
+      ]
+    },
+    {
+      "name": "waveshare_rp2350_pizero",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "waveshare_rp2350_pizero"
+        },
+        {
+          "type": "build",
+          "name": "waveshare_rp2350_pizero"
         }
       ]
     },

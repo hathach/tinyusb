@@ -27,6 +27,13 @@
 //--------------------------------------------------------------------+
 
 /*------------- MAIN -------------*/
+#if CFG_TUH_RPI_PIO_USB && defined(PIO_USB_HOST_ISOCHRONOUS)
+#include "pio_usb.h"
+#if !defined(PIO_USB_TX_MAX_PACKET_SIZE) || PIO_USB_TX_MAX_PACKET_SIZE < 192
+#error "Pico-PIO-USB with full-speed isochronous IN and OUT support is required"
+#endif
+#endif
+
 int main(void) {
   board_init();
 
