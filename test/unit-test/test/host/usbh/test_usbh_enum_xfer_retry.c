@@ -512,3 +512,57 @@ void test_resend_not_queued_resets_port(void) {
   TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
   TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
 }
+
+// An invalid 8-byte device descriptor in ENUM_SET_ADDR is retried via enum_xfer_retry() without a port reset (#4916)
+void test_invalid_device_desc_is_retried_without_port_reset(void) {
+  static const uint8_t bad_desc[8] = {0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x08, 0x07};
+  send_first_request();
+  const tusb_control_request_t request = _usbh_epbuf.request;
+
+  request_succeeds(bad_desc, sizeof(bad_desc));
+  TEST_ASSERT_EQUAL(ENUM_AFTER_XFER_RETRY_DELAY, _usbh_data.call_after.arg);
+  TEST_ASSERT_EQUAL_UINT32(ENUM_XFER_RETRY_DELAY_MS, pending_delay_ms());
+  TEST_ASSERT_EQUAL_UINT32(1, port_reset_count);
+  TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_attempt);
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_xfer_retry);
+
+  // Resend gets a valid device descriptor and advances to SET_ADDRESS
+  fire_delay();
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL_MEMORY(&request, &_usbh_epbuf.request, sizeof(request));
+
+  request_succeeds(&desc_device, 8);
+  TEST_ASSERT_EQUAL_UINT8(TUSB_REQ_SET_ADDRESS, _usbh_epbuf.request.bRequest);
+  TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_xfer_retry);
+  TEST_ASSERT_EQUAL_UINT32(1, port_reset_count);
+}
+
+// Repeated invalid device descriptors stay bounded by ENUM_XFER_ATTEMPT_MAX and fall back to a port reset (#4916)
+void test_invalid_device_desc_exhausts_tries_then_resets_port(void) {
+  static const uint8_t bad_desc[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  send_first_request();
+
+  for (uint32_t i = 1; i < ENUM_XFER_ATTEMPT_MAX; i++) {
+    request_succeeds(bad_desc, sizeof(bad_desc));
+    TEST_ASSERT_EQUAL(ENUM_AFTER_XFER_RETRY_DELAY, _usbh_data.call_after.arg);
+    TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_attempt);
+    fire_delay();
+  }
+
+  request_succeeds(bad_desc, sizeof(bad_desc));
+  TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
+  TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_xfer_retry);
+}
+
+// A truncated (< 8 byte) device descriptor reply is also treated as invalid and retried (#4916)
+void test_short_device_desc_is_retried(void) {
+  send_first_request();
+  // Pre-fill _usbh_epbuf.ctrl with valid descriptor bytes so only actual_len distinguishes a short reply
+  memcpy(_usbh_epbuf.ctrl, &desc_device, 8);
+  request_succeeds(&desc_device, 4);
+
+  TEST_ASSERT_EQUAL(ENUM_AFTER_XFER_RETRY_DELAY, _usbh_data.call_after.arg);
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_xfer_retry);
+  TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_attempt);
+}
