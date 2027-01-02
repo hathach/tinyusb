@@ -96,7 +96,8 @@ typedef struct TU_ATTR_PACKED {
     musb_ep_maxp_csr_t maxp_csr[2];
   };
 
-  __IO uint16_t rx_count;      // 0x0C: RX COUNT
+  __I  uint8_t  rx_count_l;    // 0x0C: RX COUNT, registers can only be read by byte
+  __I  uint8_t  rx_count_h;    // 0x0D
   __I  uint8_t  reserved_0x0e[2];
 } musb_ep_csr_t;
 
@@ -369,6 +370,7 @@ TU_ATTR_ALWAYS_INLINE static inline musb_ep_csr_t* get_ep_csr(musb_regs_t* musb_
 #define MUSB_POWER_RESUME        0x0004  // RESUME Signaling
 #define MUSB_POWER_SUSPEND       0x0002  // SUSPEND Mode
 #define MUSB_POWER_PWRDNPHY      0x0001  // Power Down PHY
+#define MUSB_POWER_ENSUSPEND     0x0001  // Enable SUSPEND mode (PY32: same bit as PWRDNPHY)
 
 // Interrupt TX/RX Status and Enable: each bit is for an endpoint
 
