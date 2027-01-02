@@ -51,6 +51,8 @@ typedef struct {
   // FIFO size.
   uint16_t last_packet_size;
   uint8_t ep_addr;
+  // IN transfer in progress, cleared when it is dropped: a TX interrupt may still come
+  bool tx_active;
 } xfer_ctl_t;
 
 static struct
@@ -441,13 +443,49 @@ bool dcd_edpt_iso_activate(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) 
 }
 
 
+// Leave the endpoint idle, with its data toggle kept: drop its transfer and the packet in its FIFO
+bool dcd_edpt_abort_xfer(uint8_t rhport, uint8_t ep_addr)
+{
+  uint8_t const epnum = tu_edpt_number(ep_addr);
+  bool const ie = USBCRCONbits.USBIE;
+  dcd_int_disable(rhport);
+
+  if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT)
+  {
+    USB_REGS->INTRRXEbits.w &= ~(1u << epnum);
+    if (USB_REGS->EPCSR[epnum].RXCSRL_DEVICEbits.RXPKTRDY)
+    {
+      USB_REGS->EPCSR[epnum].RXCSRL_DEVICEbits.FLUSH = 1;
+    }
+  }
+  else
+  {
+    xfer_ctl_t * xfer = XFER_CTL_BASE(epnum, TUSB_DIR_IN);
+    xfer->tx_active = false;
+    if (USB_REGS->EPCSR[epnum].TXCSRL_DEVICEbits.TXPKTRDY)
+    {
+      // Erratum DS80000663 item 40: FLUSH only works when TXPKTRDY is cleared with it, twice in a row
+      USB_REGS->EPCSR[epnum].TXCSRL_DEVICEbits.w = USBHS_EP_DEVICE_TX_FLUSH;
+      USB_REGS->EPCSR[epnum].TXCSRL_DEVICEbits.w = USBHS_EP_DEVICE_TX_FLUSH;
+    }
+  }
+
+  if (ie) dcd_int_enable(rhport);
+  return true;
+}
+
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t total_bytes, bool is_isr)
 {
   (void) is_isr;
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir   = tu_edpt_dir(ep_addr);
   xfer_ctl_t * xfer = XFER_CTL_BASE(epnum, dir);
-  (void) rhport;
+
+  // A stall keeps the transfer, and the stack can arm a new one after the clear
+  if (epnum != 0 && ((dir == TUSB_DIR_OUT) ? ((USB_REGS->INTRRXEbits.w >> epnum) & 1u) : xfer->tx_active))
+  {
+    dcd_edpt_abort_xfer(rhport, ep_addr);
+  }
 
   xfer->buffer = buffer;
   xfer->total_len = total_bytes;
@@ -464,6 +502,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t t
   }
   else // IN
   {
+    xfer->tx_active = true;
     epn_fill_tx(xfer, epnum);
   }
 
@@ -580,13 +619,15 @@ static void epn_handle_tx_int(uint8_t epnum)
   {
     USB_REGS->EPCSR[epnum].TXCSRL_DEVICEbits.w &= ~USBHS_EP_DEVICE_TX_SENT_STALL;
   }
-  else
+  // The flush of a dropped transfer raises this interrupt too, maybe with the next packet already in the FIFO
+  else if (xfer->tx_active && !(ep_status & USBHS_EP_DEVICE_TX_TXPKTRDY))
   {
     xfer->transferred += xfer->last_packet_size;
     TU_ASSERT(xfer->transferred <= xfer->total_len,);
     if (xfer->last_packet_size < xfer->max_packet_size || xfer->transferred == xfer->total_len)
     {
       xfer->last_packet_size = 0;
+      xfer->tx_active = false;
       xfer_complete(xfer, XFER_RESULT_SUCCESS, true);
     }
     else

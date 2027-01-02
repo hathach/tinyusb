@@ -65,6 +65,7 @@ static struct xfer_ctl_t
   };
   uint16_t max_packet_size;  /* needed since device driver only finds out this at runtime */
   uint16_t total_bytes;      /* quantity needed to pass as argument to dcd_event_xfer_complete() (for IN endpoints) */
+  bool active;               /* transfer in progress, cleared by a stall: a late packet event may still come */
 } xfer_table[PERIPH_MAX_EP];
 
 /*
@@ -291,6 +292,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t t
   // xfer->ff       = NULL; // TODO support dcd_edpt_xfer_fifo API
   xfer->in_remaining_bytes = total_bytes;
   xfer->total_bytes = total_bytes;
+  xfer->active = true;
 
   /* for the first of one or more EP0_IN packets in a message, the first must be DATA1 */
   if ( (0x80 == ep_addr) && !active_ep0_xfer ) ep->CFG |= USBD_CFG_DSQ_SYNC_Msk;
@@ -341,16 +343,31 @@ bool dcd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t * ff, uint16_
 
 void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr)
 {
-  (void) rhport;
   USBD_EP_T *ep = ep_entry(ep_addr, false);
-  ep->CFGP |= USBD_CFGP_SSTALL_Msk;
+
+  if (0 == tu_edpt_number(ep_addr))
+  {
+    ep->CFGP |= USBD_CFGP_SSTALL_Msk;
+    return;
+  }
+
+  uint32_t const ie = NVIC->ISER[0] & TU_BIT(USBD_IRQn);
+  dcd_int_disable(rhport);
+
+  /* withdraw the armed packet and drop the event of one already done: it must not count for the next transfer */
+  xfer_table[ep - USBD->EP].active = false;
+  ep->CFGP |= USBD_CFGP_SSTALL_Msk | USBD_CFGP_CLRRDY_Msk;
+  USBD->INTSTS = 1UL << (USBD_INTSTS_EPEVT_Pos + (ep - USBD->EP));
+
+  if (ie) dcd_int_enable(rhport);
 }
 
 void dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr)
 {
   (void) rhport;
   USBD_EP_T *ep = ep_entry(ep_addr, false);
-  ep->CFG |= USBD_CFG_CSTALL_Msk;
+  ep->CFG = (ep->CFG & ~USBD_CFG_DSQ_SYNC_Msk) | USBD_CFG_CSTALL_Msk;
+  ep->CFGP &= ~USBD_CFGP_SSTALL_Msk;
 }
 
 void dcd_int_handler(uint8_t rhport)
@@ -434,6 +451,7 @@ void dcd_int_handler(uint8_t rhport)
       if(status & mask)
       {
         USBD->INTSTS = mask;
+        if (!xfer->active) continue;
 
         uint16_t const available_bytes = (uint16_t)ep->MXPLD;
         uint8_t const ep_addr = decode_ep_addr(ep);
@@ -462,7 +480,10 @@ void dcd_int_handler(uint8_t rhport)
 
           /* when the transfer is finished, alert TinyUSB; otherwise, accept more data */
           if ( (xfer->out_bytes_so_far >= xfer->total_bytes) || (available_bytes < xfer->max_packet_size) )
+          {
+            xfer->active = false;
             dcd_event_xfer_complete(0, ep_addr, xfer->out_bytes_so_far, XFER_RESULT_SUCCESS, true);
+          }
           else
             ep->MXPLD = xfer->max_packet_size;
         }
@@ -477,7 +498,10 @@ void dcd_int_handler(uint8_t rhport)
           if (xfer->in_remaining_bytes)
             dcd_in_xfer(xfer, ep);
           else
+          {
+            xfer->active = false;
             dcd_event_xfer_complete(0, ep_addr, xfer->total_bytes, XFER_RESULT_SUCCESS, true);
+          }
         }
       }
     }
