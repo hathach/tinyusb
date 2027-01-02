@@ -280,6 +280,13 @@ static bool dma_end_latched(bool consume) {
   return latched;
 }
 
+// A running DMA accesses its buffer and keeps the channel until its END: wait for it before the stack reuses the
+// buffer (PS 6.35.8), unless it predates a bus reset, which may have aborted it without END (the task would never
+// return). Task holding usbd_spin_lock().
+static void dma_wait_end(void) {
+  while (_dcd.dma_running && !_dcd.dma_pre_reset && !dma_end_latched(false) && !NRF_USBD->EVENTS_USBRESET) {}
+}
+
 // Start DMA to move data from Endpoint -> RAM. Called by dma_dispatch_isr() with the channel free, as
 // SIZE.EPOUT or SIZE.ISOOUT can't be read while a DMA is active.
 static void dma_start_out_isr(uint8_t epnum) {
@@ -459,9 +466,7 @@ void dcd_edpt_close_all(uint8_t rhport) {
   usbd_spin_lock(false);
   _dcd.dma_pending &= DMA_REQ_EP0;
 
-  // A running DMA keeps the channel until its END: wait for it before the stack reuses the buffers (PS 6.35.8),
-  // unless it predates a bus reset, which may have aborted it without END (the task would never return)
-  while (_dcd.dma_running && !_dcd.dma_pre_reset && !dma_end_latched(false) && !NRF_USBD->EVENTS_USBRESET) {}
+  dma_wait_end();
 
   // disable all non-control (bulk + interrupt) endpoints
   for (uint8_t ep = 1; ep < EP_CBI_COUNT; ep++) {
@@ -509,9 +514,11 @@ bool dcd_edpt_iso_activate(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) 
   xfer_td_t* xfer = get_td(epnum, dir);
   usbd_spin_lock(false);
   retire_xfer(epnum, dir);
+  // The class reuses the retired transfer's buffer. A register read while a DMA runs also returns a wrong value, so
+  // the lock keeps the ISR from starting another one until EPINEN/EPOUTEN are updated.
+  dma_wait_end();
   xfer->data_received         = false;
   xfer->iso_in_transfer_ready = false;
-  usbd_spin_unlock(false);
 
   xfer->mps = tu_edpt_packet_size(desc_ep);
 
@@ -531,6 +538,7 @@ bool dcd_edpt_iso_activate(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) 
 
   __ISB();
   __DSB();
+  usbd_spin_unlock(false);
   return true;
 }
 
