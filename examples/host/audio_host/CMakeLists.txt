@@ -28,3 +28,11 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 # Configure compilation flags and libraries for the example without RTOS.
 # See the corresponding function in hw/bsp/FAMILY/family.cmake for details.
 family_configure_host_example(${PROJECT_NAME} noos)
+
+option(PICO_PIO_USB_AUDIO "Enable isochronous capture and playback over Pico-PIO-USB" OFF)
+if (PICO_PIO_USB_AUDIO)
+  if (NOT CFG_TUH_RPI_PIO_USB OR NOT TARGET tinyusb_pico_pio_usb)
+    message(FATAL_ERROR "PICO_PIO_USB_AUDIO requires a board configured for Pico-PIO-USB host mode")
+  endif()
+  target_compile_definitions(${PROJECT_NAME} PRIVATE PIO_USB_HOST_ISOCHRONOUS=1)
+endif()

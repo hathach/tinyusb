@@ -120,3 +120,16 @@ Edit `src/tusb_config.h` to modify:
 - Capture and playback streams running concurrently in the same Audio Control instance must use the same sample rate.
 - `tuh_audio_read()` / `tuh_audio_write()` are non-blocking FIFO operations: they return the number of whole frames actually read/queued. `tuh_audio_read_available()` reports captured frames ready to read; `tuh_audio_write_available()` reports free playback capacity. `tuh_audio_write()` only queues data; the playback transfer-completion chain sends it, or sends silence when the FIFO does not contain a complete polling interval without consuming the partial data.
 - Isochronous transfers require the host to poll `tuh_task()` continuously; the capture FIFO absorbs short scheduling gaps and overwrites the oldest frames when full.
+
+
+## RP2350-PiZero PIO USB
+
+The Waveshare RP2350-PiZero routes J2 D+ to GPIO28 and D− to GPIO29.
+Power the board through its native USB port and connect a full-speed USB
+audio device to J2. A CM108B supports the example's capture and playback
+modes.
+
+Build for `waveshare_rp2350_pizero` with `-DPICO_PIO_USB_AUDIO=ON` and
+`-DPICO_PIO_USB_PATH=<checkout>` pointing to Pico-PIO-USB with full-speed
+isochronous IN and OUT support. The dependency revision used for ordinary
+HID and bulk examples does not provide audio transport.

@@ -2955,6 +2955,28 @@
           "host"
         ]
       }
+    },
+    "waveshare_rp2350_pizero": {
+      "cmake": {
+        "defines": {},
+        "family_mcus": [
+          "RP2040"
+        ],
+        "mcu": "OPT_MCU_RP2040",
+        "options": {},
+        "portable": [
+          "raspberrypi/pio_usb/dcd_pio_usb.c",
+          "raspberrypi/pio_usb/hcd_pio_usb.c",
+          "raspberrypi/rp2040/dcd_rp2040.c",
+          "raspberrypi/rp2040/hcd_rp2040.c",
+          "raspberrypi/rp2040/rp2040_usb.c"
+        ],
+        "roles": [
+          "device",
+          "dual",
+          "host"
+        ]
+      }
     }
   },
   "rw61x": {
