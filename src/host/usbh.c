@@ -283,6 +283,18 @@ TU_VERIFY_STATIC(TUH_CTRL_BUFSIZE(CFG_TUH_ENUMERATION_BUFSIZE) == CFG_TUH_ENUMER
 #endif
 
 static usbh_class_driver_t const usbh_class_drivers[] = {
+  #if CFG_TUH_CCID
+  {
+      .name       = DRIVER_NAME("CCID"),
+      .init       = ccidh_init,
+      .deinit     = ccidh_deinit,
+      .open       = ccidh_open,
+      .set_config = ccidh_set_config,
+      .xfer_cb    = ccidh_xfer_cb,
+      .close      = ccidh_close
+  },
+  #endif
+
   #if CFG_TUH_CDC
   {
       .name       = DRIVER_NAME("CDC"),
