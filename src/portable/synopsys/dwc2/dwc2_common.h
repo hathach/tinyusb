@@ -93,6 +93,11 @@ TU_ATTR_ALWAYS_INLINE static inline void dfifo_flush_rx(dwc2_regs_t* dwc2) {
   while (0 != (dwc2->grstctl & GRSTCTL_RXFFLSH_Msk)) {}
 }
 
+// pop one word off RX fifo
+TU_ATTR_ALWAYS_INLINE static inline void dfifo_discard_word(dwc2_regs_t* dwc2) {
+  (void) dwc2->fifo[0][0];
+}
+
 void dfifo_read_packet(dwc2_regs_t* dwc2, uint8_t* dst, uint16_t len);
 void dfifo_write_packet(dwc2_regs_t* dwc2, uint8_t fifo_num, uint8_t const* src, uint16_t len);
 
