@@ -575,9 +575,16 @@ uint16_t tu_fifo_write_n_access_mode(tu_fifo_t *f, const void *data, uint16_t n,
 }
 
 uint16_t tu_fifo_discard_n(tu_fifo_t *f, uint16_t n) {
-  const uint16_t count = tu_min16(n, tu_fifo_count(f)); // limit to available count
   ff_lock(f->mutex_rd);
-  f->rd_idx = advance_index(f->depth, f->rd_idx, count);
+  const uint16_t wr_idx = f->wr_idx;
+  uint16_t       rd_idx = f->rd_idx;
+  uint16_t       count  = tu_ff_overflow_count(f->depth, wr_idx, rd_idx);
+  if (count > f->depth) {
+    rd_idx = correct_read_index(f, wr_idx);
+    count  = f->depth;
+  }
+  count     = tu_min16(n, count); // limit to available count
+  f->rd_idx = advance_index(f->depth, rd_idx, count);
   ff_unlock(f->mutex_rd);
 
   return count;
