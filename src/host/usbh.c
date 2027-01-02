@@ -2386,10 +2386,14 @@ static void process_enumeration(tuh_xfer_t *xfer) {
     TU_ASSERT(dev != NULL,);
   }
 
-  // A device that STALLs SET_CONFIGURATION is not configured: its endpoints do not exist and every class driver would
-  // fail against it, leaving it half-mounted for good. Re-enumerate it (fresh port reset) instead of going on.
-  if (XFER_RESULT_STALLED == xfer->result && ENUM_CONFIG_DRIVER == state) {
-    TU_LOG_USBH("[%u] SET_CONFIGURATION STALLed\r\n", daddr);
+  // A STALLed request of a mandatory stage leaves the device unenumerated: no stage may go on from it. E.g. a device
+  // that STALLs SET_CONFIGURATION is not configured, its endpoints do not exist and every class driver would fail
+  // against it; a STALLed configuration descriptor read leaves a partial descriptor in the buffer, and no driver binds.
+  // Either way the device stays half-mounted for good, and a hub child is never tried again. Re-enumerate it (fresh
+  // port reset) instead of going on. Only the string descriptor reads are optional, a device may STALL them.
+  const bool optional_stage = (state >= ENUM_GET_STRING_LANGUAGE_ID && state <= ENUM_GET_9BYTE_CONFIG_DESC);
+  if (XFER_RESULT_STALLED == xfer->result && !optional_stage) {
+    TU_LOG_USBH("[%u] Enumeration request STALLed\r\n", daddr);
     if (!enum_retry()) {
       enum_failed();
     }
@@ -2642,6 +2646,18 @@ static void process_enumeration(tuh_xfer_t *xfer) {
       // Pointer to data from previous GET_DESCRIPTOR request. Allows us to get the bConfigurationValue used in SET_CONFIGURATION request.
       tusb_desc_configuration_t const* desc_config =
       (tusb_desc_configuration_t const*) _usbh_epbuf.ctrl;
+
+      // A reply shorter than requested holds only part of the descriptor, or none of it: its header may not even be
+      // the descriptor's, so wTotalLength in the buffer cannot bound it. Parsed, it binds no driver and the device stays
+      // configured but unusable. Re-enumerate it (fresh port reset) instead.
+      if (xfer->actual_len < tu_le16toh(xfer->setup->wLength)) {
+        TU_LOG_USBH("[%u] Configuration descriptor short: %" PRIu32 " of %u bytes\r\n", daddr, xfer->actual_len,
+                    tu_le16toh(xfer->setup->wLength));
+        if (!enum_retry()) {
+          enum_failed();
+        }
+        return;
+      }
 
       // wTotalLength was only bounded on the 9-byte read, the device can report a larger value in the full descriptor
       uint16_t const total_len = tu_le16toh(tu_unaligned_read16(_usbh_epbuf.ctrl + offsetof(tusb_desc_configuration_t, wTotalLength)));

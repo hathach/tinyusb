@@ -298,24 +298,35 @@ void test_timeout_is_not_sent_again(void) {
   TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
 }
 
-// The enumeration of a root port device at address 1 has reached its SET_CONFIGURATION, which the device STALLs
-static void set_config_stalled(void) {
-  usbh_device_t *dev          = get_device(1);
-  dev->connected              = 1;
-  dev->addressed              = 1;
-  dev->bus_info.rhport        = RHPORT;
-  dev->bus_info.speed         = TUSB_SPEED_FULL;
-  _usbh_data.dev0_bus.rhport  = RHPORT;
-  _usbh_data.enumerating_daddr = 1;
-  port_connected              = true;
+// The enumeration of a root port device has reached the given stage, whose request the device STALLs: daddr 0 for a
+// request to the default address, else address 1
+static void request_stalled_at(uint8_t daddr, uint8_t state) {
+  if (daddr != 0) {
+    usbh_device_t *dev   = get_device(daddr);
+    dev->connected       = 1;
+    dev->addressed       = 1;
+    dev->bus_info.rhport = RHPORT;
+    dev->bus_info.speed  = TUSB_SPEED_FULL;
+  }
+  _usbh_data.dev0_bus.rhport   = RHPORT;
+  _usbh_data.enumerating_daddr = daddr;
+  port_connected               = true;
 
+  const tusb_control_request_t request = {.bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_DESCRIPTOR};
   tuh_xfer_t xfer = {
-    .daddr     = 1,
+    .daddr     = daddr,
     .ep_addr   = 0,
     .result    = XFER_RESULT_STALLED,
-    .user_data = enum_user_data(ENUM_CONFIG_DRIVER),
+    .setup     = &request,
+    .buffer    = _usbh_epbuf.ctrl,
+    .user_data = enum_user_data(state),
   };
   process_enumeration(&xfer);
+}
+
+// The enumeration of a root port device at address 1 has reached its SET_CONFIGURATION, which the device STALLs
+static void set_config_stalled(void) {
+  request_stalled_at(1, ENUM_CONFIG_DRIVER);
 }
 
 // A device that STALLs SET_CONFIGURATION is not configured: it is not marked so, and the next attempt starts with a
@@ -339,6 +350,81 @@ void test_set_config_stall_on_last_attempt_retries_root_port(void) {
   TEST_ASSERT_EQUAL_UINT8(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
   TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.root_retry_count);
   TEST_ASSERT_FALSE(osal_queue_empty(_usbh_q)); // the attach for the root port retry
+}
+
+// A STALLed configuration descriptor read leaves a partial descriptor in the buffer: SET_CONFIGURATION is not sent and
+// no driver binds against it, the next attempt starts with a port reset instead
+void test_config_desc_stall_retries_enumeration(void) {
+  setup_send_count = 0;
+  request_stalled_at(1, ENUM_SET_CONFIG);
+
+  TEST_ASSERT_EQUAL_UINT32(0, setup_send_count);
+  TEST_ASSERT_FALSE(get_device(1)->configured);
+  TEST_ASSERT_FALSE(get_device(1)->connected);
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
+  TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
+}
+
+// A full configuration descriptor read that completes short holds part of the descriptor, or none of it: as the
+// RP2040 host reported 2 bytes of 59 behind a full-speed hub. SET_CONFIGURATION is not sent, the next attempt starts
+// with a port reset
+void test_config_desc_short_retries_enumeration(void) {
+  usbh_device_t *dev   = get_device(1);
+  dev->connected       = 1;
+  dev->addressed       = 1;
+  dev->bus_info.rhport = RHPORT;
+  dev->bus_info.speed  = TUSB_SPEED_FULL;
+  _usbh_data.dev0_bus.rhport   = RHPORT;
+  _usbh_data.enumerating_daddr = 1;
+  port_connected               = true;
+  tu_memclr(_usbh_epbuf.ctrl, 9); // what the short reply left of the header
+
+  const tusb_control_request_t request = {
+    .bmRequestType = 0x80, .bRequest = TUSB_REQ_GET_DESCRIPTOR, .wValue = TU_U16(TUSB_DESC_CONFIGURATION, 0),
+    .wLength = 59
+  };
+  tuh_xfer_t xfer = {
+    .daddr      = 1,
+    .ep_addr    = 0,
+    .result     = XFER_RESULT_SUCCESS,
+    .setup      = &request,
+    .buffer     = _usbh_epbuf.ctrl,
+    .actual_len = 2,
+    .user_data  = enum_user_data(ENUM_SET_CONFIG),
+  };
+  setup_send_count = 0;
+  process_enumeration(&xfer);
+
+  TEST_ASSERT_EQUAL_UINT32(0, setup_send_count);
+  TEST_ASSERT_FALSE(get_device(1)->configured);
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
+  TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
+}
+
+// A STALLed device descriptor read at the default address does not end the enumeration: a hub child would get no
+// other chance, its port reports no further change. The next attempt starts with a port reset.
+void test_addr0_device_desc_stall_retries_enumeration(void) {
+  setup_send_count = 0;
+  request_stalled_at(0, ENUM_SET_ADDR);
+
+  TEST_ASSERT_EQUAL_UINT32(0, setup_send_count); // no SET_ADDRESS
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enum_attempt);
+  TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(ENUM_AFTER_DEBOUNCING_DELAY, _usbh_data.call_after.arg);
+}
+
+// A string descriptor read is optional: a device with no strings may STALL it, and the enumeration goes on to the
+// configuration descriptor
+void test_string_desc_stall_continues_enumeration(void) {
+  request_stalled_at(1, ENUM_GET_STRING_MANUFACTURER_LEN); // the language ID read STALLed; the device has no strings
+  control_xfer_start_next(); // the request queued from the callback starts on the usbh task's next pass
+
+  TEST_ASSERT_EQUAL_UINT8(0, _usbh_data.enum_attempt);
+  TEST_ASSERT_EQUAL_UINT8(1, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(CONTROL_STAGE_SETUP, _usbh_data.ctrl_xfer_info.stage);
+  TEST_ASSERT_EQUAL_UINT8(TUSB_REQ_GET_DESCRIPTOR, _usbh_epbuf.request.bRequest);
+  TEST_ASSERT_EQUAL_UINT16(TU_U16(TUSB_DESC_CONFIGURATION, 0), tu_le16toh(_usbh_epbuf.request.wValue));
+  TEST_ASSERT_EQUAL_UINT16(9, tu_le16toh(_usbh_epbuf.request.wLength));
 }
 
 // A request the device answers gives the next request its own tries, and SET_ADDRESS waits 10 ms to settle, as Linux
