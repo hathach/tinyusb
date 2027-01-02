@@ -653,6 +653,11 @@ void board_init(void)
 
   gpio_init(); // Init IOs
 
+#if CFG_TUSB_OS == OPT_OS_FREERTOS
+  // The USB ISR calls the FreeRTOS API, which limits its priority to max syscall (smaller is higher)
+  NVIC_SetPriority(USB_IRQn, configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY);
+#endif
+
 }
 
 /*--------------------------------------------------------------------*/
