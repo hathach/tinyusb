@@ -10,9 +10,11 @@
 // into heap buffers of exactly their size so AddressSanitizer catches any read or write past them whichever engine
 // supplies the input.
 //
-// Besides memory safety, the Usage Page each top-level collection reports is checked against a small reference
-// walk of the descriptor: Usage Page is a global item (HID 1.11 6.2.2.7) that persists across collections and is
-// saved and restored by PUSH/POP.
+// Besides memory safety, the Usage Page, Usage and Report ID each top-level collection reports are checked against a
+// small reference walk of the descriptor: Usage Page and Report ID are global items (HID 1.11 6.2.2.7) that persist
+// across collections and are saved and restored by PUSH/POP, Usage is a local one that ends at the next Main item, and
+// a 4-byte Usage carries its own page, unless that is 0. Once a Report ID has appeared, a collection without one
+// reports page 0.
 
 #include <stdint.h>
 #include <stdio.h>
@@ -96,21 +98,25 @@ uint32_t tusb_time_millis_api(void) {
 //--------------------------------------------------------------------+
 // Reference walk
 //--------------------------------------------------------------------+
-enum {
-  MODEL_STACK_MAX = RI_USAGE_PAGE_STACK_MAX,
-};
+typedef struct {
+  uint16_t page;
+  uint8_t  id;
+} model_global_t;
+
+static model_global_t model_stack[UINT16_MAX]; // a PUSH takes one byte of the uint16_t length
 
 // Walks the descriptor the way HID 1.11 6.2.2 defines it and returns the number of completed top-level collections
-// (at most cap) and, in pages[], the Usage Page in effect where each began. *exact is cleared when PUSH nested
-// deeper than the parser keeps pages for: the parser then leaves the current page on a POP past that depth, so the
-// pages are no longer comparable.
-static uint8_t model_walk(const uint8_t *d, uint16_t len, uint8_t cap, uint16_t *pages, bool *exact) {
-  uint16_t stack[MODEL_STACK_MAX];
-  uint16_t sp    = 0;
-  uint16_t page  = 0;
-  uint16_t depth = 0;
-  uint8_t  n     = 0;
-  *exact = true;
+// (at most cap) and, in out[], what each reports. *deep is set when PUSH nested deeper than the parser keeps global
+// items for: it may then report 0 for a restored one, but no other value.
+static uint8_t model_walk(const uint8_t *d, uint16_t len, uint8_t cap, tuh_hid_report_info_t *out, bool *deep) {
+  model_global_t global = {0, 0};
+  uint16_t sp            = 0;
+  uint16_t usage         = 0;
+  uint16_t extended_page = 0; // from the last Usage, 0 if it had none
+  uint16_t depth         = 0;
+  uint8_t  n             = 0;
+  bool     numbered      = false;
+  *deep = false;
 
   while (len && n < cap) {
     const uint8_t header = *d++;
@@ -127,27 +133,43 @@ static uint8_t model_walk(const uint8_t *d, uint16_t len, uint8_t cap, uint16_t 
 
     uint8_t size = header & 0x03;
     if (size == 3) size = 4;
-    const uint8_t type = (header >> 2) & 0x03; // 0 main, 1 global
+    const uint8_t type = (header >> 2) & 0x03; // 0 main, 1 global, 2 local
     const uint8_t tag  = header >> 4;
     if (size > len) break;
 
+    const uint16_t data16 = (uint16_t) ((size >= 1 ? d[0] : 0) | (size >= 2 ? d[1] << 8 : 0)); // zero-extended
+
     if (type == 0 && tag == 0xA) { // COLLECTION
-      if (depth == 0) pages[n] = page;
+      if (depth == 0) {
+        out[n].usage_page = extended_page ? extended_page : global.page;
+        out[n].usage      = usage;
+        out[n].report_id  = global.id;
+      }
       depth++;
     } else if (type == 0 && tag == 0xC) { // END_COLLECTION, an unbalanced one is ignored
-      if (depth > 0 && --depth == 0) n++;
-    } else if (type == 1 && tag == 0x0) { // USAGE_PAGE, zero-extended to 16 bits
-      page = 0;
-      if (size >= 1) page = d[0];
-      if (size >= 2) page = (uint16_t) (page | (d[1] << 8));
-    } else if (type == 1 && tag == 0xA) { // PUSH
-      if (sp == MODEL_STACK_MAX) {
-        *exact = false;
-        return n;
+      if (depth > 0 && --depth == 0) {
+        if (numbered && out[n].report_id == 0) out[n].usage_page = 0;
+        n++;
       }
-      stack[sp++] = page;
+    } else if (type == 1 && tag == 0x0) { // USAGE_PAGE
+      global.page = data16;
+    } else if (type == 1 && tag == 0x8) { // REPORT_ID, also the last one inside a collection counts for it
+      global.id = (uint8_t) data16;
+      numbered  = numbered || global.id != 0;
+      if (depth > 0) out[n].report_id = global.id;
+    } else if (type == 1 && tag == 0xA) { // PUSH
+      if (sp == RI_GLOBAL_STACK_MAX) *deep = true;
+      model_stack[sp++] = global;
     } else if (type == 1 && tag == 0xB) { // POP, an unbalanced one is ignored
-      if (sp > 0) page = stack[--sp];
+      if (sp > 0) global = model_stack[--sp];
+    } else if (type == 2 && tag == 0x0 && depth == 0) { // USAGE of a top-level collection
+      usage         = data16;
+      extended_page = (size == 4) ? (uint16_t) (d[2] | (d[3] << 8)) : 0;
+    }
+
+    if (type == 0) { // local items end at a main item
+      usage         = 0;
+      extended_page = 0;
     }
 
     d += size;
@@ -188,14 +210,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
   }
 
-  uint16_t pages[4];
-  bool     exact;
-  const uint8_t expect = model_walk(desc, desc_len, arr_count, pages, &exact);
-  if (exact) {
-    CHECK(ret == expect);
-    for (uint8_t i = 0; i < ret; i++) {
-      CHECK(info[i].usage_page == pages[i]);
-    }
+  tuh_hid_report_info_t expect[4];
+  bool                  deep;
+  CHECK(ret == model_walk(desc, desc_len, arr_count, expect, &deep));
+  for (uint8_t i = 0; i < ret; i++) {
+    CHECK(info[i].usage_page == expect[i].usage_page || (deep && info[i].usage_page == 0));
+    CHECK(info[i].report_id == expect[i].report_id || (deep && info[i].report_id == 0 && info[i].usage_page == 0));
+    CHECK(info[i].usage == expect[i].usage);
   }
 
   free(desc);
