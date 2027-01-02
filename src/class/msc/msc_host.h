@@ -71,13 +71,15 @@ uint32_t tuh_msc_get_block_size(uint8_t dev_addr, uint8_t lun);
 // and the interface is fenced: every further command is refused until tuh_msc_reset() succeeds or the device is
 // re-enumerated. The failed command is not retried. A Phase Error CSW the device itself sends on a mounted interface
 // is reported as is and does not fence.
-// NOTE: buffer must be accessible by USB/DMA controller, aligned correctly and multiple of cache line if enabled
+// NOTE: data must be in memory the USB/DMA controller can access and, with a data cache, start on a cache line and be a
+// multiple of one. Without a data cache it needs no alignment, but data not aligned to TUP_HCD_MEM_ALIGN is slower: it
+// is copied through a buffer of one maximum-size bulk packet
 bool tuh_msc_scsi_command(uint8_t daddr, const msc_cbw_t *cbw, void *data, tuh_msc_complete_cb_t complete_cb,
                           uintptr_t arg);
 
 // Perform SCSI Inquiry command
 // Complete callback is invoked when SCSI op is complete.
-// NOTE: response must be accessible by USB/DMA controller, aligned correctly and multiple of cache line if enabled
+// NOTE: response must meet the requirements of tuh_msc_scsi_command()'s data
 bool tuh_msc_inquiry(uint8_t dev_addr, uint8_t lun, scsi_inquiry_resp_t *response, tuh_msc_complete_cb_t complete_cb,
                      uintptr_t arg);
 
@@ -87,19 +89,19 @@ bool tuh_msc_test_unit_ready(uint8_t dev_addr, uint8_t lun, tuh_msc_complete_cb_
 
 // Perform SCSI Request Sense 10 command
 // Complete callback is invoked when SCSI op is complete.
-// NOTE: response must be accessible by USB/DMA controller, aligned correctly and multiple of cache line if enabled
+// NOTE: response must meet the requirements of tuh_msc_scsi_command()'s data
 bool tuh_msc_request_sense(uint8_t dev_addr, uint8_t lun, void *response, tuh_msc_complete_cb_t complete_cb,
                            uintptr_t arg);
 
 // Perform SCSI Read 10 command. Read n blocks starting from LBA to buffer
 // Complete callback is invoked when SCSI op is complete.
-// NOTE: buffer must be accessible by USB/DMA controller, aligned correctly and multiple of cache line if enabled
+// NOTE: buffer must meet the requirements of tuh_msc_scsi_command()'s data
 bool tuh_msc_read10(uint8_t dev_addr, uint8_t lun, void *buffer, uint32_t lba, uint16_t block_count,
                     tuh_msc_complete_cb_t complete_cb, uintptr_t arg);
 
 // Perform SCSI Write 10 command. Write n blocks starting from LBA to device
 // Complete callback is invoked when SCSI op is complete.
-// NOTE: buffer must be accessible by USB/DMA controller, aligned correctly and multiple of cache line if enabled
+// NOTE: buffer must meet the requirements of tuh_msc_scsi_command()'s data
 bool tuh_msc_write10(uint8_t dev_addr, uint8_t lun, const void *buffer, uint32_t lba, uint16_t block_count,
                      tuh_msc_complete_cb_t complete_cb, uintptr_t arg);
 
