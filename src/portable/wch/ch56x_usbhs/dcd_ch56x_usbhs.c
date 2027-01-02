@@ -117,9 +117,7 @@ CFG_TUD_WCH_DMA_SECTION TU_ATTR_ALIGNED(16) static uint8_t ep0_buffer[CFG_TUD_EN
 CFG_TUD_WCH_DMA_SECTION TU_ATTR_ALIGNED(16) static uint8_t bounce_buffer[CFG_TUD_WCH_USBHS_EP_MAX - 1][2][BOUNCE_BUF_SIZE];
 // Written by both the ISR (SETUP, bus reset) and task context (arming a transfer)
 static volatile bool ep0_tog;
-// EP0 OUT expected toggle: an EP_RX_CTRL(0) read-modify-write in task context could restore stale bits over the
-// write of a SETUP ISR landing mid-RMW; a plain write sourced from this flag is race-free
-static volatile bool ep0_rx_tog;
+// Next toggle of each endpoint; EP0 IN uses ep0_tog instead
 static volatile bool ep_data_tog[EP_MAX][2];
 
 // Tag bumped by every SETUP and bus reset, and the tag of the SETUP usbd is serving
@@ -191,7 +189,8 @@ static void queue_out_packet(uint8_t ep_num, xfer_ctl_t *xfer) {
   }
 
   if (ep_num == 0) {
-    EP_RX_CTRL(0) = UEP_R_RES_ACK | (ep0_rx_tog ? RB_UEP_R_TOG_1 : 0);
+    // a plain write: a read-modify-write in task context could restore stale bits over a SETUP ISR landing in it
+    EP_RX_CTRL(0) = UEP_R_RES_ACK | (ep_data_tog[0][TUSB_DIR_OUT] ? RB_UEP_R_TOG_1 : 0);
   } else if (xfer->is_iso) {
     EP_RX_CTRL(ep_num) = (EP_RX_CTRL(ep_num) & ~(RB_UEP_RRES_MASK)) | RB_UEP_RRES_NO | UEP_R_RES_ACK;
   } else {
@@ -244,7 +243,7 @@ static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
 
   xfer->queued_len += len;
 
-  if (ep_num != 0 && !xfer->is_iso) {
+  if (!xfer->is_iso) {
     ep_data_tog[ep_num][TUSB_DIR_OUT] = !ep_data_tog[ep_num][TUSB_DIR_OUT];
   }
 
@@ -262,7 +261,7 @@ static void update_out(uint8_t rhport, uint8_t ep_num, uint16_t rx_len) {
       EP_RX_CTRL(ep_num) = (EP_RX_CTRL(ep_num) & ~(RB_UEP_RRES_NO | RB_UEP_RRES_MASK)) | UEP_R_RES_NAK;
     }
     dcd_event_xfer_complete(rhport, ep_num, xfer->queued_len, XFER_RESULT_SUCCESS, true);
-  } else if (ep_num != 0) {
+  } else {
     queue_out_packet(ep_num, xfer);
   }
 }
@@ -278,7 +277,6 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   memset(&xfer_status, 0, sizeof(xfer_status));
   memset((void *)ep_data_tog, 0, sizeof(ep_data_tog));
   ep0_tog = true;
-  ep0_rx_tog = false; // matches R8_UEP0_RX_CTRL = 0 below
 
   R8_USB_CTRL = 0;
   R8_USB_CTRL = UCST_HS | RB_DEV_PU_EN | RB_USB_INT_BUSY | RB_USB_DMA_EN;
@@ -349,8 +347,6 @@ void dcd_int_disable(uint8_t rhport) {
 void dcd_edpt_close_all(uint8_t rhport) {
   (void)rhport;
 
-  memset((void *)ep_data_tog, 0, sizeof(ep_data_tog));
-
   for (uint8_t ep = 1; ep < EP_MAX; ep++) {
     EP_TX_LEN(ep)  = 0;
     EP_TX_CTRL(ep) = UEP_T_RES_NAK | RB_UEP_T_TOG_0;
@@ -359,6 +355,8 @@ void dcd_edpt_close_all(uint8_t rhport) {
     // a later clear-halt must not DMA into the dropped transfer's buffer
     xfer_status[ep][TUSB_DIR_OUT].valid = false;
     xfer_status[ep][TUSB_DIR_IN].valid  = false;
+    ep_data_tog[ep][TUSB_DIR_OUT] = false; // not EP0's: a newer SETUP may have set it already
+    ep_data_tog[ep][TUSB_DIR_IN]  = false;
   }
 
   R8_UEP4_1_MOD = 0;
@@ -519,11 +517,6 @@ static bool edpt_xfer_start(uint8_t ep_num, tusb_dir_t dir, uint8_t *buffer, uin
   }
   xfer->valid = true;
 
-  if (ep_num == 0 && dir == TUSB_DIR_OUT) {
-    // Status-OUT and the first data-OUT packet start DATA1; each further chunk flips. queue_out_packet() applies it
-    ep0_rx_tog = (total_bytes == 0) || !ep0_rx_tog;
-  }
-
   if (dir == TUSB_DIR_IN) {
     queue_in_packet(ep_num, xfer);
   } else {
@@ -587,9 +580,8 @@ void dcd_int_handler(uint8_t rhport) {
       // RB_DEV_ENDP_MASK is 4-bit but only 8 endpoints exist: discard a reserved id
     } else if (token == UIS_TOKEN_OUT) {
       // A toggle mismatch is a retransmission after a lost ACK, stored and flagged anyway; the datasheet requires
-      // software to discard it, leaving the endpoint armed. Only data endpoints are gated: EP0 derives its toggle from
-      // the control stages and iso runs without toggle.
-      if ((ep_num == 0) || xfer_status[ep_num][TUSB_DIR_OUT].is_iso || (int_status & RB_USB_ST_TOGOK)) {
+      // software to discard it, leaving the endpoint armed. Iso runs without toggle.
+      if (xfer_status[ep_num][TUSB_DIR_OUT].is_iso || (int_status & RB_USB_ST_TOGOK)) {
         update_out(rhport, ep_num, len);
       }
     } else if (token == UIS_TOKEN_IN) {
@@ -600,7 +592,7 @@ void dcd_int_handler(uint8_t rhport) {
     const tusb_control_request_t *setup = (const tusb_control_request_t *)(uintptr_t)ep0_buffer;
     setup_rcv_tagid++;
     ep0_tog = true;
-    ep0_rx_tog = false; // matches the implicit TOG_0 the write below leaves in EP_RX_CTRL(0)
+    ep_data_tog[0][TUSB_DIR_OUT] = true; // the first OUT packet after a SETUP, data or status stage, is DATA1
     // a new SETUP aborts the previous transfer (USB 2.0 8.5.3): its stale completion must not reach the new request
     xfer_status[0][TUSB_DIR_OUT].valid = false;
     xfer_status[0][TUSB_DIR_IN].valid = false;
@@ -623,7 +615,6 @@ void dcd_int_handler(uint8_t rhport) {
       xfer_status[ep][TUSB_DIR_IN].valid = false;
     }
     ep0_tog = true;
-    ep0_rx_tog = false;
     EP_RX_CTRL(0) = UEP_R_RES_ACK | RB_UEP_R_TOG_0;
     EP_TX_CTRL(0) = UEP_T_RES_NAK | RB_UEP_T_TOG_0;
 
