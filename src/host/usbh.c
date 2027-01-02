@@ -173,7 +173,8 @@ static osal_mutex_t _usbh_mutex;
 // Spinlock for interrupt handler
 static OSAL_SPINLOCK_DEF(_usbh_spin, usbh_int_set);
 
-// Event queue: usbh_int_set() is used as mutex in OS NONE config
+// Event queue: usbh_int_set() is used as mutex in OS NONE config. With a scheduler it is kept like _usbh_mutex: a task
+// that queued its request or abort before tuh_deinit() still wakes the usbh task afterwards, see usbh_wake_task()
 OSAL_QUEUE_DEF(usbh_int_set, _usbh_qdef, CFG_TUH_TASK_QUEUE_SZ, hcd_event_t);
 static osal_queue_t _usbh_q;
 
@@ -609,8 +610,8 @@ bool tuh_inited(void) {
   return _usbh_controller_id != TUSB_INDEX_INVALID_8;
 }
 
-// Release what tuh_rhport_init()'s stack setup created (not _usbh_mutex); a callback's re-init is refused, this would
-// delete its queues
+// Release what tuh_rhport_init()'s stack setup created (not _usbh_mutex, nor _usbh_q with a scheduler); a callback's
+// re-init is refused, this would delete its queues
 static void usbh_stack_deinit(void) {
   _usbh_data.deinit_teardown = true;
 
@@ -631,8 +632,10 @@ static void usbh_stack_deinit(void) {
     }
   }
 
+  #if !CFG_TUSB_OS_HAS_SCHEDULER
   (void) osal_queue_delete(_usbh_q);
   _usbh_q = NULL;
+  #endif
 
   #if CFG_TUH_HUB
   (void) osal_queue_delete(_usbh_daq);
@@ -682,8 +685,13 @@ bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
     osal_spin_init(&_usbh_spin);
 
     // Event queue
-    _usbh_q = osal_queue_create(&_usbh_qdef);
-    TU_ASSERT(_usbh_q != NULL);
+    if (_usbh_q == NULL) {
+      _usbh_q = osal_queue_create(&_usbh_qdef);
+      TU_ASSERT(_usbh_q != NULL);
+    } else {
+      hcd_event_t stale = { 0 };
+      while (usbh_queue_receive(_usbh_q, &stale, 0)) {} // events of the last run
+    }
 
   #if CFG_TUH_HUB
     // Deferred attachment queue
@@ -1067,9 +1075,8 @@ static void task_stop_call(void* param) {
 bool tuh_task_stop(void) {
   TU_VERIFY(tuh_inited());
 
-  // The flag is set by the usbh task itself, after the events queued before it: the send below is done
-  // before tuh_task() can return and tuh_deinit() delete the queue, and a send waiting on a full queue is
-  // released by the task draining it.
+  // The flag is set by the usbh task itself, after the events queued before it: the send below is done before
+  // tuh_task() can return and tuh_deinit() run, and a send waiting on a full queue is released by the task draining it.
   hcd_event_t event = { 0 };
   event.rhport          = _usbh_controller_id;
   event.event_id        = USBH_EVENT_FUNC_CALL;

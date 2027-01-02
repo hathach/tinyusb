@@ -16,6 +16,8 @@ static osal_task_handle_t test_task_current(void);
 static bool test_mutex_lock(void);
 static bool test_mutex_unlock(void);
 static bool test_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec);
+static osal_queue_t test_queue_create(osal_queue_def_t *qdef);
+static bool test_queue_delete(osal_queue_t qhdl);
 static void test_task_delay(uint32_t msec);
 static void test_fifo_get_read_info(tu_fifo_t *f, tu_fifo_buffer_info_t *info);
 bool test_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr);
@@ -27,6 +29,8 @@ bool test_hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t 
 #undef osal_mutex_unlock
 #define osal_mutex_unlock(_mutex_hdl) test_mutex_unlock()
 #define osal_queue_receive(_qhdl, _data, _msec) test_queue_receive(_qhdl, _data, _msec)
+#define osal_queue_create(_qdef) test_queue_create(_qdef)
+#define osal_queue_delete(_qhdl) test_queue_delete(_qhdl)
 #define osal_task_delay(_msec) test_task_delay(_msec)
 #define tu_fifo_get_read_info(_f, _info) test_fifo_get_read_info(_f, _info)
 #define hcd_edpt_abort_xfer test_hcd_edpt_abort_xfer
@@ -73,6 +77,7 @@ static unsigned xfer_count_at_abort;  // hcd_xfer_count at the last HCD abort
 static bool mutex_held;
 static unsigned hcd_xfer_count;
 static unsigned breakpoint_count; // TU_BREAKPOINT() hits
+static unsigned queue_creates;    // of the event queue
 
 void scheduler_breakpoint_hook(void) {
   breakpoint_count++;
@@ -104,6 +109,18 @@ static bool test_queue_receive(osal_queue_t qhdl, void *data, uint32_t msec) {
   const bool received = (osal_queue_receive)(qhdl, data, msec);
   run_hook_once(&receive_hook);
   return received;
+}
+
+static osal_queue_t test_queue_create(osal_queue_def_t *qdef) {
+  if (qdef == &_usbh_qdef) {
+    queue_creates++;
+  }
+  return (osal_queue_create)(qdef);
+}
+
+static bool test_queue_delete(osal_queue_t qhdl) {
+  TEST_ASSERT_TRUE_MESSAGE(qhdl != &_usbh_qdef, "event queue deleted, another task may still wake the usbh task");
+  return (osal_queue_delete)(qhdl);
 }
 
 static bool test_mutex_unlock(void) {
@@ -281,6 +298,7 @@ void setUp(void) {
   lock_hook            = NULL;
   receive_hook         = NULL;
   breakpoint_count     = 0;
+  queue_creates        = 0;
 
   usbh_device_t *dev   = get_device(DADDR);
   dev->bus_info.rhport = RHPORT;
@@ -717,6 +735,93 @@ void test_deinit_starts_no_queued_request(void) {
   assert_completion(0, 1, XFER_RESULT_FAILED);
   assert_completion(1, 2, XFER_RESULT_FAILED);
   TEST_ASSERT_EQUAL(1, setup_send_count);
+}
+
+//--------------------------------------------------------------------+
+// The event queue outlives tuh_deinit(): another task wakes the usbh task after it released the mutex
+//--------------------------------------------------------------------+
+static void deinit_as_usbh_task(void) {
+  const osal_task_handle_t caller = current_task;
+  current_task = USBH_TASK;
+  TEST_ASSERT_TRUE(tuh_deinit(RHPORT));
+  current_task = caller;
+}
+
+static const tusb_rhport_init_t host_init = {.role = TUSB_ROLE_HOST, .speed = TUSB_SPEED_AUTO};
+
+// the stack comes up again on the same queue, without the events of the last run
+static void assert_reinit_reuses_queue(void) {
+  TEST_ASSERT_FALSE(tuh_inited());
+  TEST_ASSERT_TRUE(tuh_rhport_init(RHPORT, &host_init));
+  TEST_ASSERT_EQUAL(0, queue_creates);
+  TEST_ASSERT_EQUAL(0, drain_wakes());
+
+  usbh_device_t *dev = get_device(DADDR);
+  dev->connected     = 1;
+  dev->addressed     = 1;
+  submit_async();
+  TEST_ASSERT_EQUAL(1, drain_wakes());
+}
+
+static void reinit_as_usbh_task(void) {
+  deinit_as_usbh_task();
+  TEST_ASSERT_TRUE(tuh_rhport_init(RHPORT, &host_init));
+}
+
+void test_control_xfer_wake_after_deinit(void) {
+  unlock_hook = deinit_as_usbh_task;
+
+  submit_async();
+
+  TEST_ASSERT_NULL(unlock_hook);
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, async_result);
+  assert_reinit_reuses_queue();
+}
+
+void test_control_xfer_wake_after_reinit(void) {
+  unlock_hook = reinit_as_usbh_task;
+
+  submit_async();
+
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, async_result);
+  TEST_ASSERT_EQUAL(1, drain_wakes()); // nothing to do for the new run
+  TEST_ASSERT_EQUAL(0, control_xfer_pending_count());
+  TEST_ASSERT_EQUAL(0, queue_creates);
+}
+
+void test_ep0_abort_wake_after_deinit(void) {
+  submit_async_started();
+  unlock_hook = deinit_as_usbh_task;
+
+  abort_as_app_task();
+
+  TEST_ASSERT_NULL(unlock_hook);
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(XFER_RESULT_FAILED, async_result);
+  assert_reinit_reuses_queue();
+}
+
+void test_ep0_abort_wake_after_reinit(void) {
+  submit_async_started();
+  unlock_hook = reinit_as_usbh_task;
+
+  abort_as_app_task();
+
+  TEST_ASSERT_EQUAL(1, async_complete_count);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.ctrl_abort_daddr);
+  TEST_ASSERT_EQUAL(1, drain_wakes());
+  TEST_ASSERT_EQUAL(0, queue_creates);
+}
+
+// a completion and an attach the last run did not process are not the new run's
+void test_reinit_drops_events_of_last_run(void) {
+  hcd_event_xfer_complete(DADDR, 0, 0, XFER_RESULT_SUCCESS, false);
+  hcd_event_device_attach(RHPORT, false);
+
+  deinit_as_usbh_task();
+
+  assert_reinit_reuses_queue();
 }
 
 //--------------------------------------------------------------------+
