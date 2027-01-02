@@ -135,12 +135,16 @@ Core API and callbacks
      - Announces a configured device or detachment.  Class mount callbacks
        provide the interface-specific indices used for I/O.
    * - ``tuh_mounted()`` / ``tuh_ready()`` / ``tuh_connected()``
-     - Tests whether an address is configured/ready or connected.  For a
-       nonzero address ``tuh_connected()`` is true once SET_ADDRESS has
-       succeeded, which can precede configuration and mounting; for address 0
-       it is true while a newly attached device is being enumerated at the
-       default address.  Do not start class I/O based only on
-       ``tuh_connected()``.
+     - Tests whether an address is configured/ready or connected.
+       ``tuh_mounted()`` is true once SET_CONFIGURATION has succeeded, before
+       the class drivers are set up and ``tuh_mount_cb()`` is invoked, and
+       still in ``tuh_umount_cb()``.  It is also true for a hub, which gets
+       neither callback.  For a nonzero address ``tuh_connected()`` is true
+       once SET_ADDRESS has succeeded, which can precede configuration and
+       mounting; for address 0 it is true while a newly attached device is
+       being enumerated at the default address.  Do not start class I/O based
+       only on ``tuh_connected()``, ``tuh_mounted()`` or ``tuh_ready()``; wait
+       for ``tuh_mount_cb()`` or the class's own mount callback.
    * - ``tuh_vid_pid_get()`` / ``tuh_speed_get()`` / ``tuh_bus_info_get()``
      - Returns cached identity, speed, and hub/root-port location for an
        enumerated address.

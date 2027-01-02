@@ -234,7 +234,9 @@ bool tuh_descriptor_get_device_local(uint8_t daddr, tusb_desc_device_t* desc_dev
 // Get speed of device
 tusb_speed_t tuh_speed_get(uint8_t daddr);
 
-// Check if device is connected and configured
+// Check if device is configured: true once SET_CONFIGURATION has succeeded, before its class drivers are set up and
+// tuh_mount_cb() is invoked, and still in tuh_umount_cb(). Class I/O has to wait for tuh_mount_cb() or the class's own
+// mount callback. Also true for a hub, which gets neither callback.
 bool tuh_mounted(uint8_t daddr);
 
 // Check if device is connected which mean device has at least 1 successful transfer
