@@ -29,19 +29,9 @@ void tearDown(void) {}
 //--------------------------------------------------------------------+
 // Valid descriptors
 //--------------------------------------------------------------------+
-void test_companion_len_bulk_pair(void) {
-  const uint8_t desc[] = { EP_DESC(0x01, 2), COMP_DESC, EP_DESC(0x81, 2), COMP_DESC };
-  TEST_ASSERT_EQUAL_UINT16(12, usbd_ss_ep_companion_len(desc, desc + sizeof(desc), 2));
-}
-
-void test_companion_len_iso(void) {
-  const uint8_t desc[] = { EP_DESC(0x81, 1), ISO_COMP_DESC };
-  TEST_ASSERT_EQUAL_UINT16(8, usbd_ss_ep_companion_len(desc, desc + sizeof(desc), 1));
-}
-
-void test_companion_len_stops_at_ep_count(void) {
-  const uint8_t desc[] = { EP_DESC(0x01, 2), COMP_DESC, EP_DESC(0x81, 2), COMP_DESC };
-  TEST_ASSERT_EQUAL_UINT16(6, usbd_ss_ep_companion_len(desc, desc + sizeof(desc), 1));
+void test_skip_iso_companion(void) {
+  const uint8_t desc[] = { COMP_DESC, ISO_COMP_DESC, EP_DESC(0x81, 1) };
+  TEST_ASSERT_EQUAL_PTR(desc + 14, usbd_skip_ss_ep_companion(desc, desc + sizeof(desc)));
 }
 
 void test_skip_companion(void) {
@@ -58,24 +48,13 @@ void test_skip_stops_at_one_byte_descriptor(void) {
   TEST_ASSERT_EQUAL_PTR(buf, usbd_skip_ss_ep_companion(buf, end));
 }
 
-void test_companion_len_ignores_one_byte_trailer(void) {
-  const uint8_t buf[] = { EP_DESC(0x81, 3), 1, GUARD };
-  const uint8_t* end = buf + sizeof(buf) - 1;
-  TEST_ASSERT_EQUAL_UINT16(0, usbd_ss_ep_companion_len(buf, end, 1));
-}
-
-void test_companion_len_rejects_one_byte_endpoint(void) {
-  const uint8_t buf[] = { 1, TUSB_DESC_ENDPOINT, GUARD, 0, 0, 0 };
-  TEST_ASSERT_EQUAL_UINT16(0, usbd_ss_ep_companion_len(buf, buf + sizeof(buf), 1));
-}
-
 void test_skip_stops_at_zero_length_descriptor(void) {
   const uint8_t buf[] = { 0, TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION, 0, 0, 0, 0 };
   TEST_ASSERT_EQUAL_PTR(buf, usbd_skip_ss_ep_companion(buf, buf + sizeof(buf)));
 }
 
-void test_companion_len_ignores_truncated_body(void) {
-  const uint8_t buf[] = { EP_DESC(0x81, 2), COMP_DESC };
-  const uint8_t* end = buf + 9; // companion header inside desc_end, its body past it
-  TEST_ASSERT_EQUAL_UINT16(0, usbd_ss_ep_companion_len(buf, end, 1));
+void test_skip_stops_at_truncated_body(void) {
+  const uint8_t buf[] = { COMP_DESC };
+  const uint8_t* end = buf + 2; // companion header inside desc_end, its body past it
+  TEST_ASSERT_EQUAL_PTR(buf, usbd_skip_ss_ep_companion(buf, end));
 }

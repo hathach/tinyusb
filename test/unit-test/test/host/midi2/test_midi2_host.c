@@ -31,6 +31,7 @@
 #include "class/audio/audio.h"
 #include "class/midi/midi.h"
 #include "class/midi/midi2_host.h"
+#include "desc_edpt_next_stub.h"
 
 TEST_SOURCE_FILE("midi2_host.c")
 TEST_SOURCE_FILE("tusb_fifo.c")

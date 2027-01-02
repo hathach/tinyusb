@@ -2754,15 +2754,9 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
 
   // parse all interfaces
   while (tu_desc_in_bounds(p_desc, desc_end)) {
-    // skip if not interface
-    if (TUSB_DESC_INTERFACE != tu_desc_type(p_desc)) {
-      p_desc = tu_desc_next(p_desc);
-      continue;
-    }
-    // drivers read interface fields before any length check of their own: offer none shorter than defined
-    if (tu_desc_len(p_desc) < sizeof(tusb_desc_interface_t)) {
-      TU_LOG_USBH("Skip interface descriptor with bLength = %u\r\n", tu_desc_len(p_desc));
-      p_desc = tu_desc_next(p_desc);
+    // skip if not interface, or shorter than defined: drivers read its fields before any length check of their own
+    if (TUSB_DESC_INTERFACE != tu_desc_type(p_desc) || tu_desc_len(p_desc) < sizeof(tusb_desc_interface_t)) {
+      p_desc = tu_desc_interface_next(p_desc, desc_end);
       continue;
     }
     const tusb_desc_interface_t *desc_itf = (const tusb_desc_interface_t *)p_desc;
@@ -2793,7 +2787,7 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
 
     // no driver found
     if (drv_id == TOTAL_DRIVER_COUNT) {
-      p_desc = tu_desc_next(p_desc); // skip this interface
+      p_desc = tu_desc_interface_next(p_desc, desc_end); // skip this interface
       TU_LOG_USBH("[%u:%u] Interface %u: class = %u subclass = %u protocol = %u is not supported\r\n",
                   dev->bus_info.rhport, dev_addr, desc_itf->bInterfaceNumber, desc_itf->bInterfaceClass,
                   desc_itf->bInterfaceSubClass, desc_itf->bInterfaceProtocol);

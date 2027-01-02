@@ -1351,7 +1351,7 @@ static bool audioh_uac1_rates_store(const audioh_interface_t *p_audio, const tuh
 }
   #endif
 
-// Parse one AS alternate setting and return the next interface descriptor.
+// Parse one AS alternate setting and return where the next interface starts.
 // Supported configurations are appended to the stream matching its endpoint.
 static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_ac_desc_range_t *ac_desc,
                                       const tusb_desc_interface_t *desc_itf, const uint8_t *p_desc,
@@ -1359,19 +1359,11 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   const uint8_t itf_num = desc_itf->bInterfaceNumber;
   const uint8_t alt     = desc_itf->bAlternateSetting;
 
-  p_desc = tu_desc_next(p_desc);
-
   // Alternate setting zero is the zero-bandwidth setting, not a configuration.
   if (alt == 0 || desc_itf->bNumEndpoints == 0) {
-    while (p_desc < desc_end) {
-      TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 2), NULL);
-      if (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE) {
-        break;
-      }
-      p_desc = tu_desc_next(p_desc);
-    }
-    return p_desc;
+    return tu_desc_interface_next(p_desc, desc_end);
   }
+  p_desc = tu_desc_next(p_desc);
 
   audioh_as_class_info_t class_info = {0};
 
@@ -1392,19 +1384,17 @@ static const uint8_t *audioh_parse_as(audioh_interface_t *p_audio, const audioh_
   bool             high_bandwidth  = false;
 
   while (p_desc < desc_end) {
-    TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 2), NULL);
+    TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 3), NULL); // up to the subtype
     if (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE) {
       break;
     }
 
     switch (tu_desc_type(p_desc)) {
       case TUSB_DESC_CS_INTERFACE: {
-        TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 3), NULL);
         TU_VERIFY(audioh_parse_as_interface(p_audio, p_desc, &class_info), NULL);
         break;
       }
       case TUSB_DESC_CS_ENDPOINT: {
-        TU_VERIFY(audioh_desc_valid(p_desc, desc_end, 3), NULL);
         if (p_audio->protocol == AUDIO_INT_PROTOCOL_CODE_V1 &&
             tu_desc_subtype(p_desc) == AUDIO10_CS_EP_SUBTYPE_GENERAL) {
           TU_VERIFY(TUH_VALIDATE_BASIC(tu_desc_len(p_desc) >= 4), NULL);
@@ -1679,20 +1669,15 @@ uint16_t audioh_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
   p_desc                         = tu_desc_next(p_desc);
   audioh_ac_desc_range_t ac_desc = {.desc_start = p_desc};
   while (p_desc < desc_end) {
-    if (!audioh_desc_valid(p_desc, desc_end, 2)) {
+    if (!audioh_desc_valid(p_desc, desc_end, 3)) { // up to the subtype
       return audioh_open_fail(p_audio);
     }
     if (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE) {
       break;
     }
 
-    if (tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE) {
-      if (!audioh_desc_valid(p_desc, desc_end, 3)) {
-        return audioh_open_fail(p_audio);
-      }
-      if (!audioh_ac_entity_valid(p_audio, p_desc)) {
-        return audioh_open_fail(p_audio);
-      }
+    if (tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE && !audioh_ac_entity_valid(p_audio, p_desc)) {
+      return audioh_open_fail(p_audio);
     }
     p_desc = tu_desc_next(p_desc);
   }
@@ -1701,7 +1686,8 @@ uint16_t audioh_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
   // Audio Streaming interfaces belonging to this function immediately follow
   // its Audio Control descriptor block.
   while (p_desc < desc_end) {
-    if (!audioh_desc_valid(p_desc, desc_end, 2)) {
+    // at any validation level: audioh_parse_as() does not pass a malformed descriptor
+    if (!tu_desc_in_bounds(p_desc, desc_end)) {
       return audioh_open_fail(p_audio);
     }
     if (tu_desc_type(p_desc) != TUSB_DESC_INTERFACE) {

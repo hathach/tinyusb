@@ -12,11 +12,7 @@
 
 enum { RHPORT = 0, DEV_ADDR = 5 };
 
-static USBSS_TypeDef usbss;
-
-USBSS_TypeDef* test_usbss(void) {
-  return &usbss;
-}
+USBSS_TypeDef test_usbss;
 
 void dcd_event_handler(dcd_event_t const* event, bool in_isr) {
   (void) event;
@@ -44,7 +40,7 @@ static void expect_terminations(bool present) {
 }
 
 void setUp(void) {
-  memset(&usbss, 0, sizeof(usbss));
+  memset(&test_usbss, 0, sizeof(test_usbss));
   TEST_ASSERT_TRUE(dcd_init(RHPORT, NULL));
 }
 
@@ -55,9 +51,9 @@ void test_connect_keeps_a_connected_link(void) {
   // trained to U0 and addressed
   USBSS->LINK_CTRL = 0;
   USBSS->USB_CONTROL |= (uint32_t) DEV_ADDR << USBSS_DEV_ADDR_SHIFT;
-  const USBSS_TypeDef connected = usbss;
+  const USBSS_TypeDef connected = test_usbss;
   dcd_connect(RHPORT);
-  TEST_ASSERT_EQUAL_MEMORY(&connected, &usbss, sizeof(usbss));
+  TEST_ASSERT_EQUAL_MEMORY(&connected, &test_usbss, sizeof(test_usbss));
 }
 
 void test_connect_after_disconnect(void) {

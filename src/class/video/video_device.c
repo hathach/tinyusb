@@ -51,13 +51,6 @@ typedef struct TU_ATTR_PACKED {
   uint8_t bEntityId;
 } tusb_desc_cs_video_entity_itf_t;
 
-typedef struct TU_ATTR_PACKED {
-  uint8_t  bLength;
-  uint8_t  bDescriptorType;
-  uint8_t  bDescriptorSubtype;
-  uint16_t wMaxTransferSize;
-} tusb_desc_cs_video_vc_ep_t;
-
 typedef union {
   struct TU_ATTR_PACKED {
     uint8_t bLength;
@@ -117,7 +110,6 @@ typedef struct {
 typedef struct TU_ATTR_PACKED {
   const uint8_t*beg;                     /* The head of the first video control interface descriptor */
   uint16_t len;                          /* Byte length of the descriptors */
-  uint16_t cur;                          /* offset for current video control interface */
   uint8_t  stm[CFG_TUD_VIDEO_STREAMING]; /* Indices of streaming interface */
   uint8_t  error_code;                   /* error code */
   uint8_t  power_mode;
@@ -269,13 +261,9 @@ static inline uint8_t _desc_itfnum(void const *desc) {
   return ((uint8_t const*)desc)[2];
 }
 
-/** Get endpoint address from the endpoint descriptor
- *
- * @param[in] desc    endpoint descriptor
- *
- * @return bEndpointAddress */
-static inline uint8_t _desc_ep_addr(void const *desc) {
-  return ((uint8_t const*)desc)[2];
+/** Whether a whole interface descriptor starts at desc */
+static bool _is_desc_itf(uint8_t const *desc, uint8_t const *end) {
+  return tu_desc_len_valid(desc, end, sizeof(tusb_desc_interface_t)) && TUSB_DESC_INTERFACE == tu_desc_type(desc);
 }
 
 /** Get instance of streaming interface
@@ -296,123 +284,6 @@ static videod_streaming_interface_t* _get_instance_streaming(uint_fast8_t ctl_id
   return stm;
 }
 
-static tusb_desc_vc_itf_t const* _get_desc_vc(videod_interface_t const *self) {
-  return (tusb_desc_vc_itf_t const *)(self->beg + self->cur);
-}
-
-/** Return the descriptor after cur, or end when cur or the next descriptor is malformed (bLength
- *  below 2) or does not fit before end, so a walk bounded by end always advances and terminates.
- *
- * @param[in] cur  The current descriptor, before end.
- * @param[in] end  The tail of descriptor byte array. */
-static void const* _next_desc(void const *cur, void const *end) {
-  uint8_t const *p   = (uint8_t const *)cur;
-  uint8_t const *e   = (uint8_t const *)end;
-  uint8_t        len = tu_desc_len(p);
-  if ((len < 2) || ((ptrdiff_t)len >= e - p)) {
-    return end;
-  }
-  p += len;
-  len = tu_desc_len(p);
-  if ((len < 2) || ((ptrdiff_t)len > e - p)) {
-    return end;
-  }
-  return p;
-}
-
-/** Find the first descriptor of a given type
- *
- * @param[in] beg        The head of descriptor byte array.
- * @param[in] end        The tail of descriptor byte array.
- * @param[in] desc_type  The target descriptor type.
- *
- * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
-static void const* _find_desc(void const *beg, void const *end, uint_fast8_t desc_type) {
-  void const *cur = beg;
-  while ((cur < end) && (desc_type != tu_desc_type(cur))) {
-    cur = _next_desc(cur, end);
-  }
-  return cur;
-}
-
-/** Find the first descriptor of two given types
- *
- * @param[in] beg        The head of descriptor byte array.
- * @param[in] end        The tail of descriptor byte array.
- * @param[in] desc_type_0 The first target descriptor type.
- * @param[in] desc_type_1 The second target descriptor type.
- *
- * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
-static void const* _find_desc_2_type(void const *beg, void const *end, uint_fast8_t desc_type_0, uint_fast8_t desc_type_1)
-{
-  void const *cur = beg;
-  while ((cur < end) && (desc_type_0 != tu_desc_type(cur)) && (desc_type_1 != tu_desc_type(cur))) {
-    cur = _next_desc(cur, end);
-  }
-  return cur;
-}
-
-/** Find the first descriptor specified by the arguments
- *
- * @param[in] beg        The head of descriptor byte array.
- * @param[in] end        The tail of descriptor byte array.
- * @param[in] desc_type  The target descriptor type
- * @param[in] element_0  The target element following the desc_type
- * @param[in] element_1  The target element following the element_0
- *
- * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
-static void const* _find_desc_3(void const *beg, void const *end,
-                                uint_fast8_t desc_type,
-                                uint_fast8_t element_0,
-                                uint_fast8_t element_1) {
-  for (void const *cur = beg; cur < end; cur = _find_desc(cur, end, desc_type)) {
-    uint8_t const *p = (uint8_t const *)cur;
-    if ((p[2] == element_0) && (p[3] == element_1)) {
-      return cur;
-    }
-    cur = _next_desc(cur, end);
-  }
-  return end;
-}
-
-/** Return the next interface descriptor which has another interface number.
- *  If there are multiple VC interfaces, there will be an IAD descriptor before
- *  the next interface descriptor. Check both the IAD descriptor and the interface
- *  descriptor.
- *  3.1 Descriptor Layout Overview
- *
- * @param[in] beg     The head of descriptor byte array.
- * @param[in] end     The tail of descriptor byte array.
- *
- * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
-static void const* _next_desc_itf(void const *beg, void const *end) {
-  void const *cur = beg;
-  uint_fast8_t itfnum = ((tusb_desc_interface_t const*)cur)->bInterfaceNumber;
-  while ((cur < end) &&
-         (itfnum == ((tusb_desc_interface_t const*)cur)->bInterfaceNumber)) {
-    cur = _find_desc_2_type(_next_desc(cur, end), end, TUSB_DESC_INTERFACE, TUSB_DESC_INTERFACE_ASSOCIATION);
-  }
-  return cur;
-}
-
-/** Find the first interface descriptor with the specified interface number and alternate setting number.
- *
- * @param[in] beg     The head of descriptor byte array.
- * @param[in] end     The tail of descriptor byte array.
- * @param[in] itfnum  The target interface number.
- * @param[in] altnum  The target alternate setting number.
- *
- * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
-static inline uint8_t const* _find_desc_itf(void const *beg, void const *end, uint_fast8_t itfnum, uint_fast8_t altnum)
-{
-  return (uint8_t const*) _find_desc_3(beg, end, TUSB_DESC_INTERFACE, itfnum, altnum);
-}
-
 /** Get the alternate setting 0 interface descriptor of a streaming interface, with the
  *  class-specific VS header that follows it. Only setting 0 carries the VS header and the format
  *  descriptors (UVC 1.5 3.9); the other settings hold the endpoints only.
@@ -423,13 +294,11 @@ static tusb_desc_vs_itf_t const* _get_desc_vs(videod_streaming_interface_t const
     return NULL;
   }
   uint8_t const *desc = _videod_itf[self->index_vc].beg;
-  uint8_t const *beg  = desc + self->desc.beg;
+  uint8_t const *itf  = desc + self->desc.beg;
   uint8_t const *end  = desc + self->desc.end;
-  uint8_t const *itf  = _find_desc_itf(beg, end, _desc_itfnum(beg), 0);
-  TU_VERIFY(itf < end, NULL);
 
   tusb_desc_vs_itf_t const *vs = (tusb_desc_vs_itf_t const *)itf;
-  TU_VERIFY(sizeof(tusb_desc_interface_t) == vs->std.bLength, NULL);
+  TU_VERIFY(sizeof(tusb_desc_interface_t) == vs->std.bLength && 0 == vs->std.bAlternateSetting, NULL);
   /* The header fields read here, then the header with the descriptors it covers, must fit. */
   ptrdiff_t const room = end - (itf + sizeof(tusb_desc_interface_t));
   TU_VERIFY(room >= (ptrdiff_t)offsetof(tusb_desc_video_streaming_inout_header_t, bEndpointAddress), NULL);
@@ -439,29 +308,6 @@ static tusb_desc_vs_itf_t const* _get_desc_vs(videod_streaming_interface_t const
   uint16_t const total = tu_le16toh(vs->stm.wTotalLength);
   TU_VERIFY((vs->stm.bLength <= total) && ((ptrdiff_t)total <= room), NULL);
   return vs;
-}
-
-/** Find the first endpoint descriptor belonging to the current interface descriptor.
- *
- * The search range is from `beg` to `end` or the next interface descriptor.
- *
- * @param[in] beg     The head of descriptor byte array.
- * @param[in] end     The tail of descriptor byte array.
- *
- * @return The pointer for endpoint descriptor.
- * @retval end   did not found endpoint descriptor */
-static void const* _find_desc_ep(void const *beg, void const *end)
-{
-  for (void const *cur = beg; cur < end; cur = _next_desc(cur, end)) {
-    uint_fast8_t desc_type = tu_desc_type(cur);
-    if (TUSB_DESC_ENDPOINT == desc_type) {
-      return cur;
-    }
-    if (TUSB_DESC_INTERFACE == desc_type) {
-      break;
-    }
-  }
-  return end;
 }
 
 /** Return the end of the video control descriptor. */
@@ -478,20 +324,21 @@ static inline void const* _end_of_control_descriptor(void const *desc)
  * @param[in] entityid  The target entity id.
  *
  * @return The pointer for interface descriptor.
- * @retval end   did not found interface descriptor */
+ * @retval NULL   there is no such entity */
 static void const* _find_desc_entity(void const *desc, uint_fast8_t entityid)
 {
   void const *end = _end_of_control_descriptor(desc);
-  for (void const *cur = desc; cur < end; cur = _find_desc(cur, end, TUSB_DESC_CS_INTERFACE)) {
-    tusb_desc_cs_video_entity_itf_t const *itf = (tusb_desc_cs_video_entity_itf_t const *)cur;
+  for (uint8_t const *p = tu_desc_type_next(desc, end, TUSB_DESC_CS_INTERFACE);
+       tu_desc_len_valid(p, end, 4) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p);
+       p = tu_desc_type_next(p, end, TUSB_DESC_CS_INTERFACE)) {
+    tusb_desc_cs_video_entity_itf_t const *itf = (tusb_desc_cs_video_entity_itf_t const *)p;
     if ((VIDEO_CS_ITF_VC_INPUT_TERMINAL  <= itf->bDescriptorSubtype
          && itf->bDescriptorSubtype < VIDEO_CS_ITF_VC_MAX)
         && itf->bEntityId == entityid) {
       return itf;
     }
-    cur = _next_desc(cur, end);
   }
-  return end;
+  return NULL;
 }
 
 /** Return the end of the video streaming descriptor. */
@@ -504,17 +351,17 @@ static inline void const* _end_of_streaming_descriptor(void const *desc)
 /** Find the first format descriptor with the specified format number. */
 static inline void const *_find_desc_format(void const *beg, void const *end, uint_fast8_t fmtnum)
 {
-  for (void const *cur = beg; cur < end; cur = _find_desc(cur, end, TUSB_DESC_CS_INTERFACE)) {
-    uint8_t const *p = (uint8_t const *)cur;
+  for (uint8_t const *p = tu_desc_type_next(beg, end, TUSB_DESC_CS_INTERFACE);
+       tu_desc_len_valid(p, end, 4) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p);
+       p = tu_desc_type_next(p, end, TUSB_DESC_CS_INTERFACE)) {
     uint_fast8_t fmt = p[2];
     if ((fmt == VIDEO_CS_ITF_VS_FORMAT_UNCOMPRESSED ||
          fmt == VIDEO_CS_ITF_VS_FORMAT_MJPEG ||
          fmt == VIDEO_CS_ITF_VS_FORMAT_DV ||
          fmt == VIDEO_CS_ITF_VS_FORMAT_FRAME_BASED) &&
         fmtnum == p[3]) {
-      return cur;
+      return p;
     }
-    cur = _next_desc(cur, end);
   }
   return end;
 }
@@ -522,16 +369,16 @@ static inline void const *_find_desc_format(void const *beg, void const *end, ui
 /** Find the first frame descriptor with the specified format number. */
 static inline void const *_find_desc_frame(void const *beg, void const *end, uint_fast8_t frmnum)
 {
-  for (void const *cur = beg; cur < end; cur = _find_desc(cur, end, TUSB_DESC_CS_INTERFACE)) {
-    uint8_t const *p = (uint8_t const *)cur;
+  for (uint8_t const *p = tu_desc_type_next(beg, end, TUSB_DESC_CS_INTERFACE);
+       tu_desc_len_valid(p, end, 4) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p);
+       p = tu_desc_type_next(p, end, TUSB_DESC_CS_INTERFACE)) {
     uint_fast8_t frm = p[2];
     if ((frm == VIDEO_CS_ITF_VS_FRAME_UNCOMPRESSED ||
          frm == VIDEO_CS_ITF_VS_FRAME_MJPEG ||
          frm == VIDEO_CS_ITF_VS_FRAME_FRAME_BASED) &&
         frmnum == p[3]) {
-      return cur;
+      return p;
     }
-    cur = _next_desc(cur, end);
   }
   return end;
 }
@@ -567,7 +414,7 @@ static bool _update_streaming_parameters(videod_streaming_interface_t const *stm
   param->bBitDepthLuma    = 8;
 
   void const *end = _end_of_streaming_descriptor(vs);
-  tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(_next_desc(vs, end), end, fmtnum);
+  tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(vs, end, fmtnum);
   TU_ASSERT(fmt != end);
 
   switch (fmt->bDescriptorSubType) {
@@ -593,7 +440,7 @@ static bool _update_streaming_parameters(videod_streaming_interface_t const *stm
     frmnum = 1;
     param->bFrameIndex = 1;
   }
-  tusb_desc_cs_video_frm_t const *frm = _find_desc_frame(_next_desc(fmt, end), end, frmnum);
+  tusb_desc_cs_video_frm_t const *frm = _find_desc_frame(fmt, end, frmnum);
   TU_ASSERT(frm != end);
 
   /* Set the parameters determined by the frame  */
@@ -684,7 +531,7 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
     tusb_desc_vs_itf_t const *vs = _get_desc_vs(stm);
     TU_ASSERT(vs);
     void const *end = _end_of_streaming_descriptor(vs);
-    tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(_next_desc(vs, end), end, fmtnum);
+    tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(vs, end, fmtnum);
     TU_VERIFY(fmt != end);
     switch (request) {
       case VIDEO_REQUEST_GET_MAX:
@@ -716,7 +563,7 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
     }
     param->bFrameIndex = (uint8_t)frmnum;
     /* Set the parameters determined by the frame */
-    tusb_desc_cs_video_frm_t const *frm = _find_desc_frame(_next_desc(fmt, end), end, frmnum);
+    tusb_desc_cs_video_frm_t const *frm = _find_desc_frame(fmt, end, frmnum);
     TU_VERIFY(frm != end);
     uint_fast32_t frame_size;
     switch (fmt->bDescriptorSubType) {
@@ -742,9 +589,9 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
     tusb_desc_vs_itf_t const *vs = _get_desc_vs(stm);
     TU_ASSERT(vs);
     void const *end = _end_of_streaming_descriptor(vs);
-    tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(_next_desc(vs, end), end, fmtnum);
+    tusb_desc_cs_video_fmt_t const *fmt = _find_desc_format(vs, end, fmtnum);
     TU_VERIFY(fmt != end);
-    tusb_desc_cs_video_frm_t const *frm = _find_desc_frame(_next_desc(fmt, end), end, frmnum);
+    tusb_desc_cs_video_frm_t const *frm = _find_desc_frame(fmt, end, frmnum);
     TU_VERIFY(frm != end);
 
     uint_fast32_t interval, interval_ms;
@@ -811,72 +658,43 @@ static bool _negotiate_streaming_parameters(videod_streaming_interface_t const *
 
 /** Close current video control interface.
  *
- * @param[in,out] self     Video control interface context.
- * @param[in]     altnum   The target alternate setting number. */
+ * @param[in,out] self     Video control interface context. */
 static bool _close_vc_itf(uint8_t rhport, videod_interface_t *self)
 {
-  tusb_desc_vc_itf_t const *vc = _get_desc_vc(self);
-
-  /* The next descriptor after the class-specific VC interface header descriptor. */
-  void const *cur = (uint8_t const*)vc + vc->std.bLength + vc->ctl.bLength;
-
-  /* The end of the video control interface descriptor. */
-  void const *end = _end_of_control_descriptor(vc);
-  if (vc->std.bNumEndpoints != 0) {
-    /* Extend end to cover the standard endpoint and class-specific endpoint descriptors
-     * that follow wTotalLength */
-    end = (uint8_t const*)end + sizeof(tusb_desc_endpoint_t) + sizeof(tusb_desc_cs_video_vc_ep_t);
+  if (((tusb_desc_interface_t const *)self->beg)->bNumEndpoints != 0) {
     /* Find the notification endpoint descriptor. */
-    cur = _find_desc(cur, end, TUSB_DESC_ENDPOINT);
-    TU_ASSERT(cur < end);
+    uint8_t const *end = self->beg + self->len;
+    uint8_t const *cur = tu_desc_edpt_next(self->beg, end);
+    TU_ASSERT(tu_desc_len_valid(cur, end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(cur));
     tusb_desc_endpoint_t const *notif = (tusb_desc_endpoint_t const *)cur;
     usbd_edpt_close(rhport, notif->bEndpointAddress);
   }
-  self->cur = 0;
   return true;
 }
 
-/** Set the alternate setting to own video control interface.
+/** Open own video control interface, whose descriptor comes first.
  *
- * @param[in,out] self     Video control interface context.
- * @param[in]     altnum   The target alternate setting number. */
-static bool _open_vc_itf(uint8_t rhport, videod_interface_t *self, uint_fast8_t altnum)
+ * @param[in,out] self     Video control interface context. */
+static bool _open_vc_itf(uint8_t rhport, videod_interface_t *self)
 {
-  TU_LOG_DRV("    open VC %d\r\n", altnum);
-  uint8_t const *beg = self->beg;
-  uint8_t const *end = beg + self->len;
-
-  /* The first descriptor is a video control interface descriptor. */
-  uint8_t const *cur = _find_desc_itf(beg, end, _desc_itfnum(beg), altnum);
-  TU_LOG_DRV("    cur %" PRId32 "\r\n", (int32_t) (cur - beg));
-  TU_VERIFY(cur < end);
-
-  tusb_desc_vc_itf_t const *vc = (tusb_desc_vc_itf_t const *)cur;
+  tusb_desc_vc_itf_t const *vc = (tusb_desc_vc_itf_t const *)self->beg;
   TU_LOG_DRV("    bInCollection %d\r\n", vc->ctl.bInCollection);
   /* Support for up to 2 streaming interfaces only. */
   TU_ASSERT(vc->ctl.bInCollection <= CFG_TUD_VIDEO_STREAMING);
 
-  /* Update to point the end of the video control interface descriptor. */
-  end = _end_of_control_descriptor(cur);
-
-  /* Advance to the next descriptor after the class-specific VC interface header descriptor. */
-  cur += vc->std.bLength + vc->ctl.bLength;
   TU_LOG_DRV("    bNumEndpoints %d\r\n", vc->std.bNumEndpoints);
   /* Open the notification endpoint if it exist. */
   if (vc->std.bNumEndpoints != 0) {
     /* Support for 1 endpoint only. */
     TU_VERIFY(1 == vc->std.bNumEndpoints);
-    /* Extend end to cover the standard endpoint and class-specific endpoint descriptors
-     * that follow wTotalLength */
-    end = (uint8_t const*)end + sizeof(tusb_desc_endpoint_t) + sizeof(tusb_desc_cs_video_vc_ep_t);
     /* Find the notification endpoint descriptor. */
-    cur = _find_desc(cur, end, TUSB_DESC_ENDPOINT);
-    TU_VERIFY(cur < end);
+    uint8_t const *end = self->beg + self->len;
+    uint8_t const *cur = tu_desc_edpt_next(self->beg, end);
+    TU_VERIFY(tu_desc_len_valid(cur, end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(cur));
     tusb_desc_endpoint_t const *notif = (tusb_desc_endpoint_t const *)cur;
     /* Open the notification endpoint */
     TU_ASSERT(usbd_edpt_open(rhport, notif));
   }
-  self->cur = (uint16_t) ((uint8_t const*)vc - beg);
   return true;
 }
 
@@ -924,10 +742,12 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
   _clear_frame(stm);
 
   /* Find a alternate interface */
-  uint8_t const *beg = desc + stm->desc.beg;
+  uint8_t const *cur = desc + stm->desc.beg;
   uint8_t const *end = desc + stm->desc.end;
-  uint8_t const *cur = _find_desc_itf(beg, end, _desc_itfnum(beg), altnum);
-  TU_VERIFY(cur < end);
+  while (altnum != ((tusb_desc_interface_t const *)cur)->bAlternateSetting) {
+    cur = tu_desc_interface_next(cur, end);
+    TU_VERIFY(cur < end);
+  }
 
   uint_fast8_t numeps = ((tusb_desc_interface_t const *)cur)->bNumEndpoints;
   TU_ASSERT(numeps <= TU_ARRAY_SIZE(stm->desc.ep));
@@ -936,9 +756,9 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
     TU_VERIFY(_init_vs_configuration(stm));
   }
   /* Open bulk or isochronous endpoints of the new settings. */
-  for (i = 0, cur = _next_desc(cur, end); i < numeps; ++i, cur = _next_desc(cur, end)) {
-    cur = _find_desc_ep(cur, end);
-    TU_ASSERT(cur < end);
+  for (i = 0; i < numeps; ++i) {
+    cur = tu_desc_edpt_next(cur, end);
+    TU_ASSERT(tu_desc_len_valid(cur, end, sizeof(tusb_desc_endpoint_t)) && TUSB_DESC_ENDPOINT == tu_desc_type(cur));
     tusb_desc_endpoint_t const *ep = (tusb_desc_endpoint_t const*)cur;
     uint_fast32_t max_size = stm->max_payload_transfer_size;
     if (altnum && (TUSB_XFER_ISOCHRONOUS == ep->bmAttributes.xfer)) {
@@ -954,7 +774,7 @@ static bool _open_vs_itf(uint8_t rhport, videod_streaming_interface_t *stm, uint
       TU_ASSERT(usbd_edpt_open(rhport, ep));
     }
     stm->desc.ep[i] = (uint16_t) (cur - desc);
-    TU_LOG_DRV("    open EP%02x\r\n", _desc_ep_addr(cur));
+    TU_LOG_DRV("    open EP%02x\r\n", ep->bEndpointAddress);
   }
   if (altnum != 0) {
     stm->state = VS_STATE_STREAMING;
@@ -1011,11 +831,7 @@ static int handle_video_ctl_std_req(uint8_t rhport, uint8_t stage,
       if (stage == CONTROL_STAGE_SETUP)
       {
         TU_VERIFY(1 == request->wLength, VIDEO_ERROR_UNKNOWN);
-        tusb_desc_vc_itf_t const *vc = _get_desc_vc(&_videod_itf[ctl_idx]);
-        TU_VERIFY(vc, VIDEO_ERROR_UNKNOWN);
-
-        uint8_t alt_num = vc->std.bAlternateSetting;
-
+        uint8_t alt_num = 0; /* the only setting (UVC 1.5 2.4.2) */
         TU_VERIFY(tud_control_xfer(rhport, request, &alt_num, sizeof(alt_num)), VIDEO_ERROR_UNKNOWN);
       }
       return VIDEO_ERROR_NONE;
@@ -1024,8 +840,9 @@ static int handle_video_ctl_std_req(uint8_t rhport, uint8_t stage,
       if (stage == CONTROL_STAGE_SETUP)
       {
         TU_VERIFY(0 == request->wLength, VIDEO_ERROR_UNKNOWN);
+        TU_VERIFY(0 == request->wValue, VIDEO_ERROR_UNKNOWN); /* the only setting (UVC 1.5 2.4.2) */
         TU_VERIFY(_close_vc_itf(rhport, &_videod_itf[ctl_idx]), VIDEO_ERROR_UNKNOWN);
-        TU_VERIFY(_open_vc_itf(rhport, &_videod_itf[ctl_idx], request->wValue), VIDEO_ERROR_UNKNOWN);
+        TU_VERIFY(_open_vc_itf(rhport, &_videod_itf[ctl_idx]), VIDEO_ERROR_UNKNOWN);
         tud_control_status(rhport, request);
       }
       return VIDEO_ERROR_NONE;
@@ -1116,7 +933,7 @@ static int handle_video_ctl_req(uint8_t rhport, uint8_t stage,
       if (0 == entity_id) {
         return handle_video_ctl_cs_req(rhport, stage, request, ctl_idx);
       } else {
-        TU_VERIFY(_find_desc_entity(_get_desc_vc(&_videod_itf[ctl_idx]), entity_id), VIDEO_ERROR_INVALID_REQUEST);
+        TU_VERIFY(_find_desc_entity(_videod_itf[ctl_idx].beg, entity_id), VIDEO_ERROR_INVALID_REQUEST);
         return VIDEO_ERROR_NONE;
       }
     }
@@ -1160,7 +977,10 @@ static int handle_video_stm_std_req(uint8_t rhport, uint8_t stage,
 
 /* Address of the streaming endpoint, 0 if the interface has none open. */
 static uint8_t _stm_ep_addr(videod_streaming_interface_t const *stm) {
-  return stm->desc.ep[0] ? _desc_ep_addr(_videod_itf[stm->index_vc].beg + stm->desc.ep[0]) : 0;
+  if (0 == stm->desc.ep[0]) {
+    return 0;
+  }
+  return ((tusb_desc_endpoint_t const *)(_videod_itf[stm->index_vc].beg + stm->desc.ep[0]))->bEndpointAddress;
 }
 
 /* Index of the streaming interface whose endpoint is ep_addr, CFG_TUD_VIDEO_STREAMING if none. */
@@ -1544,13 +1364,13 @@ uint16_t videod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
   self->len = max_len;
 
   /*------------- Video Control Interface -------------*/
-  TU_VERIFY(_open_vc_itf(rhport, self, 0), 0);
-  tusb_desc_vc_itf_t const *vc = _get_desc_vc(self);
-  uint_fast8_t bInCollection   = vc->ctl.bInCollection;
+  TU_VERIFY(_open_vc_itf(rhport, self), 0);
+  uint_fast8_t bInCollection = ((tusb_desc_vc_itf_t const *)itf_desc)->ctl.bInCollection;
 
   /* Find the end of the video interface descriptor */
-  void const *cur = _next_desc_itf(itf_desc, end);
+  uint8_t const *cur = tu_desc_interface_next((uint8_t const *)itf_desc, end);
   for (uint8_t stm_idx = 0; stm_idx < bInCollection; ++stm_idx) {
+    TU_VERIFY(_is_desc_itf(cur, end), 0);
     videod_streaming_interface_t *stm = NULL;
     /* find free streaming interface handle */
     for (uint8_t i = 0; i < CFG_TUD_VIDEO_STREAMING; ++i) {
@@ -1565,7 +1385,11 @@ uint16_t videod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
     stm->index_vc = ctl_idx;
     stm->index_vs = stm_idx;
     stm->desc.beg = (uint16_t) ((uintptr_t)cur - (uintptr_t)itf_desc);
-    cur = _next_desc_itf(cur, end);
+    /* Skip all the settings of the streaming interface */
+    uint8_t const itfnum = _desc_itfnum(cur);
+    do {
+      cur = tu_desc_interface_next(cur, end);
+    } while (_is_desc_itf(cur, end) && itfnum == _desc_itfnum(cur));
     stm->desc.end = (uint16_t) ((uintptr_t)cur - (uintptr_t)itf_desc);
     stm->state = VS_STATE_PROBING;
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
@@ -1582,7 +1406,7 @@ uint16_t videod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
               ep_size = TU_MAX(tu_edpt_packet_size(desc_ep), ep_size);
         }
       }
-      p_desc = _next_desc(p_desc, p_desc_end);
+      p_desc = tu_desc_next(p_desc);
     }
     if(ep_addr > 0 && ep_size > 0) {
       /* An allocation failure means the ISO endpoint exceeds what the MCU provides (endpoint numbers or
@@ -1595,9 +1419,7 @@ uint16_t videod_open(uint8_t rhport, tusb_desc_interface_t const * itf_desc, uin
     if (0 == stm_idx && 1 == bInCollection) {
       /* If there is only one streaming interface and no alternate settings,
        * host may not issue set_interface so open the streaming interface here. */
-      uint8_t const *sbeg = (uint8_t const*)itf_desc + stm->desc.beg;
-      uint8_t const *send = (uint8_t const*)itf_desc + stm->desc.end;
-      if (send == _find_desc_itf(sbeg, send, _desc_itfnum(sbeg), 1)) {
+      if (cur == tu_desc_interface_next(self->beg + stm->desc.beg, cur)) {
         TU_VERIFY(_open_vs_itf(rhport, stm, 0), 0);
       }
     }

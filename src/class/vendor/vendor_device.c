@@ -689,6 +689,19 @@ static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
   return true;
 }
 
+  #if CFG_TUD_SPEED_SUPER
+// bMaxBurst of an endpoint, 0 without a companion, as on a USB 2.0 link. usbd checks the companion of an endpoint it
+// opens, not of one that reuses the address in a later altsetting.
+static uint8_t vendord_ep_max_burst(const tusb_desc_endpoint_t* desc_ep, const uint8_t* desc_end) {
+  const uint8_t* p_comp = tu_desc_next(desc_ep);
+  if (!tu_desc_len_valid(p_comp, desc_end, sizeof(tusb_desc_ss_ep_companion_t)) ||
+      tu_desc_type(p_comp) != TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) {
+    return 0;
+  }
+  return ((const tusb_desc_ss_ep_companion_t*) p_comp)->bMaxBurst;
+}
+  #endif
+
 uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uint16_t max_len) {
   TU_VERIFY(TUSB_CLASS_VENDOR_SPECIFIC == desc_itf->bInterfaceClass, 0);
   const uint8_t* desc_end = (const uint8_t*)desc_itf + max_len;
@@ -700,15 +713,19 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
   p_vendor->itf_num    = desc_itf->bInterfaceNumber;
   // p_itf_desc is assigned only after the parse succeeds: find_vendor_itf() treats a non-NULL
   // p_itf_desc as an occupied slot, so setting it before a mid-parse TU_ASSERT could fail would
-  // leak the slot (a retry would find no free interface until the next bus reset).
+  // leak the slot until the class is reset.
 
   // Consume every altsetting of this interface and hardware-open each endpoint exactly once
   // (bulk/interrupt via usbd_edpt_open on first sight, isochronous FIFO-allocated after the parse;
   // iso activation and the toggle reset happen on altsetting selection). An endpoint address that
   // recurs in another altsetting must carry the same type, and the same packet size unless it is
   // isochronous: each direction has one isochronous endpoint, reserved with its largest packet.
+  // The SuperSpeed burst follows the packet size rule: a dcd takes it when it opens the endpoint.
   uint8_t seen_type[CFG_TUD_ENDPPOINT_MAX][2];
   uint16_t seen_mps[CFG_TUD_ENDPPOINT_MAX][2];
+  #if CFG_TUD_SPEED_SUPER
+  uint8_t seen_burst[CFG_TUD_ENDPPOINT_MAX][2];
+  #endif
   tu_memclr(seen_type, sizeof(seen_type)); // 0 == TUSB_XFER_CONTROL, never used as a data ep here
   #if CFG_TUD_VENDOR_EP_ISO_IN
   const tusb_desc_endpoint_t* iso_in_largest = NULL;
@@ -733,10 +750,16 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
       const uint8_t xfer = desc_ep->bmAttributes.xfer;
       const uint16_t mps = tu_edpt_packet_size(desc_ep);
       TU_ASSERT(epnum < CFG_TUD_ENDPPOINT_MAX, 0);
+  #if CFG_TUD_SPEED_SUPER
+      const uint8_t max_burst = vendord_ep_max_burst(desc_ep, desc_end);
+  #endif
 
       if (seen_type[epnum][dir] != 0) {
         // reused address in a later altsetting: same type, same packet size unless isochronous
         TU_ASSERT(seen_type[epnum][dir] == xfer && (xfer == TUSB_XFER_ISOCHRONOUS || seen_mps[epnum][dir] == mps), 0);
+  #if CFG_TUD_SPEED_SUPER
+        TU_ASSERT(xfer == TUSB_XFER_ISOCHRONOUS || seen_burst[epnum][dir] == max_burst, 0);
+  #endif
       } else {
         switch (xfer) {
           case TUSB_XFER_BULK:
@@ -766,6 +789,9 @@ uint16_t vendord_open(uint8_t rhport, const tusb_desc_interface_t *desc_itf, uin
         }
         seen_type[epnum][dir] = xfer;
         seen_mps[epnum][dir] = mps;
+  #if CFG_TUD_SPEED_SUPER
+        seen_burst[epnum][dir] = max_burst;
+  #endif
       }
 
   #if CFG_TUD_VENDOR_EP_ISO_IN

@@ -40,11 +40,12 @@ static uint8_t  data[98304];
 
 static uint8_t opened_ep[4];
 static uint8_t opened_count;
-static bool    parse_fail; // tu_edpt_pair_parse() refuses the pair
+static bool    parse_fail; // tu_desc_edpt_pair_parse() refuses the pair
 
-// the common pair parse, tested in test_tu_edpt_pair_parse
-const uint8_t *tu_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count, uint8_t xfer_type,
-                                  const tusb_desc_endpoint_t **ep_out, const tusb_desc_endpoint_t **ep_in) {
+// the common pair parse, tested in test_tu_desc_edpt_pair_parse
+const uint8_t *tu_desc_edpt_pair_parse(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t ep_count,
+                                       uint8_t xfer_type, const tusb_desc_endpoint_t **ep_out,
+                                       const tusb_desc_endpoint_t **ep_in) {
   TEST_ASSERT_EQUAL(2, ep_count);
   TEST_ASSERT_EQUAL(TUSB_XFER_BULK, xfer_type);
   TU_VERIFY(!parse_fail, NULL);
@@ -453,7 +454,7 @@ void test_msc_host_close_before_set_config_allows_reopen(void) {
   TEST_ASSERT_EQUAL(2, opened_count);
 }
 
-// A pair tu_edpt_pair_parse() refuses leaves the interface unclaimed: no state published, the address opens later
+// A pair tu_desc_edpt_pair_parse() refuses leaves the interface unclaimed: no state published, the address opens later
 void test_msc_host_open_pair_parse_refused_publishes_nothing(void) {
   parse_fail = true;
   check_open(9, 2, 7, 7, 0);

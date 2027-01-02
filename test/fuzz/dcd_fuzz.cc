@@ -149,8 +149,8 @@ bool dcd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const *desc_ep) {
 }
 
 // Close all non-control endpoints, cancel all pending transfers if any.
-// Invoked when switching from a non-zero Configuration by SET_CONFIGURE
-// therefore required for multiple configuration support.
+// Invoked when SET_CONFIGURATION leaves a non-zero configuration or is refused,
+// the first one included: required for multiple configuration support.
 void dcd_edpt_close_all(uint8_t rhport) {
   UNUSED(rhport);
   return;

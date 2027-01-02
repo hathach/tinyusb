@@ -79,8 +79,7 @@ static inline uint16_t usbtest_int_len(void) {
 #if USBTEST_TIER >= 4
 static inline uint16_t usbtest_iso_len(void) {
   const tusb_speed_t speed = tud_speed_get();
-  if (speed == TUSB_SPEED_SUPER) { return USBTEST_ISO_EP_MPS_SS; }
-  return (speed == TUSB_SPEED_HIGH) ? USBTEST_ISO_EP_MPS_HS : USBTEST_ISO_EP_MPS_FS;
+  return (speed == TUSB_SPEED_HIGH || speed == TUSB_SPEED_SUPER) ? USBTEST_ISO_EP_MPS_HS : USBTEST_ISO_EP_MPS_FS;
 }
 #endif
 

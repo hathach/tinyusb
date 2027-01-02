@@ -13,7 +13,8 @@ typedef enum {
   LINK_IRQn
 } IRQn_Type;
 
-#define PFIC_EnableIRQ(_irq)  ((void) (_irq))
-#define PFIC_DisableIRQ(_irq) ((void) (_irq))
+#define PFIC_EnableIRQ(_irq)       ((void) (_irq))
+#define PFIC_DisableIRQ(_irq)      ((void) (_irq))
+#define PFIC_ClearPendingIRQ(_irq) ((void) (_irq))
 
 #endif
