@@ -4,7 +4,7 @@
  */
 
 // tu_desc_edpt_pair_parse(): ep_count endpoints of one transfer type, one per direction, each with its extending
-// descriptors
+// descriptors. tu_desc_edpt_next() and tu_desc_interface_next(): the walk to the next endpoint or interface
 
 #include "unity.h"
 
@@ -165,4 +165,36 @@ void test_invalid_ep_count(void) {
                           EP_DESC(0x83, TUSB_XFER_BULK)};
   TEST_ASSERT_NULL(parse(desc, sizeof(desc), 0, TUSB_XFER_BULK));
   TEST_ASSERT_NULL(parse(desc, sizeof(desc), 3, TUSB_XFER_BULK));
+}
+
+void test_next_endpoint_or_interface(void) {
+  const uint8_t desc[] = {
+    ITF_DESC, 5, TUSB_DESC_CS_INTERFACE, 0, 0, 0, EP_DESC(EP_OUT, TUSB_XFER_BULK),
+    6, TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION, 0, 0, 0, 0, EP_DESC(EP_IN, TUSB_XFER_BULK), ITF_DESC
+  };
+  const uint8_t *end = desc + sizeof(desc);
+  const uint8_t *ep_out = desc + 9 + 5;
+  const uint8_t *ep_in  = ep_out + 7 + 6;
+  const uint8_t *itf    = ep_in + 7;
+  TEST_ASSERT_EQUAL_PTR(ep_out, tu_desc_edpt_next(desc, end));
+  TEST_ASSERT_EQUAL_PTR(ep_in, tu_desc_edpt_next(ep_out, end));
+  TEST_ASSERT_EQUAL_PTR(itf, tu_desc_edpt_next(ep_in, end));
+  TEST_ASSERT_EQUAL_PTR(itf, tu_desc_interface_next(desc, end));
+  TEST_ASSERT_EQUAL_PTR(itf, tu_desc_interface_next(ep_out, end));
+  TEST_ASSERT_EQUAL_PTR(end, tu_desc_interface_next(itf, end));
+}
+
+void test_next_interface_stops_at_association(void) {
+  const uint8_t desc[] = {ITF_DESC, 8, TUSB_DESC_INTERFACE_ASSOCIATION, 0, 2, 0, 0, 0, 0, ITF_DESC};
+  TEST_ASSERT_EQUAL_PTR(desc + 9, tu_desc_interface_next(desc, desc + sizeof(desc)));
+}
+
+// nothing left to skip: neither walk moves, nor reads bLength at desc_end
+void test_next_from_invalid_descriptor_stays(void) {
+  const uint8_t desc[] = {ITF_DESC, ITF_DESC};
+  const uint8_t zero_len[] = {0, TUSB_DESC_INTERFACE, 0};
+  TEST_ASSERT_EQUAL_PTR(desc + 9, tu_desc_interface_next(desc + 9, desc + 9));
+  TEST_ASSERT_EQUAL_PTR(desc + 9, tu_desc_edpt_next(desc + 9, desc + 9));
+  TEST_ASSERT_EQUAL_PTR(desc + 9, tu_desc_interface_next(desc + 9, desc + 17));
+  TEST_ASSERT_EQUAL_PTR(zero_len, tu_desc_interface_next(zero_len, zero_len + sizeof(zero_len)));
 }

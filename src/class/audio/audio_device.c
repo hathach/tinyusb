@@ -810,6 +810,13 @@ void audiod_reset(uint8_t rhport) {
   }
 }
 
+static bool is_as_interface(uint8_t const *p_desc, uint8_t const *desc_end) {
+  tusb_desc_interface_t const *desc_itf = (tusb_desc_interface_t const *) p_desc;
+  return tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+         desc_itf->bDescriptorType == TUSB_DESC_INTERFACE && desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
+         desc_itf->bInterfaceSubClass == AUDIO_SUBCLASS_STREAMING;
+}
+
 uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_t max_len) {
   (void) max_len;
 
@@ -823,26 +830,9 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint
   // Verify 2nd interface descriptor is Audio Streaming to avoid mess with MIDI class
   // Audio Control interface is followed by Audio Streaming interface(s)
   // MIDI class also starts with Audio Control but is followed by MIDI Streaming
-  {
-    uint8_t const *p_desc = (uint8_t const *) itf_desc;
-    uint8_t const *p_desc_end = p_desc + max_len;
-
-    // Advance to next interface descriptor
-    p_desc = tu_desc_next(p_desc);
-    while (tu_desc_in_bounds(p_desc, p_desc_end) && tu_desc_type(p_desc) != TUSB_DESC_INTERFACE) {
-      p_desc = tu_desc_next(p_desc);
-    }
-
-    // Verify next interface is Audio Streaming (subclass 2), not MIDI Streaming (subclass 3)
-    if (tu_desc_len_valid(p_desc, p_desc_end, sizeof(tusb_desc_interface_t))) {
-      tusb_desc_interface_t const *next_itf = (tusb_desc_interface_t const *) p_desc;
-      TU_VERIFY(next_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
-                next_itf->bInterfaceSubClass == AUDIO_SUBCLASS_STREAMING, 0);
-    } else {
-      // No further interface found or not enough bytes for interface descriptor
-      return 0;
-    }
-  }
+  uint8_t const *desc_end = (uint8_t const *) itf_desc + max_len;
+  uint8_t const *desc_as = tu_desc_interface_next((uint8_t const *) itf_desc, desc_end);
+  TU_VERIFY(is_as_interface(desc_as, desc_end), 0);
 
   // Verify interrupt control EP is enabled if demanded by descriptor
   TU_ASSERT(itf_desc->bNumEndpoints <= 1, 0);// 0 or 1 EPs are allowed
@@ -860,33 +850,13 @@ uint16_t audiod_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint
       _audiod_fct[i].p_desc = (uint8_t const *) itf_desc;// Save pointer to AC descriptor which is by specification always the first one
       _audiod_fct[i].rhport = rhport;
 
-      // Calculate descriptor length
-      {
-        uint8_t const *p_desc = (uint8_t const *) itf_desc;
-        uint8_t const *p_desc_end = p_desc + max_len;
-        uint16_t total_len = sizeof(tusb_desc_interface_t);
-        // Skip Standard AC interface descriptor
-        p_desc = tu_desc_next(p_desc);
-        while (p_desc_end - p_desc > 0) {
-          // Stop if:
-          // - Non audio streaming interface descriptor found
-          // - IAD found
-          if ((tu_desc_type(p_desc) == TUSB_DESC_INTERFACE &&
-              !(((tusb_desc_interface_t const *) p_desc)->bInterfaceClass == TUSB_CLASS_AUDIO && ((tusb_desc_interface_t const *) p_desc)->bInterfaceSubClass == AUDIO_SUBCLASS_STREAMING))
-              || tu_desc_type(p_desc) == TUSB_DESC_INTERFACE_ASSOCIATION) {
-            break;
-          } else if (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE && ((tusb_desc_interface_t const *) p_desc)->bInterfaceSubClass == AUDIO_SUBCLASS_STREAMING) {
-            if (_audiod_fct[i].p_desc_as == NULL) {
-              _audiod_fct[i].p_desc_as = p_desc;
-            }
-          } else {
-            // nothing to do
-          }
-          total_len += p_desc[0];
-          p_desc = tu_desc_next(p_desc);
-        }
-        _audiod_fct[i].desc_length = total_len;
-      }
+      _audiod_fct[i].p_desc_as = desc_as;
+
+      // The function ends at an association or an interface other than audio streaming
+      do {
+        desc_as = tu_desc_interface_next(desc_as, desc_end);
+      } while (is_as_interface(desc_as, desc_end));
+      _audiod_fct[i].desc_length = (uint16_t) (desc_as - (uint8_t const *) itf_desc);
 
 #ifdef TUP_DCD_EDPT_ISO_ALLOC
       {
@@ -1160,12 +1130,13 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
   // Condition modified from p_desc < p_desc_end to prevent gcc>=12 strict-overflow warning
   while (p_desc_end - p_desc > 0) {
     // Find correct interface
-    if (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE && ((tusb_desc_interface_t const *) p_desc)->bInterfaceNumber == itf && ((tusb_desc_interface_t const *) p_desc)->bAlternateSetting == alt) {
+    tusb_desc_interface_t const *desc_itf = (tusb_desc_interface_t const *) p_desc;
+    if (desc_itf->bInterfaceNumber == itf && desc_itf->bAlternateSetting == alt) {
 #if CFG_TUD_AUDIO_ENABLE_EP_IN && CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL
       uint8_t const *p_desc_parse_for_params = p_desc;
 #endif
       // From this point forward follow the EP descriptors associated to the current alternate setting interface - Open EPs if necessary
-      uint8_t const nEps = ((tusb_desc_interface_t const *) p_desc)->bNumEndpoints;
+      uint8_t const nEps = desc_itf->bNumEndpoints;
       for (uint8_t ep = 0; ep < nEps; ep++) {
         p_desc = tu_desc_edpt_next(p_desc, p_desc_end);
         TU_VERIFY(tu_desc_len_valid(p_desc, p_desc_end, sizeof(tusb_desc_endpoint_t)) &&
@@ -1270,7 +1241,7 @@ static bool audiod_set_interface(uint8_t rhport, tusb_control_request_t const *p
     }
 
     // Moving forward
-    p_desc = tu_desc_next(p_desc);
+    p_desc = tu_desc_interface_next(p_desc, p_desc_end);
   }
 
 #if CFG_TUD_AUDIO_ENABLE_FEEDBACK_EP
@@ -1796,11 +1767,11 @@ static bool audiod_verify_itf_exists(uint8_t itf, uint8_t *func_id) {
       uint8_t const *p_desc_end = _audiod_fct[i].p_desc + _audiod_fct[i].desc_length;
       // Condition modified from p_desc < p_desc_end to prevent gcc>=12 strict-overflow warning
       while (p_desc_end - p_desc > 0) {
-        if (tu_desc_type(p_desc) == TUSB_DESC_INTERFACE && ((tusb_desc_interface_t const *)p_desc)->bInterfaceNumber == itf) {
+        if (((tusb_desc_interface_t const *)p_desc)->bInterfaceNumber == itf) {
           *func_id = i;
           return true;
         }
-        p_desc = tu_desc_next(p_desc);
+        p_desc = tu_desc_interface_next(p_desc, p_desc_end);
       }
     }
   }

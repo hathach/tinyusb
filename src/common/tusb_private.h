@@ -59,9 +59,20 @@ typedef struct {
 // periodic bInterval in its USB 2.0 or 3.2 range and no lowspeed isochronous.
 bool tu_edpt_validate(const tusb_desc_endpoint_t *desc_ep, tusb_speed_t speed);
 
-// From a valid descriptor, skip to the interface's next endpoint descriptor, or to where the walk ends: the next
-// interface or association, desc_end or a descriptor that does not fit before it. The caller checks which.
-const uint8_t *tu_desc_edpt_next(const uint8_t *p_desc, const uint8_t *desc_end);
+// Skip to the next descriptor of a type, or to where the walk ends: the next interface or association, desc_end or a
+// descriptor that does not fit before it, p_desc itself included. The caller checks which.
+const uint8_t *tu_desc_type_next(const uint8_t *p_desc, const uint8_t *desc_end, uint8_t type);
+
+// next endpoint of the interface
+TU_ATTR_ALWAYS_INLINE static inline const uint8_t *tu_desc_edpt_next(const uint8_t *p_desc, const uint8_t *desc_end) {
+  return tu_desc_type_next(p_desc, desc_end, TUSB_DESC_ENDPOINT);
+}
+
+// next interface, past any endpoint
+TU_ATTR_ALWAYS_INLINE static inline const uint8_t *tu_desc_interface_next(const uint8_t *p_desc,
+                                                                          const uint8_t *desc_end) {
+  return tu_desc_type_next(p_desc, desc_end, TUSB_DESC_INTERFACE);
+}
 
 // Parse ep_count (1 or 2) xfer_type endpoints at p_desc, one per direction; returns the descriptor after them, or NULL.
 // A direction without an endpoint is NULL, outputs are valid only on success. Class-specific and companion descriptors

@@ -104,9 +104,12 @@ extern "C" {
 
 // Enable alternate-setting support: the vendor interface may carry multiple altsettings,
 // each with its own endpoint set. GET_INTERFACE is answered and SET_INTERFACE performed by
-// closing the current altsetting's endpoints and opening the requested one's (isochronous
-// endpoints are FIFO-allocated at open and activated on selection). The configuration
-// descriptor must stay valid while mounted (static, the usual TinyUSB pattern).
+// switching to the requested altsetting's endpoints: bulk/interrupt ones are aborted and their
+// toggle reset, isochronous ones are reserved at open and activated on selection (closed and
+// re-opened without TUP_DCD_EDPT_ISO_ALLOC). The configuration descriptor must stay valid while
+// mounted (static, the usual TinyUSB pattern).
+// An endpoint address used by several altsettings must keep its transfer type and, unless
+// isochronous, its packet size and SuperSpeed bMaxBurst: it is opened once for all of them.
 // Non-buffered mode only.
 #ifndef CFG_TUD_VENDOR_ALT_SETTINGS
   #define CFG_TUD_VENDOR_ALT_SETTINGS 0

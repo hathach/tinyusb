@@ -849,10 +849,7 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
   if (TUSB_CLASS_AUDIO               == desc_itf->bInterfaceClass    &&
       AUDIO_SUBCLASS_CONTROL         == desc_itf->bInterfaceSubClass &&
       AUDIO_FUNC_PROTOCOL_CODE_UNDEF == desc_itf->bInterfaceProtocol) {
-    p_desc = tu_desc_next(desc_itf);
-    while (tu_desc_in_bounds(p_desc, desc_end) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
-      p_desc = tu_desc_next(p_desc);
-    }
+    p_desc = tu_desc_interface_next(p_desc, desc_end);
   }
 
   // 2nd Interface: MIDI Streaming
@@ -911,24 +908,11 @@ uint16_t midi2d_open(uint8_t rhport, const tusb_desc_interface_t* desc_itf, uint
     tu_fifo_clear(&p_midi->ep_stream.tx.ff);
   }
 
-  // Skip remaining descriptors (alt setting 1, CS endpoints, GTB)
-  // Stop at any interface descriptor that is not our MIDI Streaming alt setting
-  while (tu_desc_in_bounds(p_desc, desc_end)) {
-    uint8_t dtype = tu_desc_type(p_desc);
-
-    if (dtype == TUSB_DESC_INTERFACE) {
-      const tusb_desc_interface_t* next_itf = (const tusb_desc_interface_t*) p_desc;
-      // Continue only if this is an alternate setting of our own interface
-      if (tu_desc_len(p_desc) < sizeof(tusb_desc_interface_t) ||
-          next_itf->bInterfaceNumber != desc_midi->bInterfaceNumber) {
-        break;
-      }
-    } else if (dtype != TUSB_DESC_CS_INTERFACE && dtype != TUSB_DESC_CS_ENDPOINT &&
-               dtype != TUSB_DESC_ENDPOINT && dtype != TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION) {
-      break;
-    }
-
-    p_desc = tu_desc_next(p_desc);
+  // Skip the other alternate settings of the interface
+  while (tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+         TUSB_DESC_INTERFACE == tu_desc_type(p_desc) &&
+         ((const tusb_desc_interface_t*) p_desc)->bInterfaceNumber == desc_midi->bInterfaceNumber) {
+    p_desc = tu_desc_interface_next(p_desc, desc_end);
   }
 
   return (uint16_t)(p_desc - (const uint8_t*) desc_itf);

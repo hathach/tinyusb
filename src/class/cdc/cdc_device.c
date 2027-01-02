@@ -305,7 +305,7 @@ uint16_t cdcd_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, uint16
     TU_ASSERT(usbd_edpt_open(rhport, desc_ep), 0);
     p_cdc->ep_notify = desc_ep->bEndpointAddress;
 
-    p_desc = tu_desc_edpt_next(p_desc, desc_end);
+    p_desc = tu_desc_interface_next(p_desc, desc_end);
   }
 
   //------------- Data Interface (optional) -------------//

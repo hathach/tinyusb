@@ -39,7 +39,7 @@ enum {
 
 uint32_t tusb_time_millis_api(void) { return 0; }
 const uint8_t* tud_descriptor_device_cb(void) { return NULL; }
-const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return NULL; }
+const uint8_t* tud_descriptor_configuration_cb(uint8_t index) { (void) index; return desc_config_holding; }
 const uint16_t* tud_descriptor_string_cb(uint8_t index, uint16_t langid) { (void) index; (void) langid; return NULL; }
 
 static unsigned opened_count;
@@ -64,7 +64,7 @@ void tearDown(void) {}
 static void expect_open(tusb_speed_t speed, const uint8_t* desc, uint16_t max_len, uint16_t claimed_len) {
   dcd_event_bus_reset(RHPORT, speed, false);
   tud_task();
-  TEST_ASSERT_EQUAL(claimed_len, midid_open(RHPORT, (const tusb_desc_interface_t*) desc, max_len));
+  TEST_ASSERT_EQUAL(claimed_len, midid_open(RHPORT, configure_holding(desc, max_len), max_len));
   TEST_ASSERT_EQUAL(2, opened_count);
 }
 

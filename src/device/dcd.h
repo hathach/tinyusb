@@ -153,6 +153,7 @@ void dcd_edpt0_status_complete(uint8_t rhport, tusb_control_request_t const * re
 
 // Configure endpoint's registers according to descriptor. Must drop a transfer still armed on the endpoint: a class can
 // arm one between a bus reset or dcd_edpt_close_all() and this open.
+// At SuperSpeed usbd has checked that the endpoint companion immediately follows desc_ep.
 bool dcd_edpt_open            (uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
 
 // Close all non-control endpoints, cancel all pending transfers if any.
