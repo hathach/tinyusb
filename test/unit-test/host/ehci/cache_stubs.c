@@ -32,6 +32,8 @@ bool hcd_dcache_clean_invalidate(void const* addr, uint32_t data_size) {
 }
 
 #if CFG_TUH_HUB && defined(TUP_USBIP_CHIPIDEA_HS) && CFG_TUH_CHIPIDEA_ISO_ENABLE
+#include "../../test/support/desc_edpt_next_stub.h"
+
 // Driver fixtures use the real hub allocator and open hubs through hub_open()
 // to select single-TT or multi-TT operation, but never enumerate or transfer
 // through the hub class driver. Fail immediately if those paths are called.

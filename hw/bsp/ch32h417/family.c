@@ -324,20 +324,20 @@ void board_init(void) {
   NVIC_EnableIRQ(SysTick0_IRQn);
 #endif
 
-  // USART1 TX on PA9, RX on PA10 (AF7) - wired to the WCH-LinkE virtual COM port
+  // USART1 (AF7), wired to the WCH-LinkE virtual COM port
 #ifdef CFG_BOARD_UART_BAUDRATE
-  RCC_HB2PeriphClockCmd(RCC_HB2Periph_AFIO | RCC_HB2Periph_USART1 | RCC_HB2Periph_GPIOA, ENABLE);
-  GPIO_PinAFConfig(GPIOA, GPIO_PinSource9, GPIO_AF7);
-  GPIO_PinAFConfig(GPIOA, GPIO_PinSource10, GPIO_AF7);
+  RCC_HB2PeriphClockCmd(RCC_HB2Periph_AFIO | RCC_HB2Periph_USART1 | UART_CLOCK, ENABLE);
+  GPIO_PinAFConfig(UART_TX_PORT, UART_TX_PIN_SOURCE, GPIO_AF7);
+  GPIO_PinAFConfig(UART_RX_PORT, UART_RX_PIN_SOURCE, GPIO_AF7);
   GPIO_InitTypeDef gpio_init = {
-    .GPIO_Pin = GPIO_Pin_9,
+    .GPIO_Pin = UART_TX_PIN,
     .GPIO_Speed = GPIO_Speed_Very_High,
     .GPIO_Mode = GPIO_Mode_AF_PP,
   };
-  GPIO_Init(GPIOA, &gpio_init);
-  gpio_init.GPIO_Pin = GPIO_Pin_10;
+  GPIO_Init(UART_TX_PORT, &gpio_init);
+  gpio_init.GPIO_Pin = UART_RX_PIN;
   gpio_init.GPIO_Mode = GPIO_Mode_IN_FLOATING;
-  GPIO_Init(GPIOA, &gpio_init);
+  GPIO_Init(UART_RX_PORT, &gpio_init);
 
   USART_InitTypeDef usart_init = {
     .USART_BaudRate = CFG_BOARD_UART_BAUDRATE,

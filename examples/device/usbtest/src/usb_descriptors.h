@@ -91,18 +91,10 @@
 #endif
 #define USBTEST_ISO_EP_MPS_HS  512
 
-// CH32H417 USBSS iso IN at mps 512 fails every packet (EOVERFLOW on a uPD720201 host), cause unknown: use 1024
-#if TU_CHECK_MCU(OPT_MCU_CH32H417)
-  #define USBTEST_ISO_EP_MPS_SS  1024
-#else
-  #define USBTEST_ISO_EP_MPS_SS  USBTEST_ISO_EP_MPS_HS
-#endif
-
 // Compile-time capability maximum: sizes the source buffers / vendor epbufs for the largest
 // packet the build can negotiate. Runtime write lengths follow tud_speed_get() (see main.c) —
 // a high-speed build enumerated at full speed submits the _FS lengths.
 #define USBTEST_INT_EP_MPS  (TUD_OPT_HIGH_SPEED ? USBTEST_INT_EP_MPS_HS : USBTEST_INT_EP_MPS_FS)
-#define USBTEST_ISO_EP_MPS  (CFG_TUD_SPEED_SUPER ? USBTEST_ISO_EP_MPS_SS : \
-                             (TUD_OPT_HIGH_SPEED ? USBTEST_ISO_EP_MPS_HS : USBTEST_ISO_EP_MPS_FS))
+#define USBTEST_ISO_EP_MPS  (TUD_OPT_HIGH_SPEED ? USBTEST_ISO_EP_MPS_HS : USBTEST_ISO_EP_MPS_FS)
 
 #endif /* USB_DESCRIPTORS_H_ */

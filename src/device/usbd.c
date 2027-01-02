@@ -114,11 +114,6 @@ typedef struct {
 typedef struct {
   usbd_control_xfer_t ctrl_xfer;
 
-  // Note: these may share an enum state
-  volatile uint8_t connected;
-  volatile uint8_t addressed;
-  volatile uint8_t suspended;
-
   union {
     struct TU_ATTR_PACKED {
       uint8_t self_powered     : 1; // configuration descriptor's attribute;
@@ -147,6 +142,7 @@ typedef struct {
   // without this they would arm, reset and report three different bits for one multi-interface
   // function (CDC, UAC2, UVC, BTH ...).
   uint8_t itf2func[CFG_TUD_INTERFACE_MAX];
+  const uint8_t *desc_cfg_end; // end of the active configuration descriptor, for usbd_edpt_open()
   #endif
 
   uint8_t itf2drv[CFG_TUD_INTERFACE_MAX];   // map interface number to driver (0xff is invalid)
@@ -156,6 +152,16 @@ typedef struct {
 } usbd_device_t;
 
 static usbd_device_t    _usbd_dev;
+
+// Link state, kept across a configuration reset. Outside _usbd_dev since an unplug, suspend or resume interrupt writes
+// it at any time: the task must not save and restore it around a reset of _usbd_dev, which would undo that write
+static struct {
+  // Note: these may share an enum state
+  volatile uint8_t connected;
+  volatile uint8_t addressed;
+  volatile uint8_t suspended;
+} _usbd_link;
+
 // stamp of the newest SETUP queued: written only by dcd_event_handler(), the task only compares against it
 static volatile uint8_t _usbd_setup_seq;
 // set by an unplug, cleared by the next bus reset (written only by dcd_event_handler()): a SETUP reported in
@@ -589,7 +595,7 @@ tusb_speed_t tud_speed_get(void) {
 }
 
 bool tud_connected(void) {
-  return _usbd_dev.connected;
+  return _usbd_link.connected;
 }
 
 bool tud_mounted(void) {
@@ -597,12 +603,12 @@ bool tud_mounted(void) {
 }
 
 bool tud_suspended(void) {
-  return _usbd_dev.suspended;
+  return _usbd_link.suspended;
 }
 
 bool tud_remote_wakeup(void) {
   // only wake up host if this feature is enabled and we are suspended
-  TU_VERIFY(_usbd_dev.suspended && _usbd_dev.remote_wakeup_en);
+  TU_VERIFY(_usbd_link.suspended && _usbd_dev.remote_wakeup_en);
   dcd_remote_wakeup(_usbd_rhport);
   return true;
 }
@@ -664,6 +670,7 @@ bool tud_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
 #endif
 
   tu_varclr(&_usbd_dev);
+  tu_varclr(&_usbd_link);
   _usbd_unplugged = false;
 
   osal_spin_init(&_usbd_spin);
@@ -724,6 +731,7 @@ bool tud_deinit(uint8_t rhport) {
   }
 
   tu_varclr(&_usbd_dev); // Clear device data
+  tu_varclr(&_usbd_link);
 
   // Deinit device queue & task
   osal_queue_delete(_usbd_q);
@@ -766,7 +774,35 @@ static void configuration_reset(uint8_t rhport) {
 }
 
 static void usbd_reset(uint8_t rhport) {
+  // Link first: the drivers reset with it already down. cfg_num before suspended, or tud_ready() turns true meanwhile;
+  // connected before suspended, an order memset() does not guarantee: a SUSPEND interrupt in between must not see
+  // connected and set suspended again
+  _usbd_dev.cfg_num    = 0;
+  _usbd_link.connected = 0;
+  _usbd_link.addressed = 0;
+  _usbd_link.suspended = 0;
   configuration_reset(rhport);
+}
+
+// Back to the Address state without a bus reset: close all endpoints and drivers, keep the link state
+static void configuration_close(uint8_t rhport) {
+  dcd_sof_enable(rhport, false);
+  dcd_edpt_close_all(rhport);
+
+  const uint8_t speed = _usbd_dev.speed;
+  #if CFG_TUD_SPEED_SUPER
+  // USB 3.2 Table 9-10: SetConfiguration does not affect U1/U2 Enable
+  const uint8_t u1 = _usbd_dev.u1_enable;
+  const uint8_t u2 = _usbd_dev.u2_enable;
+  #endif
+
+  configuration_reset(rhport);
+
+  _usbd_dev.speed = speed;
+  #if CFG_TUD_SPEED_SUPER
+  _usbd_dev.u1_enable = u1;
+  _usbd_dev.u2_enable = u2;
+  #endif
 }
 
 bool tud_task_event_ready(void) {
@@ -823,7 +859,7 @@ static void usbd_process_event(dcd_event_t* event) {
 
       // Mark as connected after receiving 1st setup packet.
       // But it is easier to set it every time instead of wasting time to check then set
-      _usbd_dev.connected = 1;
+      _usbd_link.connected = 1;
 
       // reset ep state
       _usbd_dev.ep_status[0][TUSB_DIR_OUT] = 0;
@@ -883,7 +919,7 @@ static void usbd_process_event(dcd_event_t* event) {
       // NOTE: When plugging/unplugging device, the D+/D- state are unstable and
       // can accidentally meet the SUSPEND condition ( Bus Idle for 3ms ), which result in a series of event
       // e.g suspend -> resume -> unplug/plug. Skip suspend/resume if not connected
-      if (_usbd_dev.connected) {
+      if (_usbd_link.connected) {
         TU_LOG_USBD(": Remote Wakeup = %u\r\n", _usbd_dev.remote_wakeup_en);
         tud_suspend_cb(_usbd_dev.remote_wakeup_en);
       } else {
@@ -892,7 +928,7 @@ static void usbd_process_event(dcd_event_t* event) {
       break;
 
     case DCD_EVENT_RESUME:
-      if (_usbd_dev.connected) {
+      if (_usbd_link.connected) {
         TU_LOG_USBD("\r\n");
         tud_resume_cb();
       } else {
@@ -1207,7 +1243,7 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
       #endif
       dcd_set_address(rhport, (uint8_t) p_request->wValue);
       tud_address_cb((uint8_t) p_request->wValue);
-      _usbd_dev.addressed = 1;
+      _usbd_link.addressed = 1;
       return true;
 
     case TUSB_REQ_GET_CONFIGURATION: {
@@ -1221,27 +1257,11 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
 
       // Only process if new configure is different
       if (_usbd_dev.cfg_num != cfg_num) {
-        if (_usbd_dev.cfg_num != 0) {
+        const bool was_configured = (_usbd_dev.cfg_num != 0);
+        if (was_configured) {
           // already configured: need to clear all endpoints and driver first
           TU_LOG_USBD("  Clear current Configuration (%u) before switching\r\n", _usbd_dev.cfg_num);
-
-          dcd_sof_enable(rhport, false);
-          dcd_edpt_close_all(rhport);
-
-          // close all drivers and current configured state except bus speed
-          const uint8_t speed = _usbd_dev.speed;
-          #if CFG_TUD_SPEED_SUPER
-          // USB 3.2 Table 9-10: SetConfiguration does not affect U1/U2 Enable
-          const uint8_t u1 = _usbd_dev.u1_enable;
-          const uint8_t u2 = _usbd_dev.u2_enable;
-          #endif
-          configuration_reset(rhport);
-
-          _usbd_dev.speed = speed; // restore speed
-          #if CFG_TUD_SPEED_SUPER
-          _usbd_dev.u1_enable = u1;
-          _usbd_dev.u2_enable = u2;
-          #endif
+          configuration_close(rhport);
         }
 
         _usbd_dev.cfg_num = cfg_num;
@@ -1251,7 +1271,10 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
           tud_umount_cb();
         } else {
           if (!process_set_config(rhport, cfg_num)) {
-            _usbd_dev.cfg_num = 0;
+            configuration_close(rhport); // drivers may have opened some interfaces and endpoints before the failure
+            if (was_configured) {
+              tud_umount_cb(); // the previous configuration is gone and no mount follows
+            }
             TU_ASSERT(false);
           }
           tud_mount_cb();
@@ -1670,6 +1693,8 @@ static bool process_set_config(uint8_t rhport, uint8_t cfg_num) {
   // span [iad_first, iad_first + iad_count) of the last IAD seen
   uint8_t iad_first = 0;
   uint8_t iad_count = 0;
+
+  _usbd_dev.desc_cfg_end = desc_end; // before the drivers open their endpoints
   #endif
 
   while (tu_desc_in_bounds(p_desc, desc_end)) {
@@ -1755,7 +1780,7 @@ static bool process_get_descriptor(uint8_t rhport, tusb_control_request_t const 
 
       // Only response with exactly 1 Packet if: not addressed and host requested more data than device descriptor has.
       // This only happens with the very first get device descriptor and EP0 size = 8 or 16, on a USB2 link.
-      if ((CFG_TUD_ENDPOINT0_SIZE < sizeof(tusb_desc_device_t)) && !_usbd_dev.addressed && !link_is_superspeed() &&
+      if ((CFG_TUD_ENDPOINT0_SIZE < sizeof(tusb_desc_device_t)) && !_usbd_link.addressed && !link_is_superspeed() &&
           p_request->wLength > sizeof(tusb_desc_device_t)) {
         // Hack here: we modify the request length to prevent usbd_control response with zlp
         // since we are responding with 1 packet & less data than wLength.
@@ -1851,8 +1876,8 @@ TU_ATTR_FAST_FUNC TU_ATTR_NOINLINE static void sof_event_handler(dcd_event_t con
 
   // Some MCUs after running dcd_remote_wakeup() does not have way to detect the end of remote wakeup
   // which last 1-15 ms. DCD can use SOF as a clear indicator that bus is back to operational
-  if (_usbd_dev.suspended) {
-    _usbd_dev.suspended = 0;
+  if (_usbd_link.suspended) {
+    _usbd_link.suspended = 0;
 
     dcd_event_t const event_resume = {.rhport = event->rhport, .event_id = DCD_EVENT_RESUME};
     queue_event(&event_resume, in_isr);
@@ -1868,10 +1893,10 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
   bool send = false;
   switch (event->event_id) {
     case DCD_EVENT_UNPLUGGED:
-      _usbd_dev.connected = 0;
-      _usbd_dev.addressed = 0;
+      _usbd_link.connected = 0;
+      _usbd_link.addressed = 0;
       _usbd_dev.cfg_num = 0;
-      _usbd_dev.suspended = 0;
+      _usbd_link.suspended = 0;
       _usbd_unplugged = true;
       // every SETUP already queued is from the disconnected session: make it stale, even if this event is
       // dropped by a full queue
@@ -1890,16 +1915,16 @@ TU_ATTR_FAST_FUNC void dcd_event_handler(dcd_event_t const* event, bool in_isr) 
       // can accidentally meet the SUSPEND condition ( Bus Idle for 3ms ).
       // In addition, some MCUs such as SAMD or boards that haven no VBUS detection cannot distinguish
       // suspended vs disconnected. We will skip handling SUSPEND/RESUME event if not currently connected
-      if (_usbd_dev.connected) {
-        _usbd_dev.suspended = 1;
+      if (_usbd_link.connected) {
+        _usbd_link.suspended = 1;
         send = true;
       }
       break;
 
     case DCD_EVENT_RESUME:
       // skip event if not connected (especially required for SAMD)
-      if (_usbd_dev.connected) {
-        _usbd_dev.suspended = 0;
+      if (_usbd_link.connected) {
+        _usbd_link.suspended = 0;
         send = true;
       }
       break;
@@ -1992,13 +2017,12 @@ bool usbd_open_edpt_pair(uint8_t rhport, const uint8_t *p_desc, const uint8_t *d
   for (int i = 0; i < ep_count; i++) {
     // SuperSpeed: skip endpoint companion descriptor(s) between endpoint descriptors
     p_desc = usbd_skip_ss_ep_companion(p_desc, desc_end);
-    TU_ASSERT(tu_desc_in_bounds(p_desc, desc_end));
-    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
-
     // bLength must cover the whole endpoint descriptor: usbd_edpt_open() reads wMaxPacketSize and bInterval, and a
     // short bLength would also step the next iteration into the middle of this one
-    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t));
-    TU_ASSERT(TUSB_DESC_ENDPOINT == desc_ep->bDescriptorType && xfer_type == desc_ep->bmAttributes.xfer);
+    TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
+              TUSB_DESC_ENDPOINT == tu_desc_type(p_desc));
+    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *)p_desc;
+    TU_ASSERT(xfer_type == desc_ep->bmAttributes.xfer);
     TU_ASSERT(usbd_edpt_open(rhport, desc_ep));
 
     if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
@@ -2043,6 +2067,15 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
 
   TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
+
+#if CFG_TUD_SPEED_SUPER
+  if (link_is_superspeed()) {
+    // USB 3.2 §9.6.7: a companion immediately follows every endpoint descriptor. The DCD reads it unchecked
+    const uint8_t *p_comp = tu_desc_next(desc_ep);
+    TU_ASSERT(tu_desc_len_valid(p_comp, _usbd_dev.desc_cfg_end, sizeof(tusb_desc_ss_ep_companion_t)) &&
+              TUSB_DESC_SUPERSPEED_ENDPOINT_COMPANION == tu_desc_type(p_comp));
+  }
+#endif
 
   return dcd_edpt_open(rhport, desc_ep);
 }

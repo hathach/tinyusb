@@ -15,6 +15,7 @@
 
 #include "device/usbd_pvt.h"
 #include "class/audio/audio_device.h"
+#include "desc_edpt_next_stub.h"
 
 // Each test file defines AUDIO_DEVICE_TEST_FIXTURE before including this header; the generated runner includes it
 // without and gets only the declarations above.

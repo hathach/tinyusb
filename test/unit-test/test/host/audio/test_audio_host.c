@@ -5,6 +5,7 @@
 
 #include "unity.h"
 #include "audio_host_test.h"
+#include "desc_edpt_next_stub.h"
 #include "class/midi/midi.h"
 
 TEST_SOURCE_FILE("audio_host.c")
@@ -821,6 +822,46 @@ static const uint8_t malformed_zero_length_ac_descriptor[] = {
   TEST_UAC1_AC_HEADER,
   0,
   TUSB_DESC_CS_INTERFACE,
+};
+
+// playable but for one class-specific descriptor without a subtype
+static const uint8_t malformed_ac_descriptor_without_subtype[] = {
+  TEST_UAC1_AC_HEADER,
+  TEST_UAC1_INPUT_TERM(PLAYBACK_INPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, 2),
+  2, TUSB_DESC_CS_INTERFACE,
+  TEST_UAC1_AS_ALT0,
+  TEST_UAC1_AS_INTERFACE(1, 1),
+  TEST_UAC1_AS_GENERAL(PLAYBACK_INPUT_TERM),
+  TEST_UAC1_FORMAT(2, 2, 16, 48000),
+  TEST_UAC1_DATA_EP(0x01, TUSB_ISO_EP_ATT_ADAPTIVE, 192, 1),
+  TEST_UAC1_CS_DATA_EP,
+};
+
+// the last interface, alternate 0, claims a byte past the end
+static const uint8_t malformed_as_interface_past_end[] = {
+  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+  9, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(9), 1, 1,
+  10, TUSB_DESC_INTERFACE, 1, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, 0, 0,
+};
+
+// not an interface: the walk has to stop here instead of stepping over nothing
+static const uint8_t malformed_zero_length_after_as_interface[] = {
+  9, TUSB_DESC_INTERFACE, 0, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_CONTROL, 0, 0,
+  9, TUSB_DESC_CS_INTERFACE, AUDIO10_CS_AC_INTERFACE_HEADER, U16_TO_U8S_LE(0x0100), U16_TO_U8S_LE(9), 1, 1,
+  9, TUSB_DESC_INTERFACE, 1, 0, 0, TUSB_CLASS_AUDIO, AUDIO_SUBCLASS_STREAMING, 0, 0,
+  0, TUSB_DESC_CS_INTERFACE, 0,
+};
+
+static const uint8_t malformed_as_descriptor_without_subtype[] = {
+  TEST_UAC1_AC_HEADER,
+  TEST_UAC1_INPUT_TERM(PLAYBACK_INPUT_TERM, AUDIO_TERM_TYPE_USB_STREAMING, 2),
+  TEST_UAC1_AS_ALT0,
+  TEST_UAC1_AS_INTERFACE(1, 1),
+  TEST_UAC1_AS_GENERAL(PLAYBACK_INPUT_TERM),
+  TEST_UAC1_FORMAT(2, 2, 16, 48000),
+  2, TUSB_DESC_CS_INTERFACE,
+  TEST_UAC1_DATA_EP(0x01, TUSB_ISO_EP_ATT_ADAPTIVE, 192, 1),
+  TEST_UAC1_CS_DATA_EP,
 };
 
 static const uint8_t malformed_sampling_frequency_list[] = {
@@ -2157,6 +2198,10 @@ void test_audio_host_rejects_malformed_descriptors_and_releases_instance(void) {
     uint16_t       len;
   } malformed[] = {
     {malformed_zero_length_ac_descriptor, sizeof(malformed_zero_length_ac_descriptor)},
+    {malformed_ac_descriptor_without_subtype, sizeof(malformed_ac_descriptor_without_subtype)},
+    {malformed_as_descriptor_without_subtype, sizeof(malformed_as_descriptor_without_subtype)},
+    {malformed_as_interface_past_end, sizeof(malformed_as_interface_past_end)},
+    {malformed_zero_length_after_as_interface, sizeof(malformed_zero_length_after_as_interface)},
     {malformed_sampling_frequency_list, sizeof(malformed_sampling_frequency_list)},
     {malformed_short_endpoint, sizeof(malformed_short_endpoint)},
   };

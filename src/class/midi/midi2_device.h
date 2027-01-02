@@ -21,6 +21,9 @@
 //   CFG_TUD_MIDI2_RX_BUFSIZE, CFG_TUD_MIDI2_TX_BUFSIZE,
 //   CFG_TUD_MIDI2_NUM_GROUPS,
 //   CFG_TUD_MIDI2_EP_NAME, CFG_TUD_MIDI2_PRODUCT_ID
+//
+// Descriptor restriction: setting 1 shares the endpoints opened from setting 0, so at SuperSpeed an endpoint must have
+// the same bMaxBurst in both settings. Not checked.
 
 #ifdef __cplusplus
 extern "C" {

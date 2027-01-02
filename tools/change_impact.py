@@ -812,13 +812,13 @@ def _classify_one(path, repo_root, roster_boards, extras: set, s: _Sel,
             return
         s.families.update(fams)
         gates = port_option_gates(repo_root).get(port, set())
-        native = fams - FAMILY_OPTION_ONLY_PORTS.get(port, set())
         boards = [b['name'] for b in roster_boards if builds_port(b, port, repo_root) and (board_roles(b) & roles)]
         tests = role_tests(roles, extras)
         s.roles.update(roles)
         why = f'{path}: port {port} -> families {sorted(fams)}'
-        if native != fams:
-            why += f' ({sorted(fams - native)} only via option)'
+        option_only = fams & FAMILY_OPTION_ONLY_PORTS.get(port, set())
+        if option_only:
+            why += f' ({sorted(option_only)} only via option)'
         if gates:
             why += f' + option {sorted(gates)}'
         s.add(boards, tests, f'{why} -> boards {boards} ({"/".join(sorted(roles))})')

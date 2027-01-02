@@ -12,6 +12,7 @@
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
 #include "class/video/video_device.h"
+#include "desc_edpt_next_stub.h"
 
 // The usbd stubs and fixture shared by the video device tests. Each test file defines
 // VIDEO_DEVICE_TEST_FIXTURE before including this header; the generated runner includes it
@@ -127,6 +128,8 @@ static unsigned completed, aborted, submitted;
 static uint8_t *payload;
 static uint16_t payload_length;
 static uint8_t  payload_ep;
+static uint8_t  opened_ep; // the last endpoint opened
+static uint8_t  closed_ep; // the last endpoint closed
 static void    *control_buffer;
 static uint8_t  control_in[sizeof(video_probe_and_commit_control_t)];
 static uint16_t control_in_len; // bytes of the last IN data stage copied to control_in
@@ -160,7 +163,7 @@ bool tud_control_status(uint8_t rhport, const tusb_control_request_t *request) {
 }
 bool usbd_edpt_open(uint8_t rhport, const tusb_desc_endpoint_t *ep) {
   (void)rhport;
-  (void)ep;
+  opened_ep = ep->bEndpointAddress;
   TEST_ASSERT_FALSE_MESSAGE(in_commit, "COMMIT must not reopen the bulk endpoint");
   return true;
 }
@@ -201,7 +204,7 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep, uint8_t *buffer, uint16_t length
 }
 void usbd_edpt_close(uint8_t rhport, uint8_t ep) {
   (void)rhport;
-  (void)ep;
+  closed_ep = ep;
   TEST_ASSERT_FALSE_MESSAGE(in_commit, "COMMIT must not close the bulk endpoint");
 }
 bool usbd_edpt_iso_alloc(uint8_t rhport, uint8_t ep, uint16_t size) {

@@ -26,6 +26,13 @@ extern "C" {
 // No user button on this board (S2/S3 belong to the on-board WCH-LinkE)
 
 // USART1 TX = PA9, RX = PA10, wired to the on-board WCH-LinkE virtual COM port
+#define UART_CLOCK            RCC_HB2Periph_GPIOA
+#define UART_TX_PORT          GPIOA
+#define UART_TX_PIN           GPIO_Pin_9
+#define UART_TX_PIN_SOURCE    GPIO_PinSource9
+#define UART_RX_PORT          GPIOA
+#define UART_RX_PIN           GPIO_Pin_10
+#define UART_RX_PIN_SOURCE    GPIO_PinSource10
 #ifndef CFG_BOARD_UART_BAUDRATE
 #define CFG_BOARD_UART_BAUDRATE   115200
 #endif
