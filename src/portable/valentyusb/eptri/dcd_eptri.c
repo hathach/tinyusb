@@ -108,16 +108,21 @@ static void queue_log_append(uint8_t ep_num, uint16_t sz) {
 
 static void tx_more_data(void) {
   // Send more data
+  const uint8_t ep_num = tx_ep;
+  const uint8_t* const buffer = tx_buffer[ep_num];
+  const uint16_t total = tx_buffer_max[ep_num];
+  uint16_t offset = tx_buffer_offset[ep_num];
   uint8_t added_bytes;
-  for (added_bytes = 0; (added_bytes < EP_SIZE) && (tx_buffer_offset[tx_ep] < tx_buffer_max[tx_ep]); added_bytes++) {
+  for (added_bytes = 0; (added_bytes < EP_SIZE) && (offset < total); added_bytes++) {
 #if LOG_USB
-    usb_log[usb_log_offset].data[added_bytes] = tx_buffer[tx_ep][tx_buffer_offset[tx_ep]];
+    usb_log[usb_log_offset].data[added_bytes] = buffer[offset];
 #endif
-    usb_in_data_write(tx_buffer[tx_ep][tx_buffer_offset[tx_ep]++]);
+    usb_in_data_write(buffer[offset++]);
   }
+  tx_buffer_offset[ep_num] = offset;
 
 #if LOG_USB
-  usb_log[usb_log_offset].ep_num = tu_edpt_addr(tx_ep, TUSB_DIR_IN);
+  usb_log[usb_log_offset].ep_num = tu_edpt_addr(ep_num, TUSB_DIR_IN);
   usb_log[usb_log_offset].size = added_bytes;
   usb_log_offset++;
   if (usb_log_offset >= sizeof(usb_log)/sizeof(*usb_log))
@@ -125,7 +130,7 @@ static void tx_more_data(void) {
 #endif
 
   // Updating the epno queues the data
-  usb_in_ctrl_write(tx_ep & 0xf);
+  usb_in_ctrl_write(ep_num & 0xf);
 }
 
 static void process_tx(void) {
@@ -145,14 +150,14 @@ static void process_tx(void) {
     return;
   }
 
-  if (tx_buffer_offset[tx_ep] >= tx_buffer_max[tx_ep]) {
+  const uint8_t xferred_ep = tx_ep;
+  if (tx_buffer_offset[xferred_ep] >= tx_buffer_max[xferred_ep]) {
 #if DEBUG
-    last_tx_buffer = tx_buffer[tx_ep];
-    last_tx_ep = tx_ep;
+    last_tx_buffer = tx_buffer[xferred_ep];
+    last_tx_ep = xferred_ep;
 #endif
-    tx_buffer[tx_ep] = NULL;
-    uint16_t xferred_bytes = tx_buffer_max[tx_ep];
-    uint8_t xferred_ep = tx_ep;
+    tx_buffer[xferred_ep] = NULL;
+    uint16_t xferred_bytes = tx_buffer_max[xferred_ep];
 
     if (!advance_tx_ep())
       tx_active = false;
