@@ -21,6 +21,10 @@
 // consecutive failed status-change polls before the hub or a port status is read directly
 #define HUB_POLL_FAIL_THRESHOLD  3
 
+// consecutive failed polls, with three unanswered status reads among them, before a hub on a root port is enumerated
+// again
+#define HUB_UNREACHABLE_THRESHOLD  (3 * HUB_POLL_FAIL_THRESHOLD)
+
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF
 //--------------------------------------------------------------------+
@@ -39,7 +43,7 @@ typedef struct {
   // uint16_t wHubCharacteristics;
   bool mtt;
 
-  uint8_t poll_failed_count; // consecutive failed status-change interrupt polls
+  uint8_t poll_failed_count; // consecutive failed status-change interrupt polls since the hub last answered a read
   uint8_t recover_port;      // last status read by the recovery: 0 = hub, 1..bNbrPorts = port
   bool    status_seq_active; // a status sequence owns ctrl_buf: it re-arms the poll, or an attach hands that to usbh
 } hub_interface_t;
@@ -439,14 +443,15 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
     // A poll that keeps failing never reports a change (e.g. a downstream unplug). Fall back to reading
     // one status per round over EP0, ports 1..bNbrPorts then the hub, so a latched change still goes the
     // normal path. This does not repair the status endpoint itself.
-    if (p_hub->bNbrPorts && ++p_hub->poll_failed_count >= HUB_POLL_FAIL_THRESHOLD) {
-      p_hub->poll_failed_count = 0;
+    if (p_hub->bNbrPorts && ++p_hub->poll_failed_count % HUB_POLL_FAIL_THRESHOLD == 0) {
       const uint8_t port = (p_hub->recover_port < p_hub->bNbrPorts) ? (uint8_t) (p_hub->recover_port + 1) : 0;
       TU_LOG_DRV("HUB status poll keeps failing, addr = %u: read port %u status\r\n", daddr, port);
       processed = hub_port_get_status(daddr, port, get_hub_epbuf(daddr)->ctrl_buf, process_new_status,
                                       port ? STATE_CLEAR_CHANGE : STATE_HUB_STATUS);
       if (processed) {
         p_hub->recover_port = port;
+      } else {
+        p_hub->poll_failed_count = 0;
       }
     }
   } else {
@@ -470,6 +475,18 @@ static void process_new_status(tuh_xfer_t* xfer) {
   // usbh fails a removed hub's requests before hub_close(): nothing to re-arm
   TU_VERIFY(tuh_connected(daddr),);
   hub_interface_t *p_hub = get_hub_itf(daddr);
+
+  if (xfer->result != XFER_RESULT_FAILED && xfer->result != XFER_RESULT_TIMEOUT) {
+    p_hub->poll_failed_count = 0;
+  } else if (p_hub->poll_failed_count >= HUB_UNREACHABLE_THRESHOLD) {
+    p_hub->poll_failed_count = 0;
+    // A hub reset on its own (e.g. by ESD) loses its address, and the root port need not report a change: enumerate it
+    // again. Not one behind another hub, whose armed status poll would take the port status the enumeration waits for
+    tuh_bus_info_t bus_info;
+    if (tuh_bus_info_get(daddr, &bus_info) && bus_info.hub_addr == 0) {
+      hcd_event_device_attach(bus_info.rhport, false);
+    }
+  }
 
   // a reply shorter than requested (GET_STATUS: 4 bytes, CLEAR_FEATURE: none) fails, so a short status is
   // never decoded from the previous buffer contents
