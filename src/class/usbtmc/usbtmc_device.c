@@ -106,6 +106,7 @@ typedef struct
 {
   volatile usbtmcd_state_enum state;
   usbtmcd_split_enum split;
+  bool clear_owes_short; // clear: the host read a full Bulk-IN packet, and not yet the short one that must follow
 
   uint8_t itf_id;
   uint8_t rhport;
@@ -550,6 +551,18 @@ static bool handle_msg_out_header(uint8_t rhport, usbtmc_msg_generic_t *msg, uin
   }
 }
 
+// True while Bulk-IN holds a packet or owes the short packet of a clear: no SUCCESS before that is read (USBTMC 1.0
+// Tables 32, 34). Queued here if it is not: for the first time, or refused or dropped by CLEAR_FEATURE(Bulk-IN) since.
+static bool clear_bulk_in_pending(uint8_t rhport) {
+  if (usbd_edpt_busy(rhport, usbtmc_state.ep_bulk_in)) {
+    return true;
+  }
+  if (usbtmc_state.clear_owes_short) {
+    (void) usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, 0u, false);
+  }
+  return usbtmc_state.clear_owes_short;
+}
+
 bool usbtmcd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   TU_VERIFY(result == XFER_RESULT_SUCCESS);
   //uart_tx_str_sync("TMC XFER CB\r\n");
@@ -559,9 +572,8 @@ bool usbtmcd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
     // terminate its transfer (USBTMC 1.0 Table 32 step 4b). Ignore the bulk-OUT completion.
     if (ep_addr == usbtmc_state.ep_bulk_in) {
       usbtmc_state.in_flight = 0;
-      if ((xferred_bytes != 0u) && ((xferred_bytes % usbtmc_state.ep_bulk_in_mps) == 0u)) {
-        TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, 0u, false));
-      }
+      usbtmc_state.clear_owes_short = (xferred_bytes != 0u) && ((xferred_bytes % usbtmc_state.ep_bulk_in_mps) == 0u);
+      (void) clear_bulk_in_pending(rhport);
     }
     return true;
   }
@@ -681,7 +693,7 @@ static bool split_actions_running(uint8_t rhport) {
       return false;
     }
     case SPLIT_CLEAR: {
-      if (usbd_edpt_busy(rhport, usbtmc_state.ep_bulk_in)) {
+      if (clear_bulk_in_pending(rhport)) {
         return true;
       }
       usbtmc_get_clear_status_rsp_t clear_rsp = {0};
@@ -1004,9 +1016,9 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
       if (usbtmc_state.split != SPLIT_CLEAR) {
         // No INITIATE_CLEAR to report on (USBTMC 1.0 4.2.1.1 rule 6)
         clear_rsp.USBTMC_status = USBTMC_STATUS_SPLIT_NOT_IN_PROGRESS;
-      } else if (usbd_edpt_busy(rhport, usbtmc_state.ep_bulk_in)) {
-        // Stuff stuck in TX buffer?
-        clear_rsp.bmClear.BulkInFifoBytes = 1;
+      } else if (clear_bulk_in_pending(rhport)) {
+        // Set only if a packet is queued for the host to read (Table 35)
+        clear_rsp.bmClear.BulkInFifoBytes = usbd_edpt_busy(rhport, usbtmc_state.ep_bulk_in) ? 1u : 0u;
         clear_rsp.USBTMC_status = USBTMC_STATUS_PENDING;
       } else {
         // Let app check if it's clear
