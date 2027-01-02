@@ -507,6 +507,20 @@ class VerdictTest(unittest.TestCase):
         r = self.build(1, out)
         self.assertEqual(r['status'], 'unverifiable')
         self.assertIn('export.sh', r['firstError'])
+        # idf.py found but its Python environment lacks click: ESP-IDF's own
+        # diagnostic, still a host prerequisite, not a broken build
+        out = ('Cannot import module "click". This usually means that "idf.py" was '
+               'not spawned within an ESP-IDF shell environment or the python '
+               'environment used by "idf.py" is corrupted.\n'
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('export.sh', r['firstError'])
+        # a generic missing module without the ESP-IDF shell text stays failed
+        out = ("ModuleNotFoundError: No module named 'click'\n"
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'failed')
 
     def test_no_rows_surfaces_the_tool_message(self):
         r = self.build(2, "build.py: error: -e/--example 'device/nope': no such example\n")

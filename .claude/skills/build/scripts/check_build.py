@@ -670,6 +670,10 @@ MISSING_HOST_SDK = (
      'RENESAS_SSP_PATH to its root (the directory containing inc/ and src/)'),
     (re.compile(r"(?:FileNotFoundError.*'idf\.py'|No such file or directory: 'idf\.py')"),
      'idf.py not found: source the ESP-IDF environment first (. "$IDF_PATH/export.sh")'),
+    (re.compile(r"(?:No module named 'click'|Cannot import module \"click\")"
+                r"[\s\S]*?not spawned within an ESP-IDF shell environment"),
+     'idf.py cannot load its Python environment: source the ESP-IDF environment first '
+     '(. "$IDF_PATH/export.sh") or repair the ESP-IDF Python environment'),
     (re.compile(r'No CMAKE_(?:C|CXX)_COMPILER could be found|'
                 r'is not a full path to an existing compiler tool'),
      'cross compiler not found: install the family toolchain or put it on PATH'),
