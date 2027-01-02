@@ -118,9 +118,11 @@ static bool inquiry_complete_cb(uint8_t dev_addr, const tuh_msc_complete_data_t 
     return false;
   }
 
-  // Print out Vendor ID, Product ID and Rev
-  printf("%.8s %.16s %.4s\r\n", scsi_resp.inquiry.vendor_id, scsi_resp.inquiry.product_id,
-         scsi_resp.inquiry.product_rev);
+  // Print out Vendor ID, Product ID and Rev, unless a short response left another device's data in the shared buffer
+  if (csw->data_residue == 0) {
+    printf("%.8s %.16s %.4s\r\n", scsi_resp.inquiry.vendor_id, scsi_resp.inquiry.product_id,
+           scsi_resp.inquiry.product_rev);
+  }
 
   // Get capacity of device
   const uint32_t block_count = tuh_msc_get_block_count(dev_addr, cbw->lun);
@@ -197,8 +199,10 @@ static void wait_for_disk_io(BYTE pdrv) {
 }
 
 static bool disk_io_complete(uint8_t dev_addr, const tuh_msc_complete_data_t *cb_data) {
-  // a command that fails after submission completes with a failed or phase-error CSW
-  _disk_failed[dev_addr - 1] = (cb_data->csw == NULL || cb_data->csw->status != MSC_CSW_STATUS_PASSED);
+  // a command that fails after submission completes with a failed or phase-error CSW; a passed one with a residue moved
+  // less than the whole sectors asked for
+  const msc_csw_t *csw = cb_data->csw;
+  _disk_failed[dev_addr - 1] = (csw == NULL || csw->status != MSC_CSW_STATUS_PASSED || csw->data_residue != 0);
   _disk_busy[dev_addr - 1] = false;
   return true;
 }
