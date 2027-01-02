@@ -152,6 +152,12 @@ enum {
 };
 
 enum {
+  // With max_nak = 0, NAKs after which one handler call stops retrying; a later call resumes. A retry takes 4 SPI
+  // accesses, or more when it switches endpoints.
+  HANDLER_NAK_MAX = 32
+};
+
+enum {
   MAX_NAK_DEFAULT = 1 // Number of NAK per endpoint per usb frame to save CPU/SPI bus usage
 };
 
@@ -216,6 +222,7 @@ typedef struct {
     uint8_t hxfr;
   }sndfifo_owner;
 
+  uint8_t handler_nak_count; // NAKs seen by the current handler call, up to HANDLER_NAK_MAX
   bool xact_busy; // transaction in flight or handler owns starting the next one
   bool inited;    // from the end of a successful hcd_init() to hcd_deinit()
   bool hxfrdn_pending; // HXFR written, its HXFRDN not acknowledged yet
@@ -237,7 +244,7 @@ static OSAL_MUTEX_DEF(_spi_mutexdef);
 static osal_mutex_t _spi_mutex;
 #endif
 
-// max NAK before giving up in a frame. 0 means infinite NAKs
+// max NAK per endpoint before giving up in a frame. 0 means no per-endpoint limit, only HANDLER_NAK_MAX
 static tuh_configure_max3421_t _tuh_cfg = {
     .max_nak = MAX_NAK_DEFAULT,
     .cpuctl = 0, // default: INT pulse width = 10.6 us
@@ -274,7 +281,7 @@ static void max3421_spi_unlock(uint8_t rhport, bool in_isr) {
 }
 
 // Serializes a task-context interrupt handler (e.g. ESP32), which masking INT cannot stop once it runs, with task
-// work. ISR calls skip it: task-side code masks INT instead. With max_nak = 0, NAK retries can hold it indefinitely.
+// work. ISR calls skip it: task-side code masks INT instead. HANDLER_NAK_MAX bounds how long NAK retries hold it.
 static void handler_lock(bool in_isr) {
   if (!in_isr) {
     (void) osal_mutex_lock(_handler_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
@@ -488,8 +495,13 @@ static void free_ep(uint8_t daddr) {
 // Check if endpoint has a queued transfer and not reach max NAK in this frame
 TU_ATTR_ALWAYS_INLINE static inline bool is_ep_pending(max3421_ep_t const * ep) {
   uint8_t const state = ep->state;
-  return ep->packet_size && (state >= EP_STATE_ATTEMPT_1) &&
-         (_tuh_cfg.max_nak == 0 || state < EP_STATE_ATTEMPT_1 + _tuh_cfg.max_nak);
+  uint8_t max_nak = _tuh_cfg.max_nak;
+  if (max_nak == 0) {
+    // HXFRDN may be set again at every HIRQ read: past HANDLER_NAK_MAX only an endpoint without a NAK in this frame is
+    // left, so that the handler returns and a task waiting for _handler_mutex gets it
+    max_nak = (_hcd_data.handler_nak_count < HANDLER_NAK_MAX) ? EP_STATE_ATTEMPT_MAX : 1;
+  }
+  return ep->packet_size && (state >= EP_STATE_ATTEMPT_1) && (state < EP_STATE_ATTEMPT_1 + max_nak);
 }
 
 // Find the next pending endpoint using round-robin scheduling, starting from next endpoint.
@@ -1030,6 +1042,9 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
       if (EP_STATE_ATTEMPT_1 <= ep->state && ep->state < EP_STATE_ATTEMPT_MAX) {
         ep->state++;
       }
+      if (_hcd_data.handler_nak_count < HANDLER_NAK_MAX) {
+        _hcd_data.handler_nak_count++;
+      }
 
       max3421_ep_t * next_ep = find_next_pending_ep(ep);
       if (ep == next_ep) {
@@ -1129,6 +1144,8 @@ static void handle_int(uint8_t rhport, bool in_isr) {
   uint8_t hirq = reg_read(rhport, HIRQ_ADDR, in_isr) & _hcd_data.hien;
   if (!hirq) { return; }
   //  print_hirq(hirq);
+
+  _hcd_data.handler_nak_count = 0;
 
   if (hirq & HIRQ_FRAME_IRQ) {
     _hcd_data.frame_count++;
