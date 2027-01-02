@@ -67,16 +67,18 @@ TU_VERIFY_STATIC( sizeof(ohci_hcca_t) == 256, "size is not correct" );
 
 // common link item for gtd and itd for list travel
 typedef struct TU_ATTR_ALIGNED(16) {
-  uint32_t reserved[2];
+  uint32_t reserved;
+  void* reserved_ptr; // as in ohci_gtd_t, also with the 64-bit pointers of a unit test
   volatile uint32_t next;
   uint32_t reserved2;
 }ohci_td_item_t;
 
 typedef struct TU_ATTR_ALIGNED(GTD_ALIGN_SIZE) {
   // Word 0
-  uint32_t used                    : 1;
+  volatile uint32_t used           : 1;
   uint32_t index                   : 8; // endpoint index the gtd belongs to, or device address in case of control xfer
-  uint32_t                         : 9; // can be used
+  volatile uint32_t done           : 1; // was put on the done list since gtd_init()
+  uint32_t                         : 8; // can be used
   uint32_t buffer_rounding         : 1;
   uint32_t pid                     : 2;
   uint32_t delay_interrupt         : 3;
@@ -94,6 +96,7 @@ typedef struct TU_ATTR_ALIGNED(GTD_ALIGN_SIZE) {
   uint8_t* buffer_end;
 } ohci_gtd_t;
 TU_VERIFY_STATIC(sizeof(ohci_gtd_t) == GTD_ALIGN_SIZE, "size is not correct" );
+TU_VERIFY_STATIC(offsetof(ohci_gtd_t, next) == offsetof(ohci_td_item_t, next), "layout is not correct" );
 
 typedef union {
   struct {
@@ -107,8 +110,7 @@ typedef union {
     // HCD: make use of 5 reserved bits
     uint32_t used              : 1;
     uint32_t is_interrupt_xfer : 1;
-    uint32_t is_reclaiming     : 1;
-    uint32_t                   : 2;
+    uint32_t                   : 3;
   };
   uint32_t value;
 } ohci_ed_word0_t;
@@ -125,10 +127,10 @@ typedef union {
 TU_VERIFY_STATIC(sizeof(ohci_ed_word2_t) == 4, "size is not correct" );
 
 typedef struct TU_ATTR_ALIGNED(ED_ALIGN_SIZE) {
-  ohci_ed_word0_t w0; // Word 0
+  volatile ohci_ed_word0_t w0; // Word 0
   uint32_t td_tail; // Word 1
   volatile ohci_ed_word2_t td_head; // Word 2
-  uint32_t next; // Word 3
+  volatile uint32_t next; // Word 3
 } ohci_ed_t;
 TU_VERIFY_STATIC(sizeof(ohci_ed_t) == ED_ALIGN_SIZE, "size is not correct" );
 
@@ -178,12 +180,13 @@ typedef struct TU_ATTR_ALIGNED(256) {
   ohci_ed_t ed_pool[ED_MAX];
   ohci_gtd_t gtd_pool[GTD_MAX];
 
+  volatile uint32_t done_list; // retired TDs taken from the controller, not reported yet, the last completed first
+
   // extra data needed by TDs that can't fit in the TD struct
   gtd_extra_data_t gtd_extra_control[CFG_TUH_DEVICE_MAX + CFG_TUH_HUB + 1];
   gtd_extra_data_t gtd_extra[GTD_MAX];
 
   volatile uint16_t frame_number_hi;
-  volatile uint16_t reclaim_frame;
 } ohci_data_t;
 
 //--------------------------------------------------------------------+

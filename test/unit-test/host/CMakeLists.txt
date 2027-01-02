@@ -99,16 +99,30 @@ add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)
 # the driver stores DMA addresses in 32 bits; the test arms no transfer
 target_compile_options(test_ci_hs_sof PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
 
-# EHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
+# EHCI and OHCI fixture links encode native pointers in 32 bits. macOS cannot guarantee
 # low static addresses (in particular, Apple Silicon executables require PIE).
 if (APPLE)
-  message(STATUS "Skipping EHCI fixtures on macOS: static DMA addresses must fit in 32 bits.")
+  message(STATUS "Skipping EHCI and OHCI fixtures on macOS: static DMA addresses must fit in 32 bits.")
   # Register a skipped placeholder so CTest reports the skip instead of an
   # empty, silently passing run.
   add_test(NAME test_ehci_iso_skipped_on_macos COMMAND ${CMAKE_COMMAND} -E false)
   set_tests_properties(test_ehci_iso_skipped_on_macos PROPERTIES SKIP_RETURN_CODE 1 LABELS host)
   return()
 endif ()
+
+# Keep the simulated DMA memory of a fixture below 4 GiB
+function(host_test_low_addresses name)
+  target_compile_options(${name} PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
+  if (WIN32)
+    target_link_options(${name} PRIVATE -Wl,--image-base,0x400000,--disable-dynamicbase)
+  else ()
+    target_compile_options(${name} PRIVATE -fno-pie)
+    target_link_options(${name} PRIVATE -no-pie)
+  endif ()
+endfunction()
+
+add_host_test(test_ohci_close ${CMAKE_CURRENT_LIST_DIR}/ohci/test_close.c)
+host_test_low_addresses(test_ohci_close)
 
 foreach (variant IN ITEMS generic disabled enabled cached nohub)
   set(name test_ehci_iso_${variant})
@@ -129,12 +143,5 @@ foreach (variant IN ITEMS generic disabled enabled cached nohub)
   if (variant STREQUAL "generic")
     target_compile_definitions(${name} PRIVATE TEST_EHCI_GENERIC)
   endif ()
-  target_compile_options(${name} PRIVATE -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
-  # EHCI hardware links are 32-bit; keep simulated DMA memory below 4 GiB.
-  if (WIN32)
-    target_link_options(${name} PRIVATE -Wl,--image-base,0x400000,--disable-dynamicbase)
-  else ()
-    target_compile_options(${name} PRIVATE -fno-pie)
-    target_link_options(${name} PRIVATE -no-pie)
-  endif ()
+  host_test_low_addresses(${name})
 endforeach ()
