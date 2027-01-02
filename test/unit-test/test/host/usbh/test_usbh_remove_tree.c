@@ -10,6 +10,15 @@
 #define hcd_device_close    counted_hcd_device_close
 #define hcd_edpt_abort_xfer counted_hcd_edpt_abort_xfer
 #define hcd_edpt_close      weak_hcd_edpt_close
+#define hcd_port_reset      logged_hcd_port_reset
+#define hcd_port_reset_end  logged_hcd_port_reset_end
+#define tusb_time_millis_api test_time_millis
+
+#include <stdint.h>
+static uint32_t now_ms;
+static uint32_t test_time_millis(void) {
+  return now_ms;
+}
 
 // Include the production implementation to build a device tree and drive remove_device_tree() directly.
 #include "host/usbh.c"
@@ -67,6 +76,7 @@ enum {
   EV_XFER   = 1, // value: user_data of the completed request
   EV_UMOUNT = 2, // value: daddr
   EV_CLOSE  = 3, // value: daddr
+  EV_RESET  = 4, // value: 1 asserted, 0 ended
 };
 typedef struct {
   uint8_t       kind;
@@ -119,6 +129,7 @@ static bool    peer_close_ok;
 static uint8_t peer_ep_state_after_close;
 static uint8_t peer_abort_count;
 static bool    umount_task_tried;
+static bool    umount_port_reset_tried;
 static bool    dev_b_configured_after_task;
 
 void remove_tree_umount_observer(uint8_t daddr) {
@@ -155,6 +166,11 @@ void remove_tree_umount_observer(uint8_t daddr) {
     }
   }
   umount_count++;
+  if (umount_port_reset_tried) {
+    TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+    now_ms += 100;
+    (void) tuh_task_ext(0, false);
+  }
   if (umount_runs_task) {
     event_ready_in_umount = tuh_task_event_ready();
     (void) tuh_task_ext(0, false);
@@ -181,6 +197,16 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, const uint8_t setup_packet[8]
 void counted_hcd_device_close(uint8_t rhport, uint8_t daddr) {
   (void) rhport;
   hcd_device_close_count[daddr]++;
+}
+
+void logged_hcd_port_reset(uint8_t rhport) {
+  TEST_ASSERT_EQUAL(RHPORT, rhport);
+  log_event(EV_RESET, 1, XFER_RESULT_INVALID);
+}
+
+void logged_hcd_port_reset_end(uint8_t rhport) {
+  TEST_ASSERT_EQUAL(RHPORT, rhport);
+  log_event(EV_RESET, 0, XFER_RESULT_INVALID);
 }
 
 bool counted_hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
@@ -272,6 +298,8 @@ void setUp(void) {
   _usbh_controller_id = TUSB_INDEX_INVALID_8;
   event_count = 0;
   xfer_hook   = NULL;
+  now_ms      = 0;
+  umount_port_reset_tried = false;
   umount_xfer_tried = false;
   umount_xfer_ok    = false;
   umount_ep_state_after_xfer = 0xFF;
@@ -1138,4 +1166,209 @@ void test_deinit_umount_sync_xfer_is_refused(void) {
   TEST_ASSERT_EQUAL(0, setup_send_count);
   assert_removed(DEV_A);
   TEST_ASSERT_TRUE(tuh_connected(DEV_B));
+}
+
+//--------------------------------------------------------------------+
+// tuh_rhport_reset_bus()
+//--------------------------------------------------------------------+
+static void init_for_port_reset(void) {
+  _usbh_controller_id = RHPORT;
+  _usbh_q   = osal_queue_create(&_usbh_qdef);
+  _usbh_daq = osal_queue_create(&_usbh_daqdef);
+}
+
+static void assert_enumerating_root_port(void) {
+  TEST_ASSERT_EQUAL(0, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_EQUAL(RHPORT, _usbh_data.dev0_bus.rhport);
+  TEST_ASSERT_EQUAL(0, _usbh_data.dev0_bus.hub_addr);
+  TEST_ASSERT_EQUAL_PTR(enum_delay_async, _usbh_data.call_after.func);
+}
+
+static void run_task_at(uint32_t ms) {
+  now_ms = ms;
+  while (tuh_task_event_ready()) {
+    (void) tuh_task_ext(0, false);
+  }
+}
+
+// The port's devices are gone, their transfers ended, before the controller resets the bus; ending the reset
+// enumerates the port again. A transfer the reset interrupted leaves no endpoint busy.
+void test_port_reset_removes_devices_then_enumerates(void) {
+  init_for_port_reset();
+  attach(HUB_1, 0, 0);
+  attach(DEV_A, HUB_1, 1);
+  get_device(DEV_A)->ep_status[1][TUSB_DIR_IN] = TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED;
+  submit_in_flight(DEV_A, 0xA1);
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  TEST_ASSERT_EQUAL(0, event_count);
+  run_task_at(0);
+
+  TEST_ASSERT_EQUAL(2, event_count);
+  assert_event(0, EV_XFER, 0xA1);
+  assert_event(1, EV_UMOUNT, DEV_A);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[DEV_A]);
+  TEST_ASSERT_EQUAL(1, hcd_device_close_count[HUB_1]);
+  assert_removed(DEV_A);
+  assert_removed(HUB_1);
+  TEST_ASSERT_FALSE(usbh_edpt_busy(DEV_A, 0x81));
+
+  // the reset waits for the HCD to finish the closes, then lasts until its end is requested
+  run_task_at(PORT_RESET_CLOSE_DELAY_MS);
+  TEST_ASSERT_EQUAL(2, event_count);
+  run_task_at(PORT_RESET_CLOSE_DELAY_MS + 1);
+  TEST_ASSERT_EQUAL(3, event_count);
+  assert_event(2, EV_RESET, 1);
+  run_task_at(1000);
+  TEST_ASSERT_EQUAL(3, event_count);
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  run_task_at(1000);
+  TEST_ASSERT_EQUAL(4, event_count);
+  assert_event(3, EV_RESET, 0);
+  assert_enumerating_root_port();
+}
+
+// Requested before the task ran, both ends keep the shortest reset between them, and a second one is refused
+void test_port_reset_lasts_when_requested_at_once(void) {
+  init_for_port_reset();
+  TEST_ASSERT_FALSE(tuh_rhport_reset_bus(RHPORT, false)); // no reset to end
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+
+  const uint32_t asserted_ms = 500;
+  run_task_at(0);
+  run_task_at(asserted_ms);
+  TEST_ASSERT_EQUAL(1, event_count);
+  assert_event(0, EV_RESET, 1);
+  run_task_at(asserted_ms + ENUM_RESET_ROOT_DELAY_MS);
+  TEST_ASSERT_EQUAL(1, event_count);
+  run_task_at(asserted_ms + ENUM_RESET_ROOT_DELAY_MS + 1);
+  TEST_ASSERT_EQUAL(2, event_count);
+  assert_event(1, EV_RESET, 0);
+  assert_enumerating_root_port();
+  TEST_ASSERT_FALSE(tuh_rhport_reset_bus(RHPORT, false));
+}
+
+// A new reset requested while one waits for its end replaces it
+void test_port_reset_requested_again_is_not_ended_early(void) {
+  init_for_port_reset();
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  run_task_at(0);
+  run_task_at(100);
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+
+  run_task_at(200);
+  run_task_at(300);
+  run_task_at(1000);
+  TEST_ASSERT_EQUAL(2, event_count);
+  assert_event(0, EV_RESET, 1);
+  assert_event(1, EV_RESET, 1);
+}
+
+// A reset while the port is being debounced ends that enumeration: its debounce bit must not drop the new attach
+void test_port_reset_while_debouncing_enumerates(void) {
+  init_for_port_reset();
+  hcd_event_device_attach(RHPORT, false);
+  run_task_at(0);
+  assert_enumerating_root_port();
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  run_task_at(0);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+  TEST_ASSERT_NULL(_usbh_data.call_after.func);
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  run_task_at(100);
+  run_task_at(200);
+  assert_enumerating_root_port();
+}
+
+// An attach during the reset, already queued or new, would start an enumeration that resets the port itself and ends the
+// reset under way. The port enumerates after the reset instead
+void test_port_reset_holds_back_attach(void) {
+  init_for_port_reset();
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  hcd_event_device_attach(RHPORT, false);
+  run_task_at(0);
+  run_task_at(100);
+  _usbh_data.attach_debouncing_bm = 0;
+  hcd_event_device_attach(RHPORT, false);
+  for (uint32_t ms = 200; ms <= 2000; ms += 100) {
+    run_task_at(ms);
+  }
+  TEST_ASSERT_EQUAL(1, event_count);
+  assert_event(0, EV_RESET, 1);
+  TEST_ASSERT_EQUAL(TUSB_INDEX_INVALID_8, _usbh_data.enumerating_daddr);
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  run_task_at(2000);
+  TEST_ASSERT_EQUAL(2, event_count);
+  assert_event(1, EV_RESET, 0);
+  assert_enumerating_root_port();
+}
+
+// Another port initialized meanwhile becomes the active one: the reset stays with the port it was requested for
+void test_port_reset_keeps_its_port(void) {
+  init_for_port_reset();
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  _usbh_controller_id = RHPORT + 1;
+  TEST_ASSERT_FALSE(tuh_rhport_reset_bus(RHPORT + 1, true));
+  TEST_ASSERT_FALSE(tuh_rhport_reset_bus(RHPORT + 1, false));
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  run_task_at(0);
+  run_task_at(100);
+  run_task_at(200);
+  TEST_ASSERT_EQUAL(2, event_count); // the hcd stubs check the port
+  assert_event(0, EV_RESET, 1);
+  assert_event(1, EV_RESET, 0);
+  assert_enumerating_root_port();
+}
+
+static void reset_port_in_cb(const tuh_xfer_t *xfer) {
+  (void) xfer;
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, false));
+  TEST_ASSERT_EQUAL(0, umount_count);
+}
+
+// From a callback the removal waits until the callback has returned, and it does not need room in the event queue: a
+// blocking send there would have the usbh task wait for itself
+void test_port_reset_from_callback_with_full_queue(void) {
+  init_for_port_reset();
+  attach(DEV_A, 0, 0);
+  submit_in_flight(DEV_A, 0xA1);
+  xfer_hook = reset_port_in_cb;
+  hcd_event_xfer_complete(DEV_A, 0, 0, XFER_RESULT_STALLED, false);
+  const hcd_event_t wake = {.rhport = RHPORT, .event_id = USBH_EVENT_FUNC_CALL};
+  while (osal_queue_send(_usbh_q, &wake, false)) {}
+
+  run_task_at(0);
+  run_task_at(100);
+  run_task_at(200);
+
+  TEST_ASSERT_EQUAL(4, event_count);
+  TEST_ASSERT_EQUAL(EV_XFER, events[0].kind);
+  assert_event(1, EV_UMOUNT, DEV_A);
+  assert_event(2, EV_RESET, 1);
+  assert_event(3, EV_RESET, 0);
+  assert_enumerating_root_port();
+}
+
+// tuh_umount_cb() may run tuh_task(), a sync request does: the bus is not reset before the removal is over
+void test_port_reset_waits_for_the_removal(void) {
+  init_for_port_reset();
+  attach(DEV_A, 0, 0);
+  attach(DEV_B, 0, 0);
+  umount_port_reset_tried = true;
+
+  TEST_ASSERT_TRUE(tuh_rhport_reset_bus(RHPORT, true));
+  (void) tuh_task_ext(0, false);
+  run_task_at(now_ms + 100);
+
+  TEST_ASSERT_EQUAL(3, event_count);
+  assert_event(0, EV_UMOUNT, DEV_A);
+  assert_event(1, EV_UMOUNT, DEV_B);
+  assert_event(2, EV_RESET, 1);
 }

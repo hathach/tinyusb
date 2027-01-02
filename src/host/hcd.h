@@ -123,6 +123,7 @@ bool hcd_port_connect_status(uint8_t rhport);
 
 // Reset USB bus on the port. Return immediately, bus reset sequence may not be complete.
 // Some port would require hcd_port_reset_end() to be invoked after 10ms to complete the reset sequence.
+// usbh has closed every device on the port with hcd_device_close() before: there is no transfer to complete.
 void hcd_port_reset(uint8_t rhport);
 
 // Complete bus reset sequence, may be required by some controllers

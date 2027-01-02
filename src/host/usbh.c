@@ -233,6 +233,23 @@ typedef struct {
 // first chained request fits even after other tasks refilled the queue, see tuh_control_xfer()
 TU_FIFO_DEF(_usbh_pending_ctrl_q, (CFG_TUH_CONTROL_PENDING_QUEUE_SZ + 1) * sizeof(usbh_pending_ctrl_t), false);
 
+// hcd_rp2040.c cannot reset an attached device (#4168): once removed, it would not enumerate again
+#if TU_CHECK_MCU(OPT_MCU_RP2040) && !CFG_TUH_RPI_PIO_USB && !CFG_TUH_MAX3421
+  #define USBH_PORT_RESET_SUPPORTED 0
+#else
+  #define USBH_PORT_RESET_SUPPORTED 1
+#endif
+
+// A tuh_rhport_reset_bus() under way: recorded there, carried out by the usbh task
+typedef struct {
+  void (*process)(void);             // take the next step if it is due
+  bool (*due)(uint32_t* timeout_ms); // true if it is, else clamp *timeout_ms to the time left until then
+  uint8_t          rhport;
+  volatile uint8_t state;          // PORT_RESET_*
+  volatile bool    end;            // the reset is to be de-asserted
+  uint32_t         at_ms;          // when the wait of PORT_RESET_REMOVED or PORT_RESET_ASSERTED is over
+} usbh_port_reset_t;
+
 typedef struct {
   uint8_t enumerating_daddr;  // device address of the device being enumerated
   uint8_t enum_failed_child_daddr; // a failed hub child's address, kept taken until its port is disabled or it is
@@ -247,6 +264,10 @@ typedef struct {
   uint8_t task_depth;         // usbh task callbacks may run: usbh_task_run() or an inline EP0 abort, see tuh_deinit()
   uint8_t ctrl_abort_daddr;   // device of the EP0 abort recorded for the usbh task, TUSB_INDEX_INVALID_8 if none
   tuh_bus_info_t dev0_bus;    // bus info for dev0 in enumeration
+#if USBH_PORT_RESET_SUPPORTED
+  usbh_port_reset_t* volatile port_reset; // NULL if none. Only tuh_rhport_reset_bus() refers to what is behind it: an
+                                          // application that does not call it does not link that
+#endif
   usbh_ctrl_xfer_info_t ctrl_xfer_info; // control transfer
   usbh_call_after_t call_after;
   usbh_pending_ctrl_t enum_xfer; // the failed enumeration request enum_xfer_retry() sends again
@@ -398,6 +419,7 @@ TU_ATTR_ALWAYS_INLINE static inline usbh_class_driver_t const *get_driver(uint8_
 static void enum_new_device(hcd_event_t* event);
 static void enum_delay_async(uintptr_t state);
 static void process_remove_event(hcd_event_t *event);
+static void remove_root_port(uint8_t rhport);
 static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port);
 
@@ -474,6 +496,21 @@ TU_ATTR_ALWAYS_INLINE static inline bool deadline_clamp(uint32_t at_ms, uint32_t
     *timeout_ms = (uint32_t) remain_ms;
   }
   return false;
+}
+
+// Read once by each caller: another task may ask while the usbh task ends the reset
+TU_ATTR_ALWAYS_INLINE static inline const usbh_port_reset_t* port_reset_get(void) {
+#if USBH_PORT_RESET_SUPPORTED
+  return _usbh_data.port_reset;
+#else
+  return NULL;
+#endif
+}
+
+// true if the reset has a step to take now, else clamp *timeout_ms to the time left until it has
+TU_ATTR_ALWAYS_INLINE static inline bool port_reset_due(uint32_t* timeout_ms) {
+  const usbh_port_reset_t* reset = port_reset_get();
+  return reset != NULL && reset->due(timeout_ms);
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool hcd_edpt_xfer_traced(uint8_t rhport, uint8_t daddr, uint8_t ep_addr,
@@ -580,16 +617,6 @@ tusb_speed_t tuh_speed_get(uint8_t daddr) {
 
 bool tuh_rhport_is_active(uint8_t rhport) {
   return _usbh_controller_id == rhport;
-}
-
-bool tuh_rhport_reset_bus(uint8_t rhport, bool active) {
-  TU_VERIFY(tuh_rhport_is_active(rhport));
-  if (active) {
-    hcd_port_reset(rhport);
-  } else {
-    hcd_port_reset_end(rhport);
-  }
-  return true;
 }
 
 //--------------------------------------------------------------------+
@@ -747,10 +774,8 @@ bool tuh_deinit(uint8_t rhport) {
     return true;
   }
 
-  // remove all devices on this rhport, dev0 included, as an unplug of the whole port does, while the controller is up
-  hcd_event_t remove_event = { .rhport = rhport, .event_id = HCD_EVENT_DEVICE_REMOVE }; // hub_addr = hub_port = 0
   _usbh_data.deinit_teardown = true;
-  process_remove_event(&remove_event);
+  remove_root_port(rhport); // while the controller is up
   _usbh_data.deinit_teardown = false;
 
   // deinit host controller
@@ -786,6 +811,11 @@ bool tuh_task_event_ready(void) {
     return true;
   }
 
+  uint32_t timeout_ms = 0;
+  if (port_reset_due(&timeout_ms)) {
+    return true;
+  }
+
   if (_usbh_data.call_after.func && deadline_passed(_usbh_data.call_after.at_ms)) {
     return true;
   }
@@ -803,7 +833,14 @@ bool tuh_task_event_ready(void) {
 static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
   (void) in_isr; // only a hub defers attaches
   switch (event->event_id) {
-    case HCD_EVENT_DEVICE_ATTACH:
+    case HCD_EVENT_DEVICE_ATTACH: {
+      const usbh_port_reset_t* reset = port_reset_get();
+      if (reset != NULL && reset->rhport == event->rhport) {
+        // its enumeration would reset the port too and so end this reset, which enumerates the port itself afterwards
+        TU_LOG_USBH("[%u:] USBH Attach dropped, port in reset\r\n", event->rhport);
+        break;
+      }
+
       // Should we miss the hub detach event due to high traffic, Or due to physical debouncing, some devices can
       // cause multiple attaches (actually reset) without a detached event.
       // Force remove currently mounted with the same bus info (rhport, hub addr, hub port) if exists
@@ -827,6 +864,7 @@ static bool usbh_process_event(hcd_event_t* event, bool in_isr) {
       }
 #endif
       break;
+    }
 
     case HCD_EVENT_DEVICE_REMOVE:
       TU_LOG_USBH("[%u:%u:%u] USBH Device Removed\r\n", event->rhport, event->connection.hub_addr, event->connection.hub_port);
@@ -971,6 +1009,10 @@ static bool usbh_task_loop(uint32_t timeout_ms, bool in_isr, bool stoppable) {
   #endif
 
     control_xfer_process_abort();
+    const usbh_port_reset_t* reset = port_reset_get();
+    if (reset != NULL) {
+      reset->process();
+    }
 
     // Process call_after_ms function if ms is reached
     tusb_defer_func_t after_cb = _usbh_data.call_after.func;
@@ -986,6 +1028,8 @@ static bool usbh_task_loop(uint32_t timeout_ms, bool in_isr, bool stoppable) {
       // next run carries them out
       timeout_ms = 0;
     }
+
+    (void) port_reset_due(&timeout_ms); // also one a callback above requested
 
     // a request control_xfer_start_next() failed may schedule a function from its callback too
     if (_usbh_data.call_after.func != NULL) {
@@ -2038,6 +2082,12 @@ static void process_remove_event(hcd_event_t *event) {
   remove_device_tree(event->rhport, event->connection.hub_addr, event->connection.hub_port);
 }
 
+// Remove every device on the root port, dev0 included, as an unplug of the port does
+static void remove_root_port(uint8_t rhport) {
+  hcd_event_t event = {.rhport = rhport, .event_id = HCD_EVENT_DEVICE_REMOVE}; // hub_addr = hub_port = 0
+  process_remove_event(&event);
+}
+
 // mark every device remove_device_tree() will visit, nested downstream hubs included: a callback that drives
 // tuh_task() may deliver a completion for any of them, which its driver must see as unplugged
 static void mark_device_tree_removing(uint8_t rhport, uint8_t hub_addr, uint8_t hub_port) {
@@ -2146,6 +2196,8 @@ static void remove_device_tree(uint8_t rhport, uint8_t hub_addr, uint8_t hub_por
 //--------------------------------------------------------------------+
 enum {                                      // USB 2.0 specs 7.1.7 for timing
   ENUM_DEBOUNCING_DELAY_MS           = 150, // T(ATTDB)  minimum 100 ms for stable connection
+  PORT_RESET_CLOSE_DELAY_MS          = 2,   // dwc2 halts a closed periodic DMA channel only at the end of the next
+                                            // frame (Programming Guide 3.5), and a port in reset has no frames
   ENUM_RESET_ROOT_DELAY_MS           = 60,  // T(DRSTr)  minimum 50 ms; i.MX RT needs 60 to let its 55 ms reset finish
   ENUM_RESET_ROOT_POST_DELAY_MS      = CFG_TUH_ENUM_RESET_ROOT_POST_DELAY_MS, // delay after root port reset before getting speed/status
   ENUM_RESET_HUB_DELAY_MS            = 20,  // T(DRST)   10-20 ms for hub reset
@@ -2350,6 +2402,109 @@ static void enum_new_device(hcd_event_t *event) {
   _usbh_data.enum_gen++;
   usbh_defer_func_ms_async(ENUM_DEBOUNCING_DELAY_MS, enum_delay_async, ENUM_AFTER_DEBOUNCING_DELAY);
 }
+
+//--------------------------------------------------------------------+
+// Root port reset
+//--------------------------------------------------------------------+
+#if USBH_PORT_RESET_SUPPORTED
+enum {
+  PORT_RESET_REQUESTED,
+  PORT_RESET_REMOVING, // the port's devices are being removed; their callbacks may run tuh_task()
+  PORT_RESET_REMOVED,  // wait for the HCD to finish closing them
+  PORT_RESET_ASSERTED, // wait for the request to end it and for the end of the shortest reset
+};
+
+static void port_reset_step(void);
+static bool port_reset_step_due(uint32_t* timeout_ms);
+static usbh_port_reset_t _port_reset = {.process = port_reset_step, .due = port_reset_step_due};
+
+static bool port_reset_step_due(uint32_t* timeout_ms) {
+  switch (_port_reset.state) {
+    case PORT_RESET_REQUESTED:
+      *timeout_ms = 0;
+      return true;
+
+    case PORT_RESET_REMOVED:
+      return deadline_clamp(_port_reset.at_ms, timeout_ms);
+
+    case PORT_RESET_ASSERTED:
+      return _port_reset.end && deadline_clamp(_port_reset.at_ms, timeout_ms);
+
+    default:
+      return false;
+  }
+}
+
+// The reset puts the device back to address 0, unconfigured, and no HCD completes the transfers it interrupts: hence
+// the removal first
+static void port_reset_step(void) {
+  uint32_t timeout_ms = 0;
+  if (!port_reset_step_due(&timeout_ms)) {
+    return;
+  }
+  const uint8_t rhport = _port_reset.rhport;
+
+  switch (_port_reset.state) {
+    case PORT_RESET_REQUESTED:
+      _port_reset.state = PORT_RESET_REMOVING;
+      remove_root_port(rhport);
+      _port_reset.at_ms = tusb_time_millis_api() + PORT_RESET_CLOSE_DELAY_MS + 1;
+      _port_reset.state = PORT_RESET_REMOVED;
+      break;
+
+    case PORT_RESET_REMOVED:
+      hcd_port_reset(rhport);
+      _port_reset.at_ms = tusb_time_millis_api() + ENUM_RESET_ROOT_DELAY_MS + 1;
+      _port_reset.state = PORT_RESET_ASSERTED;
+      break;
+
+    default: { // PORT_RESET_ASSERTED
+      (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+      // false: another task has just requested a new reset
+      const bool ending = (_port_reset.state == PORT_RESET_ASSERTED && _port_reset.end);
+      if (ending) {
+        _usbh_data.port_reset = NULL;
+      }
+      (void) osal_mutex_unlock(_usbh_mutex);
+      if (ending) {
+        hcd_port_reset_end(rhport);
+        // enumerate what is on the port, if anything. Not queued: the usbh task must not wait on its own full queue
+        hcd_event_t attach_event = {.rhport = rhport, .event_id = HCD_EVENT_DEVICE_ATTACH};
+        _usbh_data.attach_debouncing_bm |= TU_BIT(rhport);
+        (void) usbh_process_event(&attach_event, false);
+      }
+      break;
+    }
+  }
+}
+
+bool tuh_rhport_reset_bus(uint8_t rhport, bool active) {
+  TU_VERIFY(tuh_inited() && !_usbh_data.deinit_teardown);
+
+  (void) osal_mutex_lock(_usbh_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  const bool under_way = (_usbh_data.port_reset != NULL);
+  const bool accepted  = under_way ? (_port_reset.rhport == rhport) : (active && tuh_rhport_is_active(rhport));
+  if (accepted) {
+    if (active && _port_reset.state != PORT_RESET_REMOVING) {
+      _port_reset.state = PORT_RESET_REQUESTED;
+    }
+    _port_reset.rhport    = rhport;
+    _port_reset.end       = !active;
+    _usbh_data.port_reset = &_port_reset;
+  }
+  (void) osal_mutex_unlock(_usbh_mutex);
+
+  TU_VERIFY(accepted);
+  usbh_wake_task();
+  return true;
+}
+#else
+bool tuh_rhport_reset_bus(uint8_t rhport, bool active) {
+  (void) rhport;
+  (void) active;
+  return false;
+}
+#endif
 
 // process device enumeration
 static void process_enumeration(tuh_xfer_t *xfer) {
