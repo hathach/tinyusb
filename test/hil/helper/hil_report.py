@@ -362,9 +362,11 @@ def write_report(report_dir: Path, doc: dict, termination: str = 'completed') ->
     _publish(report_dir, doc, termination, accumulate=False)
 
 
-def _already_aborted(doc: dict) -> bool:
-    """Whether THIS attempt already recorded how it ended."""
-    return '**HIL run ab' in doc.get('caveat', '')
+def _already_aborted(report_dir: Path) -> bool:
+    """Whether the report in `report_dir` records a run cut short: aborted, interrupted or timed out. One without
+    `_hil`, from before terminations were recorded, does not count."""
+    meta = core().read_current(report_dir, schema()).meta or {}
+    return meta.get('termination') in ('aborted', 'timeout')
 
 
 def mark_report_no_boards(report_dir: Path, msg: str, fresh: bool = True) -> None:
@@ -386,14 +388,14 @@ def mark_report_aborted(report_dir: Path, msg: str, fresh: bool = True) -> None:
 
 def _mark_report(report_dir: Path, caveat: str, termination: str, fresh: bool) -> None:
     try:
-        doc, _ = _load(report_dir)
-        if not fresh and termination == 'no-boards' and _already_aborted(doc):
+        if not fresh and termination == 'no-boards' and _already_aborted(report_dir):
             # SKILL.md gives the two notices OPPOSITE rules, and an abort outranks a
             # filter that matched nothing -- do not overwrite the record of a failed run.
             # Only while ACCUMULATING, though: this runs before the fresh wipe, so guarding
             # a fresh run would leave the previous attempt's rows AND its abort notice
             # published as this run's.
             return
+        doc, _ = _load(report_dir)
         # A fresh run carries NOTHING from the prior sidecar -- rows and scope alike,
         # matching accumulate_report, which builds from an empty prior when fresh.
         # Resetting only rows republished a stale scope line under this run's notice,

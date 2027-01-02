@@ -708,7 +708,7 @@ class FailedCleanup(LockDir):
         patch(self, hil_test, 'test_board', board_task)
         rows = []
         with mock.patch.object(os, 'cpu_count', return_value=1):
-            hil_test.run_boards([self.board, {'name': 'next'}], time.monotonic() + 60, rows, 'seed')
+            hil_test.run_boards([self.board, {'name': 'next'}], time.monotonic() + 60, rows, 'seed', [])
         self.assertEqual([(r[0], r[1]) for r in rows], [(self.board['name'], 2), ('next', 0)])
         self.assert_logged()
 
@@ -1041,7 +1041,7 @@ class Verdicts(LockDir):
             return (board['name'], 0, [], [], _gap_in_worker(BOARD))
         patch(self, hil_test, 'test_board', gap)
         rows = []
-        hil_test.run_boards([{'name': 'b'}], time.monotonic() + 30, rows, 'seed')
+        hil_test.run_boards([{'name': 'b'}], time.monotonic() + 30, rows, 'seed', [])
         self.assertEqual(rows[0][0], 'b')
         self.assertNotEqual(rows[0][4], os.getpid())
         taken = []

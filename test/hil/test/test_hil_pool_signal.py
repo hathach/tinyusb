@@ -15,8 +15,10 @@ import subprocess
 import sys
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(TEST_DIR))
@@ -79,9 +81,9 @@ if window == 'parent':    # the run held between a board's fork and its enrolmen
 signal.signal(signal.SIGINT, signal.SIG_IGN if sigint == 'ignore' else signal.default_int_handler)
 hil_test.test_board = task
 rows = []
-with hil_test._sigterm_as_interrupt():
+with hil_test._interrupts_deferred() as interrupts:
     try:
-        hil_test.run_boards([{'name': 'b'}], time.monotonic() + 60, rows, 'seed')
+        hil_test.run_boards([{'name': 'b'}], time.monotonic() + 60, rows, 'seed', interrupts)
     except KeyboardInterrupt as e:   # main's partial report, after the stop
         code = 128 + getattr(e, 'signum', signal.SIGINT)
         mark('reported', repr(rows) + ' ' + read('cleaned'))
@@ -91,7 +93,8 @@ with hil_test._sigterm_as_interrupt():
 
 # main() itself over two fake boards, run at once: 'done' finishes while 'cut' is mid-battery, and cut's
 # cleanup outlasts the stop grace. The run's SIGTERM lands as done's row is taken ('taken'), or the test
-# sends it while done's process is stopped after writing only its result's header ('partial'). In 'spec'
+# sends it while done's process is stopped after writing only its result's header ('partial'). 'again' is
+# 'taken' with a SIGINT on each side of the report: before it and before the bounded exit. In 'spec'
 # and 'report' both boards finish, cut failed, and the SIGTERM lands as that file is written.
 MAIN = r'''
 import json, os, signal, struct, sys, time
@@ -149,8 +152,17 @@ def sigterm_as_the_row_is_taken(frame, event, arg):
         (out / 'signalled').write_text(str(time.monotonic()))
         os.kill(os.getpid(), signal.SIGTERM)
     return sigterm_as_the_row_is_taken
-if mode == 'taken':
+if mode in ('taken', 'again'):
     sys.settrace(sigterm_as_the_row_is_taken)
+
+def sigint_first(call):
+    def signalled(*args, **kw):
+        os.kill(os.getpid(), signal.SIGINT)
+        return call(*args, **kw)
+    return signalled
+if mode == 'again':
+    hil_test._abort_report = sigint_first(hil_test._abort_report)
+    hil_test._exit_past_left_boards = sigint_first(hil_test._exit_past_left_boards)
 
 def sigterm_first(write):
     def signalled(*args, **kw):
@@ -211,7 +223,8 @@ class FakeBoards(unittest.TestCase):
         patch(self, hil_test, 'log_line', lambda msg: None)
         patch(self, os, 'cpu_count', lambda: width)
         self.rows = []
-        hil_test.run_boards(boards, deadline, self.rows, 'seed')
+        with hil_test._interrupts_deferred() as interrupts:
+            hil_test.run_boards(boards, deadline, self.rows, 'seed', interrupts)
         return self.rows
 
 
@@ -266,6 +279,12 @@ class ABoardResult(FakeBoards):
         self.assertEqual(self.run_boards([{'name': 'big'}], time.monotonic() + 30, lambda board: row), [row])
 
 
+class NeedsTwoArguments(Exception):
+    """Pickles, but its one stored argument does not rebuild it."""
+    def __init__(self, board, why):
+        super().__init__(f'{board}: {why}')
+
+
 class ABoardProcessThatDies(FakeBoards):
     def test_is_a_failed_row_at_once_and_the_run_goes_on(self):
         def task(board):
@@ -282,6 +301,22 @@ class ABoardProcessThatDies(FakeBoards):
         self.assertEqual(died[3], [('dies-a', {hil_report.RUN_ABORTED_CELL: cell}, None),
                                    ('dies-b', {hil_report.RUN_ABORTED_CELL: cell}, None)])
         self.assertEqual(sorted(r[0] for r in rows), ['dies', 'next'])
+
+    @unittest.skipUnless(hasattr(signal, 'SIGRTMIN'), 'requires real-time signals')
+    def test_by_a_signal_without_a_name_is_a_failed_row_too(self):
+        def task(board):
+            if board['name'] == 'dies':
+                os.kill(os.getpid(), signal.SIGRTMIN + 1)
+            return (board['name'], 0, [], [], None)
+        rows = self.run_boards([{'name': 'dies'}, {'name': 'next'}], time.monotonic() + 60, task, width=1)
+        self.assertEqual([(r[0], r[1]) for r in rows], [('dies', 1), ('next', 0)])
+        self.assertIn(f'killed by signal {signal.SIGRTMIN + 1}', rows[0][3][0][1][hil_report.RUN_ABORTED_CELL])
+
+    def test_an_exception_that_cannot_be_rebuilt_is_named(self):
+        def task(board):
+            raise NeedsTwoArguments(board['name'], 'no answer')
+        with self.assertRaisesRegex(RuntimeError, 'NeedsTwoArguments: b: no answer'):
+            self.run_boards([{'name': 'b'}], time.monotonic() + 60, task)
 
     def test_killed_holding_the_print_lock_never_stalls_the_other_boards_logging(self):
         tmp = TemporaryDirectory()
@@ -422,9 +457,11 @@ class AnInterruptedMain(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not group_left(run.pid)), f'processes outlived the run: {group_left(run.pid)}')
 
     def test_a_sigterm_as_a_row_is_taken_keeps_it_and_exits_past_the_cleaning_board(self):
-        run = self.main('taken')
-        self.assert_reported(run, ['done'], '--accumulate -b cut')
-        self.assert_boards_end_on_their_own(run)
+        for mode in ('taken', 'again'):
+            with self.subTest(mode):
+                run = self.main(mode)
+                self.assert_reported(run, ['done'], '--accumulate -b cut')
+                self.assert_boards_end_on_their_own(run)
 
     def test_a_board_stopped_mid_result_never_holds_up_the_runs_report(self):
         run = self.main('partial')
@@ -448,13 +485,155 @@ class AnInterruptedMain(unittest.TestCase):
                 self.assertEqual((self.out / 'rig.json.failed').read_text(), '--accumulate -b cut -bt cut:device/cdc_msc')
 
 
-class SigtermAsInterrupt(unittest.TestCase):
-    def test_the_runs_sigterm_unwinds_with_its_signal_and_its_handler_goes_with_the_run(self):
-        before = signal.getsignal(signal.SIGTERM)
-        with self.assertRaises(hil_test.RunInterrupted) as cm, hil_test._sigterm_as_interrupt():
-            signal.raise_signal(signal.SIGTERM)
+class AnInterruptInTheParentsCleanup(FakeBoards):
+    """run_boards stopping its boards: a signal at any point of it lets the stop finish, then ends the run."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.survives = False
+        patch(self, hil_test, '_left_running', [])
+        # a suite started in the background inherits it ignored
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+
+    def task(self, board):
+        if board['name'] == 'raises':
+            assert wait_for((self.out / 'started').exists), 'the other board never started'
+            raise ValueError('ends the run')
+        try:
+            (self.out / 'started').touch()
+            time.sleep(30)
+        finally:
+            if self.point == 'during':
+                os.kill(os.getppid(), signal.SIGTERM)
+                time.sleep(0.2)
+            if self.survives:
+                wait_for((self.out / 'release').exists)
+            (self.out / 'cleaned').touch()
+
+    @contextmanager
+    def surviving_board(self):
+        """The stopped board stays in its cleanup until the block ends, however late the run gets to it."""
+        self.survives = True
+        try:
+            yield
+        finally:
+            (self.out / 'release').touch()
+            for left in hil_test._left_running:
+                left.proc.join(10)
+
+    def stop_with_a_signal(self, point, grace=60, left=60):
+        """The RunInterrupted of run_boards, its SIGTERM delivered at `point` of the stop that a board's exception
+        began, or the pool guard with no time `left`."""
+        self.point = point
+        stop = hil_test._stop_boards
+
+        def signalled(live, out):
+            if point == 'before':
+                signal.raise_signal(signal.SIGTERM)
+            stop(live, out)
+            if point == 'after':
+                signal.raise_signal(signal.SIGTERM)
+        with mock.patch.object(hil_test, '_stop_boards', signalled), \
+             mock.patch.object(hil_test, 'STOP_GRACE_S', grace), \
+             self.assertRaises(hil_test.RunInterrupted) as cm:
+            self.run_boards([{'name': 'raises'}, {'name': 'slow'}], time.monotonic() + left, self.task)
         self.assertEqual(cm.exception.signum, signal.SIGTERM)
-        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+        return cm.exception
+
+    def test_the_boards_are_stopped_and_the_signal_ends_the_run(self):
+        for point in ('before', 'during', 'after'):
+            with self.subTest(point):
+                self.stop_with_a_signal(point)
+                self.assertTrue((self.out / 'cleaned').exists(), 'the board outlived the run')
+                self.assertEqual(hil_test._left_running, [])
+                for mark in ('started', 'cleaned'):
+                    (self.out / mark).unlink()
+
+    def test_the_interrupt_keeps_the_failure_that_began_the_stop(self):
+        for point in ('before', 'after'):
+            for left, failure in ((60, ValueError), (-1, hil_test.PoolGuardExpired)):
+                with self.subTest(point=point, failure=failure.__name__):
+                    self.assertIs(type(self.stop_with_a_signal(point, left=left).__cause__), failure)
+
+    def test_a_survivor_is_accounted_for(self):
+        with self.surviving_board():
+            self.stop_with_a_signal('before', grace=0.1)
+            (left,) = hil_test._left_running
+            self.assertEqual(left.board['name'], 'slow')
+
+    def test_a_survivor_is_accounted_for_without_its_warning(self):
+        self.point = ''
+        with self.surviving_board():
+            with mock.patch.object(hil_test, 'STOP_GRACE_S', 0.1), \
+                 mock.patch.object(hil_test, 'print', side_effect=BrokenPipeError, create=True), \
+                 self.assertRaises(BrokenPipeError):
+                self.run_boards([{'name': 'raises'}, {'name': 'slow'}], time.monotonic() + 60, self.task)
+            (left,) = hil_test._left_running
+            self.assertEqual(left.board['name'], 'slow')
+
+    def test_a_second_interrupt_as_the_boards_are_stopped_cuts_nothing_short(self):
+        def interrupts(board):
+            try:
+                os.kill(os.getppid(), signal.SIGINT)
+                time.sleep(30)
+            finally:
+                (self.out / 'cleaned').touch()
+        stop = hil_test._stop_boards
+
+        def interrupted(live, out):
+            signal.raise_signal(signal.SIGINT)
+            stop(live, out)
+        with mock.patch.object(hil_test, '_stop_boards', interrupted), \
+             self.assertRaises(hil_test.RunInterrupted) as cm:
+            self.run_boards([{'name': 'b'}, {'name': 'never'}], time.monotonic() + 60, interrupts, width=1)
+        self.assertEqual(cm.exception.signum, signal.SIGINT)
+        self.assertEqual(self.rows, [])
+        self.assertTrue((self.out / 'cleaned').exists(), 'the board outlived the run')
+
+    def test_an_interrupt_as_boards_are_enrolled_starts_no_other(self):
+        started, enroll, blocked = [], hil_test._BoardProcess.__init__, hil_test._interrupts_blocked
+
+        def enrolled(process, board, *args):
+            started.append(board['name'])
+            enroll(process, board, *args)
+            if point == 'during':
+                signal.raise_signal(signal.SIGINT)
+
+        def blocking():
+            if point == 'between' and started:
+                signal.raise_signal(signal.SIGINT)
+            return blocked()
+        for point in ('during', 'between'):
+            started.clear()
+            with self.subTest(point), \
+                 mock.patch.object(hil_test._BoardProcess, '__init__', enrolled), \
+                 mock.patch.object(hil_test, '_interrupts_blocked', blocking), \
+                 self.assertRaises(hil_test.RunInterrupted) as cm:
+                self.run_boards([{'name': n} for n in 'abcd'], time.monotonic() + 60, lambda board: time.sleep(30))
+            self.assertEqual(started, ['a'], point)
+            self.assertIsNone(cm.exception.__cause__, 'no failure came first')
+
+    def test_an_ignored_sigint_stays_ignored(self):
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.SIG_IGN))
+
+        def task(board):
+            os.kill(os.getppid(), signal.SIGINT)
+            return (board['name'], 0, [], [], None)
+        self.assertEqual(len(self.run_boards([{'name': 'b'}], time.monotonic() + 60, task)), 1)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+
+
+class InterruptsDeferred(unittest.TestCase):
+    def test_one_recorded_ends_the_run_once_it_is_over(self):
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        over = []
+        with self.assertRaises(KeyboardInterrupt), hil_test._interrupts_deferred() as interrupts:
+            signal.raise_signal(signal.SIGINT)
+            over.append(list(interrupts))
+        self.assertEqual(over, [[signal.SIGINT]])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
 
 if __name__ == '__main__':

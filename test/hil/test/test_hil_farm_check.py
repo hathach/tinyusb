@@ -15,7 +15,7 @@ import threading
 import time
 import types
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -207,6 +207,28 @@ class Reset(unittest.TestCase):
     def test_a_failed_reset_is_returned_for_the_engine_to_fail(self):
         patch(self, hil_flash, 'reset_primitive', lambda name: lambda board, run: op(rc=1, stdout='Error: no target'))
         self.assertEqual(farm_profile.reset(context(self), STLINK).returncode, 1)
+
+    def test_a_failure_to_record_what_is_open_keeps_the_resets_own(self):
+        def lost(ctx, board):
+            raise ImportError('agentrc changed under this run')
+        patch(self, farm_profile, '_retain', lost)
+        printed = io.StringIO()
+        with redirect_stdout(printed), self.assertRaises(RuntimeError) as cm:
+            farm_profile.reset(context(self, stdout='ST-LINK SN  : P\n'), STLINK)
+        self.assertEqual(cm.exception.operation.returncode, 0)
+        self.assertIn('open operations not recorded', printed.getvalue())
+        self.assertIn('agentrc changed under this run', printed.getvalue())
+        for returned in (op(rc=0, stdout=CONTACT), op(rc=1, stdout='Error: no target')):
+            patch(self, hil_flash, 'reset_primitive', lambda name: lambda board, run: returned)
+            with self.assertRaises(ImportError) as cm:
+                farm_profile.reset(context(self), STLINK)
+            self.assertIs(cm.exception.operation, returned)
+
+        def interrupted(board, run):
+            raise KeyboardInterrupt
+        patch(self, hil_flash, 'reset_primitive', lambda name: interrupted)
+        with self.assertRaises(KeyboardInterrupt):
+            farm_profile.reset(context(self), STLINK)
 
     def test_lm4flash_has_no_reset_and_starts_nothing(self):
         ctx = context(self)

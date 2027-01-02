@@ -105,13 +105,22 @@ def reset(ctx, board: dict):
     reset_fn = hil_flash.rom_reset_esptool if name == 'esptool' else hil_flash.reset_primitive(name)
     if reset_fn is None:
         return None
+    op = failure = None
     try:
         op = reset_fn(board, run=functools.partial(ctx.run, verbose=ctx.args.verbose))
-    finally:
+        # hil_flash's judged failure (`.problem`), else a reset that exited 0 without the target's answer
+        if why := getattr(op, 'problem', '') or op.returncode == 0 and hil_util.provider().reset_problem(name, op):
+            failure = RuntimeError(why)
+            failure.operation = op
+    except BaseException as e:  # noqa: BLE001 - raised below, once what is open is recorded
+        failure = e
+    try:
         _retain(ctx, board)
-    # hil_flash's judged failure (`.problem`), else a reset that exited 0 without the target's answer
-    if why := getattr(op, 'problem', '') or op.returncode == 0 and hil_util.provider().reset_problem(name, op):
-        e = RuntimeError(why)
-        e.operation = op
-        raise e
+    except Exception as lost:   # e.g. agentrc's source changed under the run
+        print(f'warning: {board["name"]}: open operations not recorded: {lost!r}', flush=True)
+        if failure is None:
+            lost.operation = op
+            raise
+    if failure:
+        raise failure
     return op
