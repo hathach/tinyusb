@@ -617,7 +617,7 @@ function(family_add_tinyusb TARGET OPT_MCU)
   endif ()
 endfunction()
 
-# Add bin/hex output
+# Add bin/hex output; GNU/Clang objcopy options for the .bin alone in OBJCOPY_BIN_OPTION
 function(family_add_bin_hex TARGET)
   if (CMAKE_C_COMPILER_ID STREQUAL "IAR")
     add_custom_command(TARGET ${TARGET} POST_BUILD
@@ -626,7 +626,7 @@ function(family_add_bin_hex TARGET)
       VERBATIM)
   else()
     add_custom_command(TARGET ${TARGET} POST_BUILD
-      COMMAND ${CMAKE_OBJCOPY} -Obinary $<TARGET_FILE:${TARGET}> $<TARGET_FILE_DIR:${TARGET}>/${TARGET}.bin
+      COMMAND ${CMAKE_OBJCOPY} -Obinary ${OBJCOPY_BIN_OPTION} $<TARGET_FILE:${TARGET}> $<TARGET_FILE_DIR:${TARGET}>/${TARGET}.bin
       COMMAND ${CMAKE_OBJCOPY} -Oihex $<TARGET_FILE:${TARGET}> $<TARGET_FILE_DIR:${TARGET}>/${TARGET}.hex
       VERBATIM)
   endif()
