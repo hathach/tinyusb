@@ -21,7 +21,7 @@ static void record_complete(uint8_t daddr, bool in_isr);
   ((void)(ep_addr), (void)(len), (void)(result), record_complete(daddr, in_isr))
 
 // Reads of the HCCA through this hook let the simulated time pass, as register accesses do
-#define hcd_dcache_uncached(x) _Generic((x), ohci_hcca_t*: (hc_access(), (x)), default: (x))
+#define hcd_dcache_uncached(x) ((x) + (sizeof(*(x)) == sizeof(ohci_hcca_t) ? (hc_access(), 0) : 0))
 #include "portable/ohci/ohci.c"
 #include "../hcd_fixture.h"
 
