@@ -149,7 +149,9 @@ bool tuc_pd_data_received_cb(uint8_t rhport, pd_header_t const* header, uint8_t 
           .give_back_flag = 0, // exteremum is max
           .object_position = selected_pos,
       };
-      tuc_msg_request(rhport, &rdo);
+      if (!tuc_msg_request(rhport, &rdo)) {
+        printf("PD Request not sent: port busy or detached\r\n");
+      }
 
       break;
     }
