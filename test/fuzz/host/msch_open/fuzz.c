@@ -30,10 +30,8 @@
     }                                                                                   \
   } while (0)
 
-static const uint8_t *span_begin;
-static const uint8_t *span_end;
-static uint8_t        open_count;
-static uint8_t        opened_addr[2];
+static uint8_t              open_count;
+static tusb_desc_endpoint_t opened[2];
 
 // past the class-specific and companion descriptors that follow an endpoint, up to the next standard one
 static const uint8_t *skip_endpoint_extensions(const uint8_t *p, const uint8_t *end) {
@@ -44,15 +42,21 @@ static const uint8_t *skip_endpoint_extensions(const uint8_t *p, const uint8_t *
   return p;
 }
 
+// usbh.c opens a copy of the descriptor, in which only wMaxPacketSize can be fixed
+static bool opened_from(const tusb_desc_endpoint_t *copy, const uint8_t *desc_ep) {
+  tusb_desc_endpoint_t expected;
+  memcpy(&expected, desc_ep, sizeof(expected));
+  expected.wMaxPacketSize = copy->wMaxPacketSize;
+  return memcmp(copy, &expected, sizeof(expected)) == 0;
+}
+
 //--------------------------------------------------------------------+
 // HCD stubs: msch_open() reaches hcd_edpt_open(); the others resolve usbh.c's remaining references
 //--------------------------------------------------------------------+
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const *desc_ep) {
-  const uint8_t *p = (const uint8_t *) desc_ep;
   CHECK(rhport == TEST_RHPORT && daddr == TEST_DADDR);
   CHECK(open_count < 2);
-  CHECK(p >= span_begin && p + sizeof(tusb_desc_endpoint_t) <= span_end);
-  opened_addr[open_count++] = desc_ep->bEndpointAddress;
+  opened[open_count++] = *desc_ep;
   return true;
 }
 
@@ -122,9 +126,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
   memcpy(desc, data, max_len);
 
-  span_begin = desc;
-  span_end   = desc + max_len;
-  open_count = 0;
+  const uint8_t *span_end = desc + max_len;
+  open_count              = 0;
 
   // a fresh, addressed full-speed device with no endpoint bound: libFuzzer runs every input in one process
   memset(&_usbh_data, 0, sizeof(_usbh_data));
@@ -138,12 +141,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   msch_init();
 
   const uint16_t ret = msch_open(0, TEST_DADDR, (const tusb_desc_interface_t *) desc, max_len);
+  CHECK(memcmp(desc, data, max_len) == 0); // the caller's descriptors can be read-only
 
   const msch_interface_t *p_msc = get_itf(TEST_DADDR);
   if (ret == 0) {
     // a rejection leaves no interface state; only a refused IN open leaves OUT, opened first, open
     CHECK(open_count < 2);
-    CHECK(open_count == 0 || tu_edpt_dir(opened_addr[0]) == TUSB_DIR_OUT);
+    CHECK(open_count == 0 || tu_edpt_dir(opened[0].bEndpointAddress) == TUSB_DIR_OUT);
     CHECK(p_msc->ep_in == 0 && p_msc->ep_out == 0);
   } else {
     CHECK(ret <= max_len);
@@ -157,10 +161,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     CHECK(tu_edpt_dir(p_msc->ep_in) == TUSB_DIR_IN);
     CHECK(tu_edpt_dir(p_msc->ep_out) == TUSB_DIR_OUT);
     // opened OUT then IN, and they are the endpoints the interface records
-    const uint8_t addr1 = ((const tusb_desc_endpoint_t *) ep1)->bEndpointAddress;
-    const uint8_t addr2 = ((const tusb_desc_endpoint_t *) ep2)->bEndpointAddress;
-    CHECK(opened_addr[0] == p_msc->ep_out && opened_addr[1] == p_msc->ep_in);
-    CHECK((addr1 == p_msc->ep_in && addr2 == p_msc->ep_out) || (addr1 == p_msc->ep_out && addr2 == p_msc->ep_in));
+    CHECK(opened[0].bEndpointAddress == p_msc->ep_out && opened[1].bEndpointAddress == p_msc->ep_in);
+    CHECK((opened_from(&opened[0], ep1) && opened_from(&opened[1], ep2)) ||
+          (opened_from(&opened[0], ep2) && opened_from(&opened[1], ep1)));
     CHECK(p_msc->itf_num == ((const tusb_desc_interface_t *) desc)->bInterfaceNumber);
   }
 
