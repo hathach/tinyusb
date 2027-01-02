@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c and test_dcd_wch_ss1.c. Declares
-// exactly the surface portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c and portable/wch/wch_ss1/dcd_wch_ss1.c reference, with
-// the SDK's offsets and bit values: the USB2 device and USBSS registers, as RAM the test defines.
+// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c and test_dcd_wch_ss1*.c.
+// Declares exactly the surface portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c and portable/wch/wch_ss1/dcd_wch_ss1.c
+// reference, with the SDK's offsets and bit values: the USB2 device and USBSS registers, as RAM the test defines.
 #ifndef CH56XSFR_H
 #define CH56XSFR_H
 
