@@ -1889,6 +1889,8 @@ class TestGetDepsGitPlumbing(unittest.TestCase):
 
         def fake_run(argv, **kw):
             calls.append(argv)
+            if argv[-1] == 'origin/master@{upstream}':
+                raise subprocess.CalledProcessError(128, argv)     # a remote-tracking branch has none
             if argv[:2] == ['git', 'rev-parse']:
                 out = 'HEADSHA\n' if argv[-1] == 'HEAD^{commit}' else 'BASESHA\n'
             elif argv[:2] == ['git', 'merge-base']:
@@ -2149,6 +2151,19 @@ class TestBuildPostFilter(unittest.TestCase):
         s = change_impact.classify_build(['examples/device/cdc_msc_freertos/src/main.c'], REPO)
         self.assertFalse(s['full'])
         self.assertIn('espressif', s['families'])
+
+    def test_a_file_only_esp_idf_reads_builds_only_there(self):
+        for path in ('examples/device/cdc_msc_freertos/src/CMakeLists.txt',
+                     'examples/device/cdc_msc_freertos/sdkconfig.defaults'):
+            s = change_impact.classify_build([path], REPO)
+            self.assertEqual((s['full'], s['families'], s['family_examples'], s['paths'][0]['families']),
+                             (False, ['espressif'], {'espressif': ['device/cdc_msc_freertos']}, ['espressif']))
+        s = change_impact.classify_build([path, 'examples/device/cdc_msc_freertos/src/main.c'], REPO)
+        self.assertGreater(len(s['families']), 50)
+        # every example component file is ESP-IDF's: another reader would lose its builds
+        for f in glob.glob(os.path.join(REPO, 'examples', '*', '*', 'src', 'CMakeLists.txt')):
+            with open(f, encoding='utf-8') as fh:
+                self.assertIn('idf_component_register', fh.read(), f)
 
     def test_ra_survives_the_dual_example_prune(self):
         # ra's only buildable dual example is gated on only.txt's mcu:ra6m5, which
