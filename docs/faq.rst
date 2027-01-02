@@ -48,6 +48,10 @@ This is a very common issue. You need to create ``tusb_config.h`` in your projec
 
 The pico-sdk build system can override ``tusb_config.h`` settings. The ``CFG_TUSB_OS`` setting is often ignored because pico-sdk sets it to ``OPT_OS_PICO`` internally. Use pico-sdk specific configuration methods or modify the CMake configuration.
 
+**Q: How do I remove the board's LED and UART labels from the picotool binary info on RP2040/RP2350?**
+
+Set ``CFG_BOARD_BI_DECL_LED`` and/or ``CFG_BOARD_BI_DECL_UART`` to 0 in your ``tusb_config.h`` (both default to 1), e.g. when your application labels the same pins with its own ``bi_decl()``. This only omits the label shown by ``picotool info -p``; the board code still sets up the pins. The UART pins keep the pico-sdk's own label if your application calls ``stdio_init_all()`` or ``stdio_uart_init()``.
+
 **Q: "multiple definition of dcd_..." errors with STM32**
 
 This happens when multiple USB drivers are included. Ensure you're only including the correct portable driver for your STM32 family. Check that ``CFG_TUSB_MCU`` is set correctly and you don't have conflicting source files.
