@@ -105,7 +105,9 @@ extern void dcd_int_handler(uint8_t rhport);
 tusb_speed_t tud_speed_get(void);
 
 // Check if device is connected (may not mounted/configured yet)
-// True if just got out of Bus Reset and received the very first data from host
+// True if just got out of Bus Reset and received the very first data from host.
+// Where the controller does not detect VBUS (e.g. RP2040, SAMD), unplugging a device that stays powered looks like a
+// suspend: this and tud_mounted() keep their value, and tud_umount_cb() is not called
 bool tud_connected(void);
 
 // Check if device is connected and configured
@@ -114,7 +116,7 @@ bool tud_mounted(void);
 // Check if device is suspended
 bool tud_suspended(void);
 
-// Check if device is ready to transfer
+// Check if device is ready to transfer: configured and not suspended. It does not tell whether a cable is plugged in
 TU_ATTR_ALWAYS_INLINE static inline
 bool tud_ready(void) {
   const bool is_mounted = tud_mounted();
