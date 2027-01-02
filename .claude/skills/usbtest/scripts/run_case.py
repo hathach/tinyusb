@@ -87,7 +87,6 @@ import usbtest  # noqa: E402
 from helper import hil_lock, hil_report, hil_util, usb_observe  # noqa: E402
 hil_util.provider()   # an incomplete flash provider is refused here, before any board is locked
 
-ENUM_TIMEOUT = 8        # hil_test.py ENUM_TIMEOUT
 SETTLE = 3              # hil_test.py USBTEST_SETTLE: enumeration can bounce once after a flash
 PEERS = ('testusb', 'usbtest.py', 'hil_test.py', 'run_case.py', 'wedge_drill.py')
 HELPER_S = usbtest.HELPER_TIMEOUT + 5   # a root helper at its bound plus hil_usbtest.run()'s reap
@@ -272,7 +271,7 @@ def flash(board, fw):
 
 
 def enumerated(uid):
-    deadline = time.monotonic() + ENUM_TIMEOUT
+    deadline = time.monotonic() + hil_util.ENUM_TIMEOUT
     while time.monotonic() < deadline:
         if usb_observe.usb_scan(vid_pid=(usbtest.VID, usbtest.PID), serial=uid):
             time.sleep(SETTLE)
@@ -436,7 +435,7 @@ def run_locked(task, board, fw, park_fw, tests, timeout, report):
         task.failed(detail=f'usbtest flash failed: {err}')
         return 1, err
     if not enumerated(board['uid']):
-        err = f'no {usbtest.VID}:{usbtest.PID} device with serial {board["uid"]} {ENUM_TIMEOUT}s after flashing'
+        err = f'no {usbtest.VID}:{usbtest.PID} device with serial {board["uid"]} {hil_util.ENUM_TIMEOUT}s after flashing'
         task.failed(detail=err)
         return 1, err
     data, stderr, killed = battery(board, fw, tests, timeout)

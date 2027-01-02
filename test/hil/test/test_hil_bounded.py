@@ -1567,6 +1567,28 @@ class UsbtestRetryPolicy(unittest.TestCase):
                 self.assertEqual(got, (1, want, exc.metric))
 
 
+class EnumerationWait(unittest.TestCase):
+    def test_the_first_attempt_outlasts_two_boards_holding_the_bus(self):
+        """usbcore addresses one device at a time: a board that does not answer holds the others up for 6 s."""
+        now = [0.0]
+        clock = types.SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0],
+                                      sleep=lambda s: now.__setitem__(0, now[0] + s))
+
+        def fake_test(board):
+            assert hil_test.wait_until(lambda: now[0] >= 2 * 6 + 1.7), 'not enumerated'
+        for example in ('device/fake', 'dual/fake'):
+            now[0] = 0.0
+            with self.subTest(example), \
+                    mock.patch.object(hil_flash, 'find_firmware', return_value=Path('/nonexistent/fw.elf')), \
+                    mock.patch.object(hil_test, 'time', clock), \
+                    mock.patch.object(hil_test, 'skip_flash', True), \
+                    mock.patch.object(hil_test, 'max_retry', 1, create=True), \
+                    mock.patch.object(hil_test, 'log_line'), \
+                    mock.patch.object(hil_test, f'test_{example.replace("/", "_")}', fake_test, create=True):
+                got = hil_test.test_example({'name': 'b', 'uid': 'u', 'flasher': {'name': 'openocd'}}, 'v', example)
+            self.assertEqual(got, (0, 'pass', None))
+
+
 class UnwrittenTest(unittest.TestCase):
     def test_a_stub_is_a_skip_not_a_pass(self):
         """device/hid_composite_freertos asserts nothing yet: a good flash alone is no pass."""
