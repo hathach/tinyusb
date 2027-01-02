@@ -58,7 +58,16 @@ static int init_tinyusb(void)
     rt_thread_t tid;
 
     tusb_board_init();
-    tusb_init();
+    const bool init_ok = tusb_init();
+    if (!init_ok)
+    {
+        LOG_E("Fail to init TinyUSB stack");
+        /* with both roles enabled, device can be running although host failed: it still needs the thread */
+        if (!tusb_inited())
+        {
+            return -1;
+        }
+    }
 
 #ifdef RT_USING_HEAP
     tid = rt_thread_create("tusb", tusb_thread_entry, RT_NULL,
@@ -80,7 +89,7 @@ static int init_tinyusb(void)
 
     rt_thread_startup(tid);
 
-    return 0;
+    return init_ok ? 0 : -1;
 }
 INIT_APP_EXPORT(init_tinyusb);
 #endif /*__RTTHREAD__*/

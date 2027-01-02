@@ -121,13 +121,19 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_mutex_unlock(osal_mutex_t mutex_hd
 //--------------------------------------------------------------------+
 
 // role device/host is used by OS NONE for mutex (disable usb isr) only
+// Before v5.0.1 the message header, a pointer, is private to ipc.c
+#ifndef RT_MQ_BUF_SIZE
+  #define RT_MQ_BUF_SIZE(_msg_size, _max_msgs) ((RT_ALIGN(_msg_size, RT_ALIGN_SIZE) + sizeof(void*)) * (_max_msgs))
+#endif
+
 #define OSAL_QUEUE_DEF(_int_set, _name, _depth, _type) \
-    static _type _name##_##buf[_depth]; \
-    osal_queue_def_t _name = { .depth = _depth, .item_sz = sizeof(_type), .buf = _name##_##buf };
+    TU_ATTR_ALIGNED(RT_ALIGN_SIZE) \
+    static uint8_t _name##_##buf[RT_MQ_BUF_SIZE(sizeof(_type), _depth)]; \
+    osal_queue_def_t _name = { .item_sz = sizeof(_type), .buf_sz = sizeof(_name##_##buf), .buf = _name##_##buf };
 
 typedef struct {
-    uint16_t depth;
     uint16_t item_sz;
+    uint32_t buf_sz;
     void *buf;
 
     struct rt_messagequeue sq;
@@ -136,8 +142,9 @@ typedef struct {
 typedef rt_mq_t osal_queue_t;
 
 TU_ATTR_ALWAYS_INLINE static inline osal_queue_t osal_queue_create(osal_queue_def_t *qdef) {
-  rt_mq_init(&(qdef->sq), "tusb", qdef->buf, qdef->item_sz,
-             qdef->item_sz * qdef->depth, RT_IPC_FLAG_PRIO);
+  if (rt_mq_init(&(qdef->sq), "tusb", qdef->buf, qdef->item_sz, qdef->buf_sz, RT_IPC_FLAG_PRIO) != RT_EOK) {
+    return NULL;
+  }
   return &(qdef->sq);
 }
 
