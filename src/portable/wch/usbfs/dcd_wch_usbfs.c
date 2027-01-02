@@ -130,6 +130,11 @@ struct usb_xfer {
 static struct {
   bool            ep0_tog;
   uint8_t         ep0_status_dir;
+  // Tag bumped by every SETUP and bus reset, and the tag of the SETUP usbd is serving (dcd_edpt0_setup_begin()).
+  // While they differ, EP0 arms and stalls belong to a superseded request and are dropped. A uint8_t wrap (256 SETUPs
+  // while one is served) is accepted.
+  volatile uint8_t setup_rcv_tagid;
+  uint8_t          setup_served_tagid;
 #ifdef CH32_USBFS_H2D_IN_HOLD
   bool            in_hold;   // non-EP0 IN endpoints held at NAK for a host-to-device control transfer
   uint8_t         in_parked; // bit n: IN endpoint n was NAKed by the hold and is re-armed on release
@@ -284,6 +289,14 @@ static inline void ep_in_unpark(uint8_t ep) {
   (void) ep;
 }
 #endif
+
+// Whether an EP0 arm or stall now would belong to a SETUP that a newer one superseded, including one received but
+// not yet handled by the ISR. The caller keeps the IRQ masked. Not for use from the SETUP event itself: the ISR clears
+// the flag of a SETUP after its event, so that SETUP would count as a newer one.
+static bool ep0_superseded(void) {
+  return (data.setup_served_tagid != data.setup_rcv_tagid) ||
+         ((USBOTG_FS->INT_FG & USBFS_INT_FG_TRANSFER) && USBFS_INT_ST_MASK_UIS_TOKEN(USBOTG_FS->INT_ST) == PID_SETUP);
+}
 
 static void update_in(uint8_t rhport, uint8_t ep, bool force) {
   struct usb_xfer *xfer = &data.xfer[ep][TUSB_DIR_IN];
@@ -443,6 +456,7 @@ void dcd_int_handler(uint8_t rhport) {
 
       case PID_SETUP:
         // setup clears stall
+        data.setup_rcv_tagid++;
         data.ep0_tog  = true;
         ep_tx_ctrl_set(0, USBFS_EP_T_RES_NAK | USBFS_EP_T_TOG);
         // A new SETUP supersedes any control transfer still in flight; drop its stale EP0 state so a
@@ -458,12 +472,13 @@ void dcd_int_handler(uint8_t rhport) {
         // The first transaction of either the data or status stage always uses DATA1.
         ep_rx_ctrl_set(0, ((setup->wLength == 0) ? USBFS_EP_R_RES_ACK : USBFS_EP_R_RES_NAK) | USBFS_EP_R_TOG);
 
-        dcd_event_setup_received(rhport, ep0_out, true);
+        dcd_event_setup_received_tagid(rhport, ep0_out, data.setup_rcv_tagid, true);
         break;
     }
 
     USBOTG_FS->INT_FG = USBFS_INT_FG_TRANSFER;
   } else if (status & USBFS_INT_FG_BUS_RST) {
+    data.setup_rcv_tagid++; // a reset supersedes any control transfer usbd is still on
     // Before the hold is released below, or it would re-arm a parked transfer. The DMA buffers are left alone: the next
     // SETUP can arrive before this handler ends.
     tu_memclr(data.xfer, sizeof(data.xfer));
@@ -531,15 +546,18 @@ void dcd_sof_enable(uint8_t rhport, bool en) {
 }
 
 void dcd_edpt0_status_complete(uint8_t rhport, const tusb_control_request_t *request) {
-  (void)rhport;
   if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
       request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD && request->bRequest == TUSB_REQ_SET_ADDRESS) {
+    dcd_int_disable(rhport);
+    if (!ep0_superseded()) { // a bus reset since this request left the device at address 0: keep it there
 #if CFG_TUSB_MCU == OPT_MCU_CH583
-    // On CH58x R8_USB_DEV_AD bit 7 is a user general-purpose flag; only bits [6:0] are the address.
-    USBOTG_FS->DEV_ADDR = (uint8_t)((USBOTG_FS->DEV_ADDR & 0x80u) | (request->wValue & 0x7Fu));
+      // On CH58x R8_USB_DEV_AD bit 7 is a user general-purpose flag; only bits [6:0] are the address.
+      USBOTG_FS->DEV_ADDR = (uint8_t)((USBOTG_FS->DEV_ADDR & 0x80u) | (request->wValue & 0x7Fu));
 #else
-    USBOTG_FS->DEV_ADDR = (uint8_t)request->wValue;
+      USBOTG_FS->DEV_ADDR = (uint8_t)request->wValue;
 #endif
+    }
+    dcd_int_enable(rhport);
   }
 }
 
@@ -619,6 +637,14 @@ bool dcd_edpt_iso_activate(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) 
   return true;
 }
 
+bool dcd_edpt0_setup_begin(uint8_t rhport, uint8_t setup_tagid) {
+  dcd_int_disable(rhport);
+  data.setup_served_tagid = setup_tagid;
+  const bool current = !ep0_superseded();
+  dcd_int_enable(rhport);
+  return current;
+}
+
 bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t total_bytes, bool is_isr) {
   (void)is_isr;
   (void)rhport;
@@ -630,6 +656,10 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
   // read-modify-write of the (combined) EP control register, which the ISR also RMWs to flip the
   // manual data toggle; re-enabling before they run lets a transfer IRQ clobber that toggle.
   dcd_int_disable(rhport);
+  if (ep == 0 && ep0_superseded()) {
+    dcd_int_enable(rhport);
+    return true; // dropped, not refused: the newer SETUP resets EP0 in usbd
+  }
   // The status stage is opposite the data direction (or IN when there is no data) and always
   // uses DATA1. A zero-length data packet remains in the data direction and keeps its sequence.
   if (ep == 0 && total_bytes == 0 && dir == data.ep0_status_dir) { data.ep0_tog = true; }
@@ -657,21 +687,20 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   uint8_t ep  = tu_edpt_number(ep_addr);
   uint8_t dir = tu_edpt_dir(ep_addr);
   if (ep == 0) {
-    if (dir == TUSB_DIR_OUT) {
-      ep_rx_ctrl_set(0, USBFS_EP_R_RES_STALL);
-    } else if (ep_in_held()) {
-      // A stalled control transfer has no status stage to release the IN hold. usbd stalls EP0 OUT
-      // first: release only once EP0 IN is set to STALL, or a parked IN completing in between would be
-      // taken as the status stage. IRQ masked so no SETUP lands mid-release.
-      dcd_int_disable(rhport);
-      EP_TX_LEN(0)  = 0;
-      ep_tx_ctrl_set(0, USBFS_EP_T_RES_STALL);
-      ep_in_hold(false);
-      dcd_int_enable(rhport);
-    } else {
-      EP_TX_LEN(0)  = 0;
-      ep_tx_ctrl_set(0, USBFS_EP_T_RES_STALL);
+    dcd_int_disable(rhport);
+    if (!ep0_superseded()) { // a stall for an abandoned control transfer must not stall the newer one
+      if (dir == TUSB_DIR_OUT) {
+        ep_rx_ctrl_set(0, USBFS_EP_R_RES_STALL);
+      } else {
+        EP_TX_LEN(0) = 0;
+        ep_tx_ctrl_set(0, USBFS_EP_T_RES_STALL);
+        // A stalled control transfer has no status stage to release the IN hold. usbd stalls EP0 OUT
+        // first: release only once EP0 IN is set to STALL, or a parked IN completing in between would be
+        // taken as the status stage.
+        if (ep_in_held()) { ep_in_hold(false); }
+      }
     }
+    dcd_int_enable(rhport);
   } else {
     // Stalling drops the queued transfer: invalidate it so neither the ISR nor a clear-stall re-arms it
     if (dir == TUSB_DIR_OUT) {
