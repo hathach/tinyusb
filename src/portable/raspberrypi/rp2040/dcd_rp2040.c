@@ -156,11 +156,12 @@ static void hw_endpoint_abort_xfer(struct hw_endpoint* ep) {
   hw_endpoint_abort_end(abort_mask);
 }
 
-// Drop the transfer of an endpoint that isn't stalled, if it has one (dcd_edpt_abort_xfer(), or dcd_edpt_xfer() arming
-// a new one over it): abort it, and discard its buffers and any completion still pending in BUFF_STATUS. Each armed
-// buffer advanced the data toggle, so rewind it by the buffers still available once the endpoint is stopped, which the
-// host never saw: the next transfer starts with the toggle the host expects. Interrupts are off, as in
-// dcd_edpt_clear_stall(), so neither the E15 SOF arming nor the ISR touches the endpoint meanwhile.
+// Drop the transfer of an endpoint, stalled or not, if it has one, without stalling it (dcd_edpt_abort_xfer(), after
+// which usbd clears a stall, or dcd_edpt_xfer() arming a new one over it): abort it, and discard its buffers and any
+// completion still pending in BUFF_STATUS. Each armed buffer advanced the data toggle, so rewind it by the buffers
+// still available once the endpoint is stopped, which the host never saw: the next transfer starts with the toggle the
+// host expects. Interrupts are off, as in dcd_edpt_clear_stall(), so neither the E15 SOF arming nor the ISR touches the
+// endpoint meanwhile.
 static void hw_endpoint_drop_xfer(struct hw_endpoint *ep, io_rw_32 *buf_reg) {
   const uint32_t ep_bit    = rp2usb_ep_bit(ep->ep_addr);
   const uint32_t irq_state = save_and_disable_interrupts();

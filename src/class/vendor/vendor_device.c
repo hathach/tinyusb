@@ -550,11 +550,11 @@ static inline bool vendord_iso_ep_activate(uint8_t rhport, const tusb_desc_endpo
   #endif
 }
 
-// Abort any in-flight transfer on a tracked endpoint and release its usbd claim; no-op for an
-// unset (0) address. stall disables the endpoint in the dcd, clear-stall resets it to DATA0.
+// Abort any in-flight transfer on an endpoint, release its usbd claim and reset the data toggle to DATA0; no-op for an
+// unset (0) address.
 static inline void vendord_abort_ep(uint8_t rhport, uint8_t ep_addr) {
   if (ep_addr) {
-    usbd_edpt_stall(rhport, ep_addr);
+    usbd_edpt_abort(rhport, ep_addr);
     usbd_edpt_clear_stall(rhport, ep_addr);
   }
 }
@@ -562,9 +562,8 @@ static inline void vendord_abort_ep(uint8_t rhport, uint8_t ep_addr) {
 // Select an altsetting. Endpoints were hardware-opened once at vendord_open (dcds like
 // dwc2 allocate FIFO linearly and cannot close/re-open endpoints dynamically): switching
 // only re-targets the API to the selected altsetting's endpoints. Bulk/interrupt
-// endpoints get a stall/clear-stall cycle, which portably aborts any in-flight transfer
-// (stall disables the endpoint in the dcd) and resets the data toggle to DATA0 as
-// SET_INTERFACE requires. Isochronous endpoints are (re)activated, which does the same.
+// endpoints are aborted, and their data toggle is reset to DATA0 as SET_INTERFACE
+// requires. Isochronous endpoints are (re)activated, which does the same.
 // Single pass: the current altsetting's endpoints are dropped only once the target altsetting
 // is confirmed present, so a SET_INTERFACE to an unknown alt leaves the interface intact.
 static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
@@ -619,9 +618,7 @@ static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
 
       switch (desc_ep->bmAttributes.xfer) {
         case TUSB_XFER_BULK:
-          // abort in-flight transfer + reset data toggle
-          usbd_edpt_stall(rhport, ep_addr);
-          usbd_edpt_clear_stall(rhport, ep_addr);
+          vendord_abort_ep(rhport, ep_addr);
           if (is_in) {
             p_vendor->ep_in = ep_addr;
           } else {
@@ -637,19 +634,17 @@ static bool vendord_set_alt(uint8_t rhport, uint8_t idx, uint8_t alt) {
 
   #if CFG_TUD_VENDOR_EP_INT_IN || CFG_TUD_VENDOR_EP_INT_OUT
         case TUSB_XFER_INTERRUPT:
-          // stall/clear only for the enabled direction (an endpoint of a disabled
+          // abort only for the enabled direction (an endpoint of a disabled
           // direction was never opened, so must not be poked in the dcd)
     #if CFG_TUD_VENDOR_EP_INT_IN
           if (is_in) {
-            usbd_edpt_stall(rhport, ep_addr);
-            usbd_edpt_clear_stall(rhport, ep_addr);
+            vendord_abort_ep(rhport, ep_addr);
             p_vendor->ep_int_in = ep_addr;
           }
     #endif
     #if CFG_TUD_VENDOR_EP_INT_OUT
           if (!is_in) {
-            usbd_edpt_stall(rhport, ep_addr);
-            usbd_edpt_clear_stall(rhport, ep_addr);
+            vendord_abort_ep(rhport, ep_addr);
             p_vendor->ep_int_out = ep_addr;
             p_vendor->int_rx_xfer_len = tu_edpt_packet_size(desc_ep);
           }

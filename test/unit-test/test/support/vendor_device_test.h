@@ -47,6 +47,14 @@ bool usbd_edpt_busy(uint8_t rhport, uint8_t ep_addr) {
   return false;
 }
 
+uint8_t abort_out_count;
+void usbd_edpt_abort(uint8_t rhport, uint8_t ep_addr) {
+  (void) rhport;
+  if (ep_addr == EP_OUT) {
+    abort_out_count++;
+  }
+}
+
 void usbd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
   (void) rhport;
   (void) ep_addr;
