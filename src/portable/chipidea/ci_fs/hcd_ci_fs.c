@@ -58,6 +58,7 @@ typedef struct TU_ATTR_PACKED
     struct {
       uint8_t data : 1;
       uint8_t xfer : 2;
+      uint8_t setup: 1; /* the transfer is a SETUP */
       uint8_t      : 0;
     };
   };
@@ -81,6 +82,7 @@ typedef struct
   pipe_state_t pipe[CFG_TUH_ENDPOINT_MAX * 2];
   uint32_t     in_progress; /* Bitmap. Each bit indicates that a transfer of the corresponding pipe is in progress */
   uint32_t     pending;     /* Bitmap. Each bit indicates that a transfer of the corresponding pipe will be resume the next frame */
+  uint32_t     on_bus;      /* Bitmap. Each bit indicates that a token of the corresponding pipe's transfer is queued in the SIE */
   bool         need_reset;  /* The device has not been reset after connection. */
 } hcd_data_t;
 
@@ -142,16 +144,14 @@ static int prepare_packets(int pipenum)
   return num_tokens;
 }
 
+/* Round-robin: the first pipe at or above pipenum that waits for its turn, else the lowest one. A pipe with a token
+ * queued is not waiting: resuming it would send that packet again. */
 static int select_next_pipenum(int pipenum)
 {
-  unsigned wip  = _hcd.in_progress & ~_hcd.pending;
+  unsigned const wip = _hcd.in_progress & ~(_hcd.pending | _hcd.on_bus);
   if (!wip) return -1;
-  unsigned msk  = TU_GENMASK(31, pipenum);
-  int      next = __builtin_ctz(wip & msk);
-  if (next) return next;
-  msk  = TU_GENMASK(pipenum, 0);
-  next = __builtin_ctz(wip & msk);
-  return next;
+  unsigned const above = wip & TU_GENMASK(31, pipenum);
+  return __builtin_ctz(above ? above : wip);
 }
 
 /* When transfer is completed, return true. */
@@ -182,9 +182,13 @@ static bool continue_transfer(int pipenum, buffer_descriptor_t *bd)
   return false;
 }
 
+/* Start the pipe's transfer, or go on with it. ENDPT0, ADDR and TOKEN are shared: only one pipe has tokens queued. */
 static bool resume_transfer(int pipenum)
 {
-  int num_tokens = prepare_packets(pipenum);
+  if (_hcd.on_bus) return true; // the pipe waits for its turn, which comes with a TOKDNE
+
+  int const busy = CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK; // the second token of an OUT whose first was NAKed
+  int num_tokens = busy ? -1 : prepare_packets(pipenum);
   if (num_tokens < 0) {
     // Shared BDT still owned by an in-flight transfer on another pipe. Defer this
     // pipe and retry on the next SOF once the BDT is free (avoids dropping the
@@ -197,6 +201,7 @@ static bool resume_transfer(int pipenum)
 
   const unsigned ie = NVIC_GetEnableIRQ(CI_FS_IRQN);
   NVIC_DisableIRQ(CI_FS_IRQN);
+  _hcd.on_bus |= TU_BIT(pipenum);
   pipe_state_t *pipe = &_hcd.pipe[pipenum];
 
   unsigned flags = CI_REG->EP[0].CTL & USB_ENDPT_HOSTWOHUB_MASK;
@@ -218,7 +223,7 @@ static bool resume_transfer(int pipenum)
   CI_REG->ADDR  = (CI_REG->ADDR & USB_ADDR_LSEN_MASK) | pipe->dev_addr;
 
   unsigned const token = tu_edpt_number(pipe->ep_addr) |
-    ((tu_edpt_dir(pipe->ep_addr) ? TOK_PID_IN: TOK_PID_OUT) << USB_TOKEN_TOKENPID_SHIFT);
+    ((pipe->setup ? TOK_PID_SETUP : tu_edpt_dir(pipe->ep_addr) ? TOK_PID_IN : TOK_PID_OUT) << USB_TOKEN_TOKENPID_SHIFT);
   do {
     while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
     CI_REG->TOKEN = token;
@@ -296,6 +301,7 @@ static void process_tokdne(uint8_t rhport)
       // was never put on the wire, whereas an OUT issues both tokens and its sibling may
       // still be in flight - touching it there would race the SIE write-back.
       if (TUSB_DIR_IN == dir_in) release_sibling_bd(s, &_hcd.pipe[pipenum]);
+      _hcd.on_bus &= ~TU_BIT(pipenum);
       suspend_transfer(pipenum, bd);
       next_pipenum = select_next_pipenum(pipenum);
       if (0 <= next_pipenum)
@@ -310,6 +316,7 @@ static void process_tokdne(uint8_t rhport)
       break;
   }
   _hcd.in_progress  &= ~TU_BIT(pipenum);
+  _hcd.on_bus       &= ~TU_BIT(pipenum);
   pipe_state_t *pipe = &_hcd.pipe[ep->pipenum];
   release_sibling_bd(s, pipe);
   hcd_event_xfer_complete(pipe->dev_addr,
@@ -344,6 +351,7 @@ static void process_bus_reset(uint8_t rhport)
 
   _hcd.in_progress = 0;
   _hcd.pending     = 0;
+  _hcd.on_bus      = 0;
   // Clear the ENTIRE shared BDT (both directions, both even/odd). Clearing only the IN
   // pair left a stale OUT/SETUP descriptor (own=1) after a disconnect mid-OUT, which then
   // blocks the first control transfer on re-enumeration.
@@ -481,19 +489,14 @@ bool hcd_setup_send(uint8_t rhport, uint8_t dev_addr, uint8_t const setup_packet
   pipe[0].buffer     = (uint8_t*)(uintptr_t)setup_packet;
   pipe[0].length     = 8;
   pipe[0].remaining  = 8;
+  pipe[0].setup      = 1;
   pipe[1].data       = 1;
 
-  if (1 != prepare_packets(pipenum))
-    return false;
-
+  const unsigned ie = NVIC_GetEnableIRQ(CI_FS_IRQN);
+  NVIC_DisableIRQ(CI_FS_IRQN);
   _hcd.in_progress |= TU_BIT(pipenum);
-
-  unsigned hostwohub = CI_REG->EP[0].CTL & USB_ENDPT_HOSTWOHUB_MASK;
-  CI_REG->EP[0].CTL = hostwohub |
-    USB_ENDPT_EPHSHK_MASK | USB_ENDPT_EPRXEN_MASK | USB_ENDPT_EPTXEN_MASK;
-  CI_REG->ADDR  = (CI_REG->ADDR & USB_ADDR_LSEN_MASK) | dev_addr;
-  while (CI_REG->CTL & USB_CTL_TXSUSPENDTOKENBUSY_MASK) ;
-  CI_REG->TOKEN = (TOK_PID_SETUP << USB_TOKEN_TOKENPID_SHIFT);
+  resume_transfer(pipenum);
+  if (ie) NVIC_EnableIRQ(CI_FS_IRQN);
   return true;
 }
 
@@ -551,6 +554,7 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
   pipe->buffer       = buffer;
   pipe->length       = buflen;
   pipe->remaining    = buflen;
+  pipe->setup        = 0;
   _hcd.in_progress  |= TU_BIT(pipenum);
   _hcd.pending      |= TU_BIT(pipenum); /* Send at the next Frame */
   CI_REG->INT_EN |= USB_ISTAT_SOFTOK_MASK;
