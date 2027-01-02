@@ -170,6 +170,9 @@ Opening an endpoint is done for all non-control endpoints once the host picks a 
 
 Also make sure to enable endpoint specific interrupts.
 
+At SuperSpeed the endpoint companion immediately follows the endpoint descriptor: ``usbd`` has checked it, so a DCD can
+read ``bMaxBurst`` from ``tu_desc_next(desc_ep)``. There is none on a USB 2.0 link.
+
 ``dcd_edpt_close()``
 """"""""""""""""""""
 
@@ -278,8 +281,8 @@ What the stack already does:
   of it.
 * ``tu_edpt_validate()`` rejects a SuperSpeed max packet size of zero or above 1024, and a bulk size other than 1024.
 * The class drivers that support SuperSpeed skip the endpoint companion that follows every endpoint descriptor
-  (``usbd_skip_ss_ep_companion()``) and include its bytes in the length ``open()`` returns; a class driver gaining
-  SuperSpeed support must do both.
+  (``tu_desc_edpt_next()``, ``tu_desc_interface_next()``, ``tu_desc_edpt_pair_parse()``) and include its bytes in the
+  length ``open()`` returns; a class driver gaining SuperSpeed support must do both.
 * ``usbd.c`` validates and acknowledges SET_SEL, SET_ISOCH_DELAY, U1/U2 enable and FUNCTION_SUSPEND; a controller that
   needs U1/U2 enable or the isochronous delay (``wValue`` of SET_ISOCH_DELAY) on the link applies them in
   ``dcd_edpt0_status_complete()``, which gets only the setup packet, as ``wch_ss2`` does. It must skip a completion

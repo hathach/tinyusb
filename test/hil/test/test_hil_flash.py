@@ -464,6 +464,32 @@ class FakeWchLoader:
                 return
 
 
+class WchUartFlashImageCheck(unittest.TestCase):
+    """The loader overwrites itself with whatever it is sent, so only a raw .bin may reach the port."""
+
+    @staticmethod
+    def main(name, data):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / name
+            path.write_bytes(data)
+            with mock.patch.object(sys, 'argv', ['wch_uart_flash.py', '--port', '/dev/ttyX', str(path)]), \
+                 mock.patch.object(wch_uart_flash, 'open_tty', return_value=-1) as open_tty, \
+                 mock.patch.object(wch_uart_flash.os, 'close'), \
+                 mock.patch.object(wch_uart_flash, 'flash', return_value=True) as flash, \
+                 mock.patch('sys.stdout', io.StringIO()), mock.patch('sys.stderr', io.StringIO()):
+                return wch_uart_flash.main(), open_tty.called, flash.call_args
+
+    def test_only_a_raw_bin_reaches_the_port(self):
+        image = b'\x6f\x00\x00\x01'
+        for name, data in (('fw.elf', b'\x7fELF' + image), ('fw.bin', b'\x7fELF' + image), ('fw.hex', b':10'),
+                           ('fw', image), ('fw.bin', b'')):
+            with self.subTest(name=name, data=data):
+                self.assertEqual((1, False, None), self.main(name, data))
+        for name in ('fw.bin', 'FW.BIN'):
+            with self.subTest(name=name):
+                self.assertEqual((0, True, mock.call(-1, image)), self.main(name, image))
+
+
 class WchUartFlashMagicResend(unittest.TestCase):
     """A back-to-back flash's first magic can land while the previous loader drains its 'D' and
     resets; the magic is resent until the banner shows, within the same 8 s wait."""
@@ -1060,7 +1086,7 @@ class Rosters(unittest.TestCase):
         max32666fthr's J-Link: 3/3 resets each re-enumerated the DUT and a reflash of cdc_msc verified
         and re-enumerated (ci.lan 2026-11-11).
         The STM32 entries empty
-        their target's reset-init event: stm32f0x/f4x/f7x/l4x.cfg set `adapter speed 8000` there,
+        their target's reset-init event: stm32f0x/f4x/l4x.cfg set `adapter speed 8000` there,
         these on-board J-Link probes cap at 4000 and fail even at 4000 (auto_probe failed, SWD
         parity mismatch; stm32f407disco and stm32f072disco, 2026-09-22), and `program` runs
         reset-init after anything the args set -- so no `adapter speed` can fix it, and one
@@ -1069,7 +1095,7 @@ class Rosters(unittest.TestCase):
         entries (lpc11xx, lpc40xx, lpc4357) keep verify off: openocd rewrites the vector checksum word
         the ELF lacks, so read-back never equals the image."""
         demonstrated = {'nrf52840dk', 'metro_m4_express', 'stm32f072disco',
-                        'stm32f407disco', 'stm32f723disco', 'stm32l476disco', 'lpcxpresso11u37',
+                        'stm32f407disco', 'stm32l476disco', 'lpcxpresso11u37',
                         'ea4088_quickstart', 'nrf54lm20dk', 'nrf5340dk', 'frdm_k64f', 'mimxrt1064_evk',
                         'lpcxpresso43s67', 'ra4m2_ek',   # hfp.json, demonstrated on tusb
                         'ek_tm4c123gxl',
@@ -1119,7 +1145,7 @@ class Rosters(unittest.TestCase):
                 self.assertEqual(prim['name'], 'jlink', name)
                 self.assertIn('interface/jlink.cfg', rec['args'], name)
                 self.assertIn('transport select swd', rec['args'], name)
-                stm32 = re.search(r'-f target/(stm32(?:f0|f4|f7|l4)x)\.cfg', rec['args'])
+                stm32 = re.search(r'-f target/(stm32(?:f0|f4|l4)x)\.cfg', rec['args'])
                 if name in reset_only:
                     self.assertEqual(rec['args'], reset_only[name])
                 elif stm32:

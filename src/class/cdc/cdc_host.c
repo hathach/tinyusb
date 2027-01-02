@@ -736,7 +736,7 @@ bool cdch_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t event, uint32_t 
 static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
   const tusb_desc_endpoint_t *ep_out;
   const tusb_desc_endpoint_t *ep_in;
-  p_desc = tu_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in);
+  p_desc = tu_desc_edpt_pair_parse(p_desc, desc_end, 2, TUSB_XFER_BULK, &ep_out, &ep_in);
   TU_VERIFY(p_desc, NULL); // the parser asserted
 
   // fits the endpoint buffer: tuh_edpt_open() bounds a bulk size to TUH_EPSIZE_BULK_MAX, see TU_VERIFY_STATIC above
@@ -751,7 +751,7 @@ static const uint8_t *open_ep_stream_pair(cdch_interface_t *p_cdc, const uint8_t
   return p_desc;
 }
 
-// Open the interrupt notification endpoint at p_desc; returns the descriptor after it, or NULL.
+// Open the interrupt notification endpoint at p_desc; returns the descriptor after it and those extending it, or NULL.
 static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_desc, const uint8_t *desc_end) {
   TU_ASSERT(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_endpoint_t)) &&
               TUSB_DESC_ENDPOINT == tu_desc_type(p_desc), NULL);
@@ -759,7 +759,7 @@ static const uint8_t *open_ep_notif(cdch_interface_t *p_cdc, const uint8_t *p_de
   TU_ASSERT(TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, NULL);
   TU_ASSERT(tuh_edpt_open(p_cdc->daddr, desc_ep), NULL);
   p_cdc->ep_notif = desc_ep->bEndpointAddress;
-  return tu_desc_next(p_desc);
+  return tu_desc_edpt_next(p_desc, desc_end);
 }
 
 static uint16_t open_itf(uint8_t daddr, const tusb_desc_interface_t *itf_desc, uint16_t max_len) {
@@ -1079,13 +1079,8 @@ static uint16_t acm_open(uint8_t daddr, const tusb_desc_interface_t *itf_desc, u
   p_desc = tu_desc_next(p_desc);
 
   // Communication Functional Descriptors
-  // need the 3-byte header (bLength/bDescriptorType/bDescriptorSubType) in bounds before reading it, and a
-  // fully contained bLength >= 3 both keeps those reads valid and stops a zero-length descriptor from spinning
-  while ((p_desc < desc_end) &&
-         TUH_VALIDATE_BASIC((size_t)(desc_end - p_desc) >= 3) &&
-         TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc) &&
-         TUH_VALIDATE_BASIC(tu_desc_len(p_desc) >= 3) &&
-         TUH_VALIDATE_BASIC(tu_desc_len(p_desc) <= (size_t)(desc_end - p_desc))) {
+  // at least the 3-byte header: bLength, bDescriptorType, bDescriptorSubType
+  while (tu_desc_len_valid(p_desc, desc_end, 3) && TUSB_DESC_CS_INTERFACE == tu_desc_type(p_desc)) {
     if (CDC_FUNC_DESC_ABSTRACT_CONTROL_MANAGEMENT == cdc_functional_desc_typeof(p_desc) &&
         TUH_VALIDATE_BASIC(tu_desc_len(p_desc) >= sizeof(cdc_desc_func_acm_t))) {
       // save ACM bmCapabilities

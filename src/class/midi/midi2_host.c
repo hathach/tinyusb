@@ -265,17 +265,16 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
           tu_fifo_clear(&p_midi->ep_stream.tx.ff);
         }
 
-        // a CS Endpoint descriptor that follows is taken along; anything else is left for the loop
+        // a whole CS Endpoint descriptor that follows is taken along; anything else is left for the loop
         const uint8_t *p_cs = tu_desc_next(p_desc);
-        if (tu_desc_in_bounds(p_cs, desc_end) && tu_desc_type(p_cs) == TUSB_DESC_CS_ENDPOINT) {
+        if (tu_desc_len_valid(p_cs, desc_end, sizeof(midi_desc_cs_endpoint_t)) &&
+            tu_desc_type(p_cs) == TUSB_DESC_CS_ENDPOINT) {
           p_desc = p_cs;
-          if (tu_desc_len(p_desc) >= sizeof(midi_desc_cs_endpoint_t)) {
-            const midi_desc_cs_endpoint_t *p_csep = (const midi_desc_cs_endpoint_t *) p_desc;
-            if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT) {
-              tx_cable_count = p_csep->bNumEmbMIDIJack;
-            } else {
-              rx_cable_count = p_csep->bNumEmbMIDIJack;
-            }
+          const midi_desc_cs_endpoint_t *p_csep = (const midi_desc_cs_endpoint_t *) p_desc;
+          if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT) {
+            tx_cable_count = p_csep->bNumEmbMIDIJack;
+          } else {
+            rx_cable_count = p_csep->bNumEmbMIDIJack;
           }
         }
         break;
@@ -531,12 +530,12 @@ static const uint8_t* midih2_parse_descriptors_alt1(midih2_interface_t *p_midi,
         TU_VERIFY(tu_desc_len(p_desc) >= sizeof(tusb_desc_endpoint_t), NULL);
         TU_VERIFY(midih2_parse_alt1_endpoint(p_midi, p_ep), NULL);
 
-        // a CS Endpoint descriptor that follows is taken along; anything else is left for the loop
+        // a whole CS Endpoint descriptor that follows is taken along; anything else is left for the loop
         const uint8_t *p_cs = tu_desc_next(p_desc);
-        if (tu_desc_in_bounds(p_cs, desc_end) && tu_desc_type(p_cs) == TUSB_DESC_CS_ENDPOINT) {
+        // MIDI 2.0 CS Endpoint General 2.0: bNumGrpTrmBlk at offset 3
+        if (tu_desc_len_valid(p_cs, desc_end, 4) && tu_desc_type(p_cs) == TUSB_DESC_CS_ENDPOINT) {
           p_desc = p_cs;
-          // MIDI 2.0 CS Endpoint General 2.0: bNumGrpTrmBlk at offset 3
-          if (p_desc[0] >= 4 && p_desc[2] == MIDI_CS_ENDPOINT_GENERAL_2_0) {
+          if (p_desc[2] == MIDI_CS_ENDPOINT_GENERAL_2_0) {
             uint8_t num_grp_trm_blk = p_desc[3];
             if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_OUT) {
               tx_cable_count = num_grp_trm_blk;
@@ -622,22 +621,16 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
   // (following midi_host.c pattern from Ha Thach)
   if (AUDIO_SUBCLASS_CONTROL == desc_itf->bInterfaceSubClass) {
     const uint8_t *p_desc = tu_desc_next((const uint8_t *)desc_itf);
-    // Skip CS_INTERFACE header
+    // A CS_INTERFACE header has to follow
     TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE, 0);
-    p_desc = tu_desc_next(p_desc);
-    desc_itf = (const tusb_desc_interface_t *) p_desc;
-    // Skip until we find MIDI Streaming interface. A short interface descriptor ends the walk before
-    // its class fields are read, and is rejected below.
-    while (tu_desc_in_bounds(p_desc, desc_end) &&
-           (desc_itf->bDescriptorType != TUSB_DESC_INTERFACE ||
-            (tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t) &&
-             desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
-             desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING))) {
-      p_desc = tu_desc_next(p_desc);
+    // Skip until we find MIDI Streaming interface
+    do {
+      p_desc   = tu_desc_interface_next(p_desc, desc_end);
       desc_itf = (const tusb_desc_interface_t *) p_desc;
-    }
-    TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)), 0);
-    TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
+      TU_VERIFY(tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+                  TUSB_DESC_INTERFACE == desc_itf->bDescriptorType && TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass,
+                0);
+    } while (desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING);
   }
 
   TU_VERIFY(AUDIO_SUBCLASS_MIDI_STREAMING == desc_itf->bInterfaceSubClass, 0);

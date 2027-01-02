@@ -82,7 +82,8 @@ extern "C" {
 // Large MSC bulk buffer: host transfers big CBW payloads (e.g. dd bs=1M does 64KiB
 // chunks). A 4K per-bulk-IO buffer lets the class driver amortise the per-CBW
 // overhead across many USB packets, approximating the maximum USB bulk throughput.
-#define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? 8192 : (TUD_OPT_HIGH_SPEED ? 4096 : 1024))
+// SuperSpeed: at least one full burst.
+#define CFG_TUD_MSC_EP_BUFSIZE   (CFG_TUD_SPEED_SUPER ? TU_MAX(8192, (TUD_OPT_SS_BULK_MAXBURST + 1) * 1024) : (TUD_OPT_HIGH_SPEED ? 4096 : 1024))
 
 // #define CFG_TUD_CDC_TX_PERSISTENT 1
 

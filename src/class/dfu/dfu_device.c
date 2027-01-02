@@ -171,9 +171,8 @@ uint16_t dfu_moded_open(uint8_t rhport, const tusb_desc_interface_t* itf_desc, u
   uint8_t alt_count = 0;
   const uint8_t* p_desc = desc_start;
 
-  while (tu_desc_in_bounds(p_desc, desc_end) && tu_desc_type(p_desc) == TUSB_DESC_INTERFACE) {
-    // a whole interface descriptor, which also moves the walk forward
-    TU_ASSERT(tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
+  while (tu_desc_len_valid(p_desc, desc_end, sizeof(tusb_desc_interface_t)) &&
+         tu_desc_type(p_desc) == TUSB_DESC_INTERFACE) {
     const tusb_desc_interface_t* alt_desc = (const tusb_desc_interface_t*) p_desc;
     if (alt_desc->bInterfaceSubClass != TUD_DFU_APP_SUBCLASS || alt_desc->bInterfaceProtocol != DFU_PROTOCOL_DFU) {
       break;
