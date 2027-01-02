@@ -94,6 +94,7 @@ foreach (mode IN ITEMS default capped off override)
 endforeach ()
 
 add_host_test(test_stm32_fsdev_setup ${CMAKE_CURRENT_LIST_DIR}/stm32_fsdev/test_setup.c)
+add_host_test(test_mm32_int_enb ${CMAKE_CURRENT_LIST_DIR}/mm32/test_int_enb.c)
 
 add_host_test(test_ci_hs_sof ${CMAKE_CURRENT_LIST_DIR}/ci_hs/test_sof.c)
 # the driver stores DMA addresses in 32 bits; the test arms no transfer
