@@ -71,6 +71,13 @@ static void expect_in_response(uint8_t res) {
   TEST_ASSERT_EQUAL_HEX8(res, USBOTG_FS->UEP2_TX_CTRL & USBFS_EP_T_RES_MASK);
 }
 
+static void receive_setup(uint8_t bmRequestType, uint16_t wLength) {
+  const tusb_control_request_t request = {.bmRequestType = bmRequestType, .bRequest = 1, .wLength = wLength};
+  memcpy(ep_out_buf(0), &request, sizeof(request));
+  interrupt(USBFS_INT_FG_TRANSFER, PID_SETUP << 4, 8);
+  USBOTG_FS->INT_FG = 0; // write 1 to clear on the hardware
+}
+
 static void set_configuration_received(void) {
   const tusb_control_request_t request = {.bmRequestType = 0x00, .bRequest = TUSB_REQ_SET_CONFIGURATION, .wValue = 2};
   memcpy(ep_out_buf(0), &request, sizeof(request));
@@ -108,8 +115,12 @@ void test_bus_reset_drops_armed_transfers(void) {
   open_bulk(EP_IN);
   TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, EP_OUT, buf, MPS, false));
   TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, EP_IN, buf, MPS, false));
+  receive_setup(0xC0, MPS);
+  TEST_ASSERT_TRUE(dcd_edpt0_setup_begin(RHPORT, setup_tagid));
   TEST_ASSERT_TRUE(dcd_edpt_xfer(RHPORT, 0x80, buf, MPS, false));
+  TEST_ASSERT_TRUE(data.xfer[0][TUSB_DIR_IN].valid);
   interrupt(USBFS_INT_FG_BUS_RST, 0, 0);
+  TEST_ASSERT_FALSE(data.xfer[0][TUSB_DIR_IN].valid);
   interrupt(USBFS_INT_FG_TRANSFER, (PID_IN << 4) | 2, 0);
   interrupt(USBFS_INT_FG_TRANSFER, PID_IN << 4, 0);
   expect_out_not_armed();
@@ -204,13 +215,6 @@ void test_suspend_then_resume(void) {
 //--------------------------------------------------------------------+
 // EP0 arms and stalls of a control transfer that a newer SETUP superseded are dropped (#4065)
 //--------------------------------------------------------------------+
-static void receive_setup(uint8_t bmRequestType, uint16_t wLength) {
-  const tusb_control_request_t request = {.bmRequestType = bmRequestType, .bRequest = 1, .wLength = wLength};
-  memcpy(ep_out_buf(0), &request, sizeof(request));
-  interrupt(USBFS_INT_FG_TRANSFER, PID_SETUP << 4, 8);
-  USBOTG_FS->INT_FG = 0; // write 1 to clear on the hardware
-}
-
 static void expect_ep0_response(uint8_t rx, uint8_t tx) {
   TEST_ASSERT_EQUAL_HEX8(rx, USBOTG_FS->UEP0_RX_CTRL & USBFS_EP_R_RES_MASK);
   TEST_ASSERT_EQUAL_HEX8(tx, USBOTG_FS->UEP0_TX_CTRL & USBFS_EP_T_RES_MASK);
