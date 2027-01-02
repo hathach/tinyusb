@@ -1162,6 +1162,25 @@ def select_input(repo_root, base=None, endpoints=None, worktree=False, diff_file
 
 _BOARD_DIR_RE = re.compile(r'hw/bsp/([^/]+)/boards/([^/]+)/')
 
+# What a family needs from the host beyond a cross toolchain and get_deps.py's
+# entries: the pieces a host can lack, so a consumer can check them before the
+# build and tell "cannot verify here" from a failed compile (#4930). Families
+# not named need nothing extra.
+FAMILY_HOST_NEEDS = {
+    'espressif': ['ESP-IDF environment: IDF_PATH set and $IDF_PATH/export.sh sourced '
+                  '(idf.py on PATH)'],
+    'synergy': ['Renesas Synergy SSP (licensed): pass -D RENESAS_SSP_PATH=/path/to/ssp '
+                'to check_build.py, or place it at hw/mcu/renesas/synergy/ssp, '
+                'holding inc/ and src/'],
+}
+
+
+def family_needs(families):
+    """{family: [host needs]} for every family in the selection, full included:
+    the family list a consumer checks host setup against, since build.families
+    is empty under build.full."""
+    return {f: list(FAMILY_HOST_NEEDS.get(f, ())) for f in families}
+
 
 def manifest(files, repo_root, rosters, gd, inp):
     """Selection manifest v1: the one structured answer every consumer reads."""
@@ -1172,6 +1191,7 @@ def manifest(files, repo_root, rosters, gd, inp):
              'needed': bool(b['full'] or b['families']),
              'families': {} if b['full'] else
                          {f: {'examples': fam_ex.get(f, 'all')} for f in b['families']},
+             'family_needs': family_needs(b['families']),
              'required_boards': sorted({m.group(2) for m in map(_BOARD_DIR_RE.match, files)
                                         if m and os.path.isdir(os.path.join(repo_root, m.group(0)))}),
              'required_targets': sorted({t for r in b['paths'] for t in r['targets']}),
@@ -1209,6 +1229,10 @@ def check_manifest(m):
         (v.get('examples') == 'all' or (strs(v.get('examples')) and v['examples']))
         for f, v in fams.items()), 'build.families malformed')
     need(not (b['full'] and fams), 'build.families not empty under build.full')
+    needs = b.get('family_needs', {})
+    need(isinstance(needs, dict) and all(
+        isinstance(f, str) and strs(v) for f, v in needs.items()),
+        'build.family_needs malformed')
     need(b['needed'] == bool(b['full'] or fams), 'build.needed contradicts full/families')
     for key in ('required_boards', 'required_targets'):
         need(strs(b.get(key)), f'build.{key} malformed')

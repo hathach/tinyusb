@@ -494,6 +494,53 @@ class VerdictTest(unittest.TestCase):
         r = self.build(0, row('stm32f407disco', 'examples (PR filter)', SKIPPED))
         self.assertEqual(r['status'], 'skipped')
 
+    def test_a_missing_sdk_is_unverifiable_not_failed(self):
+        # #4930: the host lacking the ESP-IDF environment or the licensed Synergy
+        # SSP must not read as a broken build
+        out = ("CMake Error at hw/bsp/synergy/family.cmake:21 (message):\n"
+               "  Renesas Synergy SSP was not found or is incomplete at 'hw/mcu/renesas/synergy/ssp'.\n"
+               + row('dk_s124', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('-D RENESAS_SSP_PATH=/path/to/ssp', r['firstError'])
+        out = "FileNotFoundError: [Errno 2] No such file or directory: 'idf.py'\n"
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('export.sh', r['firstError'])
+        # idf.py found but its Python environment lacks click: ESP-IDF's own
+        # diagnostic, still a host prerequisite, not a broken build
+        out = ('Cannot import module "click". This usually means that "idf.py" was '
+               'not spawned within an ESP-IDF shell environment or the python '
+               'environment used by "idf.py" is corrupted.\n'
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('export.sh', r['firstError'])
+        # the same diagnostic naming another missing import is still the host
+        # prerequisite, not a broken build
+        out = ('Cannot import module "idf_component_manager". This usually means '
+               'that "idf.py" was not spawned within an ESP-IDF shell environment '
+               'or the python environment used by "idf.py" is corrupted.\n'
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('export.sh', r['firstError'])
+        # a generic missing module without the ESP-IDF shell text stays failed
+        out = ("ModuleNotFoundError: No module named 'click'\n"
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'failed')
+        # CMake naming a compiler that is not on PATH is the host lacking the
+        # toolchain, not a broken build
+        out = ('CMake Error at CMakeLists.txt:1 (project):\n'
+               '  The CMAKE_C_COMPILER:\n'
+               '    arm-none-eabi-gcc\n'
+               '  is not a full path and was not found in the PATH.\n'
+               + row('stm32f407disco', 'all', FAILED))
+        r = self.build(1, out)
+        self.assertEqual(r['status'], 'unverifiable')
+        self.assertIn('cross compiler not found', r['firstError'])
+
     def test_no_rows_surfaces_the_tool_message(self):
         r = self.build(2, "build.py: error: -e/--example 'device/nope': no such example\n")
         self.assertEqual(r['status'], 'error')
