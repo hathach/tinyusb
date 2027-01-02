@@ -187,7 +187,9 @@ Set ``CFG_TUH_AUDIO`` to enable the driver.  The principal options are:
    * - ``CFG_TUH_AUDIO_MAX_SAM_FREQ``
      - ``5``
      - Maximum discrete sample rates retained per UAC1 alternate setting or
-       UAC2 Clock Source.
+       UAC2 Clock Source.  When a UAC2 clock range has more, 48000, 44100,
+       96000, 32000, 16000 and 8000 Hz are retained first, in this order.
+       Rates that no alternate setting can carry are left out.
    * - ``CFG_TUH_AUDIO_EPIN_BUFSIZE`` /
        ``CFG_TUH_AUDIO_EPOUT_BUFSIZE``
      - ``256`` bytes
