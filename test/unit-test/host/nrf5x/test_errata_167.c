@@ -23,6 +23,18 @@ static bool pullup_left;   // the pull-up was still on when USBD was disabled
 #define EVENTCAUSE_READ TU_BIT(31)
 static uint32_t eventcause;
 
+static void dma_step(volatile uint32_t *task, test_usbd_ep_t *ep, volatile uint32_t *event_end, bool ends) {
+  if (*task) {
+    *task = 0;
+    dma_count++;
+    if (ends) {
+      dma_bytes += ep->MAXCNT;
+      ep->AMOUNT = ep->MAXCNT;
+      *event_end = 1;
+    }
+  }
+}
+
 void test_hw_step(void) {
   static bool enabled, low_power;
   static unsigned wake_steps;
@@ -60,17 +72,12 @@ void test_hw_step(void) {
   test_usbd.EVENTCAUSE = eventcause | EVENTCAUSE_READ;
 
   // a DMA started before Low Power is left never ends
+  bool const ends = !dma_stuck && !low_power;
   for (uint8_t i = 0; i < 8; i++) {
-    if (test_usbd.TASKS_STARTEPIN[i]) {
-      test_usbd.TASKS_STARTEPIN[i] = 0;
-      dma_count++;
-      if (!dma_stuck && !low_power) {
-        dma_bytes += test_usbd.EPIN[i].MAXCNT;
-        test_usbd.EPIN[i].AMOUNT    = test_usbd.EPIN[i].MAXCNT;
-        test_usbd.EVENTS_ENDEPIN[i] = 1;
-      }
-    }
+    dma_step(&test_usbd.TASKS_STARTEPIN[i], &test_usbd.EPIN[i], &test_usbd.EVENTS_ENDEPIN[i], ends);
+    dma_step(&test_usbd.TASKS_STARTEPOUT[i], &test_usbd.EPOUT[i], &test_usbd.EVENTS_ENDEPOUT[i], ends);
   }
+  dma_step(&test_usbd.TASKS_STARTISOOUT, &test_usbd.ISOOUT, &test_usbd.EVENTS_ENDISOOUT, ends);
 }
 
 void dcd_event_handler(dcd_event_t const *event, bool in_isr) { (void) event; (void) in_isr; }
@@ -101,6 +108,19 @@ static void send(uint16_t len) {
   dcd_int_handler(0); // starts the DMA
 }
 
+// A packet of len bytes already waits in the endpoint
+static void receive(uint8_t epnum, uint16_t len) {
+  if (epnum == EP_ISO_NUM) {
+    test_usbd.SIZE.ISOOUT = len;
+  } else {
+    test_usbd.SIZE.EPOUT[epnum] = len;
+  }
+  _dcd.xfer[epnum][TUSB_DIR_OUT].mps           = 64;
+  _dcd.xfer[epnum][TUSB_DIR_OUT].data_received = true;
+  assert(dcd_edpt_xfer(0, epnum, buf, sizeof(buf), false));
+  dcd_int_handler(0); // starts the DMA
+}
+
 static void suspend(void) {
   test_usbd.LOWPOWER = 1;
   test_hw_step();
@@ -124,6 +144,33 @@ int main(void) {
   // odd
   start();
   send(13);
+  dcd_int_handler(0);
+  unplug();
+  assert(dma_count == 2 && dma_bytes % 2 == 0);
+
+  // OUT counts too, from its own AMOUNT: the other endpoints' hold an even number
+  start();
+  send(8);
+  dcd_int_handler(0);
+  receive(1, 13);
+  dcd_int_handler(0);
+  unplug();
+  assert(dma_count == 3 && dma_bytes % 2 == 0);
+
+  // as does ISO OUT
+  start();
+  receive(1, 8);
+  dcd_int_handler(0);
+  receive(EP_ISO_NUM, 13);
+  dcd_int_handler(0);
+  unplug();
+  assert(dma_count == 3 && dma_bytes % 2 == 0);
+
+  // odd IN and odd OUT add up to even
+  start();
+  send(13);
+  dcd_int_handler(0);
+  receive(1, 13);
   dcd_int_handler(0);
   unplug();
   assert(dma_count == 2 && dma_bytes % 2 == 0);
