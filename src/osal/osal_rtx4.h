@@ -186,6 +186,12 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send(osal_queue_t qhdl, void
   return true;
 }
 
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send_ext(osal_queue_t qhdl, void const *data, bool in_isr,
+                                                             bool wait) {
+  (void) wait; // never waits
+  return osal_queue_send(qhdl, data, in_isr);
+}
+
 TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_empty(osal_queue_t qhdl) {
   return os_mbx_check(qhdl->mbox) == qhdl->depth;
 }

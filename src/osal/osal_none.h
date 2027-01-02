@@ -286,6 +286,12 @@ TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send(osal_queue_t qhdl, void
   return success;
 }
 
+TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_send_ext(osal_queue_t qhdl, void const *data, bool in_isr,
+                                                             bool wait) {
+  (void) wait; // never waits
+  return osal_queue_send(qhdl, data, in_isr);
+}
+
 TU_ATTR_ALWAYS_INLINE static inline bool osal_queue_empty(osal_queue_t qhdl) {
   // Lock-free on purpose: also polled with interrupts enabled by the bare-metal tud/tuh_task fast path,
   // where a stale empty only defers the event to the next poll. One volatile access per statement, so the
