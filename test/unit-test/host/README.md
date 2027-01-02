@@ -24,8 +24,13 @@ The enabled fixture exercises the best-effort MTT split allocator, including
 conflicting opens, separate hub ports, nested FS hubs, release on close, and
 maximum-packet reservations retained across short and zero-length transfers.
 
+The OHCI fixture closes devices with a transfer in flight under a simulated
+controller and checks that no packet reaches a buffer after the close, that the ISR
+reports the completions of the other devices once and in order, and that another
+task may take a TD as soon as the close frees it.
+
 Assertions remain enabled in release builds; each test has a 10-second limit.
 Static simulated DMA addresses are below 4 GiB. These tests do not emulate
 DMA/cache coherency or real USB timing; hardware validation is still needed.
-The EHCI fixtures are skipped on macOS, which cannot guarantee low static
+The EHCI and OHCI fixtures are skipped on macOS, which cannot guarantee low static
 addresses.
