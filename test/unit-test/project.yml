@@ -171,6 +171,10 @@
       - CFG_TUSB_DEBUG=0
       - CFG_TUH_MAX3421=1
       - TUP_MCU_MULTIPLE_CORE=1 # osal_none's mutexes: OSAL_MUTEX_REQUIRED
+    :test_dcd_wch_ss1:
+      - CFG_TUSB_MCU=OPT_MCU_CH569
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUSB_DEBUG=0
     :test_hcd_wch_usbfs:
       - CFG_TUSB_MCU=OPT_MCU_CH32V20X
       - CFG_TUSB_RHPORT0_MODE=OPT_MODE_HOST
@@ -359,6 +363,21 @@
       - CFG_TUD_VENDOR_TX_BUFSIZE=0
     :test_vendor_device_alt:
       - CFG_TUD_VENDOR_ALT_SETTINGS=1
+    :test_vendor_ss_burst:
+      - TUP_DCD_EDPT_CLOSE_API # as on the CH569: isochronous endpoints are opened again on selection
+      - TUP_DCD_SS_BULK_BURST_PACKETS=4
+      - CFG_TUD_SPEED_SUPER=1
+      - CFG_TUD_MSC=0
+      - CFG_TUD_VENDOR=1
+      - CFG_TUD_VENDOR_ALT_SETTINGS=1
+      - CFG_TUD_VENDOR_TXRX_BUFFERED=0
+      - CFG_TUD_VENDOR_EP_INT_OUT=1
+      - CFG_TUD_VENDOR_EP_INT_IN=1
+      - CFG_TUD_VENDOR_EP_ISO_IN=1
+      - CFG_TUD_VENDOR_EP_INT_OUT_BUFSIZE=1024
+      - CFG_TUD_VENDOR_EP_INT_IN_BUFSIZE=1024
+      - CFG_TUD_VENDOR_EP_ISO_IN_BUFSIZE=1024
+      - CFG_TUSB_DEBUG=0
     # buffered, on the suite's default dedicated HW FIFO: no RX endpoint buffer
     :test_vendor_buffered_hwfifo:
       - CFG_TUD_MSC=0

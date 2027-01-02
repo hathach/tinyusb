@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c. Declares exactly the surface
-// portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c references, with the SDK's offsets and bit values: the USB2 device
-// registers, as RAM the test defines.
+// Host-side stand-in for the WCH CH569 SDK header, used ONLY by test_dcd_ch56x_usbhs.c and test_dcd_wch_ss1.c. Declares
+// exactly the surface portable/wch/ch56x_usbhs/dcd_ch56x_usbhs.c and portable/wch/wch_ss1/dcd_wch_ss1.c reference, with
+// the SDK's offsets and bit values: the USB2 device and USBSS registers, as RAM the test defines.
 #ifndef CH56XSFR_H
 #define CH56XSFR_H
 
@@ -86,5 +86,25 @@ extern uint32_t test_usb_regs[0x90 / 4];
 #define UIS_TOKEN_IN       0x20
 #define UIS_TOKEN_OUT      0x00
 #define UIS_TOKEN_SOF      0x10
+
+// USBSS: wch_ss1_reg.h checks the offsets
+typedef struct {
+  volatile uint32_t LINK_CFG, LINK_CTRL, LINK_INT_CTRL, LINK_INT_FLAG, LINK_STATUS, reserved0[3];
+  volatile uint32_t USB_CONTROL, USB_STATUS, reserved1[7], USB_FC_CTRL;
+  volatile uint32_t LMP_TX_DATA0, LMP_TX_DATA1, LMP_TX_DATA2, reserved2, LMP_RX_DATA0, reserved3[5];
+  volatile uint32_t UEP_CFG, UEP0_DMA, ep[30];
+} USBSS_TypeDef;
+
+// The driver indexes control and DMA registers with a stride of four words
+#define UEP0_RX_CTRL ep[0]
+#define UEP0_TX_CTRL ep[1]
+#define UEP1_TX_DMA  ep[2]
+#define UEP1_RX_DMA  ep[3]
+#define UEP2_RX_DMA  ep[6]
+#define UEP2_TX_DMA  ep[7]
+#define UEP7_TX_CTRL ep[29]
+
+extern USBSS_TypeDef test_usbss;
+#define USBSS (&test_usbss)
 
 #endif
