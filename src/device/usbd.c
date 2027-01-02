@@ -124,7 +124,8 @@ typedef struct {
     uint8_t dev_state_bm; // cleared (with the bits above) by tu_varclr() in configuration_reset() on bus reset
   };
 
-  uint8_t          cfg_num; // current active configuration (0x00 is not configured)
+  uint8_t          cfg_num;    // current active configuration (0x00 is not configured)
+  volatile uint8_t cfg_active; // non-zero once configured or an endpoint is opened; cleared by configuration_reset()
   uint8_t          speed;
   volatile uint8_t sof_consumer;
 
@@ -763,6 +764,7 @@ static void configuration_reset(uint8_t rhport) {
     driver->reset(rhport);
   }
 
+  (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
   // Also clears sof_consumer, the application's tud_sof_cb_enable() included: it enables SOF again from
   // tud_mount_cb(). Keeping it set would hide that call from a DCD that turns SOF off on bus reset (dwc2).
   tu_varclr(&_usbd_dev);
@@ -771,6 +773,7 @@ static void configuration_reset(uint8_t rhport) {
   #if CFG_TUD_SPEED_SUPER
   (void)memset(_usbd_dev.itf2func, TUSB_INDEX_INVALID_8, sizeof(_usbd_dev.itf2func)); // invalid mapping
   #endif
+  (void) osal_mutex_unlock(_usbd_mutex);
 }
 
 static void usbd_reset(uint8_t rhport) {
@@ -778,6 +781,7 @@ static void usbd_reset(uint8_t rhport) {
   // connected before suspended, an order memset() does not guarantee: a SUSPEND interrupt in between must not see
   // connected and set suspended again
   _usbd_dev.cfg_num    = 0;
+  _usbd_dev.cfg_active = 0;
   _usbd_link.connected = 0;
   _usbd_link.addressed = 0;
   _usbd_link.suspended = 0;
@@ -1277,6 +1281,7 @@ static bool process_std_device_request(uint8_t rhport, tusb_control_request_t co
             }
             TU_ASSERT(false);
           }
+          _usbd_dev.cfg_active = 1;
           tud_mount_cb();
         }
       }
@@ -2065,7 +2070,10 @@ bool usbd_defer_func_after_queue(osal_task_func_t func, void* param) {
 bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
   rhport = _usbd_rhport;
 
-  TU_ASSERT(tu_edpt_number(desc_ep->bEndpointAddress) < CFG_TUD_ENDPPOINT_MAX);
+  uint8_t const epnum = tu_edpt_number(desc_ep->bEndpointAddress);
+  uint8_t const dir = tu_edpt_dir(desc_ep->bEndpointAddress);
+
+  TU_ASSERT(epnum < CFG_TUD_ENDPPOINT_MAX);
   TU_ASSERT(tu_edpt_validate(desc_ep, (tusb_speed_t)_usbd_dev.speed));
 
 #if CFG_TUD_SPEED_SUPER
@@ -2077,7 +2085,15 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const* desc_ep) {
   }
 #endif
 
-  return dcd_edpt_open(rhport, desc_ep);
+  (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  bool const ok = dcd_edpt_open(rhport, desc_ep);
+  if (ok) {
+    _usbd_dev.ep_status[epnum][dir] = 0;
+    _usbd_dev.cfg_active = 1;
+  }
+  (void) osal_mutex_unlock(_usbd_mutex);
+
+  return ok;
 }
 
 bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) {
@@ -2088,7 +2104,22 @@ bool usbd_edpt_claim(uint8_t rhport, uint8_t ep_addr) {
 
   uint8_t const epnum = tu_edpt_number(ep_addr);
   uint8_t const dir = tu_edpt_dir(ep_addr);
-  return tu_edpt_claim(&_usbd_dev.ep_status[epnum][dir], _usbd_mutex);
+  volatile uint8_t *ep_state = &_usbd_dev.ep_status[epnum][dir];
+
+  // pre-check to help reducing mutex lock
+  TU_VERIFY(epnum == 0 || _usbd_dev.cfg_active);
+  TU_VERIFY((*ep_state & (TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED | TU_EDPT_STATE_RX_PENDING)) == 0);
+  (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+
+  // can only claim the endpoint if the configuration is active, not busy, not claimed and RX data is consumed
+  bool const available = (epnum == 0 || _usbd_dev.cfg_active) &&
+                         ((*ep_state & (TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED | TU_EDPT_STATE_RX_PENDING)) == 0);
+  if (available) {
+    *ep_state |= TU_EDPT_STATE_CLAIMED;
+  }
+
+  (void) osal_mutex_unlock(_usbd_mutex);
+  return available;
 }
 
 bool usbd_edpt_release(uint8_t rhport, uint8_t ep_addr) {
@@ -2128,26 +2159,47 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
   }
 #endif
 
-  // Attempt to transfer on a busy endpoint, sound like an race condition !
-  TU_ASSERT((_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) == 0);
-
 #if TUP_DCD_MEM_ALIGN > 1
   // The buffer must meet the device controller's alignment (TUP_DCD_MEM_ALIGN): declare it with CFG_TUD_MEM_ALIGN.
   // A zero-length packet moves no data, so its buffer is not checked. A refused buffer ends the caller's claim, as a
   // transfer the DCD refuses does.
   bool const aligned = (total_bytes == 0) || ((((uintptr_t) buffer) & (TUP_DCD_MEM_ALIGN - 1u)) == 0);
   if (!aligned) {
+    if (!is_isr) {
+      (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    }
     _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~TU_EDPT_STATE_CLAIMED;
+    if (!is_isr) {
+      (void) osal_mutex_unlock(_usbd_mutex);
+    }
   }
   TU_ASSERT(aligned);
 #endif
 
-  TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_USB, TU_SV_ID_USBD_XFER);
+  if (!is_isr) {
+    (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  }
+  if (epnum != 0 && !_usbd_dev.cfg_active) {
+    if (!is_isr) {
+      (void) osal_mutex_unlock(_usbd_mutex);
+    }
+    return false;
+  }
+  bool const busy = (_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) != 0;
+  if (!busy) {
+    // Set busy first since the actual transfer can be complete before dcd_edpt_xfer()
+    // could return and USBD task can preempt and clear the busy
+    _usbd_dev.ep_status[epnum][dir] =
+      (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
+  }
+  if (!is_isr) {
+    (void) osal_mutex_unlock(_usbd_mutex);
+  }
 
-  // Set busy first since the actual transfer can be complete before dcd_edpt_xfer()
-  // could return and USBD task can preempt and clear the busy
-  _usbd_dev.ep_status[epnum][dir] =
-    (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
+  // Attempt to transfer on a busy endpoint, sound like an race condition !
+  TU_ASSERT(!busy);
+
+  TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_USB, TU_SV_ID_USBD_XFER);
 
   TU_SYSVIEW_CALL(CFG_TUSB_SYSVIEW_LEVEL_PORT, TU_SV_ID_DCD_XFER);
   bool const ok = dcd_edpt_xfer(rhport, ep_addr, buffer, total_bytes, is_isr);
@@ -2158,7 +2210,13 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
     // recoverable condition (e.g. a new setup superseding a control response), not a bug, so
     // do not break into the debugger - TU_BREAKPOINT() halts the CPU whenever a probe is
     // attached, which on a test rig is always.
+    if (!is_isr) {
+      (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    }
     _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+    if (!is_isr) {
+      (void) osal_mutex_unlock(_usbd_mutex);
+    }
     TU_LOG_USBD("FAILED\r\n");
   }
 
@@ -2179,20 +2237,41 @@ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_
 
   TU_LOG_USBD("  Queue FIFO EP %02X with %u bytes ... ", ep_addr, total_bytes);
 
-  // Attempt to transfer on a busy endpoint, sound like a race condition !
-  TU_ASSERT((_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) == 0);
+  if (!is_isr) {
+    (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+  }
+  if (epnum != 0 && !_usbd_dev.cfg_active) {
+    if (!is_isr) {
+      (void) osal_mutex_unlock(_usbd_mutex);
+    }
+    return false;
+  }
+  bool const busy = (_usbd_dev.ep_status[epnum][dir] & TU_EDPT_STATE_BUSY) != 0;
+  if (!busy) {
+    // Set busy first since the actual transfer can be complete before dcd_edpt_xfer() could return
+    // and usbd task can preempt and clear the busy
+    _usbd_dev.ep_status[epnum][dir] =
+      (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
+  }
+  if (!is_isr) {
+    (void) osal_mutex_unlock(_usbd_mutex);
+  }
 
-  // Set busy first since the actual transfer can be complete before dcd_edpt_xfer() could return
-  // and usbd task can preempt and clear the busy
-  _usbd_dev.ep_status[epnum][dir] =
-    (uint8_t) ((_usbd_dev.ep_status[epnum][dir] & ~TU_EDPT_STATE_RX_PENDING) | TU_EDPT_STATE_BUSY);
+  // Attempt to transfer on a busy endpoint, sound like a race condition !
+  TU_ASSERT(!busy);
 
   if (dcd_edpt_xfer_fifo(rhport, ep_addr, ff, total_bytes, is_isr)) {
     TU_LOG_USBD("OK\r\n");
     return true;
   } else {
     // DCD error, mark endpoint as ready to allow next transfer
+    if (!is_isr) {
+      (void) osal_mutex_lock(_usbd_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+    }
     _usbd_dev.ep_status[epnum][dir] &= (uint8_t) ~(TU_EDPT_STATE_BUSY | TU_EDPT_STATE_CLAIMED);
+    if (!is_isr) {
+      (void) osal_mutex_unlock(_usbd_mutex);
+    }
     TU_LOG_USBD("failed\r\n");
     return false;
   }

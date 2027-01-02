@@ -150,3 +150,98 @@ void test_get_report_prefixes_report_id(void) {
   TEST_ASSERT_EQUAL_HEX8_ARRAY(report_payload, x->data + 1, sizeof(report_payload));
   host_complete_ep0(EP_CTRL_OUT, 0);
 }
+
+//--------------------------------------------------------------------+
+// Bus reset across endpoint claim / transfer window (#4834)
+//--------------------------------------------------------------------+
+
+static unsigned hid_in_xfer_count;
+static bool hid_inject_reset_on_xfer;
+
+static bool hid_test_edpt_xfer(uint8_t rhport, uint8_t ep, uint8_t* buf, uint16_t len, bool is_isr, int n) {
+  if (tu_edpt_number(ep) == 0) {
+    return ep0_test_edpt_xfer(rhport, ep, buf, len, is_isr, n);
+  }
+  hid_in_xfer_count++;
+  if (hid_inject_reset_on_xfer && ep == EP_HID_IN) {
+    hid_inject_reset_on_xfer = false;
+    host_bus_reset();
+  }
+  return true;
+}
+
+// Bus reset lands after the caller already read ep_in, before usbd_edpt_claim(): claim must fail, DCD must not be
+// armed while unconfigured, and reports must succeed after SET_CONFIGURATION(1).
+void test_bus_reset_before_claim_recovers_after_set_config(void) {
+  hid_in_xfer_count = 0;
+  hid_inject_reset_on_xfer = false;
+  dcd_edpt_xfer_Stub(hid_test_edpt_xfer);
+
+  host_bus_reset();
+
+  TEST_ASSERT_FALSE(usbd_edpt_claim(RHPORT, EP_HID_IN));
+  TEST_ASSERT_EQUAL(0, hid_in_xfer_count);
+
+  host_set_config(1);
+  TEST_ASSERT_FALSE(usbd_edpt_busy(RHPORT, EP_HID_IN));
+  TEST_ASSERT_TRUE(tud_hid_n_report(0, 0, report_payload, sizeof(report_payload)));
+  TEST_ASSERT_EQUAL(1, hid_in_xfer_count);
+}
+
+// Bus reset lands between usbd_edpt_claim() and usbd_edpt_xfer() with a cached endpoint address: the stale transfer
+// must be refused without arming the DCD or leaving the endpoint busy after SET_CONFIGURATION(1).
+void test_bus_reset_between_claim_and_xfer_recovers_after_set_config(void) {
+  hid_in_xfer_count = 0;
+  hid_inject_reset_on_xfer = false;
+  dcd_edpt_xfer_Stub(hid_test_edpt_xfer);
+
+  TEST_ASSERT_TRUE(usbd_edpt_claim(RHPORT, EP_HID_IN));
+  host_bus_reset();
+
+  CFG_TUD_MEM_ALIGN static uint8_t buf[sizeof(report_payload)];
+  TEST_ASSERT_FALSE(usbd_edpt_xfer(RHPORT, EP_HID_IN, buf, sizeof(buf), false));
+  TEST_ASSERT_EQUAL(0, hid_in_xfer_count);
+
+  host_set_config(1);
+  TEST_ASSERT_FALSE(usbd_edpt_busy(RHPORT, EP_HID_IN));
+  TEST_ASSERT_TRUE(tud_hid_n_report(0, 0, report_payload, sizeof(report_payload)));
+  TEST_ASSERT_EQUAL(1, hid_in_xfer_count);
+}
+
+// Re-opening an endpoint without closing it first (e.g. SET_INTERFACE) must clear any stale BUSY/CLAIMED state.
+void test_edpt_open_clears_stale_ep_status(void) {
+  hid_in_xfer_count = 0;
+  hid_inject_reset_on_xfer = false;
+  dcd_edpt_xfer_Stub(hid_test_edpt_xfer);
+
+  TEST_ASSERT_TRUE(tud_hid_n_report(0, 0, report_payload, sizeof(report_payload)));
+  TEST_ASSERT_TRUE(usbd_edpt_busy(RHPORT, EP_HID_IN));
+
+  const tusb_desc_endpoint_t desc_ep = {
+    .bLength          = sizeof(tusb_desc_endpoint_t),
+    .bDescriptorType  = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = EP_HID_IN,
+    .bmAttributes     = { .xfer = TUSB_XFER_INTERRUPT },
+    .wMaxPacketSize   = CFG_TUD_HID_EP_BUFSIZE,
+    .bInterval        = 10
+  };
+  TEST_ASSERT_TRUE(usbd_edpt_open(RHPORT, &desc_ep));
+  TEST_ASSERT_FALSE(usbd_edpt_busy(RHPORT, EP_HID_IN));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(RHPORT, EP_HID_IN));
+  TEST_ASSERT_TRUE(usbd_edpt_release(RHPORT, EP_HID_IN));
+}
+
+// Bus reset lands inside an in-flight transfer before SET_CONFIGURATION(1): re-enumeration must clear any stale
+// endpoint state and accept subsequent reports.
+void test_bus_reset_during_xfer_recovers_after_set_config(void) {
+  hid_in_xfer_count = 0;
+  hid_inject_reset_on_xfer = true;
+  dcd_edpt_xfer_Stub(hid_test_edpt_xfer);
+
+  (void) tud_hid_n_report(0, 0, report_payload, sizeof(report_payload));
+
+  host_set_config(1);
+  TEST_ASSERT_FALSE(usbd_edpt_busy(RHPORT, EP_HID_IN));
+  TEST_ASSERT_TRUE(tud_hid_n_report(0, 0, report_payload, sizeof(report_payload)));
+  TEST_ASSERT_EQUAL(2, hid_in_xfer_count);
+}
