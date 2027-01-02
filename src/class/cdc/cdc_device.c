@@ -28,7 +28,7 @@ typedef struct {
   uint8_t rhport;
   uint8_t itf_num;
   uint8_t ep_notify;
-  uint8_t line_state; // Bit 0: DTR, Bit 1: RTS
+  volatile uint8_t line_state; // Bit 0: DTR, Bit 1: RTS. Set by the usbd task, polled by the application
 
   /*------------- From this point, data is not cleared by bus reset -------------*/
   TU_ATTR_ALIGNED(4) cdc_line_coding_t line_coding;
