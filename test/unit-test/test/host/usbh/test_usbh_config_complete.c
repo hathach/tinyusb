@@ -78,8 +78,8 @@ static void fake_close(uint8_t dev_addr) {
   close_count++;
 }
 
-// claims the whole rest of the configuration, recording the interfaces it is offered and the endpoint sizes it is
-// given, before opening any
+// claims the whole rest of the configuration, recording the interfaces it is offered and the raw wMaxPacketSize it
+// is given, before opening any
 static uint16_t open_ep_size[4];
 static uint8_t  open_ep_count;
 static uint8_t  open_count;
@@ -94,7 +94,7 @@ static uint16_t fake_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_inte
   const uint8_t *desc_end = p_desc + max_len;
   for (; tu_desc_in_bounds(p_desc, desc_end); p_desc = tu_desc_next(p_desc)) {
     if (TUSB_DESC_ENDPOINT == tu_desc_type(p_desc) && open_ep_count < TU_ARRAY_SIZE(open_ep_size)) {
-      open_ep_size[open_ep_count++] = tu_edpt_packet_size((const tusb_desc_endpoint_t *) p_desc);
+      open_ep_size[open_ep_count++] = tu_le16toh(((const tusb_desc_endpoint_t *) p_desc)->wMaxPacketSize);
     }
   }
   return max_len;
@@ -226,11 +226,15 @@ void test_config_complete_ignored_when_not_configured(void) {
 }
 
 //--------------------------------------------------------------------+
-// Configuration parsing: full-speed bulk 512 quirk
+// Configuration parsing: wMaxPacketSize fixes
 //--------------------------------------------------------------------+
+enum {
+  CFG_4EP_LEN = 9 + 9 + 7 + 7 + 9 + 7 + 7, // alternate settings 0 and 1, two endpoints each
+};
+
 // alt 0 with bulk OUT/IN 512, alt 1 with bulk IN 512 and an interrupt IN 512 (not a bulk size quirk)
-static const uint8_t cfg_bulk_512[] = {
-  9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(9 + 9 + 7 + 7 + 9 + 7 + 7), 1, 1, 0, 0x80, 50,
+static const uint8_t cfg_bulk_512[CFG_4EP_LEN] = {
+  9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(CFG_4EP_LEN), 1, 1, 0, 0x80, 50,
   9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
   7, TUSB_DESC_ENDPOINT, 0x01, TUSB_XFER_BULK, U16_TO_U8S_LE(512), 0,
   7, TUSB_DESC_ENDPOINT, 0x81, TUSB_XFER_BULK, U16_TO_U8S_LE(512), 0,
@@ -239,9 +243,20 @@ static const uint8_t cfg_bulk_512[] = {
   7, TUSB_DESC_ENDPOINT, 0x83, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(512), 1,
 };
 
-static void parse_cfg_bulk_512(tusb_speed_t speed) {
-  uint8_t desc[sizeof(cfg_bulk_512)];
-  memcpy(desc, cfg_bulk_512, sizeof(desc));
+// reserved bits set: 15..11 for bulk, 15..13 for interrupt and isochronous, whose 12..11 highspeed uses
+static const uint8_t cfg_reserved_bits[CFG_4EP_LEN] = {
+  9, TUSB_DESC_CONFIGURATION, U16_TO_U8S_LE(CFG_4EP_LEN), 1, 1, 0, 0x80, 50,
+  9, TUSB_DESC_INTERFACE, 0, 0, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+  7, TUSB_DESC_ENDPOINT, 0x01, TUSB_XFER_BULK, U16_TO_U8S_LE(0xF800 | 512), 0,
+  7, TUSB_DESC_ENDPOINT, 0x81, TUSB_XFER_INTERRUPT, U16_TO_U8S_LE(0xF000 | 1024), 1,
+  9, TUSB_DESC_INTERFACE, 0, 1, 2, TUSB_CLASS_VENDOR_SPECIFIC, 0, 0, 0,
+  7, TUSB_DESC_ENDPOINT, 0x82, TUSB_XFER_BULK, U16_TO_U8S_LE(0x8000 | 512), 0,
+  7, TUSB_DESC_ENDPOINT, 0x83, TUSB_XFER_ISOCHRONOUS, U16_TO_U8S_LE(0xF000 | 1024), 1,
+};
+
+static void parse_cfg_4ep(const uint8_t cfg[CFG_4EP_LEN], tusb_speed_t speed) {
+  uint8_t desc[CFG_4EP_LEN];
+  memcpy(desc, cfg, sizeof(desc));
   get_device(DADDR)->bus_info.speed = speed;
   TEST_ASSERT_TRUE(enum_parse_configuration_desc(DADDR, (const tusb_desc_configuration_t *) desc));
   TEST_ASSERT_EQUAL(4, open_ep_count);
@@ -249,7 +264,7 @@ static void parse_cfg_bulk_512(tusb_speed_t speed) {
 
 // drivers see the size tuh_edpt_open() will use before they open, alternate settings included
 void test_parse_config_fixes_fullspeed_bulk_512_before_open(void) {
-  parse_cfg_bulk_512(TUSB_SPEED_FULL);
+  parse_cfg_4ep(cfg_bulk_512, TUSB_SPEED_FULL);
   TEST_ASSERT_EQUAL(64, open_ep_size[0]);
   TEST_ASSERT_EQUAL(64, open_ep_size[1]);
   TEST_ASSERT_EQUAL(64, open_ep_size[2]);
@@ -257,11 +272,27 @@ void test_parse_config_fixes_fullspeed_bulk_512_before_open(void) {
 }
 
 void test_parse_config_keeps_highspeed_bulk_512(void) {
-  parse_cfg_bulk_512(TUSB_SPEED_HIGH);
+  parse_cfg_4ep(cfg_bulk_512, TUSB_SPEED_HIGH);
   TEST_ASSERT_EQUAL(512, open_ep_size[0]);
   TEST_ASSERT_EQUAL(512, open_ep_size[1]);
   TEST_ASSERT_EQUAL(512, open_ep_size[2]);
   TEST_ASSERT_EQUAL(512, open_ep_size[3]);
+}
+
+void test_parse_config_clears_reserved_packet_size_bits_highspeed(void) {
+  parse_cfg_4ep(cfg_reserved_bits, TUSB_SPEED_HIGH);
+  TEST_ASSERT_EQUAL_HEX16(512, open_ep_size[0]);
+  TEST_ASSERT_EQUAL_HEX16(0x1000 | 1024, open_ep_size[1]);
+  TEST_ASSERT_EQUAL_HEX16(512, open_ep_size[2]);
+  TEST_ASSERT_EQUAL_HEX16(0x1000 | 1024, open_ep_size[3]);
+}
+
+void test_parse_config_clears_reserved_packet_size_bits_fullspeed(void) {
+  parse_cfg_4ep(cfg_reserved_bits, TUSB_SPEED_FULL);
+  TEST_ASSERT_EQUAL_HEX16(64, open_ep_size[0]);
+  TEST_ASSERT_EQUAL_HEX16(1024, open_ep_size[1]); // size left for tu_edpt_validate() to reject
+  TEST_ASSERT_EQUAL_HEX16(64, open_ep_size[2]);
+  TEST_ASSERT_EQUAL_HEX16(1024, open_ep_size[3]);
 }
 
 // drivers read interface fields before checking bLength: an interface shorter than defined is skipped (#4508)
