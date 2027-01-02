@@ -20,7 +20,7 @@
 static volatile uint16_t usbiepie_mirror = 0;
 static volatile uint16_t usboepie_mirror = 0;
 static volatile uint8_t usbie_mirror = 0;
-static volatile uint16_t usbpwrctl_mirror = 0;
+static volatile uint8_t usbpwrctl_h_mirror = 0;
 static bool in_isr = false;
 
 uint8_t _setup_packet[8];
@@ -85,16 +85,24 @@ static void bus_reset(void)
   USBKEYPID = 0;
 }
 
+// Unlock the USB configuration registers. Returns whether they were unlocked already, for config_lock_restore()
+static bool config_unlock(void)
+{
+  const bool unlocked = (USBKEYPID == 0xA528);
+  if(!unlocked) USBKEYPID = USBKEY;
+  return unlocked;
+}
+
+static void config_lock_restore(bool unlocked)
+{
+  if(!unlocked) USBKEYPID = 0;
+}
+
 // Controls reset behavior of the USB module on receipt of a bus reset event.
 // - enable: When true, bus reset events will cause a reset the USB module.
 static void enable_functional_reset(const bool enable)
 {
-  // Check whether or not the USB configuration registers were
-  // locked prior to this function being called so that, if
-  // necessary, the lock state can be restored on exit.
-  bool unlocked = (USBKEYPID == 0xA528) ? true : false;
-
-  if(!unlocked) USBKEYPID = USBKEY;
+  const bool unlocked = config_unlock();
 
   if(enable)
   {
@@ -105,7 +113,7 @@ static void enable_functional_reset(const bool enable)
     USBCTL &= ~FRSTE;
   }
 
-  if(!unlocked) USBKEYPID = 0;
+  config_lock_restore(unlocked);
 }
 
 /*------------------------------------------------------------------*/
@@ -130,7 +138,7 @@ bool dcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   usboepie_mirror = 0;
   usbiepie_mirror = 0;
   usbie_mirror = 0;
-  usbpwrctl_mirror = 0;
+  usbpwrctl_h_mirror = 0;
 
   USBVECINT = 0;
 
@@ -169,7 +177,9 @@ void dcd_int_enable (uint8_t rhport)
     USBOEPIE = usboepie_mirror;
     USBIEPIE = usbiepie_mirror;
     USBIE = usbie_mirror;
-    USBPWRCTL |= usbpwrctl_mirror;
+    const bool unlocked = config_unlock(); // USBPWRCTL ignores writes while locked
+    USBPWRCTL_H |= usbpwrctl_h_mirror;
+    config_lock_restore(unlocked);
   }
 
   in_isr = false;
@@ -184,11 +194,14 @@ void dcd_int_disable (uint8_t rhport)
   usboepie_mirror = USBOEPIE;
   usbiepie_mirror = USBIEPIE;
   usbie_mirror = USBIE;
-  usbpwrctl_mirror = (USBPWRCTL & (VUOVLIE | VBONIE | VBOFFIE));
+  usbpwrctl_h_mirror = (USBPWRCTL_H & (VUOVLIE_H | VBONIE_H | VBOFFIE_H));
   USBOEPIE = 0;
   USBIEPIE = 0;
   USBIE = 0;
-  USBPWRCTL &= ~(VUOVLIE | VBONIE | VBOFFIE);
+  const bool unlocked = config_unlock(); // USBPWRCTL ignores writes while locked
+  // the enables' byte only: a word write could clear a flag set meanwhile in the low one
+  USBPWRCTL_H &= ~(VUOVLIE_H | VBONIE_H | VBOFFIE_H);
+  config_lock_restore(unlocked);
   in_isr = true;
   __bis_SR_register(GIE);
 }
