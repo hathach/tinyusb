@@ -135,9 +135,9 @@ class TestFail(AssertionError):
 
 
 verbose = False
-# Set when a HUNG usbtest case could not be recovered: the DUT's usbfs node still has a
-# D-state holder, so every later flash on that board enumerates into it, blocks, survives
-# SIGKILL and becomes another stray. run_boards gives each board its own process,
+# Set when every later flash on this board would block: the DUT's usbfs node still has a
+# D-state holder (the flash enumerates into it, survives SIGKILL and becomes another stray),
+# or lm4flash timed out on its probe. run_boards gives each board its own process,
 # so this global is board-scoped; test_board resets it anyway.
 board_wedged = ''
 board_pci = None  # this board's host controller, learned at its first battery; board-scoped too
@@ -1988,7 +1988,7 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
     if verbose:
         log_line(f'Firmware {fw_name}')
 
-    global _enum_timeout
+    global _enum_timeout, board_wedged
     start_s = time.time()
     flash_ok = True
     last_err = ''
@@ -2095,6 +2095,9 @@ def test_example(board: Board, variant: str, example: str) -> tuple[int, str, st
                         time.sleep(0.5)
             else:
                 last_err = 'Flash failed'
+                if board['flasher']['name'].lower() == 'lm4flash' and ret.returncode == 124:
+                    # the ICDI probe stopped answering: every later flash would run out its bound too
+                    board_wedged = f'{board["name"]}: lm4flash timed out, its probe does not answer'
                 last_detail = compact_output(attempt_out.getvalue())
                 if pending := cleanup_pending(board):
                     log_line(f'{test_name}  not retrying: {pending}')
@@ -2428,7 +2431,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
                        'park flash failed')
                 log_line(f'{vname:40} {"same-PID boundary":30} {STATUS_FAILED}: not cleared ({why}); '
                          f'skipping {len(run_list)} test(s) on this variant')
-                # the wedge already charged its own error through test_device_usbtest;
+                # the wedge already charged its own error where it was latched;
                 # charging again would double-count one incident in the exit code
                 if not wedge_skip:
                     err_count += 1
@@ -2448,9 +2451,9 @@ def _board_battery(board: Board, parked: list) -> tuple:
                 board_wide_fail = True
                 continue
             if board_wedged:
-                # Do NOT flash through a poisoned node: each attempt enumerates into
-                # it, blocks uninterruptibly and leaves another stray behind. Report
-                # the skip so the cell is not mistaken for a pass.
+                # Do NOT flash a wedged board: each attempt blocks again, and through a
+                # poisoned node leaves another stray behind. Report the skip so the cell
+                # is not mistaken for a pass.
                 cells[test] = f'{hil_report.REPORT_CELL["skip"]} board wedged'
                 # ...and re-run the WHOLE board, like the boundary-failure path above:
                 # these tests never executed, so naming them individually in the .failed
@@ -2470,7 +2473,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
             cells[hil_report.FINAL_CELL] = ','.join(final_tests)
         if board_wedged:
             log_line(f'{vname:40} SKIPPING the rest of this board: {board_wedged}; '
-                     f'flashing through the poisoned node would add a stray per test')
+                     f'another flash would block the same way')
             cells[hil_report.WEDGED_CELL] = 'fail'
         dur = f'{time.monotonic() - t_variant:.0f}s' if run_list and not partial else None
         rows.append((vname, cells, dur))
@@ -2487,7 +2490,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
                 sv_capture = None, f'{type(e).__name__}: {e}', True
     finally:
         # park: flash board_test last to disable the board's usb, after the capture too and when
-        # it is interrupted; teardown, not a test, so it is not recorded in the report.
+        # it is interrupted; teardown, not a test, so only a wedge it latches is recorded in the report.
         park_error = None
         if _should_park(board, skip_flash):
             park_ec, park_status, _ = test_example(board, variants[0]['name'], 'device/board_test')
@@ -2495,6 +2498,12 @@ def _board_battery(board: Board, parked: list) -> tuple:
                 parked.append(True)
             park_error = ('park flash failed' if park_ec else
                           'no park (device/board_test) firmware' if park_status == 'skip' else None)
+            if board_wedged:
+                # latched by the park itself, after the rows were built; any other park failure stays advisory
+                log_line(f'{name:25} final park: {board_wedged}')
+                rows[0][1][hil_report.WEDGED_CELL] = 'fail'
+                err_count += 1
+                board_wide_fail = True
         elif sv_capture and sv_capture[2]:
             # the capture left the board wedged or a provider cleanup pending
             park_error = f'not parked: {_park_refusal(board)}'
@@ -2511,7 +2520,7 @@ def _board_battery(board: Board, parked: list) -> tuple:
     if parked:
         unrestored = ''
     elif board_wedged:   # failed whether or not this run flashed
-        unrestored = park_error or f'not parked: the board is wedged: {board_wedged}'
+        unrestored = f'not parked: the board is wedged: {board_wedged}'
     elif skip_flash and not park_error:
         unrestored = ''     # nothing flashed: no park owed
     else:
@@ -2826,8 +2835,8 @@ def _should_park(board: Board, skip_flash: bool) -> bool:
     """Flash the teardown park (device/board_test, to switch the DUT's USB off)?
 
     Not on a wedged board. The latch has just skipped every remaining test precisely
-    because flashing through a D-state-held node blocks, survives SIGKILL and leaves a
-    stray -- and the park is a flash like any other. test_example's own guard does not stop
+    because another flash would block (and leave a stray, through a D-state-held node)
+    -- and the park is a flash like any other. test_example's own guard does not stop
     it either: that one only suppresses RETRIES, and the park is always attempt 0. Nor beside
     what an openocd_esp operation left not proven ended (cleanup_pending).
     """

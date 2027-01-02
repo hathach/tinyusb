@@ -199,6 +199,12 @@ class Adapters(unittest.TestCase):
         hil_flash.flash_jlink(self.board('jlink'), '/tmp/fw.elf')
         self.assertEqual([kw['timeout'] for _, _, kw in self.provider.calls], [33, 33])
 
+    def test_lm4flash_has_a_shorter_bound_that_a_caller_or_a_lower_cmd_timeout_overrides(self):
+        for cmd_timeout, kw, want in ((180, {}, 30), (7, {}, 7), (180, {'timeout': 60}, 60)):
+            with self.subTest(cmd_timeout=cmd_timeout, **kw), mock.patch.object(hil_util, 'CMD_TIMEOUT', cmd_timeout):
+                hil_flash.flash_lm4flash(self.board('lm4flash'), '/tmp/fw.bin', **kw)
+                self.assertEqual(self.provider.calls[-1][2]['timeout'], want)
+
     def test_jlink_reruns_a_crash_twice(self):
         hil_flash.flash_jlink(self.board('jlink'), '/tmp/fw.elf')
         hil_flash.reset_jlink(self.board('jlink'))

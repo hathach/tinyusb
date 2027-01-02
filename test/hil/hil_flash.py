@@ -42,6 +42,9 @@ PYOCD_PROJECT_DIR = hil_util.TINYUSB_ROOT / 'test/hil/pyocd'
 # otherwise the park itself reads as a failure to re-enumerate.
 WCH_PARK_WINDOW = 12  # s
 
+# lm4flash needs up to 6 s, and one whose ICDI probe stopped answering never returns
+LM4FLASH_TIMEOUT = 30  # s
+
 
 def _bound(timeout):
     return hil_util.CMD_TIMEOUT if timeout is None else timeout
@@ -421,8 +424,9 @@ def reset_openocd_esp(board, timeout=None, *, run=None):
 
 
 def flash_lm4flash(board, firmware, timeout=None, *, run=None):
-    return hil_util.provider().flash_lm4flash(board['flasher'], firmware, timeout=_bound(timeout),
-                                              run=_runner(run))
+    if timeout is None:
+        timeout = min(LM4FLASH_TIMEOUT, hil_util.CMD_TIMEOUT)
+    return hil_util.provider().flash_lm4flash(board['flasher'], firmware, timeout=timeout, run=_runner(run))
 
 
 # no reset_lm4flash: lm4flash has no reset-only mode; it resets+runs on flash
