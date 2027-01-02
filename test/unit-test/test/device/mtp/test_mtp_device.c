@@ -1344,7 +1344,7 @@ static void other_after_queue_call(void* param) { (void) param; }
 void test_cancel_in_data_in_waiting_command_refused_halts(void) {
   cancel_data_in();
   app.data_mode = APP_NO_DATA;
-  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(other_after_queue_call, NULL));
+  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(other_after_queue_call, NULL, false));
   host_command(MTP_OP_OPEN_SESSION, NULL, 0);
   TEST_ASSERT_EQUAL(1, app.cmd_calls);
   recover_from_error(EP_OUT, EP_IN);

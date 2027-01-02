@@ -240,7 +240,7 @@ static void dispatch_waiting_command(void* param);
 // IN is absorbed before anything new is queued on ep_in: usbd_edpt_abort() does not drop a queued
 // completion. Refused, it cannot be ordered: ERROR, the host recovers through Get Device Status.
 static void wait_out_queued_completions(mtpd_interface_t* p_mtp) {
-  if (!usbd_defer_func_after_queue(dispatch_waiting_command, NULL)) {
+  if (!usbd_defer_func_after_queue(dispatch_waiting_command, NULL, false)) {
     p_mtp->cmd_waiting = false;
     p_mtp->phase = MTP_PHASE_ERROR;
   }

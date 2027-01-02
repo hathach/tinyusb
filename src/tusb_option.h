@@ -390,6 +390,9 @@
   #define CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE_DEFAULT
 #endif
 
+// The device controller driver calls usbd_defer_func_after_queue() from its ISR: usbd then locks the held call
+#define CFG_TUD_AFTER_QUEUE_FROM_ISR (CFG_TUD_DWC2_DMA_ENABLE && CFG_TUD_DWC2_DMA_SETUP_GUARD_SIZE > 0)
+
 // DMA mode for host
 #ifndef CFG_TUH_DWC2_DMA_ENABLE
   #ifndef CFG_TUH_DWC2_DMA_ENABLE_DEFAULT

@@ -1151,7 +1151,7 @@ void test_usbd_defer_func_after_queue_runs_after_queued_events(void) {
   for (unsigned i = 0; i < CFG_TUD_TASK_QUEUE_SZ; i++) {
     usbd_defer_func(count_call, &deferred_calls, false);
   }
-  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(after_queue_call, NULL));
+  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(after_queue_call, NULL, false));
 
   drain_events();
   TEST_ASSERT_EQUAL(1, after_queue_runs);
@@ -1163,18 +1163,18 @@ void test_usbd_defer_func_after_queue_runs_after_queued_events(void) {
 void test_usbd_defer_func_after_queue_holds_one_call(void) {
   deferred_calls = after_queue_runs = 0;
   TEST_ASSERT_FALSE(tud_task_event_ready());
-  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(after_queue_call, NULL));
+  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(after_queue_call, NULL, false));
   TEST_ASSERT_TRUE(tud_task_event_ready());
-  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(after_queue_call, NULL));
-  TEST_ASSERT_FALSE(usbd_defer_func_after_queue(count_call, &deferred_calls));
-  TEST_ASSERT_FALSE(usbd_defer_func_after_queue(after_queue_call, &after_queue_runs));
+  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(after_queue_call, NULL, false));
+  TEST_ASSERT_FALSE(usbd_defer_func_after_queue(count_call, &deferred_calls, false));
+  TEST_ASSERT_FALSE(usbd_defer_func_after_queue(after_queue_call, &after_queue_runs, false));
 
   tud_task();
   TEST_ASSERT_EQUAL(1, after_queue_runs);
   TEST_ASSERT_EQUAL(0, deferred_calls);
   TEST_ASSERT_FALSE(tud_task_event_ready());
 
-  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(count_call, &deferred_calls));
+  TEST_ASSERT_TRUE(usbd_defer_func_after_queue(count_call, &deferred_calls, false));
   tud_task();
   TEST_ASSERT_EQUAL(1, deferred_calls);
 }
