@@ -20,7 +20,6 @@ CIRCLECI = os.path.join(REPO, '.circleci')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, 'test', 'hil'))
 from test_change_impact import mf  # noqa: E402  a manifest v1 fixture
-SENTINEL = 'example-map-default'
 FETCH = '$(python3 test/hil/helper/agentrc.py fetch)'
 # by PATH: Windows' CreateProcess looks in System32 first and would run WSL's bash.exe
 BASH = shutil.which('bash') or 'bash'
@@ -61,69 +60,34 @@ def step_script(name, workflow='pr_comment.yml'):
     return re.sub(r'^ {10}', '', text[i:j], flags=re.M)
 
 
-class TestCircleCiSentinelContract(unittest.TestCase):
-    """config.yml's set-matrix rewrites config2.yml's parameter defaults by matching
-    a sentinel comment line — the only way past /pipeline/continue's 512-char
-    parameter cap. Renaming or reformatting either side is a silent full-build
-    fallback that no CI job reports, so pin the contract here."""
+class TestCircleCiSetMatrixText(unittest.TestCase):
+    """What config.yml's set-matrix step must keep that running it (below) cannot show."""
 
     def setUp(self):
         self.config = _read(os.path.join(CIRCLECI, 'config.yml'))
-        self.config2 = _read(os.path.join(CIRCLECI, 'config2.yml'))
-
-    def test_sentinel_appears_once_on_a_default_line(self):
-        marker = f'# {SENTINEL}: rewritten in-place by config.yml set-matrix'
-        hits = [l for l in self.config2.splitlines() if l.strip().endswith(marker)]
-        self.assertEqual(len(hits), 1, f'{SENTINEL}: {len(hits)} sentinel lines in config2.yml')
-        self.assertIn('default:', hits[0], f'{SENTINEL}: sentinel is not on a default: line')
 
     def test_the_selection_travels_as_a_file(self):
         # a mass-sweep selection runs to hundreds of KB: handed to ci_set_matrix as one
-        # argv it E2BIGs the step before the `||` fallback can fire, while EXAMPLE_MAP
-        # would remain scoped and disagree with the full build
+        # argv it E2BIGs the step before the `||` fallback can fire, while the example
+        # map would remain scoped and disagree with the full build
         self.assertIn('--select-file', self.config)
         self.assertNotIn('--select "', self.config)
 
-    def test_the_rewriter_names_the_same_sentinel(self):
-        self.assertIn(f"'{SENTINEL}'", self.config,
-                      f'{SENTINEL}: config.yml rewrite block does not name this sentinel')
-        self.assertIn("# {tag}: rewritten in-place by config.yml set-matrix", self.config,
-                      'config.yml no longer builds the sentinel comment it matches on')
-
-    def test_the_rewrite_precedes_the_scoped_entries(self):
-        # the scoping is all-or-nothing: config2's checked-in defaults are {} / false =
-        # unfiltered, so a rewrite that fails AFTER the family entries were generated
-        # leaves a subset of families built while the build is labeled full.
-        # Rewrite first, and on failure drop the scoping (back to the full matrix).
-        rewrite = self.config.index("p = '.circleci/config2.yml'")
-        entries = self.config.index('gen_build_entry() {')
-        self.assertLess(rewrite, entries,
-                        'the sentinel rewrite must run before any build entry is generated')
-        tail = self.config[rewrite:entries]
-        self.assertIn('MATRIX_JSON="$FULL_MATRIX_JSON"', tail,
-                      'a failed rewrite must fall back to the FULL matrix, not keep the '
-                      'scoped one')
-        # and that fallback must be a plain assignment: a second `python ...` here is an
-        # unguarded command under CircleCI's `set -e`, inside the one branch whose whole
-        # job is to keep the pipeline green
-        self.assertNotIn('ci_set_matrix.py)', tail)
-
     def test_the_selector_gate_runs_both_suites(self):
-        # test_change_impact.py owns the rules; this file owns the sentinel contract the
-        # very same job rewrites. Gating on one of the two leaves the other unguarded.
+        # test_change_impact.py owns the rules; this file owns the build entries the
+        # very same job generates. Gating on one of the two leaves the other unguarded.
         for suite in ('test_change_impact.py', 'test_ci_metrics.py'):
             self.assertIn(suite, self.config, f'{suite} does not gate the CircleCI selector')
 
 
 @unittest.skipIf(NO_JQ, NO_JQ)
-class TestCircleCiExampleMapBudget(unittest.TestCase):
-    """Every generated job inlines the example map, so a broad selection multiplies it
-    past CircleCI's compiled-config cap (#4194). Runs the set-matrix step for real with
-    the selector, ci_set_matrix and git stubbed."""
-    BUDGET = 2000000
+class TestCircleCiBuildEntries(unittest.TestCase):
+    """Runs the set-matrix step for real, with the selector, ci_set_matrix and git stubbed, and reads the jobs it
+    appends to config2.yml."""
+    LIMIT = 3000000  # CircleCI's cap on the compiled config
 
     def _generate(self, matrix, example_map, fork=False):
-        """Returns (the config2.yml the step wrote, stdout)."""
+        """The config2.yml the step wrote; None when the step failed. ci_set_matrix.py fails for a `matrix` of None."""
         with open(os.path.join(CIRCLECI, 'config.yml'), encoding='utf-8') as fh:
             config = fh.read()
         i = config.index('command: |\n', config.index('name: Set matrix')) + len('command: |\n')
@@ -141,6 +105,7 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
             shutil.copy(os.path.join(CIRCLECI, 'config2.yml'), os.path.join(d, '.circleci'))
             write('.github/scripts/ci_set_matrix.py',
                   'import os, sys\n'
+                  'if os.environ["STUB_MATRIX"] == "null": sys.exit("broken")\n'
                   'print(os.environ["STUB_MAP" if "--example-map" in sys.argv else "STUB_MATRIX"])\n')
             for suite in ('test/hil/test/test_change_impact.py', '.claude/test/test_build_select.py',
                           'test/hil/test/test_ci_metrics.py'):
@@ -157,72 +122,87 @@ class TestCircleCiExampleMapBudget(unittest.TestCase):
                 env['CIRCLE_PR_USERNAME'] = 'contributor'
             r = run_bash(['-e', '-o', 'pipefail', '-c', block], cwd=d, env=env,
                                capture_output=True, text=True)
+            if matrix is None and r.returncode:
+                return None
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            with open(os.path.join(d, '.circleci', 'config2.yml'), encoding='utf-8') as fh:
-                return fh.read(), r.stdout
+            return _read(os.path.join(d, '.circleci', 'config2.yml'))
 
-    def _run_set_matrix(self, matrix, example_map, fork=False):
-        """Returns (config2.yml example-map default, generated job count, stdout)."""
-        config2, out = self._generate(matrix, example_map, fork)
-        default = re.search(rf"default: '(.*)'  # {SENTINEL}$", config2, re.M).group(1)
-        # jq pretty-prints each family list over several lines
-        jobs = sum(len(json.loads(f)) for f in re.findall(r'^ {14}family: (\[.*?\])', config2, re.M | re.S))
-        return json.loads(default.replace("''", "'")), jobs, out
+    def _entries(self, matrix, example_map, fork=False):
+        """[{'job': ..., '<parameter>': ...}] of the generated build entries, every one of which ci-ok requires.
 
-    def _gate(self, matrix):
-        """(the build aliases the generated workflow holds, those its last job ci-ok requires)."""
-        jobs, workflow = self._generate(matrix, {})[0].split('\nworkflows:\n')
+        `ci/circleci: ci-ok` is the status the branch ruleset requires, and CircleCI starts a job only once the jobs it
+        requires succeeded: a build left out of requires could fail under a green required status."""
+        jobs, workflow = self._generate(matrix, example_map, fork).split('\nworkflows:\n')
         self.assertRegex(jobs, r'(?m)^  ci-ok:$')
+        entries = []
+        for job, params in re.findall(r'^ {6}- (build(?:-vm)?):\n((?: {10}.*\n)+)', workflow, re.M):
+            entries.append({'job': job, **{k: v.strip("'") for k, v in re.findall(r'^ {10}([\w-]+): (.*)$', params, re.M)}})
         gate = re.search(r'^      - ci-ok:\n          requires: \[(.*)\]\n\Z', workflow, re.M)
         self.assertTrue(gate, workflow[-300:])
-        return re.findall(r'^            alias: (\S+)$', workflow, re.M), re.findall(r'[^, ]+', gate.group(1))
+        self.assertEqual(re.findall(r'[^, ]+', gate.group(1)), [e['name'] for e in entries])
+        return entries
 
-    @staticmethod
-    def _map_of(size):
-        """An example map of about `size` bytes over one family."""
-        return {'stm32f4': ['device/x%05d' % k for k in range(size // 15)]}
+    def test_each_job_gets_its_own_familys_examples(self):
+        entries = self._entries({'arm-gcc': ['nrf', 'rp2040', 'stm32f4'], 'arm-clang': ['nrf']},
+                                {'nrf': ['device/cdc_msc', 'dual/host_info'], 'stm32f4': ['device/uac2']})
+        self.assertEqual({(e['build-system'], e['toolchain'], e['family']): e['examples'] for e in entries}, {
+            ('cmake', 'arm-gcc', 'nrf'): '-e device/cdc_msc -e dual/host_info',
+            ('cmake', 'arm-gcc', 'rp2040'): '',
+            ('cmake', 'arm-gcc', 'stm32f4'): '-e device/uac2',
+            ('cmake', 'arm-clang', 'nrf'): '-e device/cdc_msc -e dual/host_info',
+            ('make', 'arm-gcc', 'nrf'): '-e device/cdc_msc -e dual/host_info',
+            ('make', 'arm-gcc', 'rp2040'): '',
+            ('make', 'arm-gcc', 'stm32f4'): '-e device/uac2'})
 
-    def test_the_count_is_the_generated_jobs(self):
-        matrix = {'arm-gcc': ['nrf', 'stm32f4'], 'arm-clang': ['rp2040'], 'arm-iar': ['stm32f4'],
-                  'esp-idf': ['espressif'], 'riscv-gcc': []}
+    def test_the_legs_of_a_toolchain(self):
+        matrix = {'arm-gcc': ['stm32f4'], 'arm-clang': ['stm32f4'], 'arm-iar': ['stm32f4'], 'esp-idf': ['espressif'],
+                  'riscv-gcc': []}
         for fork in (False, True):
             with self.subTest(fork=fork):
-                kept, jobs, out = self._run_set_matrix(matrix, self._map_of(100), fork=fork)
-                self.assertEqual(kept, self._map_of(100))
-                self.assertEqual(jobs, 6 if fork else 7)  # arm-gcc on cmake and make
-                self.assertRegex(out, rf'example map: \d+ bytes x {jobs} jobs')
+                entries = self._entries(matrix, {}, fork)
+                self.assertEqual([(e['name'], e['job'], e['build-args']) for e in entries],
+                                 [('build-cmake-arm-clang-stm32f4', 'build', ''),
+                                  ('build-cmake-arm-gcc-stm32f4', 'build', ''),
+                                  ('build-cmake-esp-idf-espressif', 'build-vm', '')] +
+                                 ([] if fork else [('build-cmake-arm-iar-stm32f4', 'build', '--one-random')]) +
+                                 [('build-make-arm-gcc-stm32f4', 'build', '--one-random')])
 
-    def test_a_large_map_on_a_broad_matrix_is_dropped(self):
-        matrix = {'arm-gcc': ['f%03d' % k for k in range(68)], 'arm-clang': ['f%03d' % k for k in range(35)]}
-        example_map = self._map_of(36000)
-        kept, jobs, out = self._run_set_matrix(matrix, example_map)
-        self.assertEqual(jobs, 68 * 2 + 35)
-        self.assertGreater(len(json.dumps(example_map)) * jobs, self.BUDGET)
-        self.assertEqual(kept, {})
-        self.assertIn('over the compiled-config budget', out)
+    def test_an_unexpected_character_drops_that_familys_filter(self):
+        for name in ("device/a'b", 'device/*', 'device/<<x>>', 'device/a$b', 'device/a\nb'):
+            with self.subTest(name=name):
+                entries = self._entries({'arm-gcc': ['nrf', 'stm32f4']},
+                                        {'nrf': ['device/cdc_msc', name], 'stm32f4': ['device/uac2']})
+                self.assertEqual({e['family']: e['examples'] for e in entries}, {'nrf': '', 'stm32f4': '-e device/uac2'})
 
-    def test_the_same_map_on_a_narrow_matrix_stays_scoped(self):
-        example_map = self._map_of(36000)
-        kept, jobs, _ = self._run_set_matrix({'arm-gcc': ['stm32f4']}, example_map)
-        self.assertEqual((kept, jobs), (example_map, 2))
+    def test_a_broken_map_builds_every_example(self):
+        for example_map in ([], None, {'stm32f4': [1]}, {'stm32f4': 'device/uac2'}):
+            with self.subTest(example_map=example_map):
+                entries = self._entries({'arm-gcc': ['stm32f4']}, example_map)
+                self.assertEqual([e['examples'] for e in entries], ['', ''])
 
-    def test_an_empty_matrix_keeps_the_map(self):
-        example_map = self._map_of(36000)
-        kept, jobs, out = self._run_set_matrix({'arm-gcc': [], 'arm-clang': []}, example_map)
-        self.assertEqual((kept, jobs), (example_map, 0))
-        self.assertIn('example map: ', out)
+    def test_no_matrix_fails_the_step(self):
+        # every leg skipped would leave ci-ok alone: a green required status with nothing built
+        self.assertIsNone(self._generate(None, {}))
 
-    def test_ci_ok_requires_every_generated_build(self):
-        # `ci/circleci: ci-ok` is the status the branch ruleset requires, and CircleCI starts a job only once the
-        # jobs it requires succeeded: a build left out of requires could fail under a green required status
-        built, required = self._gate({'arm-gcc': ['stm32f4'], 'arm-clang': [], 'riscv-gcc': ['ch32v30x']})
-        self.assertIn('build-cmake-arm-gcc', built)
-        self.assertIn('build-make-riscv-gcc', built)
-        self.assertNotIn('build-cmake-arm-clang', built)
-        self.assertEqual(required, built)
+    def test_the_broadest_selection_keeps_its_filter_under_the_cap(self):
+        # one map shared by every job cost map bytes x jobs, past the cap from about 35 KB (#4194)
+        script = os.path.join(REPO, '.github', 'scripts', 'ci_set_matrix.py')
+        full = json.loads(subprocess.run([sys.executable, script], capture_output=True, text=True, check=True).stdout)
+        families = sorted({f for legs in full.values() for f in legs})
+        # about 100 KB
+        entries = self._entries(full, {f: ['device/x%05d' % k for k in range(5500 // len(families))] for f in families})
+        self.assertGreater(len(entries), 200)
+        self.assertEqual({e['family'] for e in entries if not e['examples']}, set())
+        # CircleCI repeats the job for every entry and its parameters in each step that reads them
+        job = os.path.getsize(os.path.join(CIRCLECI, 'config2.yml'))
+        self.assertLess(sum(job + 2 * len(e['examples']) for e in entries), self.LIMIT)
+        # family_variants legs included: a job name is unique and plain YAML
+        names = [e['name'] for e in entries]
+        self.assertEqual(len(set(names)), len(names))
+        self.assertEqual([n for n in names if re.search(r'[^\w-]', n)], [])
 
     def test_ci_ok_runs_alone_when_no_family_is_selected(self):
-        self.assertEqual(self._gate({'arm-gcc': [], 'arm-clang': []}), ([], []))
+        self.assertEqual(self._entries({'arm-gcc': [], 'arm-clang': []}, {}), [])
 
 
 class TestWorkflowSelectionHandOff(unittest.TestCase):
@@ -259,10 +239,6 @@ class TestWorkflowSelectionHandOff(unittest.TestCase):
         for guard in ('case "$EX_ARGS" in', 'case "$TAG" in'):
             self.assertEqual(self.util.count(guard), 1,
                              f'{guard}: each GITHUB_ENV write screens its value exactly once')
-        # CircleCI builds from the same PR-derived map and uses $EX_ARGS unquoted
-        cci = _read(os.path.join(CIRCLECI, 'config2.yml'))
-        self.assertIn('case "$EX_ARGS" in', cci,
-                      'the CircleCI copy of the example filter needs the same screen')
         self.assertIn('case "$BUILD_ARGS" in', self.build)
         self.assertIn('unexpected characters in the " + key', self.build,
                       'the args_*/run_* emitter must screen each board filter')
