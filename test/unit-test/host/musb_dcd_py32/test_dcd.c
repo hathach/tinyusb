@@ -9,6 +9,7 @@
 
 uint32_t test_usb_regs[24];
 uint32_t SystemCoreClock = 1000;
+bool test_irq_enabled;
 
 #define REGS ((musb_regs_t *) test_usb_regs)
 
@@ -59,6 +60,7 @@ static void start(void) {
   resumes = 0;
   const tusb_rhport_init_t init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL};
   assert(dcd_init(0, &init));
+  dcd_int_enable(0);
 }
 
 static void test_suspend_resume(void) {
@@ -88,6 +90,18 @@ static void test_remote_wakeup_ends_with_sof(void) {
   assert(events[DCD_EVENT_SOF] == 1);
   assert(resumes == 1 && !suspended);
   assert(REGS->intr_usben & MUSB_IE_SUSPND);
+}
+
+static void test_remote_wakeup_keeps_irq_state(void) {
+  start();
+  bus_reset();
+  bus_suspend();
+  dcd_remote_wakeup(0);
+  assert(test_irq_enabled);
+
+  dcd_int_disable(0);
+  dcd_remote_wakeup(0);
+  assert(!test_irq_enabled);
 }
 
 // the host resumes the bus as the device wakes it, and the interrupt is served late
@@ -125,6 +139,7 @@ static void test_out_count(void) {
 int main(void) {
   test_suspend_resume();
   test_remote_wakeup_ends_with_sof();
+  test_remote_wakeup_keeps_irq_state();
   test_resume_and_sof_together();
   test_out_count();
   puts("musb py32: OK");
