@@ -728,6 +728,17 @@ static void reset_recovery_clear_halts(void) {
   tud_task();
 }
 
+// The same while an abandoned async I/O still owns the buffer: no CBW receive is armed
+static void reset_recovery_clear_halts_io_pending(void) {
+  clear_halt(EDPT_MSC_IN);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  tud_task();
+
+  clear_halt(EDPT_MSC_OUT);
+  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
+  tud_task();
+}
+
 // WRITE10 of one block, LBA 0
 static msc_cbw_t const cbw_write10_1block =
 {
@@ -740,9 +751,9 @@ static msc_cbw_t const cbw_write10_1block =
   .command     = { SCSI_CMD_WRITE_10, 0, 0, 0, 0, 0, 0, 0, 1 }
 };
 
-// Which data endpoints a BOT reset finds with a transfer armed for the abandoned command: it aborts each of them
-// (usbd_edpt_abort(), with a DCD that aborts without a stall) and no other. Unless an abandoned async I/O still owns the
-// buffer, it then arms the CBW receive. Then the control status
+// Which data endpoints a BOT reset aborts, with a DCD that does so without a stall: one with a transfer armed for the
+// abandoned command, and an idle Bulk-Out, where a DCD may hold a packet it ACKed with no receive armed. Unless an
+// abandoned async I/O still owns the buffer, it then arms the CBW receive. Then the control status
 enum {
   ABORT_NONE = 0,
   ABORT_IN   = 1,
@@ -762,9 +773,16 @@ static void expect_bot_reset(unsigned aborts, bool cbw_receive) {
   dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
 }
 
+// The BOT reset with both endpoints idle: only the DCD's own abort is tried on Bulk-Out. Without that support nothing
+// else touches the endpoint, stall included
+static void expect_bot_reset_idle(bool dcd_abort, bool cbw_receive) {
+  dcd_edpt_abort_xfer_ExpectAndReturn(rhport, EDPT_MSC_OUT, dcd_abort);
+  expect_bot_reset(ABORT_NONE, cbw_receive);
+}
+
 // A Reset Recovery while a READ10 chunk is still armed (the host gave up on the Data Stage): the BOT reset aborts the
 // stale transfer, which Reset Recovery's clear-halts would keep, so it can't carry the next command's data or CSW
-// (#3188). Bulk-Out, idle since the CBW, is not touched; the reset arms the CBW receive on it. Nothing is stalled
+// (#3188). The reset arms the CBW receive on Bulk-Out, idle since the CBW. Nothing is stalled
 void test_msc_bot_reset_aborts_armed_data_in(void)
 {
   read10_2blocks_received();
@@ -774,7 +792,7 @@ void test_msc_bot_reset_aborts_armed_data_in(void)
   tud_task();
 
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
-  expect_bot_reset(ABORT_IN, true);
+  expect_bot_reset(ABORT_IN | ABORT_OUT, true); // Bulk-Out is idle
   tud_task();
 
   reset_recovery_clear_halts();
@@ -824,7 +842,7 @@ void test_msc_bot_reset_aborts_armed_csw(void)
   tud_task();
 
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
-  expect_bot_reset(ABORT_IN, true);
+  expect_bot_reset(ABORT_IN | ABORT_OUT, true); // Bulk-Out is idle
   tud_task();
 
   reset_recovery_clear_halts();
@@ -892,7 +910,7 @@ static void bot_reset_during_async_read10(bool queue_failed_completion) {
   if (queue_failed_completion) {
     TEST_ASSERT_TRUE(tud_msc_async_io_done(TUD_MSC_RET_ERROR, false));
   }
-  expect_bot_reset(ABORT_NONE, false); // nothing armed on either endpoint
+  expect_bot_reset_idle(true, false); // nothing armed on either endpoint
   if (queue_failed_completion) {
     expect_cbw_receive(); // the completion, discarded, frees the buffer for the next CBW
   }
@@ -918,13 +936,7 @@ void test_msc_bot_reset_discards_late_async_read10_after_reset_recovery(void)
 {
   bot_reset_during_async_read10(false);
 
-  clear_halt(EDPT_MSC_IN);
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
-  tud_task();
-
-  clear_halt(EDPT_MSC_OUT);
-  dcd_edpt_xfer_ExpectAndReturn(rhport, EDPT_CTRL_IN, NULL, 0, false, true);
-  tud_task(); // no CBW receive armed yet
+  reset_recovery_clear_halts_io_pending();
 
   TEST_ASSERT_TRUE(tud_msc_async_io_done(DISK_BLOCK_SIZE, false));
   expect_cbw_receive();
@@ -978,7 +990,7 @@ void test_msc_bot_reset_drops_read10_busy_retry(void)
 
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, sizeof(msc_cbw_t), 0, true);
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
-  expect_bot_reset(ABORT_NONE, true); // the CBW is consumed and the busy chunk armed nothing
+  expect_bot_reset_idle(true, true); // the CBW is consumed and the busy chunk armed nothing
   tud_task();
   TEST_ASSERT_EQUAL_UINT32(1, read10_calls);
 
@@ -989,8 +1001,7 @@ void test_msc_bot_reset_drops_read10_busy_retry(void)
 // tud_msc_write10_cb() answers TUD_MSC_RET_BUSY while the BOT reset is queued: the retry runs after the reset and is
 // dropped. Taken as a CBW of the wrong length, it would stall both endpoints for another Reset Recovery and fail this
 // one's clear-halts
-void test_msc_bot_reset_drops_write10_busy_retry(void)
-{
+static void bot_reset_during_busy_write10(bool dcd_abort) {
   write10_busy = 1;
   configure_msc(&cbw_write10_1block);
 
@@ -1001,10 +1012,20 @@ void test_msc_bot_reset_drops_write10_busy_retry(void)
 
   dcd_event_xfer_complete(rhport, EDPT_MSC_OUT, DISK_BLOCK_SIZE, 0, true);
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
-  expect_bot_reset(ABORT_NONE, true); // the CBW and the host data are consumed: nothing armed
+  expect_bot_reset_idle(dcd_abort, true); // the CBW and the host data are consumed: nothing armed
   tud_task();
 
   reset_recovery_clear_halts();
+}
+
+void test_msc_bot_reset_drops_write10_busy_retry(void)
+{
+  bot_reset_during_busy_write10(true);
+}
+
+void test_msc_bot_reset_drops_write10_busy_retry_without_dcd_abort(void)
+{
+  bot_reset_during_busy_write10(false);
 }
 
 // A WRITE10 chunk the application answers TUD_MSC_RET_BUSY is offered again, and the command completes
@@ -1152,12 +1173,11 @@ void test_msc_write10_async_partial_completion_retries_left_over(void)
 
 // The BOT reset abandons a pending async WRITE10 as it does a READ10: no CBW is received until its late completion,
 // which is discarded (no retry, no CSW) and arms the CBW receive
-void test_msc_bot_reset_discards_late_async_write10(void)
-{
+static void bot_reset_during_async_write10(bool dcd_abort) {
   write10_1block_async_pending(NULL);
 
   dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
-  expect_bot_reset(ABORT_NONE, false); // the host data is consumed: nothing armed
+  expect_bot_reset_idle(dcd_abort, false); // the host data is consumed: nothing armed
   tud_task();
 
   TEST_ASSERT_TRUE(tud_msc_async_io_done(DISK_BLOCK_SIZE / 2, false));
@@ -1166,6 +1186,36 @@ void test_msc_bot_reset_discards_late_async_write10(void)
   TEST_ASSERT_EQUAL_UINT32(1, write10_calls);
 
   reset_recovery_clear_halts();
+}
+
+void test_msc_bot_reset_discards_late_async_write10(void)
+{
+  bot_reset_during_async_write10(true);
+}
+
+void test_msc_bot_reset_discards_late_async_write10_without_dcd_abort(void)
+{
+  bot_reset_during_async_write10(false);
+}
+
+// A second Reset Recovery while the abandoned write is still pending: the host timed out on a CBW sent after the first
+// one, which a DCD may have ACKed with no receive armed. The reset drops it, so the CBW receive the late completion arms
+// does not take it
+void test_msc_second_bot_reset_drops_cbw_held_during_async_write10(void)
+{
+  write10_1block_async_pending(NULL);
+
+  for (unsigned i = 0; i < 2; i++) {
+    dcd_event_setup_received(rhport, (uint8_t const*) &request_bot_reset, false);
+    expect_bot_reset_idle(true, false);
+    tud_task();
+    reset_recovery_clear_halts_io_pending();
+  }
+
+  TEST_ASSERT_TRUE(tud_msc_async_io_done(DISK_BLOCK_SIZE, false));
+  expect_cbw_receive();
+  tud_task();
+  TEST_ASSERT_EQUAL_UINT32(1, write10_calls);
 }
 
 // A bus reset abandons a pending async WRITE10 the same way: re-enumeration opens the endpoints but receives no CBW
